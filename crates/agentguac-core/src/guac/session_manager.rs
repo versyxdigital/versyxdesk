@@ -67,6 +67,8 @@ struct SessionMutableState {
     pub width: u32,
     pub height: u32,
     pub connected: bool,
+    pub connecting: bool,
+    pub last_error: Option<String>,
     pub control_mode: ControlMode,
     pub mcp_approval_mode: McpApprovalMode,
     pub monitor_preset: MonitorPreset,
@@ -113,6 +115,8 @@ impl GuacSession {
                 width: w,
                 height: h,
                 connected: is_sandbox,
+                connecting: !is_sandbox,
+                last_error: None,
                 control_mode: ControlMode::Human,
                 mcp_approval_mode: McpApprovalMode::Auto,
                 monitor_preset,
@@ -188,6 +192,44 @@ impl GuacSession {
     pub fn dimensions(&self) -> (u32, u32) {
         let st = self.state.lock().unwrap();
         (st.width, st.height)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.state.lock().unwrap().last_error.clone()
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        self.state.lock().unwrap().connecting
+    }
+
+    pub fn reconnect(self: &Arc<Self>) {
+        if self.sandbox.is_some() {
+            let mut st = self.state.lock().unwrap();
+            st.connected = true;
+            st.connecting = false;
+            st.last_error = None;
+            drop(st);
+            if let Some(ref sb) = self.sandbox {
+                sb.lock().unwrap().start();
+            }
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: self.get_info(),
+            });
+            return;
+        }
+        if let Some(prev) = self.guacd_handle.lock().unwrap().take() {
+            prev.close();
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.connected = false;
+            st.connecting = true;
+            st.last_error = None;
+        }
+        self.broadcast_event(SessionStreamEvent::SessionUpdate {
+            session: self.get_info(),
+        });
+        self.ensure_guacd_connection();
     }
 
     pub fn clipboard_text(&self) -> String {
@@ -389,7 +431,12 @@ impl GuacSession {
                 match ev_rx.recv().await {
                     Ok(GuacdEvent::Ready(_)) => {
                         let Some(sess) = weak2.upgrade() else { break };
-                        sess.state.lock().unwrap().connected = true;
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = true;
+                            st.connecting = false;
+                            st.last_error = None;
+                        }
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                             session: sess.get_info(),
                         });
@@ -445,7 +492,12 @@ impl GuacSession {
                         if let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap() {
                             let _ = tx.send(encode_instruction_owned("error", [&err, "519"]));
                         }
-                        sess.state.lock().unwrap().connected = false;
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                            st.last_error = Some(err);
+                        }
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                             session: sess.get_info(),
                         });
@@ -453,7 +505,11 @@ impl GuacSession {
                     Ok(GuacdEvent::Closed) | Err(broadcast::error::RecvError::Closed) => {
                         if let Some(sess) = weak2.upgrade() {
                             *sess.guacd_handle.lock().unwrap() = None;
-                            sess.state.lock().unwrap().connected = false;
+                            {
+                                let mut st = sess.state.lock().unwrap();
+                                st.connected = false;
+                                st.connecting = false;
+                            }
                             *sess.browser_guac_tx.lock().unwrap() = None;
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                                 session: sess.get_info(),

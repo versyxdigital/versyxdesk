@@ -212,13 +212,36 @@ pub fn connect_guacd(
         let mut parser = GuacParser::new();
         let mut handshake_complete = false;
         let mut incoming_clipboard: HashMap<i32, Vec<u8>> = HashMap::new();
+        let mut utf8_pending: Vec<u8> = Vec::new();
         let mut buf = vec![0u8; 64 * 1024];
 
         loop {
             match reader.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]);
+                    utf8_pending.extend_from_slice(&buf[..n]);
+                    let text = match std::str::from_utf8(&utf8_pending) {
+                        Ok(valid) => {
+                            let s = valid.to_string();
+                            utf8_pending.clear();
+                            s
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            let valid_str = String::from_utf8_lossy(&utf8_pending[..valid_up_to]).to_string();
+                            if let Some(err_len) = e.error_len() {
+                                // Invalid UTF-8 sequence inside stream; skip malformed bytes
+                                utf8_pending.drain(..valid_up_to + err_len);
+                            } else {
+                                // Incomplete trailing multi-byte char; wait for next TCP chunk
+                                utf8_pending.drain(..valid_up_to);
+                            }
+                            valid_str
+                        }
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
                     for instr in parser.receive(&text) {
                         if !handshake_complete {
                             match instr.opcode.as_str() {
@@ -328,6 +351,13 @@ pub fn connect_guacd(
                                     let text = String::from_utf8_lossy(&bytes).to_string();
                                     let _ = events_tx.send(GuacdEvent::Clipboard(text));
                                 }
+                            } else if instr.opcode == "error" {
+                                let msg = instr
+                                    .args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| "Guacamole remote connection error".into());
+                                let _ = events_tx.send(GuacdEvent::Error(msg));
                             }
 
                             let raw = instr.raw.clone();

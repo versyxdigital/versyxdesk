@@ -146,6 +146,7 @@ pub struct SandboxGuacdSession {
     last_click_y: i32,
     dragging_window: Option<(String, i32, i32)>,
     pressed_modifiers: HashSet<u32>,
+    win_combo_used: bool,
     pub clipboard_text: String,
     incoming_clipboard: HashMap<i32, Vec<u8>>,
     hit_regions: Vec<HitRegion>,
@@ -245,6 +246,7 @@ impl SandboxGuacdSession {
             last_click_y: 0,
             dragging_window: None,
             pressed_modifiers: HashSet::new(),
+            win_combo_used: false,
             clipboard_text: String::new(),
             incoming_clipboard: HashMap::new(),
             hit_regions: Vec::new(),
@@ -434,12 +436,12 @@ impl SandboxGuacdSession {
         }
 
         let (title, x, y, w, h) = match app {
-            AppId::Notepad => (format!("{} — Notepad", self.notepad_file_name), 180, 74, 620, 430),
+            AppId::Notepad => (format!("{} — Notepad", self.notepad_file_name), 160, 70, 680, 430),
             AppId::Powershell => ("Windows PowerShell".to_string(), 250, 110, 720, 450),
             AppId::Calculator => ("Calculator".to_string(), 840, 90, 330, 470),
             AppId::Explorer => ("File Explorer".to_string(), 150, 88, 740, 460),
             AppId::Settings => ("Settings — System".to_string(), 220, 80, 740, 470),
-            AppId::Run => ("Run".to_string(), 40, self.height as i32 - 260, 430, 190),
+            AppId::Run => ("Run".to_string(), 40, self.height as i32 - 260, 500, 190),
         };
 
         self.win_seq += 1;
@@ -639,15 +641,22 @@ impl SandboxGuacdSession {
 
         if is_mod {
             if pressed {
+                if ks == keysym::WIN || ks == keysym::SUPER_RIGHT {
+                    self.win_combo_used = false;
+                }
                 self.pressed_modifiers.insert(ks);
             } else {
                 let was_win_only = (ks == keysym::WIN || ks == keysym::SUPER_RIGHT)
+                    && !self.win_combo_used
                     && self.pressed_modifiers.len() == 1
                     && self.pressed_modifiers.contains(&ks);
                 self.pressed_modifiers.remove(&ks);
                 if was_win_only {
                     self.start_menu_open = !self.start_menu_open;
                     self.flush_frame();
+                }
+                if ks == keysym::WIN || ks == keysym::SUPER_RIGHT {
+                    self.win_combo_used = false;
                 }
             }
             return;
@@ -663,6 +672,10 @@ impl SandboxGuacdSession {
             || self.pressed_modifiers.contains(&keysym::ALT_RIGHT);
         let has_win = self.pressed_modifiers.contains(&keysym::WIN)
             || self.pressed_modifiers.contains(&keysym::SUPER_RIGHT);
+
+        if has_win {
+            self.win_combo_used = true;
+        }
 
         if has_win
             && let Some(ch) = keysym_to_char(ks).map(|c| c.to_ascii_lowercase()) {
@@ -1222,7 +1235,7 @@ impl SandboxGuacdSession {
         canvas.fill_rect(x, y + 30, w, h - 54, [15, 19, 27, 255]);
 
         let lines: Vec<&str> = self.notepad_text.split('\n').collect();
-        let line_h = 20;
+        let line_h = 18;
         let start_y = y + 46;
         let max_visible = ((h - 70) / line_h).max(1) as usize;
         let start_idx = lines.len().saturating_sub(max_visible);
@@ -1233,7 +1246,7 @@ impl SandboxGuacdSession {
                 line,
                 x + 16,
                 start_y + (i as i32) * line_h,
-                2,
+                1,
                 [226, 232, 240, 255],
                 TextAlign::Left,
                 clip,
@@ -1242,9 +1255,9 @@ impl SandboxGuacdSession {
 
         if focused {
             let last_line = slice.last().copied().unwrap_or("");
-            let caret_x = x + 16 + canvas.measure_text_width(last_line, 2) + 2;
+            let caret_x = x + 16 + canvas.measure_text_width(last_line, 1) + 2;
             let caret_y = start_y + ((slice.len().saturating_sub(1)) as i32) * line_h - 1;
-            canvas.fill_rect_clipped(caret_x, caret_y, 2, 16, [56, 189, 248, 255], clip);
+            canvas.fill_rect_clipped(caret_x, caret_y, 2, 12, [56, 189, 248, 255], clip);
         }
 
         canvas.fill_rect(x, y + h - 24, w, 24, [24, 30, 42, 255]);

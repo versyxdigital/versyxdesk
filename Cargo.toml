@@ -9,6 +9,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["Versyx Digital"]
+description = "AgentGuac — Agent-Native Remote Desktop & MCP Control Workbench"
 
 [workspace.dependencies]
 anyhow = "1"

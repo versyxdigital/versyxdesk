@@ -46,6 +46,7 @@ pub struct GuacFramebuffer {
     image_streams: HashMap<i32, PendingImageStream>,
     snapshot_stream_seq: i32,
     frame_seq: u64,
+    dirty: bool,
     latest_frame: Arc<RgbaFrame>,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
     disposed: bool,
@@ -81,6 +82,7 @@ impl GuacFramebuffer {
             image_streams: HashMap::new(),
             snapshot_stream_seq: 7000,
             frame_seq: 0,
+            dirty: true,
             latest_frame: initial_frame,
             frame_tx,
             disposed: false,
@@ -156,7 +158,9 @@ impl GuacFramebuffer {
         if layer_id == 0 {
             self.width = w;
             self.height = h;
+            self.dirty = true;
             self.publish_layer0();
+            self.dirty = false;
         }
     }
 
@@ -169,7 +173,8 @@ impl GuacFramebuffer {
                 let layer = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let w = instr.args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                 let h = instr.args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                if layer >= 0 && w > 0 && h > 0 {
+                // Allow negative Guacamole offscreen buffers (e.g. -1, -2) as well as positive layers!
+                if w > 0 && h > 0 {
                     self.resize_layer(layer, w, h);
                 }
             }
@@ -179,7 +184,11 @@ impl GuacFramebuffer {
                 let layer = instr.args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let x = instr.args.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let y = instr.args.get(5).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                if stream_idx >= 0 && layer >= 0 {
+                if stream_idx >= 0 {
+                    // Prevent unbounded leaked streams if server drops a stream without `end`
+                    if self.image_streams.len() >= 256 {
+                        self.image_streams.clear();
+                    }
                     self.image_streams.insert(
                         stream_idx,
                         PendingImageStream {
@@ -211,7 +220,7 @@ impl GuacFramebuffer {
                         if let Ok(dyn_img) = image::load_from_memory(&buf) {
                             let rgba = dyn_img.to_rgba8();
                             let (iw, ih) = rgba.dimensions();
-                            self.ensure_layer(pending.layer, None, None);
+                            self.ensure_layer(pending.layer, Some(iw.max(1)), Some(ih.max(1)));
                             if let Some(surface) = self.layers.get_mut(&pending.layer) {
                                 // Only clear target rect when mask == 12 (GUAC_COMP_SRC)
                                 surface.canvas.draw_image_over(
@@ -225,6 +234,7 @@ impl GuacFramebuffer {
                             }
                             if pending.layer == 0 {
                                 self.has_frame = true;
+                                self.dirty = true;
                             }
                         }
                     }
@@ -235,7 +245,7 @@ impl GuacFramebuffer {
                 let y = instr.args.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let w = instr.args.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let h = instr.args.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                if layer >= 0 && w > 0 && h > 0 {
+                if w > 0 && h > 0 {
                     self.ensure_layer(layer, None, None);
                     if let Some(surface) = self.layers.get_mut(&layer) {
                         surface.pending_rects.push(PendingRect { x, y, w, h });
@@ -249,22 +259,24 @@ impl GuacFramebuffer {
                 let g = instr.args.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).clamp(0, 255) as u8;
                 let b = instr.args.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0).clamp(0, 255) as u8;
                 let a = instr.args.get(5).and_then(|s| s.parse::<i32>().ok()).unwrap_or(255).clamp(0, 255) as u8;
-                if layer >= 0 {
-                    self.ensure_layer(layer, None, None);
-                    if let Some(surface) = self.layers.get_mut(&layer)
-                        && !surface.pending_rects.is_empty() {
-                            let rects = std::mem::take(&mut surface.pending_rects);
-                            for rect in rects {
-                                // Strictly clear only rect bounds on SRC (mask=12) without touching pixels outside!
-                                if mask == 0x0c {
-                                    surface.canvas.clear_rect(rect.x, rect.y, rect.w, rect.h);
-                                }
-                                surface.canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, [r, g, b, a]);
-                            }
-                            if layer == 0 {
-                                self.has_frame = true;
-                            }
+                self.ensure_layer(layer, None, None);
+                if let Some(surface) = self.layers.get_mut(&layer)
+                    && !surface.pending_rects.is_empty()
+                {
+                    let rects = std::mem::take(&mut surface.pending_rects);
+                    for rect in rects {
+                        // Strictly clear only rect bounds on SRC (mask=12) without touching pixels outside!
+                        if mask == 0x0c {
+                            surface.canvas.clear_rect(rect.x, rect.y, rect.w, rect.h);
                         }
+                        surface
+                            .canvas
+                            .fill_rect(rect.x, rect.y, rect.w, rect.h, [r, g, b, a]);
+                    }
+                    if layer == 0 {
+                        self.has_frame = true;
+                        self.dirty = true;
+                    }
                 }
             }
             "copy" => {
@@ -278,7 +290,7 @@ impl GuacFramebuffer {
                 let dst_x = instr.args.get(7).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let dst_y = instr.args.get(8).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
 
-                if src_layer >= 0 && dst_layer >= 0 && src_w > 0 && src_h > 0 {
+                if src_w > 0 && src_h > 0 {
                     let clear_first = mask == 0x0c;
                     if src_layer == dst_layer {
                         if let Some(src_surface) = self.layers.get(&src_layer) {
@@ -288,39 +300,44 @@ impl GuacFramebuffer {
                                 dst_surface.canvas.blit_from(&snapshot, 0, 0, src_w, src_h, dst_x, dst_y, clear_first);
                             }
                         }
-                    } else {
-                        let src_clone = self.layers.get(&src_layer).map(|s| s.canvas.clone());
-                        if let Some(src_canvas) = src_clone {
-                            self.ensure_layer(dst_layer, None, None);
-                            if let Some(dst_surface) = self.layers.get_mut(&dst_layer) {
-                                dst_surface.canvas.blit_from(
-                                    &src_canvas,
-                                    src_x,
-                                    src_y,
-                                    src_w,
-                                    src_h,
-                                    dst_x,
-                                    dst_y,
-                                    clear_first,
-                                );
-                            }
+                    } else if self.layers.contains_key(&src_layer) {
+                        self.ensure_layer(dst_layer, None, None);
+                        // Borrow both distinct layers without cloning the entire source surface!
+                        if let [Some(src_surface), Some(dst_surface)] =
+                            self.layers.get_disjoint_mut([&src_layer, &dst_layer])
+                        {
+                            dst_surface.canvas.blit_from(
+                                &src_surface.canvas,
+                                src_x,
+                                src_y,
+                                src_w,
+                                src_h,
+                                dst_x,
+                                dst_y,
+                                clear_first,
+                            );
                         }
                     }
                     if dst_layer == 0 {
                         self.has_frame = true;
+                        self.dirty = true;
                     }
                 }
             }
             "dispose" => {
                 if let Some(layer) = instr.args.first().and_then(|s| s.parse::<i32>().ok())
-                    && layer > 0 {
-                        self.layers.remove(&layer);
-                    }
+                    && layer != 0
+                {
+                    self.layers.remove(&layer);
+                }
             }
             "sync" => {
                 self.frame_count += 1;
                 self.last_sync_at = chrono::Utc::now().timestamp_millis();
-                self.publish_layer0();
+                if self.dirty || self.frame_seq == 0 {
+                    self.publish_layer0();
+                    self.dirty = false;
+                }
             }
             _ => {}
         }
@@ -350,6 +367,7 @@ impl GuacFramebuffer {
         self.frame_count += 1;
         self.last_sync_at = chrono::Utc::now().timestamp_millis();
         self.publish_layer0();
+        self.dirty = false;
     }
 
     pub fn capture_png(&self) -> Result<Vec<u8>, String> {

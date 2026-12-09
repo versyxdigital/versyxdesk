@@ -26,7 +26,7 @@ use rand::RngCore;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -59,7 +59,31 @@ pub struct GuacSession {
     browser_attached_count: AtomicUsize,
     event_tx: broadcast::Sender<SessionStreamEvent>,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
+    has_frame: AtomicBool,
+    width_atomic: AtomicU32,
+    height_atomic: AtomicU32,
+    control_mode_atomic: AtomicU8,
+    last_activity_ms: AtomicI64,
+    active_conn_id: AtomicU64,
     disposed: AtomicBool,
+}
+
+fn control_mode_to_u8(m: ControlMode) -> u8 {
+    match m {
+        ControlMode::Human => 0,
+        ControlMode::Copilot => 1,
+        ControlMode::Autonomous => 2,
+        ControlMode::Watch => 3,
+    }
+}
+
+fn control_mode_from_u8(v: u8) -> ControlMode {
+    match v {
+        1 => ControlMode::Copilot,
+        2 => ControlMode::Autonomous,
+        3 => ControlMode::Watch,
+        _ => ControlMode::Human,
+    }
 }
 
 struct SessionMutableState {
@@ -137,6 +161,12 @@ impl GuacSession {
             browser_attached_count: AtomicUsize::new(0),
             event_tx,
             frame_tx,
+            has_frame: AtomicBool::new(is_sandbox),
+            width_atomic: AtomicU32::new(w),
+            height_atomic: AtomicU32::new(h),
+            control_mode_atomic: AtomicU8::new(control_mode_to_u8(ControlMode::Human)),
+            last_activity_ms: AtomicI64::new(Utc::now().timestamp_millis()),
+            active_conn_id: AtomicU64::new(0),
             disposed: AtomicBool::new(false),
         });
 
@@ -158,16 +188,18 @@ impl GuacSession {
         self.frame_tx.subscribe()
     }
 
+    /// Wait-free read of the latest rendered RGBA frame (never stalls GPUI behind `framebuffer.lock()`!).
     pub fn latest_rgba_frame(&self) -> Arc<RgbaFrame> {
-        if let Some(ref sb) = self.sandbox {
-            return sb.lock().unwrap().latest_rgba_frame();
-        }
-        self.framebuffer.lock().unwrap().latest_rgba_frame()
+        self.frame_tx.borrow().clone()
     }
 
     pub fn get_info(&self) -> SessionInfo {
         let st = self.state.lock().unwrap();
-        let fb_ready = self.framebuffer.lock().unwrap().has_frame;
+        let fb_ready = self.has_frame.load(Ordering::Relaxed);
+        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        let last_activity_at = chrono::DateTime::from_timestamp_millis(last_ms)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| st.last_activity_at.clone());
         SessionInfo {
             id: self.id.clone(),
             host_id: self.host.id.clone(),
@@ -182,7 +214,7 @@ impl GuacSession {
             mcp_approval_mode: st.mcp_approval_mode,
             monitor_preset: st.monitor_preset,
             created_at: self.created_at.clone(),
-            last_activity_at: st.last_activity_at.clone(),
+            last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
             recorded_action_count: st.recorded_actions.len(),
             timeline_count: st.timeline_frames.len(),
@@ -190,8 +222,10 @@ impl GuacSession {
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        let st = self.state.lock().unwrap();
-        (st.width, st.height)
+        (
+            self.width_atomic.load(Ordering::Relaxed).max(1),
+            self.height_atomic.load(Ordering::Relaxed).max(1),
+        )
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -253,6 +287,8 @@ impl GuacSession {
     }
 
     pub fn set_control_mode(&self, mode: ControlMode) {
+        self.control_mode_atomic
+            .store(control_mode_to_u8(mode), Ordering::Relaxed);
         self.state.lock().unwrap().control_mode = mode;
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
@@ -282,6 +318,8 @@ impl GuacSession {
     pub fn request_resize(&self, width: u32, height: u32) -> (u32, u32) {
         let next_w = width.clamp(640, 3840);
         let next_h = height.clamp(480, 2160);
+        self.width_atomic.store(next_w, Ordering::Relaxed);
+        self.height_atomic.store(next_h, Ordering::Relaxed);
         {
             let mut st = self.state.lock().unwrap();
             st.width = next_w;
@@ -400,7 +438,8 @@ impl GuacSession {
         };
         let (w, h) = self.dimensions();
         let dpi = self.host.dpi.unwrap_or(96);
-        let handle = connect_guacd(
+        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (handle, mut ev_rx) = connect_guacd(
             guacd_host,
             guacd_port,
             self.host.clone(),
@@ -409,7 +448,6 @@ impl GuacSession {
             dpi,
             drive_path,
         );
-        let mut ev_rx = handle.subscribe();
         let mut fb_rx = self.framebuffer.lock().unwrap().subscribe();
         *self.guacd_handle.lock().unwrap() = Some(handle.clone());
 
@@ -417,7 +455,9 @@ impl GuacSession {
         tokio::spawn(async move {
             while fb_rx.changed().await.is_ok() {
                 let Some(sess) = weak.upgrade() else { break };
-                if sess.disposed.load(Ordering::Relaxed) {
+                if sess.disposed.load(Ordering::Relaxed)
+                    || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                {
                     break;
                 }
                 let f = fb_rx.borrow().clone();
@@ -427,10 +467,15 @@ impl GuacSession {
 
         let weak2 = Arc::downgrade(self);
         tokio::spawn(async move {
-            loop {
-                match ev_rx.recv().await {
-                    Ok(GuacdEvent::Ready(_)) => {
-                        let Some(sess) = weak2.upgrade() else { break };
+            while let Some(ev) = ev_rx.recv().await {
+                let Some(sess) = weak2.upgrade() else { break };
+                if sess.disposed.load(Ordering::Relaxed)
+                    || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                {
+                    break;
+                }
+                match ev {
+                    GuacdEvent::Ready(_) => {
                         {
                             let mut st = sess.state.lock().unwrap();
                             st.connected = true;
@@ -441,21 +486,29 @@ impl GuacSession {
                             session: sess.get_info(),
                         });
                     }
-                    Ok(GuacdEvent::ParsedInstruction(instr)) => {
-                        let Some(sess) = weak2.upgrade() else { break };
+                    GuacdEvent::ParsedInstruction(instr) => {
+                        let has_browser = sess.browser_attached_count.load(Ordering::Relaxed) > 0;
+                        if has_browser
+                            && let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap()
+                        {
+                            let _ = tx.send(instr.raw.clone());
+                        }
                         let (had_frame, now_frame) = {
                             let mut fb = sess.framebuffer.lock().unwrap();
                             let before = fb.has_frame;
                             fb.apply_instruction(&instr);
                             (before, fb.has_frame)
                         };
+                        if now_frame {
+                            sess.has_frame.store(true, Ordering::Relaxed);
+                        }
                         if instr.opcode == "sync" {
                             if !had_frame && now_frame {
                                 sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                                     session: sess.get_info(),
                                 });
                             }
-                            if sess.browser_attached_count.load(Ordering::Relaxed) == 0 {
+                            if !has_browser {
                                 let sync_ts = instr
                                     .args
                                     .first()
@@ -465,14 +518,9 @@ impl GuacSession {
                             }
                         }
                     }
-                    Ok(GuacdEvent::Instruction(raw)) => {
-                        let Some(sess) = weak2.upgrade() else { break };
-                        if let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap() {
-                            let _ = tx.send(raw);
-                        }
-                    }
-                    Ok(GuacdEvent::Resize { width, height }) => {
-                        let Some(sess) = weak2.upgrade() else { break };
+                    GuacdEvent::Resize { width, height } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
                         {
                             let mut st = sess.state.lock().unwrap();
                             st.width = width;
@@ -482,14 +530,14 @@ impl GuacSession {
                             session: sess.get_info(),
                         });
                     }
-                    Ok(GuacdEvent::Clipboard(text)) => {
-                        let Some(sess) = weak2.upgrade() else { break };
+                    GuacdEvent::Clipboard(text) => {
                         sess.state.lock().unwrap().clipboard_text = text.clone();
                         sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
                     }
-                    Ok(GuacdEvent::Error(err)) => {
-                        let Some(sess) = weak2.upgrade() else { break };
-                        if let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap() {
+                    GuacdEvent::Error(err) => {
+                        if sess.browser_attached_count.load(Ordering::Relaxed) > 0
+                            && let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap()
+                        {
                             let _ = tx.send(encode_instruction_owned("error", [&err, "519"]));
                         }
                         {
@@ -502,22 +550,19 @@ impl GuacSession {
                             session: sess.get_info(),
                         });
                     }
-                    Ok(GuacdEvent::Closed) | Err(broadcast::error::RecvError::Closed) => {
-                        if let Some(sess) = weak2.upgrade() {
-                            *sess.guacd_handle.lock().unwrap() = None;
-                            {
-                                let mut st = sess.state.lock().unwrap();
-                                st.connected = false;
-                                st.connecting = false;
-                            }
-                            *sess.browser_guac_tx.lock().unwrap() = None;
-                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                                session: sess.get_info(),
-                            });
+                    GuacdEvent::Closed => {
+                        *sess.guacd_handle.lock().unwrap() = None;
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
                         }
+                        *sess.browser_guac_tx.lock().unwrap() = None;
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
                         break;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 }
             }
         });
@@ -531,13 +576,11 @@ impl GuacSession {
         }
     }
 
-    /// Direct in-process human mouse forwarding for GPUI viewport (respects Watch/Autonomous lock).
+    /// Lock-free (on `self.state`) human mouse forwarding for GPUI viewport (respects Watch/Autonomous lock).
     pub fn send_human_mouse(&self, x: i32, y: i32, mask: i32) {
-        let mode = {
-            let mut st = self.state.lock().unwrap();
-            st.last_activity_at = Utc::now().to_rfc3339();
-            st.control_mode
-        };
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Relaxed));
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
@@ -550,13 +593,11 @@ impl GuacSession {
         ));
     }
 
-    /// Direct in-process human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
+    /// Lock-free (on `self.state`) human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
     pub fn send_human_key(&self, pressed: bool, keysym_val: u32) {
-        let mode = {
-            let mut st = self.state.lock().unwrap();
-            st.last_activity_at = Utc::now().to_rfc3339();
-            st.control_mode
-        };
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Relaxed));
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }

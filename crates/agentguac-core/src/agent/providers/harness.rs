@@ -172,40 +172,56 @@ pub fn resolve_binary_path(command_or_path: &str) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-async fn read_binary_version(path: &Path) -> Option<String> {
+async fn read_binary_version(path: &Path) -> (bool, Option<String>) {
     let fut = build_platform_command(path, &["--version".to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
         .output();
 
-    let out = tokio::time::timeout(Duration::from_secs(4), fut).await.ok()?.ok()?;
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), fut).await else {
+        return (true, None);
+    };
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    combined
+    let lower = combined.to_lowercase();
+    // Ignore Windows Store / shim stubs that print "was not found" and exit non-zero
+    if !out.status.success()
+        && (lower.contains("was not found")
+            || lower.contains("not installed")
+            || lower.contains("not recognized"))
+    {
+        return (false, None);
+    }
+    let first_line = combined
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(120).collect())
+        .map(|l| l.chars().take(120).collect());
+    (true, first_line)
 }
 
 pub async fn scan_local_harnesses() -> Vec<DiscoveredHarness> {
     let mut results = Vec::with_capacity(KNOWN_HARNESSES.len());
     for &(id, name, binary, mcp) in KNOWN_HARNESSES {
         let resolved = resolve_binary_path(binary);
-        let version = match &resolved {
+        let (found, version) = match &resolved {
             Some(p) => read_binary_version(p).await,
-            None => None,
+            None => (false, None),
         };
         results.push(DiscoveredHarness {
             id,
             name,
             binary,
-            found: resolved.is_some(),
-            path: resolved.map(|p| p.to_string_lossy().to_string()),
+            found,
+            path: if found {
+                resolved.map(|p| p.to_string_lossy().to_string())
+            } else {
+                None
+            },
             version,
             supports_mcp_native: mcp,
         });

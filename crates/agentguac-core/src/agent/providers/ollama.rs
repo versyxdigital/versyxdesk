@@ -58,15 +58,13 @@ pub async fn probe_ollama_capabilities(
         raw_capabilities: vec![],
     };
 
-    if let Ok(client) = reqwest::Client::builder()
+    if let Ok(resp) = crate::agent::SHARED_HTTP
+        .post(format!("{}/api/show", normalize_ollama_base_url(Some(base_url))))
         .timeout(Duration::from_secs(6))
-        .build()
-        && let Ok(resp) = client
-            .post(format!("{}/api/show", normalize_ollama_base_url(Some(base_url))))
-            .json(&json!({ "model": model_name }))
-            .send()
-            .await
-            && resp.status().is_success()
+        .json(&json!({ "model": model_name }))
+        .send()
+        .await
+        && resp.status().is_success()
                 && let Ok(data) = resp.json::<Value>().await {
                     if let Some(raw) = data.get("capabilities").and_then(|v| v.as_array()) {
                         for c in raw {
@@ -140,22 +138,12 @@ pub async fn fetch_ollama_models(base_url_override: Option<&str>) -> OllamaDisco
     let cfg = CONFIG_STORE.get_config().providers.ollama;
     let base_url = normalize_ollama_base_url(Some(base_url_override.unwrap_or(&cfg.base_url)));
 
-    let client = match reqwest::Client::builder()
+    let resp = match crate::agent::SHARED_HTTP
+        .get(format!("{base_url}/api/tags"))
         .timeout(Duration::from_secs(6))
-        .build()
+        .send()
+        .await
     {
-        Ok(c) => c,
-        Err(e) => {
-            return OllamaDiscoveryResult {
-                reachable: false,
-                base_url,
-                models: vec![],
-                error: Some(e.to_string()),
-            };
-        }
-    };
-
-    let resp = match client.get(format!("{base_url}/api/tags")).send().await {
         Ok(r) => r,
         Err(e) => {
             return OllamaDiscoveryResult {
@@ -275,13 +263,10 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
         payload["tools"] = Value::Array(to_ollama_tools());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
+    let client = &*crate::agent::SHARED_HTTP;
     let mut resp = client
         .post(format!("{base_url}/api/chat"))
+        .timeout(Duration::from_secs(180))
         .json(&payload)
         .send()
         .await
@@ -385,13 +370,9 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
 pub async fn pull_ollama_model(model: &str, base_url_override: Option<&str>) -> Result<Value, String> {
     let cfg = CONFIG_STORE.get_config().providers.ollama;
     let base_url = normalize_ollama_base_url(Some(base_url_override.unwrap_or(&cfg.base_url)));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .post(format!("{base_url}/api/pull"))
+        .timeout(Duration::from_secs(600))
         .json(&json!({ "model": model.trim(), "stream": true }))
         .send()
         .await

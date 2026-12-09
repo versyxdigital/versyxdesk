@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuacInstruction {
@@ -8,20 +9,20 @@ pub struct GuacInstruction {
 }
 
 /// Counts Unicode code points (NOT UTF-8 bytes or UTF-16 code units), matching Apache Guacamole wire lengths.
+#[inline]
 pub fn code_point_length(s: &str) -> usize {
-    s.chars().count()
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
 }
 
 pub fn encode_instruction(opcode: &str, args: &[&str]) -> String {
-    let mut out = String::with_capacity(opcode.len() + args.len() * 8 + 8);
-    out.push_str(&code_point_length(opcode).to_string());
-    out.push('.');
-    out.push_str(opcode);
+    let mut out = String::with_capacity(opcode.len() + args.len() * 10 + 8);
+    let _ = write!(out, "{}.{}", code_point_length(opcode), opcode);
     for arg in args {
-        out.push(',');
-        out.push_str(&code_point_length(arg).to_string());
-        out.push('.');
-        out.push_str(arg);
+        let _ = write!(out, ",{}.{}", code_point_length(arg), arg);
     }
     out.push(';');
     out
@@ -33,15 +34,10 @@ where
     S: AsRef<str>,
 {
     let mut out = String::with_capacity(opcode.len() + 32);
-    out.push_str(&code_point_length(opcode).to_string());
-    out.push('.');
-    out.push_str(opcode);
+    let _ = write!(out, "{}.{}", code_point_length(opcode), opcode);
     for arg in args {
         let s = arg.as_ref();
-        out.push(',');
-        out.push_str(&code_point_length(s).to_string());
-        out.push('.');
-        out.push_str(s);
+        let _ = write!(out, ",{}.{}", code_point_length(s), s);
     }
     out.push(';');
     out
@@ -96,20 +92,27 @@ impl GuacParser {
                 }
 
                 let tail = &self.buffer[value_start..];
-                let mut cp_read = 0usize;
-                let mut byte_offset = 0usize;
-                for ch in tail.chars() {
-                    if cp_read == expected_cp {
+                let byte_offset = if tail.len() >= expected_cp
+                    && tail.as_bytes()[..expected_cp].is_ascii()
+                {
+                    // O(1) fast-path for ASCII arguments (opcodes, ints, base64 image blobs)
+                    expected_cp
+                } else {
+                    let mut cp_read = 0usize;
+                    let mut off = 0usize;
+                    for ch in tail.chars() {
+                        if cp_read == expected_cp {
+                            break;
+                        }
+                        cp_read += 1;
+                        off += ch.len_utf8();
+                    }
+                    if cp_read < expected_cp {
+                        incomplete = true;
                         break;
                     }
-                    cp_read += 1;
-                    byte_offset += ch.len_utf8();
-                }
-
-                if cp_read < expected_cp {
-                    incomplete = true;
-                    break;
-                }
+                    off
+                };
 
                 let term_idx = value_start + byte_offset;
                 if term_idx >= self.buffer.len() {
@@ -144,7 +147,9 @@ impl GuacParser {
             }
 
             if incomplete {
-                self.buffer = self.buffer[start_of_instruction..].to_string();
+                if start_of_instruction > 0 {
+                    self.buffer.drain(..start_of_instruction);
+                }
                 return instructions;
             }
         }

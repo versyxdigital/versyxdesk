@@ -303,31 +303,65 @@ impl RgbaCanvas {
         dst_y: i32,
         clear_src_first: bool,
     ) {
-        if clear_src_first {
-            self.clear_rect(dst_x, dst_y, src_w as i32, src_h as i32);
+        if src_w == 0 || src_h == 0 || self.width == 0 || self.height == 0 {
+            return;
         }
-        for sy in 0..src_h {
-            let py = dst_y + sy as i32;
-            if py < 0 || py >= self.height as i32 {
-                continue;
+        let sx_start = (-dst_x).max(0) as u32;
+        let sy_start = (-dst_y).max(0) as u32;
+        let dx_start = dst_x.max(0) as u32;
+        let dy_start = dst_y.max(0) as u32;
+        if sx_start >= src_w || sy_start >= src_h || dx_start >= self.width || dy_start >= self.height
+        {
+            return;
+        }
+        let copy_w = (src_w - sx_start).min(self.width - dx_start);
+        let copy_h = (src_h - sy_start).min(self.height - dy_start);
+        let row_bytes = (copy_w * 4) as usize;
+
+        if clear_src_first {
+            // GUAC_COMP_SRC: direct row memcpy (no per-pixel blending overhead)
+            for row in 0..copy_h {
+                let s_off = (((sy_start + row) * src_w + sx_start) * 4) as usize;
+                let d_off = (((dy_start + row) * self.width + dx_start) * 4) as usize;
+                self.data[d_off..d_off + row_bytes]
+                    .copy_from_slice(&src[s_off..s_off + row_bytes]);
             }
-            for sx in 0..src_w {
-                let px = dst_x + sx as i32;
-                if px < 0 || px >= self.width as i32 {
-                    continue;
+            return;
+        }
+
+        for row in 0..copy_h {
+            let s_off = (((sy_start + row) * src_w + sx_start) * 4) as usize;
+            let d_off = (((dy_start + row) * self.width + dx_start) * 4) as usize;
+            let s_row = &src[s_off..s_off + row_bytes];
+            let d_row = &mut self.data[d_off..d_off + row_bytes];
+
+            // Fast-path: opaque rows (99%+ of VNC/RDP JPEG/PNG tiles) copy directly!
+            if s_row.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+                d_row.copy_from_slice(s_row);
+            } else {
+                for (sp, dp) in s_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let a = sp[3];
+                    if a == 255 {
+                        *dp = *sp;
+                    } else if a > 0 {
+                        let sa = a as u16;
+                        let inv = 255 - sa;
+                        dp[0] = ((sp[0] as u16 * sa + dp[0] as u16 * inv + 127) / 255) as u8;
+                        dp[1] = ((sp[1] as u16 * sa + dp[1] as u16 * inv + 127) / 255) as u8;
+                        dp[2] = ((sp[2] as u16 * sa + dp[2] as u16 * inv + 127) / 255) as u8;
+                        dp[3] = ((sa * 255 + dp[3] as u16 * inv + 127) / 255).min(255) as u8;
+                    }
                 }
-                let s_idx = ((sy * src_w + sx) * 4) as usize;
-                let rgba = [
-                    src[s_idx],
-                    src[s_idx + 1],
-                    src[s_idx + 2],
-                    src[s_idx + 3],
-                ];
-                self.blend_pixel(px, py, rgba);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn blit_from(
         &mut self,
         src: &RgbaCanvas,
@@ -339,32 +373,88 @@ impl RgbaCanvas {
         dst_y: i32,
         clear_dst_first: bool,
     ) {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || src.width == 0 || src.height == 0 || self.width == 0 || self.height == 0
+        {
             return;
         }
-        if clear_dst_first {
-            self.clear_rect(dst_x, dst_y, w, h);
+        // Pre-clamp source & destination bounds once outside the inner loop
+        let mut sx = src_x;
+        let mut sy = src_y;
+        let mut dx = dst_x;
+        let mut dy = dst_y;
+        let mut cw = w;
+        let mut ch = h;
+
+        if sx < 0 {
+            dx -= sx;
+            cw += sx;
+            sx = 0;
         }
-        for row in 0..h {
-            let sy = src_y + row;
-            let dy = dst_y + row;
-            if sy < 0 || sy >= src.height as i32 || dy < 0 || dy >= self.height as i32 {
-                continue;
+        if sy < 0 {
+            dy -= sy;
+            ch += sy;
+            sy = 0;
+        }
+        if dx < 0 {
+            sx -= dx;
+            cw += dx;
+            dx = 0;
+        }
+        if dy < 0 {
+            sy -= dy;
+            ch += dy;
+            dy = 0;
+        }
+        cw = cw.min(src.width as i32 - sx).min(self.width as i32 - dx);
+        ch = ch.min(src.height as i32 - sy).min(self.height as i32 - dy);
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
+
+        let copy_w = cw as u32;
+        let copy_h = ch as u32;
+        let sx_u = sx as u32;
+        let sy_u = sy as u32;
+        let dx_u = dx as u32;
+        let dy_u = dy as u32;
+        let row_bytes = (copy_w * 4) as usize;
+
+        if clear_dst_first {
+            for row in 0..copy_h {
+                let s_off = (((sy_u + row) * src.width + sx_u) * 4) as usize;
+                let d_off = (((dy_u + row) * self.width + dx_u) * 4) as usize;
+                self.data[d_off..d_off + row_bytes]
+                    .copy_from_slice(&src.data[s_off..s_off + row_bytes]);
             }
-            for col in 0..w {
-                let sx = src_x + col;
-                let dx = dst_x + col;
-                if sx < 0 || sx >= src.width as i32 || dx < 0 || dx >= self.width as i32 {
-                    continue;
+            return;
+        }
+
+        for row in 0..copy_h {
+            let s_off = (((sy_u + row) * src.width + sx_u) * 4) as usize;
+            let d_off = (((dy_u + row) * self.width + dx_u) * 4) as usize;
+            let s_row = &src.data[s_off..s_off + row_bytes];
+            let d_row = &mut self.data[d_off..d_off + row_bytes];
+            if s_row.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+                d_row.copy_from_slice(s_row);
+            } else {
+                for (sp, dp) in s_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let a = sp[3];
+                    if a == 255 {
+                        *dp = *sp;
+                    } else if a > 0 {
+                        let sa = a as u16;
+                        let inv = 255 - sa;
+                        dp[0] = ((sp[0] as u16 * sa + dp[0] as u16 * inv + 127) / 255) as u8;
+                        dp[1] = ((sp[1] as u16 * sa + dp[1] as u16 * inv + 127) / 255) as u8;
+                        dp[2] = ((sp[2] as u16 * sa + dp[2] as u16 * inv + 127) / 255) as u8;
+                        dp[3] = ((sa * 255 + dp[3] as u16 * inv + 127) / 255).min(255) as u8;
+                    }
                 }
-                let s_idx = ((sy as u32 * src.width + sx as u32) * 4) as usize;
-                let rgba = [
-                    src.data[s_idx],
-                    src.data[s_idx + 1],
-                    src.data[s_idx + 2],
-                    src.data[s_idx + 3],
-                ];
-                self.blend_pixel(dx, dy, rgba);
             }
         }
     }

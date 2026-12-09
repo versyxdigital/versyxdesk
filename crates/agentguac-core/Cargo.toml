@@ -2,6 +2,8 @@
 name = "agentguac-core"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+description.workspace = true
 
 [[bin]]
 name = "agentguac-server"

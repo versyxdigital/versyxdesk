@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,7 +98,6 @@ pub async fn probe_guacd(host: &str, port: u16, timeout_ms: u64) -> GuacdProbeRe
 pub enum GuacdEvent {
     Ready(String),
     ParsedInstruction(GuacInstruction),
-    Instruction(String),
     Resize { width: u32, height: u32 },
     Clipboard(String),
     Error(String),
@@ -108,7 +107,6 @@ pub enum GuacdEvent {
 #[derive(Clone)]
 pub struct GuacdTcpHandle {
     write_tx: mpsc::UnboundedSender<String>,
-    events_tx: broadcast::Sender<GuacdEvent>,
     stream_seq: ArcSeq,
 }
 
@@ -116,10 +114,6 @@ pub struct GuacdTcpHandle {
 struct ArcSeq(std::sync::Arc<std::sync::atomic::AtomicI32>);
 
 impl GuacdTcpHandle {
-    pub fn subscribe(&self) -> broadcast::Receiver<GuacdEvent> {
-        self.events_tx.subscribe()
-    }
-
     pub fn send_raw_instruction(&self, raw: String) {
         let _ = self.write_tx.send(raw);
     }
@@ -143,6 +137,8 @@ impl GuacdTcpHandle {
     }
 }
 
+/// Connects to Apache `guacd` over TCP and returns a handle plus a lossless event receiver
+/// so high-FPS VNC/RDP image streams never suffer broadcast-lag drops.
 pub fn connect_guacd(
     guacd_host: String,
     guacd_port: u16,
@@ -151,12 +147,11 @@ pub fn connect_guacd(
     height: u32,
     dpi: u32,
     drive_path: Option<String>,
-) -> GuacdTcpHandle {
+) -> (GuacdTcpHandle, mpsc::UnboundedReceiver<GuacdEvent>) {
     let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
-    let (events_tx, _) = broadcast::channel(512);
+    let (events_tx, events_rx) = mpsc::unbounded_channel::<GuacdEvent>();
     let handle = GuacdTcpHandle {
         write_tx,
-        events_tx: events_tx.clone(),
         stream_seq: ArcSeq(std::sync::Arc::new(std::sync::atomic::AtomicI32::new(5000))),
     };
 
@@ -310,14 +305,6 @@ pub fn connect_guacd(
                                         .first()
                                         .cloned()
                                         .unwrap_or_else(|| "guacd RDP handshake rejected".into());
-                                    let code = instr
-                                        .args
-                                        .get(1)
-                                        .cloned()
-                                        .unwrap_or_else(|| "512".into());
-                                    let _ = events_tx.send(GuacdEvent::Instruction(
-                                        encode_instruction_owned("error", [&msg, &code]),
-                                    ));
                                     let _ = events_tx.send(GuacdEvent::Error(msg));
                                     writer_task.abort();
                                     let _ = events_tx.send(GuacdEvent::Closed);
@@ -360,9 +347,8 @@ pub fn connect_guacd(
                                 let _ = events_tx.send(GuacdEvent::Error(msg));
                             }
 
-                            let raw = instr.raw.clone();
+                            // Single lossless event carrying both parsed args and `instr.raw` (zero clone!)
                             let _ = events_tx.send(GuacdEvent::ParsedInstruction(instr));
-                            let _ = events_tx.send(GuacdEvent::Instruction(raw));
                         }
                     }
                 }
@@ -379,7 +365,7 @@ pub fn connect_guacd(
         let _ = events_tx.send(GuacdEvent::Closed);
     });
 
-    handle
+    (handle, events_rx)
 }
 
 fn build_vnc_param_map(h: &HostConfig) -> HashMap<&'static str, String> {

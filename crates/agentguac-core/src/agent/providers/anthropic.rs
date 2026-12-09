@@ -39,16 +39,9 @@ pub async fn fetch_anthropic_models() -> (Vec<DiscoveredModel>, &'static str) {
     }
 
     let base = cfg.base_url.trim_end_matches('/');
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return (fallback, "fallback"),
-    };
-
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .get(format!("{base}/v1/models"))
+        .timeout(Duration::from_secs(12))
         .header("x-api-key", cfg.api_key.trim())
         .header("anthropic-version", "2023-06-01")
         .send()
@@ -146,13 +139,9 @@ pub async fn run_anthropic_step(ctx: &StepTurnContext) -> Result<ProviderTurnRes
             });
         }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| format!("HTTP client build failed: {e}"))?;
-
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .post(format!("{base}/v1/messages"))
+        .timeout(Duration::from_secs(90))
         .header("content-type", "application/json")
         .header("x-api-key", cfg.api_key.trim())
         .header("anthropic-version", "2023-06-01")

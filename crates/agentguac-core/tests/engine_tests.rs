@@ -129,6 +129,30 @@ fn framebuffer_src_scoping_overlapping_copy_and_sync() {
     let img_idx = ((51 * 100 + 51) * 4) as usize;
     assert_eq!(&after_img.data[img_idx..img_idx + 4], &[99, 180, 77, 255]);
 
+    // Negative offscreen Guacamole buffer (-1) -> layer 0 copy + dispose
+    for raw in [
+        encode_instruction("size", &["-1", "16", "16"]),
+        encode_instruction("rect", &["-1", "0", "0", "16", "16"]),
+        encode_instruction("cfill", &["12", "-1", "44", "220", "160", "255"]),
+        encode_instruction("copy", &["-1", "0", "0", "16", "16", "12", "0", "70", "70"]),
+        encode_instruction("dispose", &["-1"]),
+        encode_instruction("sync", &["4"]),
+    ] {
+        for instr in p.receive(&raw) {
+            fb.apply_instruction(&instr);
+        }
+    }
+    let after_buf = fb.latest_rgba_frame();
+    let buf_idx = ((75 * 100 + 75) * 4) as usize;
+    assert_eq!(&after_buf.data[buf_idx..buf_idx + 4], &[44, 220, 160, 255]);
+
+    // Idle sync without layer 0 mutations must NOT bump seq or re-snapshot the full buffer
+    let seq_before = after_buf.seq;
+    for instr in p.receive(&encode_instruction("sync", &["5"])) {
+        fb.apply_instruction(&instr);
+    }
+    assert_eq!(fb.latest_rgba_frame().seq, seq_before);
+
     // Initial sync instructions include size + img + blob + end + sync
     let sync_instrs = fb.emit_initial_sync_instructions(Some("TestHost")).unwrap();
     assert!(sync_instrs.iter().any(|s| s.contains(".size,")));

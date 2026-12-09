@@ -190,13 +190,9 @@ async fn post_oauth_form(
         serializer.finish()
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .post(format!("{OPENAI_AUTH_ISSUER}/oauth/token"))
+        .timeout(Duration::from_secs(20))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -388,13 +384,9 @@ pub struct DeviceCodeResponse {
 }
 
 pub async fn start_openai_device_auth() -> Result<DeviceCodeResponse, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .post(format!("{OPENAI_AUTH_ISSUER}/api/accounts/deviceauth/usercode"))
+        .timeout(Duration::from_secs(15))
         .json(&json!({ "client_id": OPENAI_CLIENT_ID }))
         .send()
         .await
@@ -452,13 +444,9 @@ pub async fn poll_openai_device_auth(
     device_auth_id: &str,
     user_code: &str,
 ) -> Result<DevicePollResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .post(format!("{OPENAI_AUTH_ISSUER}/api/accounts/deviceauth/token"))
+        .timeout(Duration::from_secs(15))
         .json(&json!({
             "device_auth_id": device_auth_id,
             "user_code": user_code,
@@ -606,15 +594,9 @@ pub async fn fetch_openai_sub_models() -> (Vec<DiscoveredModel>, &'static str) {
     }
 
     let base = cfg.base_url.trim_end_matches('/');
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-    else {
-        return (fallback, "fallback");
-    };
-
-    let Ok(resp) = client
+    let Ok(resp) = crate::agent::SHARED_HTTP
         .get(format!("{base}/models"))
+        .timeout(Duration::from_secs(12))
         .header("Authorization", format!("Bearer {}", cfg.api_key.trim()))
         .send()
         .await
@@ -737,11 +719,6 @@ async fn run_openai_responses_json(
     tools: &[Value],
     ctx: &StepTurnContext,
 ) -> Result<ProviderTurnResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
     let body = json!({
         "model": model,
         "instructions": system_prompt,
@@ -757,8 +734,9 @@ async fn run_openai_responses_json(
         }]
     });
 
-    let resp = client
+    let resp = crate::agent::SHARED_HTTP
         .post(format!("{}/responses", base_url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(90))
         .header("Authorization", format!("Bearer {}", api_key.trim()))
         .header("Content-Type", "application/json")
         .json(&body)
@@ -792,11 +770,7 @@ async fn run_codex_responses_sse(
     tools: &[Value],
     ctx: &StepTurnContext,
 ) -> Result<ProviderTurnResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-
+    let client = &*crate::agent::SHARED_HTTP;
     let base = codex_base_url.trim_end_matches('/');
     let url = if base.ends_with("/codex") {
         format!("{base}/responses")
@@ -823,6 +797,7 @@ async fn run_codex_responses_sse(
 
     let mut req = client
         .post(url)
+        .timeout(Duration::from_secs(120))
         .header("Authorization", format!("Bearer {}", tokens.access_token))
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")

@@ -50,8 +50,8 @@ impl Render for VersyxDeskWorkbench {
                 .child(resizable_panel().child(main_area))
                 .child(
                     resizable_panel()
-                        .size(px(400.))
-                        .size_range(px(330.)..px(580.))
+                        .size(px(420.))
+                        .size_range(px(350.)..px(600.))
                         .child(sidebar::render_sidebar(self, window, cx)),
                 )
                 .into_any_element()
@@ -149,7 +149,7 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("shift-tab", ViewportShiftTab, Some("RemoteViewport")),
             ]);
 
-            let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
+            let bounds = Bounds::centered(None, size(px(1540.), px(940.)), cx);
             let rt_clone = tokio_rt.clone();
             cx.open_window(
                 WindowOptions {

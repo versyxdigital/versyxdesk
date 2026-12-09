@@ -144,14 +144,14 @@ fn sidebar_tab_btn(
             this.sidebar_tab = tab;
             cx.notify();
         }))
-        .child(Icon::new(icon).size(px(12.)).text_color(if active {
+        .child(Icon::new(icon).size(px(13.)).text_color(if active {
             theme::text_white()
         } else {
             theme::text_dim()
         }))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(theme::TEXT_XS))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -172,7 +172,7 @@ fn sidebar_tab_btn(
                     .rounded_full()
                     .bg(theme::bg_pill_hover())
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(9.))
+                    .text_size(px(theme::TEXT_2XS))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
                     .child(count.to_string()),

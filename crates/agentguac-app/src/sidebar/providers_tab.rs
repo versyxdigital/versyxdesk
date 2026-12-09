@@ -148,7 +148,7 @@ pub fn render_providers_tab(
                                             .gap(px(4.))
                                             .child(
                                                 div()
-                                                    .text_size(px(12.))
+                                                    .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(if selected || is_active_engine {
                                                         theme::text_white()
@@ -168,7 +168,7 @@ pub fn render_providers_tab(
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_muted())
                                             .child(sub),
                                     )
@@ -212,7 +212,7 @@ pub fn render_providers_tab(
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .text_color(if *ok {
                                         theme::signal_live_text()
                                     } else {
@@ -273,7 +273,7 @@ fn render_anthropic_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
                         .child("Anthropic API"),
@@ -295,7 +295,7 @@ fn render_anthropic_card(
                             theme::amber_border()
                         })
                         .font_family(theme::MONO_FONT)
-                        .text_size(px(10.))
+                        .text_size(px(theme::TEXT_2XS))
                         .text_color(if anth.has_api_key {
                             theme::signal_live_text()
                         } else {
@@ -410,7 +410,7 @@ fn render_openai_sub_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
                         .child("OpenAI Sub"),
@@ -425,7 +425,7 @@ fn render_openai_sub_card(
                             .border_1()
                             .border_color(theme::signal_live_border())
                             .font_family(theme::MONO_FONT)
-                            .text_size(px(9.))
+                            .text_size(px(theme::TEXT_2XS))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::signal_live_text())
                             .child(lbl),
@@ -513,7 +513,7 @@ fn render_openai_sub_card(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(if oai.oauth_connected {
                                                         theme::signal_live_text()
@@ -533,14 +533,14 @@ fn render_openai_sub_card(
                                                 |row, plan| {
                                                     row.child(
                                                         div()
-                                                            .px(px(5.))
+                                                            .px(px(6.))
                                                             .py(px(1.))
                                                             .rounded(px(4.))
                                                             .bg(theme::bg_pill())
                                                             .border_1()
                                                             .border_color(theme::border_hairline())
                                                             .font_family(theme::MONO_FONT)
-                                                            .text_size(px(9.))
+                                                            .text_size(px(theme::TEXT_2XS))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(theme::text_primary())
                                                             .child(plan.to_uppercase()),
@@ -551,7 +551,7 @@ fn render_openai_sub_card(
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_muted())
                                             .child(if oai.oauth_connected {
                                                 oai.oauth_email.clone().unwrap_or_else(|| {
@@ -577,7 +577,7 @@ fn render_openai_sub_card(
                                         .bg(theme::rose_bg())
                                         .border_1()
                                         .border_color(theme::rose_border())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::rose_300())
                                         .cursor_pointer()
@@ -600,14 +600,14 @@ fn render_openai_sub_card(
                         div()
                             .id("oai-browser-login")
                             .w_full()
-                            .h(px(34.))
+                            .h(px(36.))
                             .rounded_full()
                             .bg(theme::accent_solid())
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(6.))
-                            .text_size(px(12.))
+                            .text_size(px(theme::TEXT_SM))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::accent_fg())
                             .cursor_pointer()
@@ -656,7 +656,7 @@ fn render_openai_sub_card(
                             .child(
                                 div()
                                     .id("oai-device-start")
-                                    .h(px(32.))
+                                    .h(px(34.))
                                     .rounded_lg()
                                     .bg(theme::bg_pill())
                                     .border_1()
@@ -664,7 +664,7 @@ fn render_openai_sub_card(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
                                     .cursor_pointer()
@@ -699,7 +699,7 @@ fn render_openai_sub_card(
                             .child(
                                 div()
                                     .id("oai-import-codex")
-                                    .h(px(32.))
+                                    .h(px(34.))
                                     .rounded_lg()
                                     .bg(if oai.codex_cli_auth_found {
                                         theme::signal_live_bg()
@@ -715,7 +715,7 @@ fn render_openai_sub_card(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if oai.codex_cli_auth_found {
                                         theme::signal_live_text()
@@ -782,7 +782,7 @@ fn render_openai_sub_card(
                                 .child(
                                     div()
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(13.))
+                                        .text_size(px(theme::TEXT_BASE))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::text_white())
                                         .child(format!("Code: {}", dc.user_code)),
@@ -790,11 +790,11 @@ fn render_openai_sub_card(
                                 .child(
                                     div()
                                         .id("oai-device-poll")
-                                        .px(px(10.))
+                                        .px(px(11.))
                                         .py(px(5.))
                                         .rounded_full()
                                         .bg(theme::accent_solid())
-                                        .text_size(px(11.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent_fg())
                                         .cursor_pointer()
@@ -883,7 +883,7 @@ fn render_openai_sub_card(
                     .border_1()
                     .border_color(theme::border_subtle())
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(9.))
+                    .text_size(px(theme::TEXT_2XS))
                     .text_color(theme::text_muted())
                     .cursor_pointer()
                     .hover(|s| s.text_color(theme::text_white()))
@@ -953,7 +953,7 @@ fn render_local_harness_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
                         .child("Local CLI Harness"),
@@ -961,13 +961,13 @@ fn render_local_harness_card(
                 .child(
                     div()
                         .id("cli-rescan-btn")
-                        .px(px(8.))
+                        .px(px(9.))
                         .py(px(4.))
                         .rounded_md()
                         .bg(theme::bg_pill())
                         .border_1()
                         .border_color(theme::border_hairline())
-                        .text_size(px(10.))
+                        .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_secondary())
                         .cursor_pointer()
@@ -1036,7 +1036,7 @@ fn render_local_harness_card(
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(12.))
+                                                .text_size(px(theme::TEXT_SM))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(if active {
                                                     theme::text_white()
@@ -1055,7 +1055,7 @@ fn render_local_harness_card(
                                                     .border_1()
                                                     .border_color(theme::border_hairline())
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(9.))
+                                                    .text_size(px(theme::TEXT_2XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_secondary())
                                                     .child("MCP"),
@@ -1066,7 +1066,7 @@ fn render_local_harness_card(
                                     div()
                                         .truncate()
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
                                         .child(subtitle),
                                 ),
@@ -1089,7 +1089,7 @@ fn render_local_harness_card(
                                     theme::border_subtle()
                                 })
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(9.))
+                                .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if h.found {
                                     theme::signal_live_text()
@@ -1133,7 +1133,7 @@ fn render_local_harness_card(
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if is_custom {
                                             theme::text_white()
@@ -1145,7 +1145,7 @@ fn render_local_harness_card(
                                 .child(
                                     div()
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
                                         .child("Custom command template with {{prompt}}"),
                                 ),
@@ -1159,7 +1159,7 @@ fn render_local_harness_card(
                                 .border_1()
                                 .border_color(theme::border_hairline())
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(9.))
+                                .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_secondary())
                                 .child("CUSTOM"),
                         ),
@@ -1231,7 +1231,7 @@ fn render_local_harness_card(
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
                                 .child("Run Timeout"),
@@ -1239,7 +1239,7 @@ fn render_local_harness_card(
                         .child(
                             div()
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(11.))
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_white())
                                 .child(timeout_summary),
@@ -1270,7 +1270,7 @@ fn render_local_harness_card(
                                     theme::border_subtle()
                                 })
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if active {
                                     theme::accent_fg()
@@ -1312,7 +1312,7 @@ fn render_local_harness_card(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
                                 .child("minutes (set 0 for no timeout)"),
                         ),
@@ -1357,7 +1357,7 @@ fn render_ollama_card(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TEXT_BASE))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
                         .child("Local Ollama"),
@@ -1369,8 +1369,8 @@ fn render_ollama_card(
                         .gap(px(6.))
                         .child(
                             div()
-                                .px(px(6.))
-                                .py(px(2.))
+                                .px(px(7.))
+                                .py(px(3.))
                                 .rounded(px(4.))
                                 .bg(if ol_online {
                                     theme::signal_live_bg()
@@ -1384,7 +1384,7 @@ fn render_ollama_card(
                                     theme::rose_border()
                                 })
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(9.))
+                                .text_size(px(theme::TEXT_2XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if ol_online {
                                     theme::signal_live_text()
@@ -1396,13 +1396,13 @@ fn render_ollama_card(
                         .child(
                             div()
                                 .id("ol-refresh-btn")
-                                .px(px(7.))
+                                .px(px(8.))
                                 .py(px(3.))
                                 .rounded_md()
                                 .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(theme::border_hairline())
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_secondary())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_pill_hover()))
@@ -1444,7 +1444,7 @@ fn render_ollama_card(
                 .child(
                     div()
                         .font_family(theme::MONO_FONT)
-                        .text_size(px(10.))
+                        .text_size(px(theme::TEXT_2XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
                         .child(format!("INSTALLED MODELS ({})", ol_models.len())),
@@ -1458,7 +1458,7 @@ fn render_ollama_card(
                             .bg(theme::bg_input())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .text_size(px(11.))
+                            .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_dim())
                             .child(if ol_online {
                                 "No Ollama models installed yet — pull a vision model below."
@@ -1519,7 +1519,7 @@ fn render_ollama_card(
                                     div()
                                         .truncate()
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(11.))
+                                        .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if active {
                                             theme::text_white()
@@ -1561,7 +1561,7 @@ fn render_ollama_card(
                                 div()
                                     .flex_none()
                                     .font_family(theme::MONO_FONT)
-                                    .text_size(px(10.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_dim())
                                     .child(sz),
                             )
@@ -1581,7 +1581,7 @@ fn render_ollama_card(
                 .child(
                     div()
                         .id("ol-pull-btn")
-                        .h(px(34.))
+                        .h(px(36.))
                         .px(px(14.))
                         .rounded_lg()
                         .bg(theme::bg_pill())
@@ -1590,7 +1590,7 @@ fn render_ollama_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.))
+                        .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
                         .cursor_pointer()
@@ -1679,7 +1679,7 @@ fn render_model_dropdown(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
                         .child(label),
@@ -1693,14 +1693,14 @@ fn render_model_dropdown(
                         .child(
                             div()
                                 .id((id_prefix, 900usize))
-                                .px(px(6.))
+                                .px(px(7.))
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(theme::border_subtle())
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(9.))
+                                .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_muted())
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(theme::text_white()))
@@ -1719,7 +1719,7 @@ fn render_model_dropdown(
         div()
             .id((id_prefix, 901usize))
             .w_full()
-            .h(px(34.))
+            .h(px(36.))
             .px(px(11.))
             .rounded(px(8.))
             .bg(theme::bg_input())
@@ -1740,7 +1740,7 @@ fn render_model_dropdown(
                 div()
                     .truncate()
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(12.))
+                    .text_size(px(theme::TEXT_SM))
                     .text_color(theme::text_primary())
                     .child(display_label.to_string()),
             )
@@ -1785,7 +1785,7 @@ fn render_model_dropdown(
                         div()
                             .truncate()
                             .font_family(theme::MONO_FONT)
-                            .text_size(px(12.))
+                            .text_size(px(theme::TEXT_SM))
                             .font_weight(if selected {
                                 gpui::FontWeight::SEMIBOLD
                             } else {
@@ -1803,7 +1803,7 @@ fn render_model_dropdown(
                             div()
                                 .flex_none()
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_2XS))
                                 .text_color(if selected {
                                     rgba(0x060606b0).into()
                                 } else {
@@ -1820,7 +1820,7 @@ fn render_model_dropdown(
                 div()
                     .px(px(11.))
                     .py(px(8.))
-                    .text_size(px(11.))
+                    .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_dim())
                     .child("No models discovered — click Custom to type any model ID."),
             );
@@ -1866,14 +1866,14 @@ fn provider_card_footer(
             div()
                 .id("prov-save-use")
                 .flex_1()
-                .h(px(34.))
+                .h(px(36.))
                 .rounded_full()
                 .bg(theme::accent_solid())
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
-                .text_size(px(12.))
+                .text_size(px(theme::TEXT_SM))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::accent_fg())
                 .cursor_pointer()
@@ -1886,7 +1886,7 @@ fn provider_card_footer(
         .child(
             div()
                 .id("prov-test-btn")
-                .h(px(34.))
+                .h(px(36.))
                 .px(px(14.))
                 .rounded_full()
                 .bg(theme::bg_pill())
@@ -1895,7 +1895,7 @@ fn provider_card_footer(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.))
+                .text_size(px(theme::TEXT_SM))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_primary())
                 .cursor_pointer()
@@ -1915,7 +1915,7 @@ fn seg_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .h(px(28.))
+        .h(px(30.))
         .rounded_md()
         .bg(if active {
             theme::bg_tab_active()
@@ -1931,7 +1931,7 @@ fn seg_btn(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.))
+        .text_size(px(theme::TEXT_XS))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
         } else {
@@ -1961,7 +1961,7 @@ fn cap_badge(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoEl
         .rounded(px(4.))
         .bg(bg)
         .font_family(theme::MONO_FONT)
-        .text_size(px(9.))
+        .text_size(px(theme::TEXT_2XS))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(label)
@@ -1974,7 +1974,7 @@ fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
         .gap(px(5.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(theme::TEXT_XS))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_muted())
                 .child(label),

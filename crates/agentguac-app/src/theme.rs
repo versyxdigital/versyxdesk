@@ -15,6 +15,14 @@ use std::sync::Arc;
 pub const UI_FONT: &str = "Geist";
 pub const MONO_FONT: &str = "Geist Mono";
 
+/// Disciplined VersyxDesk typography scale (crisp & consistent across 1080p, 2K 1440p, and 4K).
+pub const TEXT_2XS: f32 = 11.0; // Micro uppercase mono badges (DIRECT, VISION, MCP, LIVE)
+pub const TEXT_XS: f32 = 12.0; // Captions, mono metadata, section eyebrows, TopBar pills, timestamps
+pub const TEXT_SM: f32 = 13.0; // Standard UI body, tabs, form labels, buttons, inputs, descriptions
+pub const TEXT_BASE: f32 = 14.0; // Card titles, prominent labels, primary descriptions
+pub const TEXT_LG: f32 = 16.0; // Modal titles, Sandbox title, TopBar brand lockup
+pub const TEXT_DISPLAY: f32 = 32.0; // Mission Control hero heading
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
     Fit,
@@ -237,9 +245,9 @@ pub fn apply_versyx_theme(window: &mut Window, cx: &mut App) {
     Theme::change(ThemeMode::Dark, Some(window), cx);
     let theme = Theme::global_mut(cx);
     theme.font_family = UI_FONT.into();
-    theme.font_size = px(13.);
+    theme.font_size = px(TEXT_SM);
     theme.mono_font_family = MONO_FONT.into();
-    theme.mono_font_size = px(12.);
+    theme.mono_font_size = px(TEXT_XS);
     theme.radius = px(8.);
     theme.radius_lg = px(14.);
 
@@ -365,13 +373,13 @@ pub fn render_versyx_mark(size_px: f32) -> impl IntoElement {
 /// Crisp Versyx single-line input.
 pub fn styled_input(state: &Entity<InputState>) -> Input {
     Input::new(state)
-        .h(px(34.))
+        .h(px(36.))
         .px(px(11.))
         .py(px(6.))
         .rounded(px(8.))
         .bg(bg_input())
         .border_color(border_hairline())
-        .text_size(px(13.))
+        .text_size(px(TEXT_SM))
 }
 
 /// Masked secret input (passwords & API keys) with inline show/hide toggle.
@@ -382,13 +390,13 @@ pub fn styled_secret_input(state: &Entity<InputState>) -> Input {
 /// Compact numeric/coordinate input (x, y, w, h).
 pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
     Input::new(state)
-        .h(px(32.))
+        .h(px(34.))
         .px(px(9.))
         .py(px(5.))
         .rounded(px(7.))
         .bg(bg_input())
         .border_color(border_hairline())
-        .text_size(px(12.))
+        .text_size(px(TEXT_XS))
 }
 
 /// Multiline textarea input.
@@ -400,7 +408,7 @@ pub fn styled_textarea(state: &Entity<InputState>, height: f32) -> Input {
         .rounded(px(10.))
         .bg(bg_input())
         .border_color(border_hairline())
-        .text_size(px(13.))
+        .text_size(px(TEXT_SM))
 }
 
 /// Single-pass RGBA8888 -> BGRA8888 conversion into a GPUI `RenderImage`

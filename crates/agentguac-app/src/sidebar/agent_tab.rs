@@ -177,7 +177,7 @@ pub fn render_agent_tab(
                                                         .border_1()
                                                         .border_color(theme::border_hairline())
                                                         .font_family(theme::MONO_FONT)
-                                                        .text_size(px(10.))
+                                                        .text_size(px(theme::TEXT_2XS))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_primary())
                                                         .child(prov_label),
@@ -187,7 +187,7 @@ pub fn render_agent_tab(
                                             div()
                                                 .truncate()
                                                 .font_family(theme::MONO_FONT)
-                                                .text_size(px(11.))
+                                                .text_size(px(theme::TEXT_XS))
                                                 .text_color(theme::text_secondary())
                                                 .child(prov_model),
                                         ),
@@ -196,7 +196,7 @@ pub fn render_agent_tab(
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_muted())
                                 .child("Switch ›"),
@@ -222,12 +222,12 @@ pub fn render_agent_tab(
                                     .gap(px(5.))
                                     .child(
                                         Icon::new(IconName::TriangleAlert)
-                                            .size(px(11.))
+                                            .size(px(13.))
                                             .text_color(theme::amber_400()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::text_muted())
                                             .child("MCP Gate"),
@@ -311,7 +311,7 @@ pub fn render_agent_tab(
                                                     .child(
                                                         div()
                                                             .font_family(theme::MONO_FONT)
-                                                            .text_size(px(10.))
+                                                            .text_size(px(theme::TEXT_2XS))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
                                                             .text_color(theme::text_muted())
                                                             .child(format!(
@@ -363,7 +363,7 @@ pub fn render_agent_tab(
                                                                     .child(
                                                                         div()
                                                                             .font_family(theme::MONO_FONT)
-                                                                            .text_size(px(10.))
+                                                                            .text_size(px(theme::TEXT_XS))
                                                                             .font_weight(
                                                                                 gpui::FontWeight::MEDIUM,
                                                                             )
@@ -375,7 +375,7 @@ pub fn render_agent_tab(
                                                                     .child(
                                                                         div()
                                                                             .font_family(theme::MONO_FONT)
-                                                                            .text_size(px(9.))
+                                                                            .text_size(px(theme::TEXT_2XS))
                                                                             .text_color(
                                                                                 if matches!(
                                                                                     rec.status,
@@ -394,7 +394,7 @@ pub fn render_agent_tab(
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.))
+                                                                    .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_secondary())
                                                                     .child(rec.label.clone()),
                                                             )
@@ -412,7 +412,7 @@ pub fn render_agent_tab(
                                                                                 .py(px(3.))
                                                                                 .rounded_full()
                                                                                 .bg(theme::accent_solid())
-                                                                                .text_size(px(10.))
+                                                                                .text_size(px(theme::TEXT_XS))
                                                                                 .font_weight(
                                                                                     gpui::FontWeight::SEMIBOLD,
                                                                                 )
@@ -450,7 +450,7 @@ pub fn render_agent_tab(
                                                                                 .border_color(
                                                                                     theme::rose_border(),
                                                                                 )
-                                                                                .text_size(px(10.))
+                                                                                .text_size(px(theme::TEXT_XS))
                                                                                 .text_color(
                                                                                     theme::rose_300(),
                                                                                 )
@@ -519,14 +519,14 @@ pub fn render_agent_tab(
                                                             .flex_col()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(13.))
+                                                                    .text_size(px(theme::TEXT_BASE))
                                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                                     .text_color(theme::text_white())
                                                                     .child("Agent Ready"),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.))
+                                                                    .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_muted())
                                                                     .child(if has_session {
                                                                         "Select a recipe or describe a task below."
@@ -587,7 +587,7 @@ pub fn render_agent_tab(
                                                                     ))
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(12.))
+                                                                            .text_size(px(theme::TEXT_SM))
                                                                             .font_weight(
                                                                                 gpui::FontWeight::MEDIUM,
                                                                             )
@@ -598,7 +598,7 @@ pub fn render_agent_tab(
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(10.))
+                                                                            .text_size(px(theme::TEXT_XS))
                                                                             .text_color(theme::text_dim())
                                                                             .child(prompt),
                                                                     )
@@ -690,7 +690,7 @@ pub fn render_agent_tab(
                                             theme::border_subtle()
                                         })
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_2XS))
                                         .text_color(if wb.agent_grid_overlay {
                                             theme::text_white()
                                         } else {
@@ -710,14 +710,14 @@ pub fn render_agent_tab(
                                 .child(
                                     div()
                                         .id("ag-max-steps")
-                                        .px(px(7.))
-                                        .py(px(3.))
+                                        .px(px(8.))
+                                        .py(px(4.))
                                         .rounded_md()
                                         .bg(theme::bg_pill())
                                         .border_1()
                                         .border_color(theme::border_subtle())
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_2XS))
                                         .text_color(theme::text_muted())
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -742,7 +742,7 @@ pub fn render_agent_tab(
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_dim())
                                 .child(if has_session {
                                     "Esc stops autonomous run"
@@ -757,7 +757,7 @@ pub fn render_agent_tab(
                                 .py(px(7.))
                                 .rounded_full()
                                 .bg(theme::rose_500())
-                                .text_size(px(12.))
+                                .text_size(px(theme::TEXT_SM))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text_white())
                                 .cursor_pointer()
@@ -779,7 +779,7 @@ pub fn render_agent_tab(
                                 } else {
                                     theme::bg_pill()
                                 })
-                                .text_size(px(12.))
+                                .text_size(px(theme::TEXT_SM))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if has_session {
                                     theme::accent_fg()
@@ -832,7 +832,7 @@ fn render_run_card(
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(12.))
+                        .text_size(px(theme::TEXT_SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
                         .child(run.goal.clone()),
@@ -845,7 +845,7 @@ fn render_run_card(
                         .rounded_md()
                         .bg(status_bg)
                         .font_family(theme::MONO_FONT)
-                        .text_size(px(9.))
+                        .text_size(px(theme::TEXT_2XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(status_col)
                         .child(status_txt),
@@ -879,7 +879,7 @@ fn render_run_card(
                         .child(
                             div()
                                 .font_family(theme::MONO_FONT)
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_primary())
                                 .child(format!("Step {} · {step_action}", step.step_number)),
                         )
@@ -887,7 +887,7 @@ fn render_run_card(
                             r.child(
                                 div()
                                     .id(("ag-thought", thought_id))
-                                    .text_size(px(10.))
+                                    .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme::text_secondary()))
@@ -908,7 +908,7 @@ fn render_run_card(
                 .when(has_thought && thought_open, |card| {
                     card.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_muted())
                             .child(thought_text),
                     )
@@ -916,7 +916,7 @@ fn render_run_card(
                 .when_some(step.assistant_text.clone(), |card, res| {
                     card.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_secondary())
                             .child(res),
                     )
@@ -924,7 +924,7 @@ fn render_run_card(
                 .when_some(step.error.clone(), |card, err| {
                     card.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(theme::TEXT_XS))
                             .text_color(theme::rose_300())
                             .child(err),
                     )
@@ -936,7 +936,7 @@ fn render_run_card(
                     .pt(px(6.))
                     .border_t_1()
                     .border_color(theme::border_subtle())
-                    .text_size(px(12.))
+                    .text_size(px(theme::TEXT_SM))
                     .text_color(theme::text_primary())
                     .child(TextView::markdown(("run-md", run_key), msg, window, cx).selectable(true)),
             )
@@ -949,7 +949,7 @@ fn render_run_card(
                     .border_1()
                     .border_color(theme::rose_border())
                     .p(px(8.))
-                    .text_size(px(11.))
+                    .text_size(px(theme::TEXT_XS))
                     .text_color(theme::rose_200())
                     .child(err),
             )
@@ -980,7 +980,7 @@ fn mcp_gate_pill(
             rgba(0x00000000).into()
         })
         .font_family(theme::MONO_FONT)
-        .text_size(px(9.))
+        .text_size(px(theme::TEXT_2XS))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
         } else {
@@ -1015,9 +1015,9 @@ fn autonomy_pill(
     let active = mode == current;
     let (bg, border, col) = match mode {
         AutonomyMode::Autonomous => (
-            theme::bg_tab_active(),
-            theme::border_strong(),
-            theme::text_white(),
+            theme::signal_live_bg(),
+            theme::signal_live_border(),
+            theme::signal_live_text(),
         ),
         AutonomyMode::Confirm => (theme::amber_bg(), theme::amber_border(), theme::amber_300()),
         AutonomyMode::Ask => (
@@ -1028,8 +1028,8 @@ fn autonomy_pill(
     };
     div()
         .id(("ag-mode", ix))
-        .px(px(9.))
-        .py(px(3.))
+        .px(px(10.))
+        .py(px(4.))
         .rounded_md()
         .bg(if active { bg } else { rgba(0x00000000).into() })
         .border_1()
@@ -1038,7 +1038,7 @@ fn autonomy_pill(
         } else {
             rgba(0x00000000).into()
         })
-        .text_size(px(10.))
+        .text_size(px(theme::TEXT_XS))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
         } else {

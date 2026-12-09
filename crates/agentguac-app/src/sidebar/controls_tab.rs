@@ -77,7 +77,7 @@ pub fn render_controls_tab(
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::text_primary())
                                             .child(sc.label),
@@ -85,7 +85,7 @@ pub fn render_controls_tab(
                                     .child(
                                         div()
                                             .font_family(theme::MONO_FONT)
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_muted())
                                             .child(sc.combo),
                                     )
@@ -146,7 +146,7 @@ pub fn render_controls_tab(
                                                     .bg(theme::bg_pill())
                                                     .border_1()
                                                     .border_color(theme::border_hairline())
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_primary())
                                                     .cursor_pointer()
@@ -159,11 +159,11 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id("ctrl-type-btn")
-                                                    .px(px(11.))
+                                                    .px(px(12.))
                                                     .py(px(5.))
                                                     .rounded_full()
                                                     .bg(theme::accent_solid())
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::accent_fg())
                                                     .cursor_pointer()
@@ -184,11 +184,11 @@ pub fn render_controls_tab(
                         Some(
                             div()
                                 .id("ctrl-upload")
-                                .px(px(9.))
+                                .px(px(10.))
                                 .py(px(4.))
                                 .rounded_full()
                                 .bg(theme::accent_solid())
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::accent_fg())
                                 .cursor_pointer()
@@ -206,7 +206,7 @@ pub fn render_controls_tab(
                             .when(wb.transferred_files.is_empty(), |col| {
                                 col.child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
                                         .child(if has_session {
                                             "Drop files onto the viewport or click + Upload (max 25 MB)."
@@ -243,7 +243,7 @@ pub fn render_controls_tab(
                                                 div()
                                                     .truncate()
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_primary())
                                                     .child(f.name.clone()),
                                             ),
@@ -256,7 +256,7 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(10.))
+                                                    .text_size(px(theme::TEXT_2XS))
                                                     .text_color(theme::text_dim())
                                                     .child(format!("{} KB", f.size.div_ceil(1024))),
                                             )
@@ -305,14 +305,14 @@ pub fn render_controls_tab(
                                     .child(
                                         div()
                                             .id("ctrl-add-region")
-                                            .h(px(32.))
+                                            .h(px(34.))
                                             .px(px(12.))
                                             .rounded_lg()
                                             .bg(theme::accent_solid())
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(11.))
+                                            .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::accent_fg())
                                             .cursor_pointer()
@@ -347,14 +347,14 @@ pub fn render_controls_tab(
                                                 div()
                                                     .truncate()
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_primary())
                                                     .child(reg.name.clone()),
                                             )
                                             .child(
                                                 div()
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(10.))
+                                                    .text_size(px(theme::TEXT_2XS))
                                                     .text_color(theme::text_dim())
                                                     .child(coords),
                                             ),
@@ -429,7 +429,7 @@ pub fn render_controls_tab(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::amber_200())
                                         .child("Agent Guardrails (Blocked for AI / MCP)"),
@@ -466,7 +466,7 @@ pub fn render_controls_tab(
                                             } else {
                                                 theme::border_subtle()
                                             })
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(if active {
                                                 theme::amber_200()
@@ -499,7 +499,7 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("gr-add-hk")
-                                        .h(px(34.))
+                                        .h(px(36.))
                                         .px(px(12.))
                                         .rounded_lg()
                                         .bg(theme::amber_bg())
@@ -508,7 +508,7 @@ pub fn render_controls_tab(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(11.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::amber_200())
                                         .cursor_pointer()
@@ -530,7 +530,7 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_2XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::amber_300())
                                         .child("PROTECTED NO-CLICK ZONES"),
@@ -548,7 +548,7 @@ pub fn render_controls_tab(
                                         .child(
                                             div()
                                                 .id("gr-add-zone")
-                                                .h(px(32.))
+                                                .h(px(34.))
                                                 .px(px(12.))
                                                 .rounded_lg()
                                                 .bg(theme::amber_bg())
@@ -557,7 +557,7 @@ pub fn render_controls_tab(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_size(px(11.))
+                                                .text_size(px(theme::TEXT_XS))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme::amber_200())
                                                 .cursor_pointer()
@@ -580,7 +580,7 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(10.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::amber_200())
                                                     .child(format!(
                                                         "{} ({},{} {}×{})",
@@ -644,11 +644,11 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-replay")
-                                        .px(px(9.))
-                                        .py(px(3.))
+                                        .px(px(10.))
+                                        .py(px(4.))
                                         .rounded_full()
                                         .bg(theme::accent_solid())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::accent_fg())
                                         .cursor_pointer()
@@ -661,13 +661,13 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-rec-clear")
-                                        .px(px(8.))
-                                        .py(px(3.))
+                                        .px(px(9.))
+                                        .py(px(4.))
                                         .rounded_full()
                                         .bg(theme::bg_pill())
                                         .border_1()
                                         .border_color(theme::border_subtle())
-                                        .text_size(px(10.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_muted())
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -687,7 +687,7 @@ pub fn render_controls_tab(
                             .when(wb.recorded_actions.is_empty(), |col| {
                                 col.child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
                                         .child("Actions executed on this session appear here for 1-click replay."),
                                 )
@@ -695,11 +695,11 @@ pub fn render_controls_tab(
                             .children(wb.recorded_actions.iter().rev().take(12).map(|rec| {
                                 div()
                                     .px(px(8.))
-                                    .py(px(4.))
+                                    .py(px(5.))
                                     .rounded_md()
                                     .bg(theme::bg_input())
                                     .font_family(theme::MONO_FONT)
-                                    .text_size(px(10.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_secondary())
                                     .child(rec.label.clone())
                             })),
@@ -730,7 +730,7 @@ fn section_card(
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(theme::TEXT_SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
                         .child(title),
@@ -768,7 +768,7 @@ fn copy_snippet_row(
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(9.))
+                        .text_size(px(theme::TEXT_2XS))
                         .text_color(theme::text_dim())
                         .child(label),
                 )
@@ -776,7 +776,7 @@ fn copy_snippet_row(
                     div()
                         .truncate()
                         .font_family(theme::MONO_FONT)
-                        .text_size(px(10.))
+                        .text_size(px(theme::TEXT_XS))
                         .text_color(theme::text_primary())
                         .child(value),
                 ),
@@ -785,13 +785,13 @@ fn copy_snippet_row(
             div()
                 .id(("copy-snip", ix))
                 .flex_none()
-                .px(px(7.))
-                .py(px(3.))
+                .px(px(8.))
+                .py(px(4.))
                 .rounded_md()
                 .bg(theme::bg_pill())
                 .border_1()
                 .border_color(theme::border_hairline())
-                .text_size(px(10.))
+                .text_size(px(theme::TEXT_XS))
                 .text_color(if copied {
                     theme::signal_live_text()
                 } else {

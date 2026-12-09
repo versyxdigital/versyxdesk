@@ -435,7 +435,7 @@ pub fn render_viewport(
                     .rounded(px(3.))
                     .bg(rgba(0x060606e0))
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(9.))
+                    .text_size(px(theme::TEXT_2XS))
                     .text_color(theme::text_primary())
                     .child(x_lbl.to_string()),
             );
@@ -454,7 +454,7 @@ pub fn render_viewport(
                     .rounded(px(3.))
                     .bg(rgba(0x060606e0))
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(9.))
+                    .text_size(px(theme::TEXT_2XS))
                     .text_color(theme::text_primary())
                     .child(y_lbl.to_string()),
             );
@@ -532,7 +532,7 @@ pub fn render_viewport(
                             .border_1()
                             .border_color(theme::border_strong())
                             .font_family(theme::MONO_FONT)
-                            .text_size(px(10.))
+                            .text_size(px(theme::TEXT_2XS))
                             .text_color(theme::text_primary())
                             .child(label_text),
                     )
@@ -664,7 +664,7 @@ pub fn render_viewport(
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(theme::TEXT_SM))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
                                     .child(format!(
@@ -704,14 +704,14 @@ pub fn render_viewport(
                             )
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(theme::TEXT_BASE))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
                                     .child(format!("Connecting to {}…", info.host_name)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_muted())
                                     .child(match info.protocol {
                                         HostProtocol::Vnc => "Negotiating direct RFB/VNC handshake",
@@ -759,7 +759,7 @@ pub fn render_viewport(
                             )
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(px(theme::TEXT_LG))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
                                     .child("Session Disconnected"),
@@ -767,7 +767,7 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .text_center()
-                                    .text_size(px(12.))
+                                    .text_size(px(theme::TEXT_SM))
                                     .text_color(theme::text_secondary())
                                     .child(err_msg),
                             )
@@ -784,7 +784,7 @@ pub fn render_viewport(
                                             .py(px(7.))
                                             .rounded_full()
                                             .bg(theme::accent_solid())
-                                            .text_size(px(12.))
+                                            .text_size(px(theme::TEXT_SM))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::accent_fg())
                                             .cursor_pointer()
@@ -803,7 +803,7 @@ pub fn render_viewport(
                                             .bg(theme::bg_pill())
                                             .border_1()
                                             .border_color(theme::border_hairline())
-                                            .text_size(px(12.))
+                                            .text_size(px(theme::TEXT_SM))
                                             .text_color(theme::text_secondary())
                                             .cursor_pointer()
                                             .hover(|s| s.bg(theme::bg_pill_hover()))
@@ -839,7 +839,7 @@ pub fn render_viewport(
                             .border_1()
                             .border_color(border)
                             .shadow_md()
-                            .text_size(px(12.))
+                            .text_size(px(theme::TEXT_SM))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(col)
                             .child(toast.text.clone()),
@@ -869,7 +869,7 @@ pub fn render_viewport(
                         .child(div().size(px(6.)).rounded_full().bg(focus_dot))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(focus_col)
                                 .child(focus_text),
@@ -878,14 +878,14 @@ pub fn render_viewport(
                 .when_some(wb.hover_coords, |row, (hx, hy)| {
                     row.child(
                         div()
-                            .px(px(8.))
+                            .px(px(9.))
                             .py(px(4.))
                             .rounded_full()
                             .bg(rgba(0x0e0e0ee8))
                             .border_1()
                             .border_color(theme::border_hairline())
                             .font_family(theme::MONO_FONT)
-                            .text_size(px(10.))
+                            .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_muted())
                             .child(format!("({hx}, {hy})")),
                     )
@@ -936,7 +936,7 @@ pub fn render_viewport(
                                     .child(
                                         div()
                                             .font_family(theme::MONO_FONT)
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_2XS))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::amber_300())
                                             .child("CO-PILOT APPROVAL REQUIRED"),
@@ -944,7 +944,7 @@ pub fn render_viewport(
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(12.))
+                                            .text_size(px(theme::TEXT_SM))
                                             .text_color(theme::text_primary())
                                             .child(pending_desc),
                                     ),
@@ -952,11 +952,11 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .id("vp-approve-agent")
-                                    .px(px(12.))
+                                    .px(px(13.))
                                     .py(px(6.))
                                     .rounded_full()
                                     .bg(theme::accent_solid())
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::accent_fg())
                                     .cursor_pointer()
@@ -970,13 +970,13 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .id("vp-reject-agent")
-                                    .px(px(10.))
+                                    .px(px(12.))
                                     .py(px(6.))
                                     .rounded_full()
                                     .bg(theme::rose_bg())
                                     .border_1()
                                     .border_color(theme::rose_border())
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::rose_300())
                                     .cursor_pointer()
@@ -1023,7 +1023,7 @@ pub fn render_viewport(
                                     .child(
                                         div()
                                             .font_family(theme::MONO_FONT)
-                                            .text_size(px(10.))
+                                            .text_size(px(theme::TEXT_2XS))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::amber_300())
                                             .child("EXTERNAL MCP ACTION PENDING"),
@@ -1031,7 +1031,7 @@ pub fn render_viewport(
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(12.))
+                                            .text_size(px(theme::TEXT_SM))
                                             .text_color(theme::text_primary())
                                             .child(desc),
                                     ),
@@ -1039,11 +1039,11 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .id("vp-approve-mcp")
-                                    .px(px(12.))
+                                    .px(px(13.))
                                     .py(px(6.))
                                     .rounded_full()
                                     .bg(theme::accent_solid())
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::accent_fg())
                                     .cursor_pointer()
@@ -1059,13 +1059,13 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .id("vp-deny-mcp")
-                                    .px(px(10.))
+                                    .px(px(12.))
                                     .py(px(6.))
                                     .rounded_full()
                                     .bg(theme::rose_bg())
                                     .border_1()
                                     .border_color(theme::rose_border())
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::rose_300())
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1105,7 +1105,7 @@ pub fn render_viewport(
                             .child(
                                 div()
                                     .font_family(theme::MONO_FONT)
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_primary())
                                     .child(step_txt),
                             )
@@ -1113,12 +1113,12 @@ pub fn render_viewport(
                                 div()
                                     .id("vp-takeover")
                                     .px(px(10.))
-                                    .py(px(3.))
+                                    .py(px(4.))
                                     .rounded_full()
                                     .bg(theme::rose_bg())
                                     .border_1()
                                     .border_color(theme::rose_border())
-                                    .text_size(px(11.))
+                                    .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::rose_200())
                                     .cursor_pointer()

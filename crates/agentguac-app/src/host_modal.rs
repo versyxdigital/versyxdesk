@@ -102,7 +102,7 @@ pub fn render_host_modal(
                                             .flex_col()
                                             .child(
                                                 div()
-                                                    .text_size(px(15.))
+                                                    .text_size(px(theme::TEXT_LG))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_white())
                                                     .child(if is_edit {
@@ -113,7 +113,7 @@ pub fn render_host_modal(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_muted())
                                                     .child("Direct native RDP or VNC connection"),
                                             ),
@@ -297,7 +297,7 @@ pub fn render_host_modal(
                                                                             .border_1()
                                                                             .border_color(theme::border_hairline())
                                                                             .font_family(theme::MONO_FONT)
-                                                                            .text_size(px(11.))
+                                                                            .text_size(px(theme::TEXT_XS))
                                                                             .text_color(theme::text_secondary())
                                                                             .cursor_pointer()
                                                                             .hover(|s| s.bg(theme::bg_pill_hover()))
@@ -436,7 +436,7 @@ pub fn render_host_modal(
                                     .bg(theme::bg_pill())
                                     .border_1()
                                     .border_color(theme::border_hairline())
-                                    .text_size(px(12.))
+                                    .text_size(px(theme::TEXT_SM))
                                     .text_color(theme::text_secondary())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_pill_hover()))
@@ -453,7 +453,7 @@ pub fn render_host_modal(
                                     .py(px(7.))
                                     .rounded_full()
                                     .bg(theme::accent_solid())
-                                    .text_size(px(12.))
+                                    .text_size(px(theme::TEXT_SM))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::accent_fg())
                                     .cursor_pointer()
@@ -480,7 +480,7 @@ fn field_group(label: &'static str, content: impl IntoElement) -> impl IntoEleme
         .gap(px(6.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(theme::TEXT_XS))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_secondary())
                 .child(label),
@@ -514,7 +514,7 @@ fn protocol_pill(
             theme::border_hairline()
         })
         .text_center()
-        .text_size(px(12.))
+        .text_size(px(theme::TEXT_SM))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
             theme::accent_fg()
@@ -557,7 +557,7 @@ fn security_pill(
             theme::border_hairline()
         })
         .font_family(theme::MONO_FONT)
-        .text_size(px(11.))
+        .text_size(px(theme::TEXT_XS))
         .text_color(if active {
             theme::accent_fg()
         } else {

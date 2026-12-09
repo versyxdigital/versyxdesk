@@ -54,7 +54,7 @@ pub fn render_dvr_tab(
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.))
+                                        .text_size(px(theme::TEXT_SM))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
                                         .child("Session DVR Timeline"),
@@ -62,7 +62,7 @@ pub fn render_dvr_tab(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
                                 .child(format!(
                                     "Visual action checkpoints captured automatically ({total}/120)"
@@ -73,13 +73,13 @@ pub fn render_dvr_tab(
                     hdr.child(
                         div()
                             .id("dvr-clear")
-                            .px(px(8.))
-                            .py(px(4.))
+                            .px(px(9.))
+                            .py(px(5.))
                             .rounded_md()
                             .bg(theme::rose_bg())
                             .border_1()
                             .border_color(theme::rose_border())
-                            .text_size(px(10.))
+                            .text_size(px(theme::TEXT_XS))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::rose_300())
                             .cursor_pointer()
@@ -136,7 +136,7 @@ pub fn render_dvr_tab(
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.))
+                                                    .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_secondary())
                                                     .child("No DVR frames captured yet"),
@@ -144,7 +144,7 @@ pub fn render_dvr_tab(
                                             .child(
                                                 div()
                                                     .text_center()
-                                                    .text_size(px(11.))
+                                                    .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_dim())
                                                     .child("Frames are captured automatically on agent actions, MCP calls, and screenshots."),
                                             ),
@@ -219,7 +219,7 @@ pub fn render_dvr_tab(
                                                             .child(
                                                                 div()
                                                                     .truncate()
-                                                                    .text_size(px(12.))
+                                                                    .text_size(px(theme::TEXT_SM))
                                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                                     .text_color(theme::text_primary())
                                                                     .child(frame.label.clone()),
@@ -228,13 +228,13 @@ pub fn render_dvr_tab(
                                                                 div()
                                                                     .flex_none()
                                                                     .px(px(6.))
-                                                                    .py(px(1.))
+                                                                    .py(px(2.))
                                                                     .rounded_md()
                                                                     .bg(theme::bg_pill())
                                                                     .border_1()
                                                                     .border_color(theme::border_hairline())
                                                                     .font_family(theme::MONO_FONT)
-                                                                    .text_size(px(9.))
+                                                                    .text_size(px(theme::TEXT_2XS))
                                                                     .text_color(theme::text_secondary())
                                                                     .child(src_label),
                                                             ),
@@ -245,7 +245,7 @@ pub fn render_dvr_tab(
                                                             .items_center()
                                                             .justify_between()
                                                             .font_family(theme::MONO_FONT)
-                                                            .text_size(px(10.))
+                                                            .text_size(px(theme::TEXT_XS))
                                                             .text_color(theme::text_dim())
                                                             .child(frame.timestamp.clone())
                                                             .child(format!("{} / {}", idx + 1, total)),
@@ -264,7 +264,7 @@ pub fn render_dvr_tab(
                                                                     .bg(theme::bg_pill())
                                                                     .border_1()
                                                                     .border_color(theme::border_hairline())
-                                                                    .text_size(px(11.))
+                                                                    .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_secondary())
                                                                     .cursor_pointer()
                                                                     .hover(|s| s.bg(theme::bg_pill_hover()))
@@ -294,7 +294,7 @@ pub fn render_dvr_tab(
                                                                         theme::accent_solid()
                                                                     })
                                                                     .text_center()
-                                                                    .text_size(px(11.))
+                                                                    .text_size(px(theme::TEXT_XS))
                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                     .text_color(if wb.dvr_playing {
                                                                         theme::amber_200()
@@ -327,7 +327,7 @@ pub fn render_dvr_tab(
                                                                     .bg(theme::bg_pill())
                                                                     .border_1()
                                                                     .border_color(theme::border_hairline())
-                                                                    .text_size(px(11.))
+                                                                    .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_secondary())
                                                                     .cursor_pointer()
                                                                     .hover(|s| s.bg(theme::bg_pill_hover()))
@@ -353,7 +353,7 @@ pub fn render_dvr_tab(
                                             .child(
                                                 div()
                                                     .font_family(theme::MONO_FONT)
-                                                    .text_size(px(10.))
+                                                    .text_size(px(theme::TEXT_2XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_muted())
                                                     .child("CAPTURED FRAMES"),
@@ -397,7 +397,7 @@ pub fn render_dvr_tab(
                                                                 .child(
                                                                     div()
                                                                         .font_family(theme::MONO_FONT)
-                                                                        .text_size(px(10.))
+                                                                        .text_size(px(theme::TEXT_XS))
                                                                         .text_color(if selected {
                                                                             theme::text_white()
                                                                         } else {
@@ -408,7 +408,7 @@ pub fn render_dvr_tab(
                                                                 .child(
                                                                     div()
                                                                         .truncate()
-                                                                        .text_size(px(11.))
+                                                                        .text_size(px(theme::TEXT_XS))
                                                                         .text_color(theme::text_primary())
                                                                         .child(frame.label.clone()),
                                                                 ),
@@ -417,7 +417,7 @@ pub fn render_dvr_tab(
                                                             div()
                                                                 .flex_none()
                                                                 .font_family(theme::MONO_FONT)
-                                                                .text_size(px(9.))
+                                                                .text_size(px(theme::TEXT_2XS))
                                                                 .text_color(theme::text_dim())
                                                                 .child(format!("{:?}", frame.source)),
                                                         )
@@ -505,7 +505,7 @@ pub fn render_dvr_zoom_modal(
             .child(
                 div()
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(11.))
+                    .text_size(px(theme::TEXT_XS))
                     .text_color(theme::text_muted())
                     .child("Click anywhere to close DVR preview"),
             )

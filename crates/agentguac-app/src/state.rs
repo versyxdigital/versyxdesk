@@ -251,7 +251,14 @@ pub struct VersyxDeskWorkbench {
     pub agent_autonomy_mode: AutonomyMode,
     pub agent_max_steps: u32,
     pub agent_grid_overlay: bool,
-    pub expanded_thoughts: HashSet<String>,
+    /// Collapses the Live MCP Stream card (awaiting-approval items always remain visible).
+    pub mcp_stream_collapsed: bool,
+    /// Run IDs whose entire card is collapsed down to the header bar.
+    pub collapsed_runs: HashSet<String>,
+    /// Per-run override for expanding/collapsing the Steps/Trace section (`run_id -> expanded`).
+    pub steps_expanded_overrides: HashMap<String, bool>,
+    /// Per-step override for expanding/collapsing an individual step box (`"run_id:step_id" -> expanded`).
+    pub step_detail_overrides: HashMap<String, bool>,
 
     // DVR state (lazy off-thread decode when DVR tab is visible)
     pub dvr_selected_index: Option<usize>,
@@ -549,7 +556,10 @@ impl VersyxDeskWorkbench {
             agent_autonomy_mode: cfg.agent.autonomy_mode,
             agent_max_steps: cfg.agent.max_steps,
             agent_grid_overlay: cfg.agent.grid_overlay_for_vision,
-            expanded_thoughts: HashSet::new(),
+            mcp_stream_collapsed: false,
+            collapsed_runs: HashSet::new(),
+            steps_expanded_overrides: HashMap::new(),
+            step_detail_overrides: HashMap::new(),
             dvr_selected_index: None,
             dvr_playing: false,
             dvr_last_tick: Instant::now(),
@@ -968,14 +978,8 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn copy_to_local(&mut self, tag: &str, text: &str, cx: &mut Context<Self>) {
-        let owned = text.to_string();
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(owned);
-                }
-            })
-            .detach();
+        // Write synchronously via GPUI's native Win32 clipboard so Ctrl+V works immediately
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_string()));
         self.copied_badge = Some((tag.to_string(), Instant::now() + Duration::from_millis(1800)));
         cx.notify();
     }

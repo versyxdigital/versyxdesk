@@ -2,6 +2,7 @@
 
 mod host_modal;
 mod launcher;
+mod markdown;
 mod sidebar;
 mod state;
 mod theme;

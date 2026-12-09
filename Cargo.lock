@@ -78,6 +78,7 @@ dependencies = [
  "gpui-component",
  "gpui-component-assets",
  "image",
+ "markdown",
  "rfd",
  "serde_json",
  "smallvec",

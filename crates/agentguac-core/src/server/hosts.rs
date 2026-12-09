@@ -113,7 +113,23 @@ async fn get_host(Path(id): Path<String>) -> impl IntoResponse {
 
 async fn create_host(Json(body): Json<HostBody>) -> impl IntoResponse {
     match body.into_input(None) {
-        Ok(input) => {
+        Ok(mut input) => {
+            if let Some(ref id) = input.id {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    input.id = None;
+                } else if CONFIG_STORE.get_host(trimmed).is_some() {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": format!("Host already exists with id: {trimmed}") })),
+                    );
+                } else {
+                    input.id = Some(trimmed.to_string());
+                }
+            }
+            if input.password.as_deref() == Some("__UNCHANGED__") {
+                input.password = None;
+            }
             let saved = CONFIG_STORE.upsert_host(input);
             (
                 StatusCode::CREATED,

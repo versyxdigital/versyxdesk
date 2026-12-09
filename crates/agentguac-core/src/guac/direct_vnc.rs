@@ -4,10 +4,16 @@ use des::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use flate2::{Decompress, FlushDecompress, Status};
 use image::ImageFormat;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+
+const MAX_RECT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZLIB_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CURSOR_BYTES: usize = 16 * 1024 * 1024;
+const VNC_EVENT_CHANNEL_CAPACITY: usize = 16;
 
 const ENC_RAW: i32 = 0;
 const ENC_COPY_RECT: i32 = 1;
@@ -53,6 +59,7 @@ enum VncOutbound {
 #[derive(Clone)]
 pub struct DirectVncHandle {
     tx: mpsc::UnboundedSender<VncOutbound>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl DirectVncHandle {
@@ -80,6 +87,7 @@ impl DirectVncHandle {
     }
 
     pub fn close(&self) {
+        let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(VncOutbound::Close);
     }
 }
@@ -107,30 +115,44 @@ pub fn vnc_auth_encrypt_challenge(password: &str, challenge: &[u8; 16]) -> [u8; 
 /// Fast TCP probe to check if a Direct VNC / Direct RDP port is reachable.
 pub async fn probe_direct_tcp(host: &str, port: u16, timeout_ms: u64) -> (bool, Option<u64>, Option<String>) {
     let started = std::time::Instant::now();
-    let addr = format!("{host}:{port}");
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(&addr)).await {
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect((host, port))).await {
         Ok(Ok(stream)) => {
             drop(stream);
             (true, Some(started.elapsed().as_millis() as u64), None)
         }
         Ok(Err(e)) => (false, None, Some(e.to_string())),
-        Err(_) => (false, None, Some(format!("Timed out connecting to {addr}"))),
+        Err(_) => (false, None, Some(format!("Timed out connecting to {host}:{port}"))),
     }
 }
 
-pub fn connect_direct_vnc(host: HostConfig) -> (DirectVncHandle, mpsc::UnboundedReceiver<DirectVncEvent>) {
+pub fn connect_direct_vnc(host: HostConfig) -> (DirectVncHandle, mpsc::Receiver<DirectVncEvent>) {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<VncOutbound>();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<DirectVncEvent>();
-    let handle = DirectVncHandle { tx: out_tx.clone() };
+    let (ev_tx, ev_rx) = mpsc::channel::<DirectVncEvent>(VNC_EVENT_CHANNEL_CAPACITY);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = DirectVncHandle {
+        tx: out_tx.clone(),
+        shutdown_tx: shutdown_tx.clone(),
+    };
 
     tokio::spawn(async move {
-        if let Err(err) = run_vnc_session(host, out_tx, out_rx, ev_tx.clone()).await {
-            let _ = ev_tx.send(DirectVncEvent::Error(err));
+        if let Err(err) = run_vnc_session(host, out_tx, out_rx, ev_tx.clone(), shutdown_tx, shutdown_rx).await {
+            let _ = ev_tx.send(DirectVncEvent::Error(err)).await;
         }
-        let _ = ev_tx.send(DirectVncEvent::Closed);
+        let _ = ev_tx.send(DirectVncEvent::Closed).await;
     });
 
     (handle, ev_rx)
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 struct VncCanvas {
@@ -239,14 +261,15 @@ impl VncCanvas {
         }
     }
 
-    /// Blit 24-bit RGB ([R, G, B]) pixels (used by Tight TPIXEL and JPEG) into (x, y, w, h).
-    fn blit_rgb24(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
-        if w == 0 || h == 0 {
+    /// Blit 24-bit RGB ([R, G, B]) pixels (used by Tight TPIXEL and JPEG) into (x, y, w, h)
+    /// with an explicit source row width `src_width` (handles JPEG buffers wider than `w`).
+    fn blit_rgb24(&mut self, x: u32, y: u32, w: u32, h: u32, src_width: u32, src: &[u8]) {
+        if w == 0 || h == 0 || src_width == 0 {
             return;
         }
-        let copy_w = w.min(self.width.saturating_sub(x)) as usize;
+        let copy_w = w.min(src_width).min(self.width.saturating_sub(x)) as usize;
         let copy_h = h.min(self.height.saturating_sub(y)) as usize;
-        let src_stride = (w as usize) * 3;
+        let src_stride = (src_width as usize) * 3;
         for row in 0..copy_h {
             let src_row_off = row * src_stride;
             let dst_row_off = (((y as usize) + row) * (self.width as usize) + (x as usize)) * 4;
@@ -269,9 +292,9 @@ impl VncCanvas {
         }
     }
 
-    /// Safe overlapping CopyRect blit within the framebuffer.
+    /// Zero-allocation overlapping CopyRect blit within the framebuffer.
     fn copy_rect(&mut self, src_x: u32, src_y: u32, dst_x: u32, dst_y: u32, w: u32, h: u32) {
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || (src_x == dst_x && src_y == dst_y) {
             return;
         }
         let cw = w
@@ -283,16 +306,21 @@ impl VncCanvas {
         if cw == 0 || ch == 0 {
             return;
         }
-        let mut temp = vec![0u8; cw * ch * 4];
-        for row in 0..ch {
-            let src_off = (((src_y as usize) + row) * (self.width as usize) + (src_x as usize)) * 4;
-            let tmp_off = row * cw * 4;
-            temp[tmp_off..tmp_off + cw * 4].copy_from_slice(&self.rgba[src_off..src_off + cw * 4]);
-        }
-        for row in 0..ch {
-            let tmp_off = row * cw * 4;
-            let dst_off = (((dst_y as usize) + row) * (self.width as usize) + (dst_x as usize)) * 4;
-            self.rgba[dst_off..dst_off + cw * 4].copy_from_slice(&temp[tmp_off..tmp_off + cw * 4]);
+        let stride = (self.width as usize) * 4;
+        let row_bytes = cw * 4;
+        if dst_y > src_y {
+            for row in (0..ch).rev() {
+                let src_off = ((src_y as usize) + row) * stride + (src_x as usize) * 4;
+                let dst_off = ((dst_y as usize) + row) * stride + (dst_x as usize) * 4;
+                self.rgba.copy_within(src_off..src_off + row_bytes, dst_off);
+            }
+        } else {
+            // Covers both dst_y < src_y (top-to-bottom) and dst_y == src_y (memmove via copy_within).
+            for row in 0..ch {
+                let src_off = ((src_y as usize) + row) * stride + (src_x as usize) * 4;
+                let dst_off = ((dst_y as usize) + row) * stride + (dst_x as usize) * 4;
+                self.rgba.copy_within(src_off..src_off + row_bytes, dst_off);
+            }
         }
     }
 
@@ -332,12 +360,28 @@ impl VncDecoderState {
     }
 }
 
+fn checked_rect_bytes(w: u32, h: u32, bpp: usize, max_bytes: usize, label: &str) -> Result<usize, String> {
+    let total = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| format!("{label} rect dimensions overflow ({w}x{h})"))?;
+    if total > max_bytes {
+        return Err(format!("{label} rect exceeds max size ({total} > {max_bytes} bytes)"));
+    }
+    Ok(total)
+}
+
 fn zlib_inflate_exact(
     decomp: &mut Decompress,
     input: &[u8],
     expected_out: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    if expected_out > MAX_RECT_BYTES {
+        return Err(format!(
+            "VNC zlib expected output too large ({expected_out} > {MAX_RECT_BYTES} bytes)"
+        ));
+    }
     out.clear();
     out.resize(expected_out, 0);
     let mut in_pos = 0usize;
@@ -371,6 +415,23 @@ fn zlib_inflate_exact(
             "VNC zlib short output: got {out_pos}/{expected_out} bytes"
         ));
     }
+
+    // Drain any remaining input bytes (e.g. the 4-byte Z_SYNC_FLUSH trailer 0x00 0x00 0xFF 0xFF)
+    // so stateful VNC Zlib/Tight streams never desynchronize across consecutive rectangles.
+    let mut drain_scratch = [0u8; 64];
+    while in_pos < input.len() {
+        let before_in = decomp.total_in();
+        let before_out = decomp.total_out();
+        let status = decomp
+            .decompress(&input[in_pos..], &mut drain_scratch, FlushDecompress::Sync)
+            .map_err(|e| format!("VNC zlib trailer drain error: {e}"))?;
+        let d_in = (decomp.total_in() - before_in) as usize;
+        let d_out = (decomp.total_out() - before_out) as usize;
+        in_pos += d_in;
+        if matches!(status, Status::StreamEnd) || (d_in == 0 && d_out == 0) {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -389,6 +450,11 @@ fn zlib_inflate_all(decomp: &mut Decompress, input: &[u8], out: &mut Vec<u8>) ->
         let d_out = (decomp.total_out() - before_out) as usize;
         in_pos += d_in;
         if d_out > 0 {
+            if out.len().saturating_add(d_out) > MAX_ZLIB_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "VNC ZRLE decompressed payload exceeds limit ({MAX_ZLIB_UNCOMPRESSED_BYTES} bytes)"
+                ));
+            }
             out.extend_from_slice(&chunk[..d_out]);
         }
         if matches!(status, Status::StreamEnd) || (in_pos >= input.len() && d_out == 0) {
@@ -464,285 +530,369 @@ async fn run_vnc_session(
     host: HostConfig,
     out_tx: mpsc::UnboundedSender<VncOutbound>,
     mut out_rx: mpsc::UnboundedReceiver<VncOutbound>,
-    ev_tx: mpsc::UnboundedSender<DirectVncEvent>,
+    ev_tx: mpsc::Sender<DirectVncEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let addr = format!("{}:{}", host.hostname, host.port);
     tracing::info!("Direct VNC connecting to {addr}...");
-    let tcp = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("Timed out connecting to VNC host {addr}"))?
-        .map_err(|e| format!("Failed to connect to VNC host {addr}: {e}"))?;
-    let _ = tcp.set_nodelay(true);
 
-    let (read_half, mut write_half) = tcp.into_split();
-    let mut reader = BufReader::with_capacity(256 * 1024, read_half);
-
-    // 1. RFB ProtocolVersion handshake
-    let mut ver_buf = [0u8; 12];
-    reader
-        .read_exact(&mut ver_buf)
-        .await
-        .map_err(|e| format!("Failed to read VNC protocol banner: {e}"))?;
-    let ver_str = String::from_utf8_lossy(&ver_buf);
-    if !ver_str.starts_with("RFB ") {
-        return Err(format!("Invalid VNC server banner: {ver_str:?}"));
-    }
-    let major: u32 = ver_str.get(4..7).and_then(|s| s.parse().ok()).unwrap_or(3);
-    let minor: u32 = ver_str.get(8..11).and_then(|s| s.parse().ok()).unwrap_or(8);
-    let (client_ver, negotiated_minor): (&[u8; 12], u8) = if major > 3 || (major == 3 && minor >= 8)
-    {
-        (b"RFB 003.008\n", 8)
-    } else if major == 3 && minor >= 7 {
-        (b"RFB 003.007\n", 7)
-    } else {
-        (b"RFB 003.003\n", 3)
-    };
-    write_half
-        .write_all(client_ver)
-        .await
-        .map_err(|e| format!("Failed to write RFB version: {e}"))?;
-    write_half.flush().await.map_err(|e| e.to_string())?;
-
-    let password = host.password.clone().unwrap_or_default();
-
-    // 2. RFB Security handshake
-    if negotiated_minor == 3 {
-        let sec_type = reader
-            .read_u32()
+    let handshake_fut = async {
+        let tcp = TcpStream::connect((host.hostname.as_str(), host.port))
             .await
-            .map_err(|e| format!("Failed to read RFB 3.3 security type: {e}"))?;
-        match sec_type {
-            0 => {
-                let reason = read_string(&mut reader).await.unwrap_or_else(|_| "Connection rejected".into());
+            .map_err(|e| format!("Failed to connect to VNC host {addr}: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+
+        let (read_half, mut write_half) = tcp.into_split();
+        let mut reader = BufReader::with_capacity(256 * 1024, read_half);
+
+        // 1. RFB ProtocolVersion handshake
+        let mut ver_buf = [0u8; 12];
+        reader
+            .read_exact(&mut ver_buf)
+            .await
+            .map_err(|e| format!("Failed to read VNC protocol banner: {e}"))?;
+        let ver_str = String::from_utf8_lossy(&ver_buf);
+        if !ver_str.starts_with("RFB ") {
+            return Err(format!("Invalid VNC server banner: {ver_str:?}"));
+        }
+        let major: u32 = ver_str.get(4..7).and_then(|s| s.parse().ok()).unwrap_or(3);
+        let minor: u32 = ver_str.get(8..11).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let (client_ver, negotiated_minor): (&[u8; 12], u8) =
+            if major > 3 || (major == 3 && minor >= 8) {
+                (b"RFB 003.008\n", 8)
+            } else if major == 3 && minor >= 7 {
+                (b"RFB 003.007\n", 7)
+            } else {
+                (b"RFB 003.003\n", 3)
+            };
+        write_half
+            .write_all(client_ver)
+            .await
+            .map_err(|e| format!("Failed to write RFB version: {e}"))?;
+        write_half.flush().await.map_err(|e| e.to_string())?;
+
+        let password = host.password.clone().unwrap_or_default();
+        let mut tight_security = false;
+
+        // 2. RFB Security handshake
+        if negotiated_minor == 3 {
+            let sec_type = reader
+                .read_u32()
+                .await
+                .map_err(|e| format!("Failed to read RFB 3.3 security type: {e}"))?;
+            match sec_type {
+                0 => {
+                    let reason = read_string(&mut reader)
+                        .await
+                        .unwrap_or_else(|_| "Connection rejected".into());
+                    return Err(format!("VNC server rejected connection: {reason}"));
+                }
+                1 => {} // None — RFB 3.3 skips SecurityResult
+                2 => {
+                    let mut challenge = [0u8; 16];
+                    reader
+                        .read_exact(&mut challenge)
+                        .await
+                        .map_err(|e| format!("Failed to read VNCAuth challenge: {e}"))?;
+                    let resp = vnc_auth_encrypt_challenge(&password, &challenge);
+                    write_half.write_all(&resp).await.map_err(|e| e.to_string())?;
+                    write_half.flush().await.map_err(|e| e.to_string())?;
+                    check_security_result(&mut reader, 3).await?;
+                }
+                other => return Err(format!("Unsupported RFB 3.3 security type: {other}")),
+            }
+        } else {
+            let count = reader
+                .read_u8()
+                .await
+                .map_err(|e| format!("Failed to read VNC security types count: {e}"))?;
+            if count == 0 {
+                let reason = read_string(&mut reader)
+                    .await
+                    .unwrap_or_else(|_| "Connection rejected".into());
                 return Err(format!("VNC server rejected connection: {reason}"));
             }
-            1 => {} // None — RFB 3.3 skips SecurityResult
-            2 => {
-                let mut challenge = [0u8; 16];
-                reader
-                    .read_exact(&mut challenge)
-                    .await
-                    .map_err(|e| format!("Failed to read VNCAuth challenge: {e}"))?;
-                let resp = vnc_auth_encrypt_challenge(&password, &challenge);
-                write_half.write_all(&resp).await.map_err(|e| e.to_string())?;
-                write_half.flush().await.map_err(|e| e.to_string())?;
-                check_security_result(&mut reader, 3).await?;
-            }
-            other => return Err(format!("Unsupported RFB 3.3 security type: {other}")),
-        }
-    } else {
-        let count = reader
-            .read_u8()
-            .await
-            .map_err(|e| format!("Failed to read VNC security types count: {e}"))?;
-        if count == 0 {
-            let reason = read_string(&mut reader).await.unwrap_or_else(|_| "Connection rejected".into());
-            return Err(format!("VNC server rejected connection: {reason}"));
-        }
-        let mut types = vec![0u8; count as usize];
-        reader
-            .read_exact(&mut types)
-            .await
-            .map_err(|e| format!("Failed to read VNC security types: {e}"))?;
+            let mut types = vec![0u8; count as usize];
+            reader
+                .read_exact(&mut types)
+                .await
+                .map_err(|e| format!("Failed to read VNC security types: {e}"))?;
 
-        let chosen = if !password.is_empty() {
-            if types.contains(&2) {
-                2
-            } else if types.contains(&16) {
-                16
+            let chosen = if !password.is_empty() {
+                if types.contains(&2) {
+                    2
+                } else if types.contains(&16) {
+                    16
+                } else if types.contains(&1) {
+                    1
+                } else {
+                    return Err(format!(
+                        "VNC server offered unsupported security types: {types:?}"
+                    ));
+                }
             } else if types.contains(&1) {
                 1
+            } else if types.contains(&16) {
+                16
+            } else if types.contains(&2) {
+                2
             } else {
                 return Err(format!(
                     "VNC server offered unsupported security types: {types:?}"
                 ));
-            }
-        } else if types.contains(&1) {
-            1
-        } else if types.contains(&16) {
-            16
-        } else if types.contains(&2) {
-            2
-        } else {
-            return Err(format!(
-                "VNC server offered unsupported security types: {types:?}"
-            ));
-        };
+            };
 
-        write_half
-            .write_all(&[chosen])
-            .await
-            .map_err(|e| format!("Failed to send security type: {e}"))?;
-        write_half.flush().await.map_err(|e| e.to_string())?;
+            tight_security = chosen == 16;
 
-        match chosen {
-            1 => {
-                if negotiated_minor >= 8 {
-                    check_security_result(&mut reader, negotiated_minor).await?;
-                }
-            }
-            2 => {
-                let mut challenge = [0u8; 16];
-                reader
-                    .read_exact(&mut challenge)
-                    .await
-                    .map_err(|e| format!("Failed to read VNCAuth challenge: {e}"))?;
-                let resp = vnc_auth_encrypt_challenge(&password, &challenge);
-                write_half.write_all(&resp).await.map_err(|e| e.to_string())?;
-                write_half.flush().await.map_err(|e| e.to_string())?;
-                check_security_result(&mut reader, negotiated_minor).await?;
-            }
-            16 => {
-                // Tight security handshake
-                let num_tunnels = reader
-                    .read_u32()
-                    .await
-                    .map_err(|e| format!("Failed to read Tight tunnel count: {e}"))?;
-                if num_tunnels > 0 {
-                    let mut skip = vec![0u8; (num_tunnels as usize).min(256) * 16];
-                    reader
-                        .read_exact(&mut skip)
-                        .await
-                        .map_err(|e| format!("Failed to read Tight tunnel caps: {e}"))?;
-                    write_half.write_all(&0u32.to_be_bytes()).await.map_err(|e| e.to_string())?;
-                    write_half.flush().await.map_err(|e| e.to_string())?;
-                }
-                let num_auth = reader
-                    .read_u32()
-                    .await
-                    .map_err(|e| format!("Failed to read Tight auth count: {e}"))?;
-                if num_auth == 0 {
+            write_half
+                .write_all(&[chosen])
+                .await
+                .map_err(|e| format!("Failed to send security type: {e}"))?;
+            write_half.flush().await.map_err(|e| e.to_string())?;
+
+            match chosen {
+                1 => {
                     if negotiated_minor >= 8 {
                         check_security_result(&mut reader, negotiated_minor).await?;
                     }
-                } else {
-                    let mut auth_codes = Vec::with_capacity(num_auth as usize);
-                    for _ in 0..num_auth.min(64) {
-                        let code = reader.read_u32().await.map_err(|e| e.to_string())?;
-                        let mut cap = [0u8; 12];
-                        reader.read_exact(&mut cap).await.map_err(|e| e.to_string())?;
-                        auth_codes.push(code);
-                    }
-                    let tight_auth = if !password.is_empty() && auth_codes.contains(&2) {
-                        2u32
-                    } else if auth_codes.contains(&1) {
-                        1u32
-                    } else if auth_codes.contains(&2) {
-                        2u32
-                    } else {
-                        return Err(format!("Unsupported Tight auth types: {auth_codes:?}"));
-                    };
-                    write_half
-                        .write_all(&tight_auth.to_be_bytes())
+                }
+                2 => {
+                    let mut challenge = [0u8; 16];
+                    reader
+                        .read_exact(&mut challenge)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| format!("Failed to read VNCAuth challenge: {e}"))?;
+                    let resp = vnc_auth_encrypt_challenge(&password, &challenge);
+                    write_half.write_all(&resp).await.map_err(|e| e.to_string())?;
                     write_half.flush().await.map_err(|e| e.to_string())?;
-                    if tight_auth == 2 {
-                        let mut challenge = [0u8; 16];
+                    check_security_result(&mut reader, negotiated_minor).await?;
+                }
+                16 => {
+                    // Tight security handshake
+                    let num_tunnels = reader
+                        .read_u32()
+                        .await
+                        .map_err(|e| format!("Failed to read Tight tunnel count: {e}"))?;
+                    if num_tunnels > 256 {
+                        return Err(format!(
+                            "Tight security reported excessive tunnel count: {num_tunnels}"
+                        ));
+                    }
+                    if num_tunnels > 0 {
+                        let mut skip = vec![0u8; (num_tunnels as usize) * 16];
                         reader
-                            .read_exact(&mut challenge)
+                            .read_exact(&mut skip)
                             .await
-                            .map_err(|e| format!("Failed to read Tight VNCAuth challenge: {e}"))?;
-                        let resp = vnc_auth_encrypt_challenge(&password, &challenge);
-                        write_half.write_all(&resp).await.map_err(|e| e.to_string())?;
+                            .map_err(|e| format!("Failed to read Tight tunnel caps: {e}"))?;
+                        write_half
+                            .write_all(&0u32.to_be_bytes())
+                            .await
+                            .map_err(|e| e.to_string())?;
                         write_half.flush().await.map_err(|e| e.to_string())?;
-                        check_security_result(&mut reader, negotiated_minor).await?;
-                    } else if negotiated_minor >= 8 {
-                        check_security_result(&mut reader, negotiated_minor).await?;
+                    }
+                    let num_auth = reader
+                        .read_u32()
+                        .await
+                        .map_err(|e| format!("Failed to read Tight auth count: {e}"))?;
+                    if num_auth > 64 {
+                        return Err(format!(
+                            "Tight security reported excessive auth count: {num_auth}"
+                        ));
+                    }
+                    if num_auth == 0 {
+                        if negotiated_minor >= 8 {
+                            check_security_result(&mut reader, negotiated_minor).await?;
+                        }
+                    } else {
+                        let mut auth_codes = Vec::with_capacity(num_auth as usize);
+                        for _ in 0..num_auth {
+                            let code = reader.read_u32().await.map_err(|e| e.to_string())?;
+                            let mut cap = [0u8; 12];
+                            reader.read_exact(&mut cap).await.map_err(|e| e.to_string())?;
+                            auth_codes.push(code);
+                        }
+                        let tight_auth = if !password.is_empty() && auth_codes.contains(&2) {
+                            2u32
+                        } else if auth_codes.contains(&1) {
+                            1u32
+                        } else if auth_codes.contains(&2) {
+                            2u32
+                        } else {
+                            return Err(format!("Unsupported Tight auth types: {auth_codes:?}"));
+                        };
+                        write_half
+                            .write_all(&tight_auth.to_be_bytes())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        write_half.flush().await.map_err(|e| e.to_string())?;
+                        if tight_auth == 2 {
+                            let mut challenge = [0u8; 16];
+                            reader
+                                .read_exact(&mut challenge)
+                                .await
+                                .map_err(|e| format!("Failed to read Tight VNCAuth challenge: {e}"))?;
+                            let resp = vnc_auth_encrypt_challenge(&password, &challenge);
+                            write_half.write_all(&resp).await.map_err(|e| e.to_string())?;
+                            write_half.flush().await.map_err(|e| e.to_string())?;
+                            check_security_result(&mut reader, negotiated_minor).await?;
+                        } else if negotiated_minor >= 8 {
+                            check_security_result(&mut reader, negotiated_minor).await?;
+                        }
                     }
                 }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
-    }
 
-    // 3. ClientInit (shared = 1)
-    write_half
-        .write_all(&[1u8])
-        .await
-        .map_err(|e| format!("Failed to send ClientInit: {e}"))?;
-    write_half.flush().await.map_err(|e| e.to_string())?;
+        // 3. ClientInit (shared = 1)
+        write_half
+            .write_all(&[1u8])
+            .await
+            .map_err(|e| format!("Failed to send ClientInit: {e}"))?;
+        write_half.flush().await.map_err(|e| e.to_string())?;
 
-    // 4. ServerInit
-    let init_w = reader
-        .read_u16()
-        .await
-        .map_err(|e| format!("Failed to read ServerInit width: {e}"))? as u32;
-    let init_h = reader
-        .read_u16()
-        .await
-        .map_err(|e| format!("Failed to read ServerInit height: {e}"))? as u32;
-    let mut server_pf = [0u8; 16];
-    reader
-        .read_exact(&mut server_pf)
-        .await
-        .map_err(|e| format!("Failed to read ServerInit pixel format: {e}"))?;
-    let desktop_name = read_string(&mut reader)
-        .await
-        .unwrap_or_else(|_| host.name.clone());
+        // 4. ServerInit
+        let init_w = reader
+            .read_u16()
+            .await
+            .map_err(|e| format!("Failed to read ServerInit width: {e}"))? as u32;
+        let init_h = reader
+            .read_u16()
+            .await
+            .map_err(|e| format!("Failed to read ServerInit height: {e}"))? as u32;
+        let mut server_pf = [0u8; 16];
+        reader
+            .read_exact(&mut server_pf)
+            .await
+            .map_err(|e| format!("Failed to read ServerInit pixel format: {e}"))?;
+        let desktop_name = read_string(&mut reader)
+            .await
+            .unwrap_or_else(|_| host.name.clone());
 
-    tracing::info!(
-        "Direct VNC authenticated to {addr}: {}x{} ({desktop_name})",
-        init_w,
-        init_h
-    );
+        // Tight security type (16) appends ServerInit interaction capabilities header + entries
+        if tight_security {
+            let num_server_msgs = reader
+                .read_u16()
+                .await
+                .map_err(|e| format!("Failed to read Tight ServerInit server_msgs: {e}"))?
+                as usize;
+            let num_client_msgs = reader
+                .read_u16()
+                .await
+                .map_err(|e| format!("Failed to read Tight ServerInit client_msgs: {e}"))?
+                as usize;
+            let num_encodings = reader
+                .read_u16()
+                .await
+                .map_err(|e| format!("Failed to read Tight ServerInit encodings: {e}"))?
+                as usize;
+            let _pad = reader
+                .read_u16()
+                .await
+                .map_err(|e| format!("Failed to read Tight ServerInit pad: {e}"))?;
+            let total_caps = num_server_msgs
+                .saturating_add(num_client_msgs)
+                .saturating_add(num_encodings);
+            if total_caps > 4096 {
+                return Err(format!(
+                    "Tight ServerInit reported excessive capabilities ({total_caps})"
+                ));
+            }
+            if total_caps > 0 {
+                let mut caps = vec![0u8; total_caps * 16];
+                reader
+                    .read_exact(&mut caps)
+                    .await
+                    .map_err(|e| format!("Failed to read Tight ServerInit capabilities: {e}"))?;
+            }
+        }
 
-    // 5. Send SetPixelFormat: 32bpp, depth 24, little-endian, true-color, R=16 G=8 B=0 (BGRX)
-    let mut spf = [0u8; 20];
-    spf[0] = 0; // SetPixelFormat
-    spf[4] = 32; // bits-per-pixel
-    spf[5] = 24; // depth
-    spf[6] = 0; // big-endian = false
-    spf[7] = 1; // true-color = true
-    spf[8..10].copy_from_slice(&255u16.to_be_bytes()); // red-max
-    spf[10..12].copy_from_slice(&255u16.to_be_bytes()); // green-max
-    spf[12..14].copy_from_slice(&255u16.to_be_bytes()); // blue-max
-    spf[14] = 16; // red-shift
-    spf[15] = 8; // green-shift
-    spf[16] = 0; // blue-shift
-    write_half
-        .write_all(&spf)
-        .await
-        .map_err(|e| format!("Failed to send SetPixelFormat: {e}"))?;
+        tracing::info!(
+            "Direct VNC authenticated to {addr}: {}x{} ({desktop_name})",
+            init_w,
+            init_h
+        );
 
-    // 6. Send SetEncodings (Tight + CopyRect + ZRLE + Zlib + Hextile + RRE + Raw + Resize + LastRect)
-    let encodings: &[i32] = &[
-        ENC_TIGHT,
-        ENC_COPY_RECT,
-        ENC_ZRLE,
-        ENC_ZLIB,
-        ENC_HEXTILE,
-        ENC_RRE,
-        ENC_RAW,
-        ENC_TIGHT_JPEG_Q7,
-        ENC_TIGHT_COMP_6,
-        ENC_DESKTOP_SIZE,
-        ENC_EXTENDED_DESKTOP_SIZE,
-        ENC_LAST_RECT,
-    ];
-    let mut enc_msg = Vec::with_capacity(4 + encodings.len() * 4);
-    enc_msg.push(2u8); // SetEncodings
-    enc_msg.push(0u8); // padding
-    enc_msg.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
-    for &enc in encodings {
-        enc_msg.extend_from_slice(&enc.to_be_bytes());
-    }
-    write_half
-        .write_all(&enc_msg)
-        .await
-        .map_err(|e| format!("Failed to send SetEncodings: {e}"))?;
-    write_half.flush().await.map_err(|e| e.to_string())?;
+        // 5. Send SetPixelFormat: 32bpp, depth 24, little-endian, true-color, R=16 G=8 B=0 (BGRX)
+        let mut spf = [0u8; 20];
+        spf[0] = 0; // SetPixelFormat
+        spf[4] = 32; // bits-per-pixel
+        spf[5] = 24; // depth
+        spf[6] = 0; // big-endian = false
+        spf[7] = 1; // true-color = true
+        spf[8..10].copy_from_slice(&255u16.to_be_bytes()); // red-max
+        spf[10..12].copy_from_slice(&255u16.to_be_bytes()); // green-max
+        spf[12..14].copy_from_slice(&255u16.to_be_bytes()); // blue-max
+        spf[14] = 16; // red-shift
+        spf[15] = 8; // green-shift
+        spf[16] = 0; // blue-shift
+        write_half
+            .write_all(&spf)
+            .await
+            .map_err(|e| format!("Failed to send SetPixelFormat: {e}"))?;
+
+        // 6. Send SetEncodings (Tight + CopyRect + ZRLE + Zlib + Hextile + RRE + Raw + Resize + LastRect)
+        let encodings: &[i32] = &[
+            ENC_TIGHT,
+            ENC_COPY_RECT,
+            ENC_ZRLE,
+            ENC_ZLIB,
+            ENC_HEXTILE,
+            ENC_RRE,
+            ENC_RAW,
+            ENC_TIGHT_JPEG_Q7,
+            ENC_TIGHT_COMP_6,
+            ENC_DESKTOP_SIZE,
+            ENC_EXTENDED_DESKTOP_SIZE,
+            ENC_LAST_RECT,
+        ];
+        let mut enc_msg = Vec::with_capacity(4 + encodings.len() * 4);
+        enc_msg.push(2u8); // SetEncodings
+        enc_msg.push(0u8); // padding
+        enc_msg.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+        for &enc in encodings {
+            enc_msg.extend_from_slice(&enc.to_be_bytes());
+        }
+        write_half
+            .write_all(&enc_msg)
+            .await
+            .map_err(|e| format!("Failed to send SetEncodings: {e}"))?;
+        write_half.flush().await.map_err(|e| e.to_string())?;
+
+        Ok::<_, String>((reader, write_half, init_w, init_h, desktop_name))
+    };
+
+    let (mut reader, mut write_half, init_w, init_h, desktop_name) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(25), handshake_fut) => {
+            match res {
+                Ok(inner) => inner?,
+                Err(_) => return Err(format!("Timed out during VNC handshake with {addr}")),
+            }
+        }
+        _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+    };
 
     let mut canvas = VncCanvas::new(init_w.max(1), init_h.max(1));
     let mut decoder = VncDecoderState::new();
-    let supports_ext_resize = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let supports_ext_resize = Arc::new(AtomicBool::new(false));
     let supports_ext_resize_writer = supports_ext_resize.clone();
+    let ext_screen_id = Arc::new(AtomicU32::new(1));
+    let ext_screen_id_writer = ext_screen_id.clone();
+    let ext_screen_flags = Arc::new(AtomicU32::new(0));
+    let ext_screen_flags_writer = ext_screen_flags.clone();
 
-    let _ = ev_tx.send(DirectVncEvent::Ready {
-        width: canvas.width,
-        height: canvas.height,
-        name: desktop_name,
-    });
+    if ev_tx
+        .send(DirectVncEvent::Ready {
+            width: canvas.width,
+            height: canvas.height,
+            name: desktop_name,
+        })
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
 
     // Request initial full framebuffer!
     let _ = out_tx.send(VncOutbound::FramebufferUpdateRequest {
@@ -754,9 +904,18 @@ async fn run_vnc_session(
     });
 
     // Dedicated writer task so user/agent input is NEVER delayed by large incoming framebuffer reads
+    let writer_shutdown_tx = shutdown_tx.clone();
+    let mut writer_shutdown_rx = shutdown_rx.clone();
     let writer_task = tokio::spawn(async move {
         let mut buf = Vec::with_capacity(256);
-        while let Some(msg) = out_rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                opt = out_rx.recv() => match opt {
+                    Some(m) => m,
+                    None => break,
+                },
+                _ = wait_shutdown(&mut writer_shutdown_rx) => break,
+            };
             buf.clear();
             match msg {
                 VncOutbound::Mouse { x, y, mask } => {
@@ -786,20 +945,22 @@ async fn run_vnc_session(
                     buf.extend_from_slice(&latin1);
                 }
                 VncOutbound::Resize { width, height } => {
-                    if supports_ext_resize_writer.load(std::sync::atomic::Ordering::Relaxed) {
+                    if supports_ext_resize_writer.load(Ordering::Relaxed) {
                         // RFB SetDesktopSize (message type 251)
+                        let sid = ext_screen_id_writer.load(Ordering::Relaxed);
+                        let sflags = ext_screen_flags_writer.load(Ordering::Relaxed);
                         buf.push(251u8);
                         buf.push(0u8); // padding
                         buf.extend_from_slice(&width.to_be_bytes());
                         buf.extend_from_slice(&height.to_be_bytes());
                         buf.push(1u8); // number-of-screens = 1
                         buf.push(0u8); // padding
-                        buf.extend_from_slice(&1u32.to_be_bytes()); // screen id
+                        buf.extend_from_slice(&sid.to_be_bytes()); // preserved screen id
                         buf.extend_from_slice(&0u16.to_be_bytes()); // x
                         buf.extend_from_slice(&0u16.to_be_bytes()); // y
                         buf.extend_from_slice(&width.to_be_bytes());
                         buf.extend_from_slice(&height.to_be_bytes());
-                        buf.extend_from_slice(&0u32.to_be_bytes()); // flags
+                        buf.extend_from_slice(&sflags.to_be_bytes()); // preserved flags
                     } else {
                         continue;
                     }
@@ -819,7 +980,6 @@ async fn run_vnc_session(
                     buf.extend_from_slice(&h.to_be_bytes());
                 }
                 VncOutbound::Close => {
-                    let _ = write_half.shutdown().await;
                     break;
                 }
             }
@@ -831,10 +991,12 @@ async fn run_vnc_session(
                 break;
             }
         }
+        let _ = write_half.shutdown().await;
+        let _ = writer_shutdown_tx.send(true);
     });
 
-    // Main RFB server-to-client read loop
-    let read_res: Result<(), String> = async {
+    // Main RFB server-to-client read loop (immediately cancelled on shutdown signal!)
+    let read_loop = async {
         loop {
             let msg_type = match reader.read_u8().await {
                 Ok(t) => t,
@@ -864,15 +1026,20 @@ async fn run_vnc_session(
                                     canvas.resize(rw, rh);
                                     resized = true;
                                     dirty = true;
-                                    let _ = ev_tx.send(DirectVncEvent::Resize {
-                                        width: canvas.width,
-                                        height: canvas.height,
-                                    });
+                                    if ev_tx
+                                        .send(DirectVncEvent::Resize {
+                                            width: canvas.width,
+                                            height: canvas.height,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return Ok(());
+                                    }
                                 }
                             }
                             ENC_EXTENDED_DESKTOP_SIZE => {
-                                supports_ext_resize
-                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                supports_ext_resize.store(true, Ordering::Relaxed);
                                 let num_screens =
                                     reader.read_u8().await.map_err(|e| e.to_string())? as usize;
                                 let mut pad3 = [0u8; 3];
@@ -882,21 +1049,64 @@ async fn run_vnc_session(
                                     .read_exact(&mut screen_buf)
                                     .await
                                     .map_err(|e| e.to_string())?;
-                                if rw > 0 && rh > 0 && (rw != canvas.width || rh != canvas.height) {
+                                if num_screens >= 1 && screen_buf.len() >= 16 {
+                                    let sid = u32::from_be_bytes([
+                                        screen_buf[0],
+                                        screen_buf[1],
+                                        screen_buf[2],
+                                        screen_buf[3],
+                                    ]);
+                                    let sflags = u32::from_be_bytes([
+                                        screen_buf[12],
+                                        screen_buf[13],
+                                        screen_buf[14],
+                                        screen_buf[15],
+                                    ]);
+                                    ext_screen_id.store(sid, Ordering::Relaxed);
+                                    ext_screen_flags.store(sflags, Ordering::Relaxed);
+                                }
+                                // ry == 0 means resize succeeded (non-zero is an RFB error status code)
+                                if ry == 0
+                                    && rw > 0
+                                    && rh > 0
+                                    && (rw != canvas.width || rh != canvas.height)
+                                {
                                     canvas.resize(rw, rh);
                                     resized = true;
                                     dirty = true;
-                                    let _ = ev_tx.send(DirectVncEvent::Resize {
-                                        width: canvas.width,
-                                        height: canvas.height,
-                                    });
+                                    if ev_tx
+                                        .send(DirectVncEvent::Resize {
+                                            width: canvas.width,
+                                            height: canvas.height,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return Ok(());
+                                    }
                                 }
                             }
                             ENC_RICH_CURSOR => {
                                 // Consume width * height * 4 pixels + ((width + 7) / 8) * height mask
-                                let px_bytes = (rw as usize) * (rh as usize) * 4;
-                                let mask_bytes = ((rw as usize).div_ceil(8)) * (rh as usize);
-                                let total = px_bytes + mask_bytes;
+                                let px_bytes = checked_rect_bytes(
+                                    rw,
+                                    rh,
+                                    4,
+                                    MAX_CURSOR_BYTES,
+                                    "VNC RichCursor",
+                                )?;
+                                let mask_bytes = (rw as usize)
+                                    .div_ceil(8)
+                                    .checked_mul(rh as usize)
+                                    .ok_or_else(|| "VNC RichCursor mask overflow".to_string())?;
+                                let total = px_bytes
+                                    .checked_add(mask_bytes)
+                                    .ok_or_else(|| "VNC RichCursor total overflow".to_string())?;
+                                if total > MAX_CURSOR_BYTES {
+                                    return Err(format!(
+                                        "VNC RichCursor too large ({total} bytes)"
+                                    ));
+                                }
                                 if total > 0 {
                                     let mut skip = vec![0u8; total];
                                     reader.read_exact(&mut skip).await.map_err(|e| e.to_string())?;
@@ -954,7 +1164,9 @@ async fn run_vnc_session(
 
                     if dirty {
                         let frame = canvas.snapshot();
-                        let _ = ev_tx.send(DirectVncEvent::Frame(frame));
+                        if ev_tx.send(DirectVncEvent::Frame(frame)).await.is_err() {
+                            return Ok(());
+                        }
                     }
 
                     // Request next update immediately (non-incremental after resize, incremental otherwise)
@@ -987,7 +1199,9 @@ async fn run_vnc_session(
                         reader.read_exact(&mut data).await.map_err(|e| e.to_string())?;
                         // Latin-1 to UTF-8
                         let text: String = data.into_iter().map(|b| b as char).collect();
-                        let _ = ev_tx.send(DirectVncEvent::Clipboard(text));
+                        if ev_tx.send(DirectVncEvent::Clipboard(text)).await.is_err() {
+                            return Ok(());
+                        }
                     } else {
                         return Err(format!("ServerCutText too large ({len} bytes)"));
                     }
@@ -998,11 +1212,22 @@ async fn run_vnc_session(
             }
         }
         Ok(())
-    }
-    .await;
+    };
 
+    let read_res = tokio::select! {
+        res = read_loop => res,
+        _ = wait_shutdown(&mut shutdown_rx) => Ok(()),
+    };
+
+    let _ = shutdown_tx.send(true);
     let _ = out_tx.send(VncOutbound::Close);
-    let _ = writer_task.await;
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     read_res
 }
 
@@ -1015,7 +1240,7 @@ async fn decode_raw<R: AsyncRead + Unpin>(
     w: u32,
     h: u32,
 ) -> Result<(), String> {
-    let byte_len = (w as usize) * (h as usize) * 4;
+    let byte_len = checked_rect_bytes(w, h, 4, MAX_RECT_BYTES, "VNC Raw")?;
     decoder.scratch_in.resize(byte_len, 0);
     reader
         .read_exact(&mut decoder.scratch_in)
@@ -1132,7 +1357,7 @@ async fn decode_zlib<R: AsyncRead + Unpin>(
         .read_exact(&mut decoder.scratch_in)
         .await
         .map_err(|e| format!("VNC Zlib rect read error: {e}"))?;
-    let expected = (w as usize) * (h as usize) * 4;
+    let expected = checked_rect_bytes(w, h, 4, MAX_RECT_BYTES, "VNC Zlib")?;
     zlib_inflate_exact(
         &mut decoder.zlib,
         &decoder.scratch_in,
@@ -1191,7 +1416,7 @@ async fn decode_tight<R: AsyncRead + Unpin>(
             .map_err(|e| format!("VNC Tight JPEG decode error: {e}"))?;
         let rgb = img.to_rgb8();
         let (iw, ih) = rgb.dimensions();
-        canvas.blit_rgb24(x, y, iw.min(w), ih.min(h), rgb.as_raw());
+        canvas.blit_rgb24(x, y, iw.min(w), ih.min(h), iw, rgb.as_raw());
         return Ok(());
     }
 
@@ -1213,9 +1438,9 @@ async fn decode_tight<R: AsyncRead + Unpin>(
     match filter_id {
         0 => {
             // CopyFilter (3 bytes per TPIXEL [R, G, B])
-            let expected = (w as usize) * (h as usize) * 3;
+            let expected = checked_rect_bytes(w, h, 3, MAX_RECT_BYTES, "VNC Tight Copy")?;
             read_tight_data(reader, &mut decoder.tight[stream_id], expected, &mut decoder.scratch_in, &mut decoder.scratch_out).await?;
-            canvas.blit_rgb24(x, y, w, h, &decoder.scratch_out);
+            canvas.blit_rgb24(x, y, w, h, w, &decoder.scratch_out);
         }
         1 => {
             // PaletteFilter
@@ -1232,7 +1457,10 @@ async fn decode_tight<R: AsyncRead + Unpin>(
 
             if num_colors <= 2 {
                 let row_bytes = (w as usize).div_ceil(8);
-                let expected = row_bytes * (h as usize);
+                let expected = row_bytes
+                    .checked_mul(h as usize)
+                    .filter(|&n| n <= MAX_RECT_BYTES)
+                    .ok_or_else(|| format!("VNC Tight 1-bit palette rect too large ({w}x{h})"))?;
                 read_tight_data(
                     reader,
                     &mut decoder.tight[stream_id],
@@ -1257,7 +1485,7 @@ async fn decode_tight<R: AsyncRead + Unpin>(
                     }
                 }
             } else {
-                let expected = (w as usize) * (h as usize);
+                let expected = checked_rect_bytes(w, h, 1, MAX_RECT_BYTES, "VNC Tight Palette")?;
                 read_tight_data(
                     reader,
                     &mut decoder.tight[stream_id],
@@ -1283,7 +1511,7 @@ async fn decode_tight<R: AsyncRead + Unpin>(
         }
         2 => {
             // GradientFilter (3 bytes per TPIXEL)
-            let expected = (w as usize) * (h as usize) * 3;
+            let expected = checked_rect_bytes(w, h, 3, MAX_RECT_BYTES, "VNC Tight Gradient")?;
             read_tight_data(
                 reader,
                 &mut decoder.tight[stream_id],

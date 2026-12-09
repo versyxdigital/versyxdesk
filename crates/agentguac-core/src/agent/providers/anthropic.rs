@@ -105,9 +105,17 @@ pub async fn run_anthropic_step(ctx: &StepTurnContext) -> Result<ProviderTurnRes
     let user_text = build_turn_user_text(ctx);
     let base = cfg.base_url.trim_end_matches('/');
 
+    let thinking_budget = cfg.thinking_budget.filter(|&b| b >= 1024);
+    let mut max_tokens = cfg.max_tokens.max(1024);
+    if let Some(budget) = thinking_budget
+        && max_tokens <= budget
+    {
+        max_tokens = budget.saturating_add(1024);
+    }
+
     let mut payload = json!({
         "model": cfg.model,
-        "max_tokens": cfg.max_tokens.max(1024),
+        "max_tokens": max_tokens,
         "system": system_prompt,
         "tools": to_anthropic_tools(),
         "messages": [
@@ -131,13 +139,12 @@ pub async fn run_anthropic_step(ctx: &StepTurnContext) -> Result<ProviderTurnRes
         ]
     });
 
-    if let Some(budget) = cfg.thinking_budget
-        && budget >= 1024 {
-            payload["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": budget.min(cfg.max_tokens.saturating_sub(512).max(1024)),
-            });
-        }
+    if let Some(budget) = thinking_budget {
+        payload["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget,
+        });
+    }
 
     let resp = crate::agent::SHARED_HTTP
         .post(format!("{base}/v1/messages"))

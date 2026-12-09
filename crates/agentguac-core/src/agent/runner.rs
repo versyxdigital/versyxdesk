@@ -1,5 +1,6 @@
 use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
 use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
+use crate::guac::framebuffer::encode_rgba_as_jpeg_thumbnail;
 use crate::guac::session_manager::{GuacSession, SESSION_MANAGER, format_action_label};
 use crate::store::config::CONFIG_STORE;
 use crate::types::{
@@ -101,17 +102,6 @@ impl AgentRunner {
             .get_session(&input.session_id)
             .ok_or_else(|| format!("Session not found: {}", input.session_id))?;
 
-        {
-            let active = self.active_run.lock().unwrap();
-            if let Some(ref existing) = *active
-                && matches!(
-                    existing.status,
-                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-                ) {
-                    return Err("Another AI agent run is already active. Stop it before starting a new run.".into());
-                }
-        }
-
         let cfg = CONFIG_STORE.get_config();
         let provider = input.provider.unwrap_or(cfg.agent.active_provider);
         let autonomy_mode = input.autonomy_mode.unwrap_or(cfg.agent.autonomy_mode);
@@ -149,8 +139,23 @@ impl AgentRunner {
         };
 
         let (abort_tx, abort_rx) = watch::channel(false);
-        *self.abort_tx.lock().unwrap() = Some(abort_tx);
-        *self.active_run.lock().unwrap() = Some(run_state.clone());
+        // Hold active_run lock atomically across check-and-insert to eliminate TOCTOU race
+        {
+            let mut active = self.active_run.lock().unwrap();
+            if let Some(ref existing) = *active
+                && matches!(
+                    existing.status,
+                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+                )
+            {
+                return Err(
+                    "Another AI agent run is already active. Stop it before starting a new run."
+                        .into(),
+                );
+            }
+            *self.abort_tx.lock().unwrap() = Some(abort_tx);
+            *active = Some(run_state.clone());
+        }
 
         session.broadcast_event(SessionStreamEvent::AgentRunUpdate {
             run: run_state.clone(),
@@ -182,7 +187,18 @@ impl AgentRunner {
             run_id: run.run_id.clone(),
             step,
         });
-        session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: run.clone() });
+    }
+
+    fn push_history_stripped(&self, run: &AgentRunState) {
+        let mut stripped = run.clone();
+        for step in &mut stripped.steps {
+            step.screenshot_data_url = None;
+        }
+        let mut hist = self.history.lock().unwrap();
+        hist.insert(0, stripped);
+        if hist.len() > 30 {
+            hist.truncate(30);
+        }
     }
 
     async fn execute_run_loop(
@@ -202,6 +218,15 @@ impl AgentRunner {
             true
         } else {
             false
+        };
+
+        // RAII guard ensures control mode restoration and run finalization even on panic or cancellation
+        let mut cleanup_guard = RunCleanupGuard {
+            session: session.clone(),
+            switched_mode,
+            prev_mode,
+            run_id: run.run_id.clone(),
+            finished: false,
         };
 
         let cfg = CONFIG_STORE.get_config();
@@ -237,7 +262,10 @@ impl AgentRunner {
             let on_line: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line| {
                 let mut acc = out_clone.lock().unwrap();
                 if acc.len() > 24_000 {
-                    let drop_n = acc.len() - 16_000;
+                    let mut drop_n = acc.len() - 16_000;
+                    while drop_n < acc.len() && !acc.is_char_boundary(drop_n) {
+                        drop_n += 1;
+                    }
                     acc.drain(..drop_n);
                 }
                 if !acc.is_empty() {
@@ -293,6 +321,7 @@ impl AgentRunner {
             }
             run.ended_at = Some(Utc::now().to_rfc3339());
             self.finish_run(&session, &mut run, switched_mode, prev_mode);
+            cleanup_guard.finished = true;
             return;
         }
 
@@ -353,7 +382,17 @@ impl AgentRunner {
             };
 
             let b64 = STANDARD.encode(&shot.buffer);
-            step.screenshot_data_url = Some(format!("data:image/png;base64,{b64}"));
+            // Store compact 480px JPEG thumbnail (q=65) in step record to prevent O(N^2) screenshot bloat
+            let thumb_frame = session.latest_rgba_frame();
+            let thumb_url = tokio::task::spawn_blocking(move || {
+                encode_rgba_as_jpeg_thumbnail(&thumb_frame, 480, 65)
+                    .ok()
+                    .map(|jpg| format!("data:image/jpeg;base64,{}", STANDARD.encode(jpg)))
+            })
+            .await
+            .ok()
+            .flatten();
+            step.screenshot_data_url = thumb_url;
             self.sync_step(&session, &mut run, step.clone());
 
             let (dw, dh) = session.dimensions();
@@ -464,6 +503,7 @@ impl AgentRunner {
                 run.status = AgentRunStatus::AwaitingApproval;
                 run.pending_approval_step_id = Some(step.id.clone());
                 self.sync_step(&session, &mut run, step.clone());
+                self.sync_run(&session, &run);
 
                 match &action {
                     DesktopAction::Click { x, y, .. }
@@ -528,6 +568,7 @@ impl AgentRunner {
                     break;
                 }
                 run.status = AgentRunStatus::Running;
+                self.sync_run(&session, &run);
             }
 
             step.status = AgentStepStatus::Executing;
@@ -588,6 +629,7 @@ impl AgentRunner {
         }
         run.ended_at = Some(Utc::now().to_rfc3339());
         self.finish_run(&session, &mut run, switched_mode, prev_mode);
+        cleanup_guard.finished = true;
     }
 
     fn finish_run(
@@ -602,11 +644,48 @@ impl AgentRunner {
         }
         *self.abort_tx.lock().unwrap() = None;
         self.sync_run(session, run);
+        self.push_history_stripped(run);
+    }
+}
 
-        let mut hist = self.history.lock().unwrap();
-        hist.insert(0, run.clone());
-        if hist.len() > 30 {
-            hist.truncate(30);
+struct RunCleanupGuard {
+    session: Arc<GuacSession>,
+    switched_mode: bool,
+    prev_mode: ControlMode,
+    run_id: String,
+    finished: bool,
+}
+
+impl Drop for RunCleanupGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if self.switched_mode && self.session.get_info().control_mode == ControlMode::Autonomous {
+            self.session.set_control_mode(self.prev_mode);
+        }
+        if let Ok(mut abort_guard) = AGENT_RUNNER.abort_tx.lock() {
+            *abort_guard = None;
+        }
+        if let Ok(mut active_guard) = AGENT_RUNNER.active_run.lock()
+            && let Some(ref mut run) = *active_guard
+            && run.run_id == self.run_id
+            && matches!(
+                run.status,
+                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval | AgentRunStatus::Paused
+            )
+        {
+            run.status = AgentRunStatus::Error;
+            run.ended_at = Some(Utc::now().to_rfc3339());
+            run.pending_approval_step_id = None;
+            if run.error.is_none() {
+                run.error = Some("Agent run terminated unexpectedly.".into());
+            }
+            let snapshot = run.clone();
+            drop(active_guard);
+            AGENT_RUNNER.push_history_stripped(&snapshot);
+            self.session
+                .broadcast_event(SessionStreamEvent::AgentRunUpdate { run: snapshot });
         }
     }
 }

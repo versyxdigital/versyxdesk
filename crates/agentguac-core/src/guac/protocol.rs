@@ -43,6 +43,8 @@ where
     out
 }
 
+const MAX_GUAC_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct GuacParser {
     buffer: String,
@@ -56,12 +58,18 @@ impl GuacParser {
     }
 
     pub fn receive(&mut self, chunk: &str) -> Vec<GuacInstruction> {
+        if self.buffer.len().saturating_add(chunk.len()) > MAX_GUAC_BUFFER_BYTES {
+            self.buffer.clear();
+            if chunk.len() > MAX_GUAC_BUFFER_BYTES {
+                return Vec::new();
+            }
+        }
         self.buffer.push_str(chunk);
         let mut instructions = Vec::new();
-        let bytes = self.buffer.as_bytes();
+        let bytes_len = self.buffer.len();
         let mut cursor = 0usize;
 
-        while cursor < bytes.len() {
+        while cursor < bytes_len {
             let start_of_instruction = cursor;
             let mut elements: Vec<String> = Vec::new();
             let mut incomplete = false;
@@ -123,9 +131,9 @@ impl GuacParser {
                 let value = self.buffer[value_start..term_idx].to_string();
                 let terminator = self.buffer.as_bytes()[term_idx];
                 elements.push(value);
-                cursor = term_idx + 1;
 
                 if terminator == b';' {
+                    cursor = term_idx + 1;
                     if !elements.is_empty() {
                         let opcode = elements.remove(0);
                         instructions.push(GuacInstruction {
@@ -136,9 +144,11 @@ impl GuacParser {
                     }
                     break;
                 } else if terminator == b',' {
+                    cursor = term_idx + 1;
                     continue;
-                } else if let Some(rel_semi) = self.buffer[cursor..].find(';') {
-                    cursor += rel_semi + 1;
+                } else if let Some(rel_semi) = self.buffer[term_idx..].find(';') {
+                    // term_idx is guaranteed to be a valid UTF-8 char boundary even when terminator is multibyte
+                    cursor = term_idx + rel_semi + 1;
                     break;
                 } else {
                     incomplete = true;

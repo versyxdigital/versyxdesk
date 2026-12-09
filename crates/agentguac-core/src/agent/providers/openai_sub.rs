@@ -233,6 +233,21 @@ async fn exchange_authorization_code(
     .await
 }
 
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 async fn oauth_callback_handler(
     State(pkce): State<std::sync::Arc<PkceState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -250,8 +265,9 @@ async fn oauth_callback_handler(
         if let Some(tx) = pkce.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
+        let safe_desc = html_escape(&desc);
         return Html(format!(
-            "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Sign-in Failed</h2><p>{desc}</p></body></html>"
+            "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Sign-in Failed</h2><p>{safe_desc}</p></body></html>"
         ));
     }
 
@@ -287,12 +303,13 @@ async fn oauth_callback_handler(
             if let Some(tx) = pkce.shutdown_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
+            let safe_who = tokens
+                .email
+                .as_deref()
+                .map(|e| format!(" as {}", html_escape(e)))
+                .unwrap_or_default();
             Html(format!(
-                "<html><body style='background:#0b1220;color:#86efac;font-family:sans-serif;padding:40px'><h2>AgentGuac Connected</h2><p>Signed in{}. You can close this window.</p></body></html>",
-                tokens
-                    .email
-                    .map(|e| format!(" as {e}"))
-                    .unwrap_or_default()
+                "<html><body style='background:#0b1220;color:#86efac;font-family:sans-serif;padding:40px'><h2>VersyxDesk Connected</h2><p>Signed in{safe_who}. You can close this window.</p></body></html>"
             ))
         }
         Err(err) => {
@@ -307,8 +324,9 @@ async fn oauth_callback_handler(
             if let Some(tx) = pkce.shutdown_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
+            let safe_err = html_escape(&err);
             Html(format!(
-                "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Token Exchange Failed</h2><p>{err}</p></body></html>"
+                "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Token Exchange Failed</h2><p>{safe_err}</p></body></html>"
             ))
         }
     }
@@ -522,9 +540,23 @@ pub fn import_codex_cli_auth() -> Result<OpenAIOAuthTokens, String> {
     Ok(tokens)
 }
 
+static OAUTH_REFRESH_MUTEX: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 pub async fn refresh_openai_oauth_token(
     tokens: &OpenAIOAuthTokens,
 ) -> Result<OpenAIOAuthTokens, String> {
+    let _guard = OAUTH_REFRESH_MUTEX.lock().await;
+    // Check if another concurrent task already refreshed the stored token while we waited
+    if let Some(latest) = CONFIG_STORE.get_config().providers.openai_sub.oauth_tokens
+        && latest.access_token != tokens.access_token
+        && !latest.access_token.is_empty()
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        if latest.expires_at.map(|exp| now_ms < exp - 60_000).unwrap_or(true) {
+            return Ok(latest);
+        }
+    }
     let Some(ref refresh_token) = tokens.refresh_token else {
         return Err("No refresh token available. Please reconnect ChatGPT Subscription.".into());
     };
@@ -954,62 +986,71 @@ async fn run_codex_responses_sse(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut sse_buf = String::new();
+    let mut sse_bytes: Vec<u8> = Vec::new();
     let mut text_buf = String::new();
     let mut tool_calls: Vec<(String, Value)> = Vec::new();
     let mut completed_response: Option<Value> = None;
 
+    let mut process_sse_line = |line: &str| -> Result<(), String> {
+        let Some(data_str) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let payload = data_str.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(evt) = serde_json::from_str::<Value>(payload) else {
+            return Ok(());
+        };
+
+        let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match evt_type {
+            "response.output_text.delta" => {
+                if let Some(d) = evt.get("delta").and_then(|v| v.as_str()) {
+                    text_buf.push_str(d);
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = evt.get("item")
+                    && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                {
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let args_val = parse_function_args(item.get("arguments"));
+                    tool_calls.push((name.to_string(), args_val));
+                }
+            }
+            "response.completed" => {
+                if let Some(r) = evt.get("response") {
+                    completed_response = Some(r.clone());
+                }
+            }
+            "error" => {
+                let msg = evt
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .or_else(|| evt.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("Codex SSE error");
+                return Err(msg.to_string());
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Codex SSE stream error: {e}"))?;
-        sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        sse_bytes.extend_from_slice(&chunk);
 
-        while let Some(nl_pos) = sse_buf.find('\n') {
-            let line = sse_buf[..nl_pos].trim_end_matches('\r').to_string();
-            sse_buf.drain(..=nl_pos);
-
-            let Some(data_str) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = data_str.trim();
-            if payload.is_empty() || payload == "[DONE]" {
-                continue;
-            }
-            let Ok(evt) = serde_json::from_str::<Value>(payload) else {
-                continue;
-            };
-
-            let evt_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match evt_type {
-                "response.output_text.delta" => {
-                    if let Some(d) = evt.get("delta").and_then(|v| v.as_str()) {
-                        text_buf.push_str(d);
-                    }
-                }
-                "response.output_item.done" => {
-                    if let Some(item) = evt.get("item")
-                        && item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
-                            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let args_val = parse_function_args(item.get("arguments"));
-                            tool_calls.push((name.to_string(), args_val));
-                        }
-                }
-                "response.completed" => {
-                    if let Some(r) = evt.get("response") {
-                        completed_response = Some(r.clone());
-                    }
-                }
-                "error" => {
-                    let msg = evt
-                        .get("error")
-                        .and_then(|e| e.get("message"))
-                        .or_else(|| evt.get("message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("Codex SSE error");
-                    return Err(msg.to_string());
-                }
-                _ => {}
-            }
+        while let Some(nl_pos) = sse_bytes.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = sse_bytes.drain(..=nl_pos).collect();
+            let decoded = String::from_utf8_lossy(&raw_line[..nl_pos]);
+            process_sse_line(decoded.trim_end_matches('\r'))?;
         }
+    }
+    if !sse_bytes.is_empty() {
+        let decoded = String::from_utf8_lossy(&sse_bytes);
+        process_sse_line(decoded.trim_end_matches('\r'))?;
     }
 
     if let Some(ref resp_val) = completed_response {

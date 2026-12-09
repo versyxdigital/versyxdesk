@@ -124,19 +124,40 @@ pub fn extract_region_sample_from_rgba(
         .max(1)
         .min(img_h - sy);
 
-    let full_img =
-        image::RgbaImage::from_raw(img_w, img_h, (*frame.data).clone()).unwrap_or_default();
-    let cropped = image::imageops::crop_imm(&full_img, sx, sy, sw, sh).to_image();
-    let resized = if sw == region.width && sh == region.height {
-        cropped
+    let Some(full_img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        img_w,
+        img_h,
+        frame.data.as_slice(),
+    ) else {
+        return FrameSample {
+            width: region.width,
+            height: region.height,
+            rgba: vec![0u8; (region.width as usize) * (region.height as usize) * 4],
+        };
+    };
+    let rgba = if sw == region.width && sh == region.height {
+        let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        let src_stride = (img_w as usize) * 4;
+        let row_bytes = (sw as usize) * 4;
+        for row in 0..(sh as usize) {
+            let src_off = ((sy as usize) + row) * src_stride + (sx as usize) * 4;
+            let dst_off = row * row_bytes;
+            if src_off + row_bytes <= frame.data.len() {
+                out[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&frame.data[src_off..src_off + row_bytes]);
+            }
+        }
+        out
     } else {
-        image::imageops::resize(&cropped, region.width, region.height, FilterType::Triangle)
+        let cropped = image::imageops::crop_imm(&full_img, sx, sy, sw, sh);
+        image::imageops::resize(&*cropped, region.width, region.height, FilterType::Triangle)
+            .into_raw()
     };
 
     FrameSample {
         width: region.width,
         height: region.height,
-        rgba: resized.into_raw(),
+        rgba,
     }
 }
 

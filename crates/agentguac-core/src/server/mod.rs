@@ -3,7 +3,6 @@ pub mod providers;
 pub mod sessions;
 
 use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
-use crate::guac::protocol::{GuacParser, encode_instruction};
 use crate::guac::session_manager::SESSION_MANAGER;
 use crate::mcp::handle_mcp_json_rpc;
 use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
@@ -20,7 +19,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 use tokio::sync::oneshot;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 pub fn build_router(web_dist: Option<&Path>) -> Router {
@@ -51,7 +50,21 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
         }
     }
 
-    app.layer(CorsLayer::permissive())
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _req| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            let Ok(url) = url::Url::parse(s) else {
+                return false;
+            };
+            matches!(url.scheme(), "http" | "https")
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        }))
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    app.layer(cors)
 }
 
 async fn nocache_pwa_middleware(
@@ -73,7 +86,14 @@ async fn nocache_pwa_middleware(
 
 async fn health_handler() -> impl IntoResponse {
     let active_sessions = SESSION_MANAGER.list_sessions().len();
-    let active_agent_run = AGENT_RUNNER.get_active_run();
+    let active_agent_run = AGENT_RUNNER.get_active_run().map(|run| {
+        json!({
+            "runId": run.run_id,
+            "status": run.status,
+            "stepCount": run.steps.len(),
+            "goal": run.goal,
+        })
+    });
     Json(json!({
         "ok": true,
         "engine": "rust",
@@ -160,7 +180,7 @@ struct McpQuery {
 
 async fn mcp_info_handler() -> impl IntoResponse {
     Json(json!({
-        "name": "agentguac",
+        "name": "versyxdesk",
         "version": crate::core_version(),
         "transport": "streamable-http",
         "protocolVersion": "2024-11-05",
@@ -178,7 +198,8 @@ async fn mcp_post_handler(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     let header_session = headers
-        .get("x-agentguac-session")
+        .get("x-versyxdesk-session")
+        .or_else(|| headers.get("x-agentguac-session"))
         .and_then(|v| v.to_str().ok());
     let query_session = q.session_id.as_deref();
 
@@ -222,7 +243,7 @@ async fn ws_guac_handler(
 
 async fn handle_guac_ws(socket: WebSocket, session: std::sync::Arc<crate::guac::session_manager::GuacSession>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (mut out_rx, _in_tx, _drop_guard) = session.attach_guac_tunnel();
+    let (mut out_rx, in_tx, _drop_guard) = session.attach_guac_tunnel();
 
     let send_task = tokio::spawn(async move {
         while let Some(instr) = out_rx.recv().await {
@@ -232,20 +253,11 @@ async fn handle_guac_ws(socket: WebSocket, session: std::sync::Arc<crate::guac::
         }
     });
 
-    let mut parser = GuacParser::new();
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Text(txt) => {
-                let instructions = parser.receive(txt.as_str());
-                for instr in instructions {
-                    // Internal ping echo parity with TS server
-                    if instr.opcode.is_empty() && instr.args.first().map(String::as_str) == Some("ping") {
-                        let args: Vec<&str> = instr.args.iter().map(String::as_str).collect();
-                        let echo = encode_instruction("", &args);
-                        session.send_to_browser(&echo);
-                    } else {
-                        session.forward_raw_to_target(&instr.raw);
-                    }
+                if in_tx.send(txt.to_string()).is_err() {
+                    break;
                 }
             }
             Message::Close(_) => break,

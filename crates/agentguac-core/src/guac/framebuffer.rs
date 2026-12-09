@@ -4,9 +4,9 @@ use crate::guac::visual_diff::{PartialRegion, normalize_region};
 use crate::types::{CapturedScreenshot, RgbaFrame, ScreenRegion};
 use base64::{Engine as _, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{ColorType, ImageEncoder};
+use image::{ColorType, ImageBuffer, ImageEncoder, Rgba};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -467,12 +467,36 @@ impl GuacFramebuffer {
 }
 
 pub fn encode_rgba_as_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let encoder = PngEncoder::new(&mut out);
+    let mut out = Vec::with_capacity(((width as usize) * (height as usize) / 2).max(4096));
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub);
     encoder
         .write_image(rgba, width, height, ColorType::Rgba8.into())
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     Ok(out)
+}
+
+pub fn encode_rgba_as_jpeg(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let pixel_count = (width as usize) * (height as usize);
+    if rgba.len() < pixel_count * 4 {
+        return Err("Invalid RGBA buffer dimensions".to_string());
+    }
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in rgba[..pixel_count * 4].as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut out = Cursor::new(Vec::with_capacity((pixel_count / 4).max(4096)));
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
+    encoder
+        .encode(&rgb, width, height, ColorType::Rgb8.into())
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out.into_inner())
 }
 
 pub fn encode_rgba_as_jpeg_thumbnail(
@@ -485,20 +509,18 @@ pub fn encode_rgba_as_jpeg_thumbnail(
         .round()
         .max(1.0) as u32;
 
-    let rgba_img = image::RgbaImage::from_raw(frame.width, frame.height, (*frame.data).clone())
-        .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
-    let resized = if target_w == frame.width && target_h == frame.height {
-        rgba_img
-    } else {
-        image::imageops::resize(&rgba_img, target_w, target_h, FilterType::Triangle)
-    };
-    let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
-    let mut out = Cursor::new(Vec::new());
-    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
-    encoder
-        .encode_image(&rgb)
-        .map_err(|e| format!("JPEG encode failed: {e}"))?;
-    Ok(out.into_inner())
+    if target_w == frame.width && target_h == frame.height {
+        return encode_rgba_as_jpeg(frame.width, frame.height, frame.data.as_slice(), quality);
+    }
+
+    let rgba_view = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        frame.data.as_slice(),
+    )
+    .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+    let resized = image::imageops::resize(&rgba_view, target_w, target_h, FilterType::Triangle);
+    encode_rgba_as_jpeg(target_w, target_h, resized.as_raw(), quality)
 }
 
 pub fn render_screenshot_from_rgba(
@@ -548,8 +570,12 @@ pub fn render_screenshot_from_rgba(
         });
     }
 
-    let full_img = image::RgbaImage::from_raw(frame.width, frame.height, (*frame.data).clone())
-        .ok_or_else(|| "Invalid framebuffer dimensions".to_string())?;
+    let full_img = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        frame.data.as_slice(),
+    )
+    .ok_or_else(|| "Invalid framebuffer dimensions".to_string())?;
     let src_scale_x = frame.width as f64 / desktop_width.max(1) as f64;
     let src_scale_y = frame.height as f64 / desktop_height.max(1) as f64;
 
@@ -569,17 +595,28 @@ pub fn render_screenshot_from_rgba(
     let scale = target_w as f64 / effective_region.width.max(1) as f64;
     let target_h = (effective_region.height as f64 * scale).round().max(1.0) as u32;
 
-    let cropped = image::imageops::crop_imm(&full_img, sx, sy, sw, sh).to_image();
-    let final_rgba = if sw == target_w && sh == target_h {
-        cropped
+    let final_data = if sw == target_w && sh == target_h {
+        let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        let src_stride = (frame.width as usize) * 4;
+        let row_bytes = (sw as usize) * 4;
+        for row in 0..(sh as usize) {
+            let src_off = ((sy as usize) + row) * src_stride + (sx as usize) * 4;
+            let dst_off = row * row_bytes;
+            if src_off + row_bytes <= frame.data.len() {
+                out[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&frame.data[src_off..src_off + row_bytes]);
+            }
+        }
+        out
     } else {
-        image::imageops::resize(&cropped, target_w, target_h, FilterType::Triangle)
+        let cropped = image::imageops::crop_imm(&full_img, sx, sy, sw, sh);
+        image::imageops::resize(&*cropped, target_w, target_h, FilterType::Triangle).into_raw()
     };
 
     let mut canvas = RgbaCanvas {
         width: target_w,
         height: target_h,
-        data: final_rgba.into_raw(),
+        data: final_data,
     };
 
     if with_grid {

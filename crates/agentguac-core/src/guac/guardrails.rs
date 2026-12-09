@@ -21,6 +21,15 @@ pub fn normalize_key_token(raw: &str) -> String {
         "del" => "delete".to_string(),
         "bs" => "backspace".to_string(),
         "return" => "enter".to_string(),
+        "prtsc" | "prtscr" | "printscreen" | "sysrq" => "printscreen".to_string(),
+        "ins" | "insert" => "insert".to_string(),
+        "pgup" | "pageup" | "prior" => "pageup".to_string(),
+        "pgdn" | "pagedown" | "next" => "pagedown".to_string(),
+        "spacebar" | "space" => "space".to_string(),
+        "arrowup" | "up" => "up".to_string(),
+        "arrowdown" | "down" => "down".to_string(),
+        "arrowleft" | "left" => "left".to_string(),
+        "arrowright" | "right" => "right".to_string(),
         _ => cleaned,
     }
 }
@@ -147,12 +156,14 @@ pub fn check_action_guardrails(
         }
 
         for (px, py) in points {
+            let px64 = i64::from(px);
+            let py64 = i64::from(py);
             for z in &guardrails.protected_zones {
-                if px >= z.x
-                    && px < z.x + z.width as i32
-                    && py >= z.y
-                    && py < z.y + z.height as i32
-                {
+                let zx = i64::from(z.x);
+                let zy = i64::from(z.y);
+                let zx_end = zx.saturating_add(i64::from(z.width));
+                let zy_end = zy.saturating_add(i64::from(z.height));
+                if px64 >= zx && px64 < zx_end && py64 >= zy && py64 < zy_end {
                     return Some(format!(
                         "Blocked by host guardrail: coordinate ({}, {}) falls inside protected zone \"{}\".",
                         px, py, z.name

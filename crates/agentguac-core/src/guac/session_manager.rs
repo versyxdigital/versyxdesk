@@ -1,11 +1,12 @@
 use crate::guac::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::guac::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::guac::framebuffer::{
-    GuacFramebuffer, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png, render_screenshot_from_rgba,
+    GuacFramebuffer, encode_rgba_as_jpeg, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png,
+    render_screenshot_from_rgba,
 };
 use crate::guac::guardrails::check_action_guardrails;
 use crate::guac::keysyms::{hotkey_to_key_events, keysym, resolve_keysym, text_to_key_events};
-use crate::guac::protocol::{GuacParser, encode_instruction_owned};
+use crate::guac::protocol::{GuacParser, encode_image_stream, encode_instruction_owned};
 use crate::guac::sandbox::{SandboxEvent, SandboxGuacdSession};
 use crate::guac::visual_diff::{
     FrameDiffOptions, PartialRegion, compare_frame_samples, extract_region_sample_from_rgba,
@@ -30,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 const MAX_TIMELINE_FRAMES: usize = 120;
 const MAX_TRANSFER_BYTES: usize = 25 * 1024 * 1024;
@@ -113,6 +114,13 @@ impl TransportHandle {
     }
 }
 
+struct PendingTimelineJob {
+    frame: Arc<RgbaFrame>,
+    source: ActionSource,
+    action_type: String,
+    label: String,
+}
+
 pub struct GuacSession {
     pub id: String,
     pub host: HostConfig,
@@ -126,10 +134,13 @@ pub struct GuacSession {
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 
-    browser_guac_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    browser_guac_tx: Mutex<Option<(u64, mpsc::UnboundedSender<String>)>>,
+    next_tunnel_id: AtomicU64,
     browser_attached_count: AtomicUsize,
     event_tx: broadcast::Sender<SessionStreamEvent>,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
+    timeline_slot: Mutex<Option<PendingTimelineJob>>,
+    timeline_notify: Arc<Notify>,
     has_frame: AtomicBool,
     width_atomic: AtomicU32,
     height_atomic: AtomicU32,
@@ -189,7 +200,10 @@ impl GuacSession {
 
         let is_sandbox = host.protocol == HostProtocol::Sandbox;
         let sandbox = if is_sandbox {
-            Some(Arc::new(Mutex::new(SandboxGuacdSession::new(w, h))))
+            let mut sb = SandboxGuacdSession::new(w, h);
+            // Only encode & emit Guacamole wire PNGs when a browser /ws/guac tunnel is attached
+            sb.set_guac_stream_enabled(false);
+            Some(Arc::new(Mutex::new(sb)))
         } else {
             None
         };
@@ -229,9 +243,12 @@ impl GuacSession {
             pending_screenshots: Mutex::new(HashMap::new()),
             pending_mcp_approvals: Mutex::new(HashMap::new()),
             browser_guac_tx: Mutex::new(None),
+            next_tunnel_id: AtomicU64::new(0),
             browser_attached_count: AtomicUsize::new(0),
             event_tx,
             frame_tx,
+            timeline_slot: Mutex::new(None),
+            timeline_notify: Arc::new(Notify::new()),
             has_frame: AtomicBool::new(is_sandbox),
             width_atomic: AtomicU32::new(w),
             height_atomic: AtomicU32::new(h),
@@ -242,6 +259,7 @@ impl GuacSession {
         });
 
         session.start_keepalive_loop();
+        session.start_timeline_worker();
         if is_sandbox {
             session.wire_sandbox_events();
         } else {
@@ -264,9 +282,37 @@ impl GuacSession {
         self.frame_tx.borrow().clone()
     }
 
+    fn try_get_info(&self) -> Result<SessionInfo, ()> {
+        let st = self.state.lock().map_err(|_| ())?;
+        let fb_ready = self.has_frame.load(Ordering::Acquire);
+        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        let last_activity_at = chrono::DateTime::from_timestamp_millis(last_ms)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| st.last_activity_at.clone());
+        Ok(SessionInfo {
+            id: self.id.clone(),
+            host_id: self.host.id.clone(),
+            host_name: self.host.name.clone(),
+            protocol: self.host.protocol,
+            width: st.width,
+            height: st.height,
+            connected: st.connected,
+            browser_attached: self.browser_attached_count.load(Ordering::Relaxed) > 0,
+            headless_ready: self.sandbox.is_some() || fb_ready,
+            control_mode: st.control_mode,
+            mcp_approval_mode: st.mcp_approval_mode,
+            monitor_preset: st.monitor_preset,
+            created_at: self.created_at.clone(),
+            last_activity_at,
+            clipboard_text: st.clipboard_text.clone(),
+            recorded_action_count: st.recorded_actions.len(),
+            timeline_count: st.timeline_frames.len(),
+        })
+    }
+
     pub fn get_info(&self) -> SessionInfo {
         let st = self.state.lock().unwrap();
-        let fb_ready = self.has_frame.load(Ordering::Relaxed);
+        let fb_ready = self.has_frame.load(Ordering::Acquire);
         let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
         let last_activity_at = chrono::DateTime::from_timestamp_millis(last_ms)
             .map(|dt| dt.to_rfc3339())
@@ -322,9 +368,13 @@ impl GuacSession {
             });
             return;
         }
+        // Invalidate the previous connection ID BEFORE closing & resetting has_frame so no late
+        // frame from the old transport can race and flip `has_frame` back to true.
+        self.active_conn_id.fetch_add(1, Ordering::SeqCst);
         if let Some(prev) = self.transport_handle.lock().unwrap().take() {
             prev.close();
         }
+        self.has_frame.store(false, Ordering::SeqCst);
         {
             let mut st = self.state.lock().unwrap();
             st.connected = false;
@@ -389,28 +439,42 @@ impl GuacSession {
     pub fn request_resize(&self, width: u32, height: u32) -> (u32, u32) {
         let next_w = width.clamp(640, 3840);
         let next_h = height.clamp(480, 2160);
-        self.width_atomic.store(next_w, Ordering::Relaxed);
-        self.height_atomic.store(next_h, Ordering::Relaxed);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.width = next_w;
-            st.height = next_h;
-        }
         if let Some(ref sb) = self.sandbox {
-            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
-                "size",
-                [next_w.to_string(), next_h.to_string()],
-            ));
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            let (actual_w, actual_h) = {
+                let mut guard = sb.lock().unwrap();
+                guard.receive_from_client(&encode_instruction_owned(
+                    "size",
+                    [next_w.to_string(), next_h.to_string()],
+                ));
+                guard.get_dimensions()
+            };
+            self.width_atomic.store(actual_w, Ordering::Relaxed);
+            self.height_atomic.store(actual_h, Ordering::Relaxed);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.width = actual_w;
+                st.height = actual_h;
+            }
+            self.broadcast_event(SessionStreamEvent::AgentHud {
+                text: format!("Display resized: {actual_w}×{actual_h}"),
+                kind: "info".into(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: self.get_info(),
+            });
+            return (actual_w, actual_h);
+        }
+
+        // For Direct VNC / Direct RDP, do NOT mutate width/height eagerly — wait for the remote
+        // server's Resize event or Frame dimension update so mouse/screenshot coords stay exact!
+        if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
             handle.send_resize(next_w, next_h);
         }
         self.broadcast_event(SessionStreamEvent::AgentHud {
             text: format!("Display resize requested: {next_w}×{next_h}"),
             kind: "info".into(),
             timestamp: Utc::now().timestamp_millis(),
-        });
-        self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
         });
         (next_w, next_h)
     }
@@ -420,7 +484,7 @@ impl GuacSession {
     }
 
     pub fn send_to_browser(&self, raw: &str) {
-        if let Some(ref tx) = *self.browser_guac_tx.lock().unwrap() {
+        if let Some((_, ref tx)) = *self.browser_guac_tx.lock().unwrap() {
             let _ = tx.send(raw.to_string());
         }
     }
@@ -438,8 +502,39 @@ impl GuacSession {
                 if sess.disposed.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap() {
+                if let Some((_, ref tx)) = *sess.browser_guac_tx.lock().unwrap() {
                     let _ = tx.send(encode_instruction_owned("nop", [""; 0]));
+                }
+            }
+        });
+    }
+
+    fn start_timeline_worker(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let notify = self.timeline_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                notify.notified().await;
+                let Some(sess) = weak.upgrade() else {
+                    break;
+                };
+                if sess.disposed.load(Ordering::Acquire) {
+                    break;
+                }
+                let job = sess.timeline_slot.lock().unwrap().take();
+                let Some(job) = job else {
+                    continue;
+                };
+                let frame_rgba = job.frame;
+                let jpeg_res = tokio::task::spawn_blocking(move || {
+                    encode_rgba_as_jpeg_thumbnail(&frame_rgba, 440, 68)
+                })
+                .await;
+                if sess.disposed.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(Ok(jpeg)) = jpeg_res {
+                    sess.push_timeline_frame(job.source, &job.action_type, &job.label, jpeg);
                 }
             }
         });
@@ -470,7 +565,7 @@ impl GuacSession {
                 match ev_rx.recv().await {
                     Ok(SandboxEvent::Instruction(raw)) => {
                         let Some(sess) = weak2.upgrade() else { break };
-                        if let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap() {
+                        if let Some((_, ref tx)) = *sess.browser_guac_tx.lock().unwrap() {
                             let _ = tx.send(raw);
                         }
                     }
@@ -508,24 +603,27 @@ impl GuacSession {
         }
     }
 
-    fn push_direct_frame_to_browser(&self) {
-        if self.browser_attached_count.load(Ordering::Relaxed) == 0 {
-            return;
+    fn ingest_direct_frame(&self, frame: Arc<RgbaFrame>) {
+        let fw = frame.width.max(1);
+        let fh = frame.height.max(1);
+        let prev_w = self.width_atomic.swap(fw, Ordering::Relaxed);
+        let prev_h = self.height_atomic.swap(fh, Ordering::Relaxed);
+        let dims_changed = prev_w != fw || prev_h != fh;
+        if dims_changed {
+            let mut st = self.state.lock().unwrap();
+            st.width = fw;
+            st.height = fh;
         }
-        let fb_res = {
-            let mut fb = self.framebuffer.lock().unwrap();
-            if fb.has_frame {
-                Some(fb.emit_initial_sync_instructions(None))
-            } else {
-                None
-            }
-        };
-        if let Some(Ok(instrs)) = fb_res
-            && let Some(ref tx) = *self.browser_guac_tx.lock().unwrap()
         {
-            for raw in instrs {
-                let _ = tx.send(raw);
-            }
+            let mut fb = self.framebuffer.lock().unwrap();
+            fb.set_direct_frame(frame.clone());
+        }
+        let first = !self.has_frame.swap(true, Ordering::Release);
+        self.frame_tx.send_replace(frame);
+        if first || dims_changed {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: self.get_info(),
+            });
         }
     }
 
@@ -536,7 +634,6 @@ impl GuacSession {
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut last_browser_push = Instant::now() - Duration::from_secs(1);
             while let Some(ev) = ev_rx.recv().await {
                 let Some(sess) = weak.upgrade() else { break };
                 if sess.disposed.load(Ordering::Relaxed)
@@ -561,23 +658,7 @@ impl GuacSession {
                         });
                     }
                     DirectVncEvent::Frame(frame) => {
-                        let first = !sess.has_frame.swap(true, Ordering::Relaxed);
-                        sess.width_atomic.store(frame.width, Ordering::Relaxed);
-                        sess.height_atomic.store(frame.height, Ordering::Relaxed);
-                        {
-                            let mut fb = sess.framebuffer.lock().unwrap();
-                            fb.set_direct_frame(frame.clone());
-                        }
-                        sess.frame_tx.send_replace(frame);
-                        if first {
-                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                                session: sess.get_info(),
-                            });
-                        }
-                        if last_browser_push.elapsed() >= Duration::from_millis(66) {
-                            last_browser_push = Instant::now();
-                            sess.push_direct_frame_to_browser();
-                        }
+                        sess.ingest_direct_frame(frame);
                     }
                     DirectVncEvent::Resize { width, height } => {
                         sess.width_atomic.store(width, Ordering::Relaxed);
@@ -636,7 +717,6 @@ impl GuacSession {
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut last_browser_push = Instant::now() - Duration::from_secs(1);
             while let Some(ev) = ev_rx.recv().await {
                 let Some(sess) = weak.upgrade() else { break };
                 if sess.disposed.load(Ordering::Relaxed)
@@ -661,23 +741,7 @@ impl GuacSession {
                         });
                     }
                     DirectRdpEvent::Frame(frame) => {
-                        let first = !sess.has_frame.swap(true, Ordering::Relaxed);
-                        sess.width_atomic.store(frame.width, Ordering::Relaxed);
-                        sess.height_atomic.store(frame.height, Ordering::Relaxed);
-                        {
-                            let mut fb = sess.framebuffer.lock().unwrap();
-                            fb.set_direct_frame(frame.clone());
-                        }
-                        sess.frame_tx.send_replace(frame);
-                        if first {
-                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                                session: sess.get_info(),
-                            });
-                        }
-                        if last_browser_push.elapsed() >= Duration::from_millis(66) {
-                            last_browser_push = Instant::now();
-                            sess.push_direct_frame_to_browser();
-                        }
+                        sess.ingest_direct_frame(frame);
                     }
                     DirectRdpEvent::Resize { width, height } => {
                         sess.width_atomic.store(width, Ordering::Relaxed);
@@ -733,6 +797,33 @@ impl GuacSession {
         }
     }
 
+    /// Direct target mouse dispatch bypassing Guacamole wire string encode+parse on Direct VNC/RDP.
+    pub fn send_mouse_to_target(&self, x: i32, y: i32, mask: i32) {
+        if let Some(ref sb) = self.sandbox {
+            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
+                "mouse",
+                [x.to_string(), y.to_string(), mask.to_string()],
+            ));
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            handle.send_mouse(x, y, mask.max(0) as u32);
+        }
+    }
+
+    /// Direct target key dispatch bypassing Guacamole wire string encode+parse on Direct VNC/RDP.
+    pub fn send_key_to_target(&self, keysym_val: u32, pressed: bool) {
+        if let Some(ref sb) = self.sandbox {
+            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
+                "key",
+                [
+                    keysym_val.to_string(),
+                    (if pressed { "1" } else { "0" }).to_string(),
+                ],
+            ));
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            handle.send_key(keysym_val, pressed);
+        }
+    }
+
     /// Lock-free (on `self.state`) human mouse forwarding for GPUI viewport (respects Watch/Autonomous lock).
     pub fn send_human_mouse(&self, x: i32, y: i32, mask: i32) {
         self.last_activity_ms
@@ -744,14 +835,7 @@ impl GuacSession {
         let (w, h) = self.dimensions();
         let cx = x.clamp(0, w as i32 - 1);
         let cy = y.clamp(0, h as i32 - 1);
-        if let Some(ref sb) = self.sandbox {
-            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
-                "mouse",
-                [cx.to_string(), cy.to_string(), mask.to_string()],
-            ));
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
-            handle.send_mouse(cx, cy, mask.max(0) as u32);
-        }
+        self.send_mouse_to_target(cx, cy, mask);
     }
 
     /// Lock-free (on `self.state`) human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
@@ -762,14 +846,7 @@ impl GuacSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
-        if let Some(ref sb) = self.sandbox {
-            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
-                "key",
-                [keysym_val.to_string(), (if pressed { "1" } else { "0" }).to_string()],
-            ));
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
-            handle.send_key(keysym_val, pressed);
-        }
+        self.send_key_to_target(keysym_val, pressed);
     }
 
     pub fn attach_guac_tunnel(
@@ -777,9 +854,10 @@ impl GuacSession {
     ) -> (mpsc::UnboundedReceiver<String>, mpsc::UnboundedSender<String>, GuacTunnelDropGuard) {
         let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
+        let tunnel_id = self.next_tunnel_id.fetch_add(1, Ordering::Relaxed) + 1;
 
-        *self.browser_guac_tx.lock().unwrap() = Some(out_tx.clone());
-        self.browser_attached_count.fetch_add(1, Ordering::Relaxed);
+        *self.browser_guac_tx.lock().unwrap() = Some((tunnel_id, out_tx.clone()));
+        self.browser_attached_count.fetch_add(1, Ordering::SeqCst);
 
         let _ = out_tx.send(encode_instruction_owned("", [self.id.as_str()]));
 
@@ -788,25 +866,91 @@ impl GuacSession {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
                 session: self.get_info(),
             });
-            sb.lock().unwrap().start();
+            let mut sb_guard = sb.lock().unwrap();
+            sb_guard.set_guac_stream_enabled(true);
+            sb_guard.start();
         } else {
-            let already_connected = self.transport_handle.lock().unwrap().is_some();
             self.ensure_remote_connection();
-            if already_connected {
-                let fb_res = {
-                    let mut fb = self.framebuffer.lock().unwrap();
-                    if fb.has_frame {
-                        Some(fb.emit_initial_sync_instructions(Some(&self.host.name)))
-                    } else {
-                        None
+            // Single-flight coalescing JPEG frame pusher for browser /ws/guac (never holds framebuffer.lock()!)
+            let weak_push = Arc::downgrade(self);
+            let push_tx = out_tx.clone();
+            let host_name = self.host.name.clone();
+            let mut frame_rx = self.frame_tx.subscribe();
+            tokio::spawn(async move {
+                let _ = push_tx.send(encode_instruction_owned("name", [host_name.as_str()]));
+                let mut stream_seq: i32 = 8000;
+                let mut last_dims: (u32, u32) = (0, 0);
+                let mut last_pushed_seq: u64 = 0;
+
+                loop {
+                    let Some(sess) = weak_push.upgrade() else {
+                        break;
+                    };
+                    if sess.disposed.load(Ordering::Acquire) || push_tx.is_closed() {
+                        break;
                     }
-                };
-                if let Some(Ok(instrs)) = fb_res {
-                    for raw in instrs {
-                        let _ = out_tx.send(raw);
+                    let is_current_tunnel = sess
+                        .browser_guac_tx
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|(id, _)| *id == tunnel_id))
+                        .unwrap_or(false);
+                    if !is_current_tunnel {
+                        break;
+                    }
+
+                    let frame = frame_rx.borrow_and_update().clone();
+                    if sess.has_frame.load(Ordering::Acquire) && frame.seq != last_pushed_seq {
+                        last_pushed_seq = frame.seq;
+                        let fw = frame.width;
+                        let fh = frame.height;
+                        let jpeg_res = tokio::task::spawn_blocking(move || {
+                            encode_rgba_as_jpeg(frame.width, frame.height, &frame.data, 78)
+                        })
+                        .await;
+                        if push_tx.is_closed() || sess.disposed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok(Ok(jpeg)) = jpeg_res {
+                            if last_dims != (fw, fh) {
+                                last_dims = (fw, fh);
+                                let _ = push_tx.send(encode_instruction_owned(
+                                    "size",
+                                    ["0".to_string(), fw.to_string(), fh.to_string()],
+                                ));
+                            }
+                            let idx = stream_seq;
+                            stream_seq = stream_seq.wrapping_add(1);
+                            if stream_seq < 8000 {
+                                stream_seq = 8000;
+                            }
+                            for raw in encode_image_stream(idx, 0, "image/jpeg", 0, 0, &jpeg, 6048) {
+                                if push_tx.send(raw).is_err() {
+                                    return;
+                                }
+                            }
+                            if push_tx
+                                .send(encode_instruction_owned(
+                                    "sync",
+                                    [Utc::now().timestamp_millis().to_string()],
+                                ))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        // Cap browser WS push rate at ~30 FPS; intermediate frames coalesce in watch channel
+                        tokio::time::sleep(Duration::from_millis(33)).await;
+                        if frame_rx.borrow().seq != last_pushed_seq {
+                            continue;
+                        }
+                    }
+
+                    if frame_rx.changed().await.is_err() {
+                        break;
                     }
                 }
-            }
+            });
         }
 
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
@@ -819,7 +963,8 @@ impl GuacSession {
             let mut parser = GuacParser::new();
             while let Some(raw) = in_rx.recv().await {
                 let Some(sess) = weak.upgrade() else { break };
-                sess.state.lock().unwrap().last_activity_at = Utc::now().to_rfc3339();
+                sess.last_activity_ms
+                    .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                 for instr in parser.receive(&raw) {
                     if instr.opcode.is_empty() {
                         if instr.args.first().map(|s| s.as_str()) == Some("ping") {
@@ -833,27 +978,49 @@ impl GuacSession {
                         continue;
                     }
                     let is_human_input = instr.opcode == "mouse" || instr.opcode == "key";
-                    let mode = sess.state.lock().unwrap().control_mode;
+                    let mode = control_mode_from_u8(sess.control_mode_atomic.load(Ordering::Relaxed));
                     if is_human_input && matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
                         continue;
                     }
-                    if instr.opcode == "size"
-                        && let (Some(Ok(w)), Some(Ok(h))) = (
-                            instr.args.first().map(|s| s.parse::<u32>()),
-                            instr.args.get(1).map(|s| s.parse::<u32>()),
-                        )
-                            && w >= 640 && h >= 480 {
-                                let mut st = sess.state.lock().unwrap();
-                                st.width = w;
-                                st.height = h;
+                    match instr.opcode.as_str() {
+                        "mouse" => {
+                            if let (Some(Ok(x)), Some(Ok(y)), Some(Ok(m))) = (
+                                instr.args.first().map(|s| s.parse::<i32>()),
+                                instr.args.get(1).map(|s| s.parse::<i32>()),
+                                instr.args.get(2).map(|s| s.parse::<i32>()),
+                            ) {
+                                sess.send_mouse_to_target(x, y, m);
                             }
-                    sess.forward_raw_to_target(&instr.raw);
+                        }
+                        "key" => {
+                            if let (Some(Ok(ks)), Some(p)) = (
+                                instr.args.first().map(|s| s.parse::<u32>()),
+                                instr.args.get(1).map(|s| s == "1"),
+                            ) {
+                                sess.send_key_to_target(ks, p);
+                            }
+                        }
+                        "size" => {
+                            if let (Some(Ok(w)), Some(Ok(h))) = (
+                                instr.args.first().map(|s| s.parse::<u32>()),
+                                instr.args.get(1).map(|s| s.parse::<u32>()),
+                            ) && w >= 640
+                                && h >= 480
+                            {
+                                sess.request_resize(w, h);
+                            }
+                        }
+                        _ => {
+                            sess.forward_raw_to_target(&instr.raw);
+                        }
+                    }
                 }
             }
         });
 
         let guard = GuacTunnelDropGuard {
             session: Arc::downgrade(self),
+            tunnel_id,
         };
         (out_rx, in_tx, guard)
     }
@@ -929,22 +1096,28 @@ impl GuacSession {
     }
 
     pub async fn capture_raw_rgba(&self) -> Result<Arc<RgbaFrame>, String> {
-        if let Some(ref sb) = self.sandbox {
-            return Ok(sb.lock().unwrap().latest_rgba_frame());
+        if self.sandbox.is_some() || self.has_frame.load(Ordering::Acquire) {
+            return Ok(self.frame_tx.borrow().clone());
         }
-        {
-            let fb = self.framebuffer.lock().unwrap();
-            if fb.has_frame {
-                return Ok(fb.latest_rgba_frame());
-            }
-        }
-        if self.transport_handle.lock().unwrap().is_some() {
-            let deadline = Instant::now() + Duration::from_millis(3500);
-            while Instant::now() < deadline && !self.disposed.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let fb = self.framebuffer.lock().unwrap();
-                if fb.has_frame {
-                    return Ok(fb.latest_rgba_frame());
+        let has_transport = self.transport_handle.lock().unwrap().is_some();
+        if has_transport {
+            let mut rx = self.frame_tx.subscribe();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(3500);
+            while !self.disposed.load(Ordering::Acquire) {
+                if self.has_frame.load(Ordering::Acquire) {
+                    return Ok(self.frame_tx.borrow().clone());
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match tokio::time::timeout(deadline - now, rx.changed()).await {
+                    Ok(Ok(())) => {
+                        if self.has_frame.load(Ordering::Acquire) {
+                            return Ok(rx.borrow_and_update().clone());
+                        }
+                    }
+                    _ => break,
                 }
             }
         }
@@ -953,7 +1126,11 @@ impl GuacSession {
 
     pub async fn capture_raw_png(&self) -> Result<Vec<u8>, String> {
         let frame = self.capture_raw_rgba().await?;
-        encode_rgba_as_png(frame.width, frame.height, &frame.data)
+        tokio::task::spawn_blocking(move || {
+            encode_rgba_as_png(frame.width, frame.height, &frame.data)
+        })
+        .await
+        .map_err(|e| format!("PNG encode task failed: {e}"))?
     }
 
     pub async fn capture_screenshot(
@@ -967,15 +1144,19 @@ impl GuacSession {
         let resolved_region = self.resolve_region(region, region_name)?;
         let frame = self.capture_raw_rgba().await?;
         let (dw, dh) = self.dimensions();
-        render_screenshot_from_rgba(
-            &frame,
-            dw,
-            dh,
-            resolved_region,
-            with_grid,
-            max_width,
-            grid_step,
-        )
+        tokio::task::spawn_blocking(move || {
+            render_screenshot_from_rgba(
+                &frame,
+                dw,
+                dh,
+                resolved_region,
+                with_grid,
+                max_width,
+                grid_step,
+            )
+        })
+        .await
+        .map_err(|e| format!("Screenshot encode task failed: {e}"))?
     }
 
     pub async fn wait_for_visual_change(
@@ -983,26 +1164,29 @@ impl GuacSession {
         opts: VisualWaitOptions,
     ) -> Result<VisualWaitResult, String> {
         let mode = opts.mode.unwrap_or(VisualWaitMode::Change);
-        let (dw, dh) = self.dimensions();
+        let (mut dw, mut dh) = self.dimensions();
         let resolved_region = self.resolve_region(opts.region, opts.region_name.as_deref())?;
-        let watch_region = match resolved_region {
-            Some(r) => normalize_region(
-                PartialRegion {
-                    x: r.x as f64,
-                    y: r.y as f64,
-                    width: r.width as f64,
-                    height: r.height as f64,
-                },
-                dw,
-                dh,
-            )?,
-            None => ScreenRegion {
-                x: 0,
-                y: 0,
-                width: dw,
-                height: dh,
-            },
+        let normalize_watch = |w: u32, h: u32| -> Result<ScreenRegion, String> {
+            match resolved_region {
+                Some(r) => normalize_region(
+                    PartialRegion {
+                        x: r.x as f64,
+                        y: r.y as f64,
+                        width: r.width as f64,
+                        height: r.height as f64,
+                    },
+                    w,
+                    h,
+                ),
+                None => Ok(ScreenRegion {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                }),
+            }
         };
+        let mut watch_region = normalize_watch(dw, dh)?;
 
         let timeout_ms = opts.timeout_ms.unwrap_or(15_000).clamp(500, 60_000);
         let settle_ms = opts.settle_ms.unwrap_or(1_500).clamp(200, 15_000);
@@ -1023,7 +1207,15 @@ impl GuacSession {
 
         let started_at = Instant::now();
         let mut latest_frame = self.capture_raw_rgba().await?;
-        let baseline_sample = extract_region_sample_from_rgba(&latest_frame, dw, dh, watch_region);
+        let mut last_seq = latest_frame.seq;
+        let baseline_frame = latest_frame.clone();
+        let baseline_sample = Arc::new(
+            tokio::task::spawn_blocking(move || {
+                extract_region_sample_from_rgba(&baseline_frame, dw, dh, watch_region)
+            })
+            .await
+            .map_err(|e| format!("Baseline frame extract failed: {e}"))?,
+        );
         let mut prev_sample = baseline_sample.clone();
 
         let mut status = "timeout";
@@ -1044,17 +1236,53 @@ impl GuacSession {
             let remaining = timeout_ms - elapsed;
             tokio::time::sleep(Duration::from_millis(poll_interval_ms.min(remaining))).await;
 
+            if self.disposed.load(Ordering::Acquire) {
+                return Err("Session disposed while waiting for visual change.".into());
+            }
             if !self.state.lock().unwrap().connected && self.sandbox.is_none() {
                 return Err("Session disconnected while waiting for visual change.".into());
             }
 
-            latest_frame = self.capture_raw_rgba().await?;
-            let current_sample = extract_region_sample_from_rgba(&latest_frame, dw, dh, watch_region);
-            frames_checked += 1;
+            let (cur_dw, cur_dh) = self.dimensions();
+            let dims_changed = cur_dw != dw || cur_dh != dh;
+            if dims_changed {
+                dw = cur_dw;
+                dh = cur_dh;
+                watch_region = normalize_watch(dw, dh)?;
+            }
 
-            let diff_from_baseline =
-                compare_frame_samples(&baseline_sample, &current_sample, &diff_opts);
-            let diff_from_prev = compare_frame_samples(&prev_sample, &current_sample, &diff_opts);
+            latest_frame = self.capture_raw_rgba().await?;
+
+            // Short-circuit when the frame sequence number hasn't advanced and dimensions didn't change
+            if latest_frame.seq == last_seq && !dims_changed {
+                if mode == VisualWaitMode::ChangeThenSettle
+                    && changed
+                    && stable_since.elapsed().as_millis() as u64 >= settle_ms
+                {
+                    settled = true;
+                    status = "settled";
+                    break;
+                }
+                continue;
+            }
+            last_seq = latest_frame.seq;
+
+            let frame_for_diff = latest_frame.clone();
+            let base_ref = baseline_sample.clone();
+            let prev_ref = prev_sample.clone();
+            let opts_clone = diff_opts.clone();
+            let (current_sample, diff_from_baseline, diff_from_prev) =
+                tokio::task::spawn_blocking(move || {
+                    let current =
+                        extract_region_sample_from_rgba(&frame_for_diff, dw, dh, watch_region);
+                    let diff_base = compare_frame_samples(&base_ref, &current, &opts_clone);
+                    let diff_prev = compare_frame_samples(&prev_ref, &current, &opts_clone);
+                    (Arc::new(current), diff_base, diff_prev)
+                })
+                .await
+                .map_err(|e| format!("Visual diff task failed: {e}"))?;
+
+            frames_checked += 1;
             prev_sample = current_sample;
 
             if diff_from_baseline.changed_percent > peak_change_percent {
@@ -1090,15 +1318,21 @@ impl GuacSession {
             crate::types::ScreenshotScope::Full => None,
         };
         let default_mw = if screenshot_region.is_some() { None } else { Some(1280) };
-        let screenshot = render_screenshot_from_rgba(
-            &latest_frame,
-            dw,
-            dh,
-            screenshot_region,
-            with_grid,
-            opts.max_width.or(default_mw),
-            None,
-        )?;
+        let final_mw = opts.max_width.or(default_mw);
+        let final_frame = latest_frame.clone();
+        let screenshot = tokio::task::spawn_blocking(move || {
+            render_screenshot_from_rgba(
+                &final_frame,
+                dw,
+                dh,
+                screenshot_region,
+                with_grid,
+                final_mw,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| format!("Visual wait screenshot encode failed: {e}"))??;
 
         Ok(VisualWaitResult {
             status,
@@ -1118,6 +1352,7 @@ impl GuacSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_action_sequence(
         &self,
         steps: Vec<ActionSequenceStepInput>,
@@ -1207,11 +1442,25 @@ impl GuacSession {
             };
 
             let submit_kind = classify_submit_action(&action);
+            let is_embedded_newline_submit = matches!(
+                &action,
+                DesktopAction::TypeText {
+                    text,
+                    newline_mode,
+                    method,
+                    ..
+                } if (text.contains('\n') || text.contains('\r'))
+                    && (*newline_mode == Some(NewlineMode::Enter)
+                        || *method == Some(TypeMethod::Paste))
+            );
             if pause_before_submit
-                && matches!(
+                && (matches!(
                     submit_kind,
-                    Some(crate::agent::tools::SubmitKind::KeySubmit | crate::agent::tools::SubmitKind::HotkeySubmit)
-                )
+                    Some(
+                        crate::agent::tools::SubmitKind::KeySubmit
+                            | crate::agent::tools::SubmitKind::HotkeySubmit
+                    )
+                ) || is_embedded_newline_submit)
             {
                 paused_before_submit = true;
                 results.push(ActionSequenceStepResult {
@@ -1220,7 +1469,7 @@ impl GuacSession {
                     status: SequenceStepStatus::PausedBeforeSubmit,
                     label: format_action_label(&action),
                     duration_ms: step_start.elapsed().as_millis() as u64,
-                    note: Some("Paused before submit key so you can inspect the checkpoint screenshot first.".into()),
+                    note: Some("Paused before submit action so you can inspect the checkpoint screenshot first.".into()),
                     error: None,
                 });
                 mark_remaining_skipped(&mut results, i + 1, "Paused before submit for visual checkpoint", &steps);
@@ -1250,7 +1499,9 @@ impl GuacSession {
                 action
             };
 
+            let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
             if use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true) {
+                let act_started = Instant::now();
                 let mut act = McpActivityRecord {
                     id: format!("mcp-{}", random_hex(4)),
                     tool: "desktop_action_sequence".into(),
@@ -1268,16 +1519,11 @@ impl GuacSession {
                 let approved = self
                     .request_mcp_human_approval(&mut act, Some(&action_to_run))
                     .await;
-                act.status = if approved {
-                    McpActivityStatus::Completed
-                } else {
-                    McpActivityStatus::Denied
-                };
                 if !approved {
+                    act.status = McpActivityStatus::Denied;
+                    act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
                     act.error = Some("Denied by human operator".into());
-                }
-                self.upsert_mcp_activity(act);
-                if !approved {
+                    self.upsert_mcp_activity(act);
                     failed = true;
                     results.push(ActionSequenceStepResult {
                         index: i,
@@ -1291,10 +1537,18 @@ impl GuacSession {
                     mark_remaining_skipped(&mut results, i + 1, &format!("Stopped after step {} was denied", i + 1), &steps);
                     break;
                 }
+                act.status = McpActivityStatus::Running;
+                self.upsert_mcp_activity(act.clone());
+                tracked_mcp_act = Some((act, act_started));
             }
 
             match self.execute_action(action_to_run.clone(), source).await {
                 Ok(label) => {
+                    if let Some((mut act, act_started)) = tracked_mcp_act.take() {
+                        act.status = McpActivityStatus::Completed;
+                        act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
+                        self.upsert_mcp_activity(act);
+                    }
                     completed_steps += 1;
                     if pause_before_submit
                         && submit_kind == Some(crate::agent::tools::SubmitKind::TypeSubmit)
@@ -1329,6 +1583,12 @@ impl GuacSession {
                     }
                 }
                 Err(msg) => {
+                    if let Some((mut act, act_started)) = tracked_mcp_act.take() {
+                        act.status = McpActivityStatus::Error;
+                        act.duration_ms = Some(act_started.elapsed().as_millis() as u64);
+                        act.error = Some(msg.clone());
+                        self.upsert_mcp_activity(act);
+                    }
                     failed = true;
                     results.push(ActionSequenceStepResult {
                         index: i,
@@ -1438,10 +1698,7 @@ impl GuacSession {
                     st.last_mouse_y = cy;
                 }
                 self.broadcast_cursor(cx, cy, "move", &label);
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
             }
             DesktopAction::Click { x, y, button } => {
                 let cx = clamp_x(*x);
@@ -1462,20 +1719,11 @@ impl GuacSession {
                     if mask == 4 { "right_click" } else { "click" },
                     &label,
                 );
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), mask.to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, mask);
                 tokio::time::sleep(Duration::from_millis(45)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
             }
             DesktopAction::DoubleClick { x, y } => {
                 let cx = clamp_x(*x);
@@ -1486,30 +1734,15 @@ impl GuacSession {
                     st.last_mouse_y = cy;
                 }
                 self.broadcast_cursor(cx, cy, "double_click", &label);
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "1".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 1);
                 tokio::time::sleep(Duration::from_millis(35)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(75)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "1".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 1);
                 tokio::time::sleep(Duration::from_millis(35)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
             }
             DesktopAction::RightClick { x, y } => {
                 let cx = clamp_x(*x);
@@ -1520,20 +1753,11 @@ impl GuacSession {
                     st.last_mouse_y = cy;
                 }
                 self.broadcast_cursor(cx, cy, "right_click", &label);
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "4".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 4);
                 tokio::time::sleep(Duration::from_millis(45)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [cx.to_string(), cy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(cx, cy, 0);
             }
             DesktopAction::Drag {
                 from_x,
@@ -1554,28 +1778,16 @@ impl GuacSession {
                     from_y: Some(fy),
                     timestamp: Utc::now().timestamp_millis(),
                 });
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [fx.to_string(), fy.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(fx, fy, 0);
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [fx.to_string(), fy.to_string(), "1".to_string()],
-                ));
+                self.send_mouse_to_target(fx, fy, 1);
                 for i in 1..=10 {
                     let ix = fx + ((tx - fx) * i) / 10;
                     let iy = fy + ((ty - fy) * i) / 10;
-                    self.forward_raw_to_target(&encode_instruction_owned(
-                        "mouse",
-                        [ix.to_string(), iy.to_string(), "1".to_string()],
-                    ));
+                    self.send_mouse_to_target(ix, iy, 1);
                     tokio::time::sleep(Duration::from_millis(18)).await;
                 }
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "mouse",
-                    [tx.to_string(), ty.to_string(), "0".to_string()],
-                ));
+                self.send_mouse_to_target(tx, ty, 0);
                 let mut st = self.state.lock().unwrap();
                 st.last_mouse_x = tx;
                 st.last_mouse_y = ty;
@@ -1583,20 +1795,14 @@ impl GuacSession {
             DesktopAction::Scroll { x, y, delta_y } => {
                 let cx = clamp_x(*x);
                 let cy = clamp_y(*y);
-                let mask = if *delta_y < 0 { "8" } else { "16" };
+                let mask = if *delta_y < 0 { 8 } else { 16 };
                 let raw_ticks = (delta_y.abs() as f64 / 100.0).round() as u32;
                 let ticks = if raw_ticks == 0 { 3 } else { raw_ticks }.clamp(1, 10);
                 self.broadcast_cursor(cx, cy, "scroll", &label);
                 for _ in 0..ticks {
-                    self.forward_raw_to_target(&encode_instruction_owned(
-                        "mouse",
-                        [cx.to_string(), cy.to_string(), mask.to_string()],
-                    ));
+                    self.send_mouse_to_target(cx, cy, mask);
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                    self.forward_raw_to_target(&encode_instruction_owned(
-                        "mouse",
-                        [cx.to_string(), cy.to_string(), "0".to_string()],
-                    ));
+                    self.send_mouse_to_target(cx, cy, 0);
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
@@ -1609,6 +1815,7 @@ impl GuacSession {
             } => {
                 if *method == Some(TypeMethod::Paste) {
                     let prev_clip = self.clipboard_text();
+                    let is_rdp = self.host.protocol == HostProtocol::Rdp;
                     self.broadcast_event(SessionStreamEvent::AgentHud {
                         text: format!(
                             "Paste ({} chars){}",
@@ -1619,28 +1826,20 @@ impl GuacSession {
                         timestamp: Utc::now().timestamp_millis(),
                     });
                     self.set_clipboard(text);
-                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    // RDP pull-based clipboard (FormatList -> FormatDataRequest) needs slightly more settle time
+                    tokio::time::sleep(Duration::from_millis(if is_rdp { 140 } else { 90 })).await;
                     for ev in hotkey_to_key_events(&["ctrl", "v"]) {
-                        self.forward_raw_to_target(&encode_instruction_owned(
-                            "key",
-                            [ev.keysym.to_string(), ev.pressed.to_string()],
-                        ));
+                        self.send_key_to_target(ev.keysym, ev.pressed == 1);
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     if submit.unwrap_or(false) {
                         tokio::time::sleep(Duration::from_millis(70)).await;
-                        self.forward_raw_to_target(&encode_instruction_owned(
-                            "key",
-                            [keysym::ENTER.to_string(), "1".to_string()],
-                        ));
+                        self.send_key_to_target(keysym::ENTER, true);
                         tokio::time::sleep(Duration::from_millis(25)).await;
-                        self.forward_raw_to_target(&encode_instruction_owned(
-                            "key",
-                            [keysym::ENTER.to_string(), "0".to_string()],
-                        ));
+                        self.send_key_to_target(keysym::ENTER, false);
                     }
                     if restore_clipboard.unwrap_or(false) {
-                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        tokio::time::sleep(Duration::from_millis(if is_rdp { 450 } else { 180 })).await;
                         self.set_clipboard(&prev_clip);
                     }
                 } else {
@@ -1654,23 +1853,14 @@ impl GuacSession {
                     });
                     let events = text_to_key_events(text, newline_mode.unwrap_or(NewlineMode::ShiftEnter));
                     for ev in events {
-                        self.forward_raw_to_target(&encode_instruction_owned(
-                            "key",
-                            [ev.keysym.to_string(), ev.pressed.to_string()],
-                        ));
+                        self.send_key_to_target(ev.keysym, ev.pressed == 1);
                         let delay = if ev.keysym == keysym::ENTER { 20 } else { 10 };
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }
                     if submit.unwrap_or(false) {
-                        self.forward_raw_to_target(&encode_instruction_owned(
-                            "key",
-                            [keysym::ENTER.to_string(), "1".to_string()],
-                        ));
+                        self.send_key_to_target(keysym::ENTER, true);
                         tokio::time::sleep(Duration::from_millis(25)).await;
-                        self.forward_raw_to_target(&encode_instruction_owned(
-                            "key",
-                            [keysym::ENTER.to_string(), "0".to_string()],
-                        ));
+                        self.send_key_to_target(keysym::ENTER, false);
                     }
                 }
             }
@@ -1682,15 +1872,9 @@ impl GuacSession {
                     kind: "key".into(),
                     timestamp: Utc::now().timestamp_millis(),
                 });
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "key",
-                    [ks.to_string(), "1".to_string()],
-                ));
+                self.send_key_to_target(ks, true);
                 tokio::time::sleep(Duration::from_millis(35)).await;
-                self.forward_raw_to_target(&encode_instruction_owned(
-                    "key",
-                    [ks.to_string(), "0".to_string()],
-                ));
+                self.send_key_to_target(ks, false);
             }
             DesktopAction::Hotkey { keys } => {
                 let events = hotkey_to_key_events(keys);
@@ -1703,10 +1887,7 @@ impl GuacSession {
                     timestamp: Utc::now().timestamp_millis(),
                 });
                 for ev in events {
-                    self.forward_raw_to_target(&encode_instruction_owned(
-                        "key",
-                        [ev.keysym.to_string(), ev.pressed.to_string()],
-                    ));
+                    self.send_key_to_target(ev.keysym, ev.pressed == 1);
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
             }
@@ -1870,7 +2051,7 @@ impl GuacSession {
             if !approved {
                 activity.status = McpActivityStatus::Denied;
                 activity.duration_ms = Some(started.elapsed().as_millis() as u64);
-                let err = "Denied by human operator in AgentGuac MCP Co-Pilot gate.".to_string();
+                let err = "Denied by human operator in VersyxDesk MCP Co-Pilot gate.".to_string();
                 activity.error = Some(err.clone());
                 self.upsert_mcp_activity(activity);
                 return Err(err);
@@ -1898,29 +2079,13 @@ impl GuacSession {
 
     // ==================== Session DVR / Visual Timeline ====================
 
-    pub async fn record_timeline_snapshot(
+    fn push_timeline_frame(
         &self,
         source: ActionSource,
         action_type: &str,
         label: &str,
-        force: bool,
-    ) -> Option<TimelineFrame> {
-        if self.disposed.load(Ordering::Relaxed) {
-            return None;
-        }
-        {
-            let mut st = self.state.lock().unwrap();
-            let now = Instant::now();
-            if !force
-                && let Some(prev) = st.last_timeline_capture_at
-                    && now.duration_since(prev).as_millis() < 1200 {
-                        return None;
-                    }
-            st.last_timeline_capture_at = Some(now);
-        }
-
-        let frame_rgba = self.capture_raw_rgba().await.ok()?;
-        let jpeg = encode_rgba_as_jpeg_thumbnail(&frame_rgba, 440, 68).ok()?;
+        jpeg: Vec<u8>,
+    ) -> TimelineFrame {
         let frame = TimelineFrame {
             id: format!("dvr-{}", random_hex(4)),
             timestamp: Utc::now().to_rfc3339(),
@@ -1944,7 +2109,54 @@ impl GuacSession {
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
         });
-        Some(frame)
+        frame
+    }
+
+    pub async fn record_timeline_snapshot(
+        &self,
+        source: ActionSource,
+        action_type: &str,
+        label: &str,
+        force: bool,
+    ) -> Option<TimelineFrame> {
+        if self.disposed.load(Ordering::Acquire) {
+            return None;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            let now = Instant::now();
+            if !force
+                && let Some(prev) = st.last_timeline_capture_at
+                && now.duration_since(prev).as_millis() < 1200
+            {
+                return None;
+            }
+            st.last_timeline_capture_at = Some(now);
+        }
+
+        if !force {
+            if self.sandbox.is_none() && !self.has_frame.load(Ordering::Acquire) {
+                return None;
+            }
+            let frame_rgba = self.frame_tx.borrow().clone();
+            *self.timeline_slot.lock().unwrap() = Some(PendingTimelineJob {
+                frame: frame_rgba,
+                source,
+                action_type: action_type.to_string(),
+                label: label.to_string(),
+            });
+            self.timeline_notify.notify_one();
+            return None;
+        }
+
+        let frame_rgba = self.capture_raw_rgba().await.ok()?;
+        let jpeg = tokio::task::spawn_blocking(move || {
+            encode_rgba_as_jpeg_thumbnail(&frame_rgba, 440, 68)
+        })
+        .await
+        .ok()?
+        .ok()?;
+        Some(self.push_timeline_frame(source, action_type, label, jpeg))
     }
 
     pub fn clear_timeline(&self) {
@@ -1960,44 +2172,12 @@ impl GuacSession {
         CONFIG_STORE.get_transfers_dir(&self.host.id)
     }
 
-    pub fn save_transferred_file(
+    fn finish_transferred_file_info(
         &self,
-        raw_filename: &str,
-        content: &[u8],
-    ) -> Result<TransferredFileInfo, String> {
-        if content.len() > MAX_TRANSFER_BYTES {
-            return Err(format!(
-                "File exceeds maximum transfer size of {} MB.",
-                MAX_TRANSFER_BYTES / (1024 * 1024)
-            ));
-        }
-        let file_name_part = std::path::Path::new(raw_filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let clean: String = file_name_part
-            .chars()
-            .map(|c| {
-                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                    || (c as u32) < 0x20
-                {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect::<String>()
-            .trim()
-            .to_string();
-
-        if clean.is_empty() || clean == "." || clean == ".." {
-            return Err("Invalid filename.".into());
-        }
-
-        let dir = self.get_transfers_dir();
-        let target_path = dir.join(&clean);
-        fs::write(&target_path, content).map_err(|e| format!("Failed writing file: {e}"))?;
-        let meta = fs::metadata(&target_path).map_err(|e| format!("Stat failed: {e}"))?;
+        clean: String,
+        target_path: PathBuf,
+        meta: fs::Metadata,
+    ) -> TransferredFileInfo {
         let modified: chrono::DateTime<Utc> = meta
             .modified()
             .unwrap_or_else(|_| std::time::SystemTime::now())
@@ -2019,7 +2199,49 @@ impl GuacSession {
             kind: "info".into(),
             timestamp: Utc::now().timestamp_millis(),
         });
-        Ok(info)
+        info
+    }
+
+    pub fn save_transferred_file(
+        &self,
+        raw_filename: &str,
+        content: &[u8],
+    ) -> Result<TransferredFileInfo, String> {
+        if content.len() > MAX_TRANSFER_BYTES {
+            return Err(format!(
+                "File exceeds maximum transfer size of {} MB.",
+                MAX_TRANSFER_BYTES / (1024 * 1024)
+            ));
+        }
+        let clean = sanitize_transfer_filename(raw_filename)?;
+        let dir = self.get_transfers_dir();
+        let target_path = dir.join(&clean);
+        fs::write(&target_path, content).map_err(|e| format!("Failed writing file: {e}"))?;
+        let meta = fs::metadata(&target_path).map_err(|e| format!("Stat failed: {e}"))?;
+        Ok(self.finish_transferred_file_info(clean, target_path, meta))
+    }
+
+    pub async fn save_transferred_file_async(
+        &self,
+        raw_filename: &str,
+        content: Vec<u8>,
+    ) -> Result<TransferredFileInfo, String> {
+        if content.len() > MAX_TRANSFER_BYTES {
+            return Err(format!(
+                "File exceeds maximum transfer size of {} MB.",
+                MAX_TRANSFER_BYTES / (1024 * 1024)
+            ));
+        }
+        let clean = sanitize_transfer_filename(raw_filename)?;
+        let dir = self.get_transfers_dir();
+        let target_path = dir.join(&clean);
+        tokio::fs::write(&target_path, &content)
+            .await
+            .map_err(|e| format!("Failed writing file: {e}"))?;
+        let meta = tokio::fs::metadata(&target_path)
+            .await
+            .map_err(|e| format!("Stat failed: {e}"))?;
+        Ok(self.finish_transferred_file_info(clean, target_path, meta))
     }
 
     pub fn list_transferred_files(&self) -> Vec<TransferredFileInfo> {
@@ -2052,7 +2274,14 @@ impl GuacSession {
         let base = std::path::Path::new(raw_filename)
             .file_name()
             .and_then(|s| s.to_str())?;
-        if base.is_empty() || base != raw_filename || base == "." || base == ".." {
+        if base.is_empty()
+            || base != raw_filename
+            || base == "."
+            || base == ".."
+            || base.ends_with('.')
+            || base.ends_with(' ')
+            || is_windows_reserved_device_name(base)
+        {
             return None;
         }
         let full = self.get_transfers_dir().join(base);
@@ -2095,36 +2324,137 @@ impl GuacSession {
 
     pub fn dispose(&self) {
         self.disposed.store(true, Ordering::SeqCst);
-        for (_, tx) in self.pending_screenshots.lock().unwrap().drain() {
-            let _ = tx.send(Err("Session disposed".into()));
+        self.timeline_notify.notify_waiters();
+        if let Ok(mut slot) = self.timeline_slot.lock() {
+            *slot = None;
         }
-        for (_, tx) in self.pending_mcp_approvals.lock().unwrap().drain() {
-            let _ = tx.send(false);
+        if let Ok(mut pending) = self.pending_screenshots.lock() {
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err("Session disposed".into()));
+            }
         }
-        self.framebuffer.lock().unwrap().dispose();
-        if let Some(ref sb) = self.sandbox {
-            sb.lock().unwrap().close();
+        if let Ok(mut approvals) = self.pending_mcp_approvals.lock() {
+            for (_, tx) in approvals.drain() {
+                let _ = tx.send(false);
+            }
         }
-        if let Some(handle) = self.transport_handle.lock().unwrap().take() {
+        if let Ok(mut fb) = self.framebuffer.lock() {
+            fb.dispose();
+        }
+        if let Some(ref sb) = self.sandbox
+            && let Ok(mut sb_guard) = sb.lock()
+        {
+            sb_guard.close();
+        }
+        if let Ok(mut th) = self.transport_handle.lock()
+            && let Some(handle) = th.take()
+        {
             handle.close();
         }
-        *self.browser_guac_tx.lock().unwrap() = None;
-        self.state.lock().unwrap().connected = false;
+        if let Ok(mut btx) = self.browser_guac_tx.lock() {
+            *btx = None;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.connected = false;
+        }
     }
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_transfer_filename(raw_filename: &str) -> Result<String, String> {
+    if raw_filename.ends_with('.') || raw_filename.ends_with(' ') {
+        return Err("Invalid filename: trailing dots or spaces are not permitted.".into());
+    }
+    let file_name_part = std::path::Path::new(raw_filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if file_name_part.ends_with('.') || file_name_part.ends_with(' ') {
+        return Err("Invalid filename: trailing dots or spaces are not permitted.".into());
+    }
+    let clean: String = file_name_part
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (c as u32) < 0x20
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.ends_with('.')
+        || clean.ends_with(' ')
+    {
+        return Err("Invalid filename.".into());
+    }
+    if is_windows_reserved_device_name(&clean) {
+        return Err(format!(
+            "Invalid filename: \"{clean}\" is a reserved Windows device name."
+        ));
+    }
+    Ok(clean)
 }
 
 pub struct GuacTunnelDropGuard {
     session: std::sync::Weak<GuacSession>,
+    tunnel_id: u64,
 }
 
 impl Drop for GuacTunnelDropGuard {
     fn drop(&mut self) {
         if let Some(sess) = self.session.upgrade() {
-            sess.browser_attached_count.fetch_sub(1, Ordering::Relaxed);
-            *sess.browser_guac_tx.lock().unwrap() = None;
-            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: sess.get_info(),
-            });
+            let prev = sess.browser_attached_count.fetch_sub(1, Ordering::SeqCst);
+            let remaining = prev.saturating_sub(1);
+            if let Ok(mut guard) = sess.browser_guac_tx.lock()
+                && guard.as_ref().is_some_and(|(id, _)| *id == self.tunnel_id)
+            {
+                *guard = None;
+            }
+            if remaining == 0
+                && let Some(ref sb) = sess.sandbox
+                && let Ok(mut sb_guard) = sb.lock()
+            {
+                sb_guard.set_guac_stream_enabled(false);
+            }
+            if let Ok(info) = sess.try_get_info() {
+                sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+            }
         }
     }
 }
@@ -2181,9 +2511,13 @@ pub fn format_action_label(action: &DesktopAction) -> String {
     }
 }
 
+struct SessionRegistry {
+    sessions: HashMap<String, Arc<GuacSession>>,
+    latest_session_id: Option<String>,
+}
+
 pub struct SessionManager {
-    sessions: RwLock<HashMap<String, Arc<GuacSession>>>,
-    latest_session_id: RwLock<Option<String>>,
+    registry: RwLock<SessionRegistry>,
 }
 
 impl Default for SessionManager {
@@ -2195,8 +2529,10 @@ impl Default for SessionManager {
 impl SessionManager {
     pub fn new() -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
-            latest_session_id: RwLock::new(None),
+            registry: RwLock::new(SessionRegistry {
+                sessions: HashMap::new(),
+                latest_session_id: None,
+            }),
         }
     }
 
@@ -2211,56 +2547,67 @@ impl SessionManager {
             .ok_or_else(|| format!("Host not found: {host_id}"))?;
         let session = GuacSession::new(host, width, height);
         let id = session.id.clone();
-        self.sessions
-            .write()
-            .unwrap()
-            .insert(id.clone(), session.clone());
-        *self.latest_session_id.write().unwrap() = Some(id);
+        {
+            let mut reg = self.registry.write().unwrap();
+            reg.sessions.insert(id.clone(), session.clone());
+            reg.latest_session_id = Some(id);
+        }
         Ok(session)
     }
 
     pub fn get_session(&self, id: &str) -> Option<Arc<GuacSession>> {
-        self.sessions.read().unwrap().get(id).cloned()
+        self.registry.read().unwrap().sessions.get(id).cloned()
     }
 
     pub fn get_active_session(&self) -> Option<Arc<GuacSession>> {
-        let map = self.sessions.read().unwrap();
-        if let Some(ref latest) = *self.latest_session_id.read().unwrap()
-            && let Some(s) = map.get(latest) {
-                return Some(s.clone());
-            }
-        map.values().next().cloned()
+        let reg = self.registry.read().unwrap();
+        if let Some(ref latest) = reg.latest_session_id
+            && let Some(s) = reg.sessions.get(latest)
+        {
+            return Some(s.clone());
+        }
+        reg.sessions.values().next().cloned()
     }
 
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
-        let mut list: Vec<SessionInfo> = self
-            .sessions
+        let all: Vec<Arc<GuacSession>> = self
+            .registry
             .read()
             .unwrap()
+            .sessions
             .values()
-            .map(|s| s.get_info())
+            .cloned()
             .collect();
+        let mut list: Vec<SessionInfo> = all.into_iter().map(|s| s.get_info()).collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         list
     }
 
     pub fn delete_session(&self, id: &str) -> bool {
-        let removed = self.sessions.write().unwrap().remove(id);
+        let removed = {
+            let mut reg = self.registry.write().unwrap();
+            let sess = reg.sessions.remove(id);
+            if sess.is_some() && reg.latest_session_id.as_deref() == Some(id) {
+                reg.latest_session_id = reg.sessions.keys().next().cloned();
+            }
+            sess
+        };
         if let Some(sess) = removed {
             sess.dispose();
-            let mut latest = self.latest_session_id.write().unwrap();
-            if latest.as_deref() == Some(id) {
-                *latest = self
-                    .sessions
-                    .read()
-                    .unwrap()
-                    .keys()
-                    .next()
-                    .cloned();
-            }
             true
         } else {
             false
+        }
+    }
+
+    pub fn dispose_all(&self) {
+        let all: Vec<Arc<GuacSession>> = {
+            let mut reg = self.registry.write().unwrap();
+            reg.latest_session_id = None;
+            reg.sessions.drain().map(|(_, s)| s).collect()
+        };
+        for sess in all {
+            sess.dispose();
         }
     }
 }

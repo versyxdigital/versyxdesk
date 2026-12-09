@@ -44,7 +44,8 @@ pub async fn probe_ollama_capabilities(
     family_hint: Option<&str>,
     param_hint: Option<&str>,
 ) -> OllamaCapabilities {
-    let key = format!("{base_url}|{model_name}");
+    let norm_base = normalize_ollama_base_url(Some(base_url));
+    let key = format!("{norm_base}|{model_name}");
     if let Some(cached) = CAP_CACHE.lock().unwrap().get(&key).cloned() {
         return cached;
     }
@@ -58,46 +59,52 @@ pub async fn probe_ollama_capabilities(
         raw_capabilities: vec![],
     };
 
+    let mut probe_succeeded = false;
     if let Ok(resp) = crate::agent::SHARED_HTTP
-        .post(format!("{}/api/show", normalize_ollama_base_url(Some(base_url))))
+        .post(format!("{norm_base}/api/show"))
         .timeout(Duration::from_secs(6))
         .json(&json!({ "model": model_name }))
         .send()
         .await
         && resp.status().is_success()
-                && let Ok(data) = resp.json::<Value>().await {
-                    if let Some(raw) = data.get("capabilities").and_then(|v| v.as_array()) {
-                        for c in raw {
-                            if let Some(s) = c.as_str() {
-                                caps.raw_capabilities.push(s.to_string());
-                                match s.to_lowercase().as_str() {
-                                    "vision" => caps.vision = true,
-                                    "tools" => caps.tools = true,
-                                    "thinking" => caps.thinking = true,
-                                    _ => {}
-                                }
-                            }
-                        }
+        && let Ok(data) = resp.json::<Value>().await
+    {
+        probe_succeeded = true;
+        if let Some(raw) = data.get("capabilities").and_then(|v| v.as_array()) {
+            for c in raw {
+                if let Some(s) = c.as_str() {
+                    caps.raw_capabilities.push(s.to_string());
+                    match s.to_lowercase().as_str() {
+                        "vision" => caps.vision = true,
+                        "tools" => caps.tools = true,
+                        "thinking" => caps.thinking = true,
+                        _ => {}
                     }
-                    if let Some(details) = data.get("details") {
-                        if caps.family.is_none() {
-                            caps.family = details
-                                .get("family")
-                                .and_then(|v| v.as_str())
-                                .map(String::from);
-                        }
-                        if caps.parameter_size.is_none() {
-                            caps.parameter_size = details
-                                .get("parameter_size")
-                                .and_then(|v| v.as_str())
-                                .map(String::from);
-                        }
-                    }
-                    if let Some(info) = data.get("model_info").and_then(|v| v.as_object())
-                        && info.keys().any(|k| k.contains("vision") || k.contains("projector")) {
-                            caps.vision = true;
-                        }
                 }
+            }
+        }
+        if let Some(details) = data.get("details") {
+            if caps.family.is_none() {
+                caps.family = details
+                    .get("family")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if caps.parameter_size.is_none() {
+                caps.parameter_size = details
+                    .get("parameter_size")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+        }
+        if let Some(info) = data.get("model_info").and_then(|v| v.as_object())
+            && info
+                .keys()
+                .any(|k| k.contains("vision") || k.contains("projector"))
+        {
+            caps.vision = true;
+        }
+    }
 
     let lower = model_name.to_lowercase();
     if lower.contains("vl")
@@ -120,7 +127,9 @@ pub async fn probe_ollama_capabilities(
         caps.tools = true;
     }
 
-    CAP_CACHE.lock().unwrap().insert(key, caps.clone());
+    if probe_succeeded {
+        CAP_CACHE.lock().unwrap().insert(key, caps.clone());
+    }
     caps
 }
 
@@ -179,38 +188,47 @@ pub async fn fetch_ollama_models(base_url_override: Option<&str>) -> OllamaDisco
         .cloned()
         .unwrap_or_default();
 
-    let mut out = Vec::with_capacity(raw_models.len());
-    for item in raw_models {
-        let Some(name) = item
+    let probe_futs = raw_models.into_iter().filter_map(|item| {
+        let name = item
             .get("name")
             .or_else(|| item.get("model"))
-            .and_then(|v| v.as_str())
-        else {
-            continue;
-        };
+            .and_then(|v| v.as_str())?
+            .to_string();
         let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
         let details = item.get("details");
         let family = details
             .and_then(|d| d.get("family"))
-            .and_then(|v| v.as_str());
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let param_size = details
             .and_then(|d| d.get("parameter_size"))
-            .and_then(|v| v.as_str());
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let quant = details
             .and_then(|d| d.get("quantization_level"))
             .and_then(|v| v.as_str())
             .map(String::from);
+        let base_ref = base_url.clone();
 
-        let caps = probe_ollama_capabilities(&base_url, name, family, param_size).await;
-        out.push(OllamaModelInfo {
-            name: name.to_string(),
-            size_bytes,
-            parameter_size: caps.parameter_size.clone(),
-            quantization: quant,
-            family: caps.family.clone(),
-            capabilities: caps,
-        });
-    }
+        Some(async move {
+            let caps = probe_ollama_capabilities(
+                &base_ref,
+                &name,
+                family.as_deref(),
+                param_size.as_deref(),
+            )
+            .await;
+            OllamaModelInfo {
+                name,
+                size_bytes,
+                parameter_size: caps.parameter_size.clone(),
+                quantization: quant,
+                family: caps.family.clone(),
+                capabilities: caps,
+            }
+        })
+    });
+    let out = futures_util::future::join_all(probe_futs).await;
 
     OllamaDiscoveryResult {
         reachable: true,
@@ -292,6 +310,7 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
                 }
             resp = client
                 .post(format!("{base_url}/api/chat"))
+                .timeout(Duration::from_secs(180))
                 .json(&retry_payload)
                 .send()
                 .await
@@ -384,22 +403,32 @@ pub async fn pull_ollama_model(model: &str, base_url_override: Option<&str>) -> 
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut raw_buf: Vec<u8> = Vec::new();
     let mut last_status = json!({ "status": "completed" });
+    let mut handle_ndjson_line = |line: &str| -> Result<(), String> {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        {
+            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                return Err(err.to_string());
+            }
+            last_status = v;
+        }
+        Ok(())
+    };
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Ollama pull stream error: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            if !line.is_empty()
-                && let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                        return Err(err.to_string());
-                    }
-                    last_status = v;
-                }
+        raw_buf.extend_from_slice(&chunk);
+        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes[..pos]);
+            handle_ndjson_line(&line)?;
         }
+    }
+    if !raw_buf.is_empty() {
+        let line = String::from_utf8_lossy(&raw_buf);
+        handle_ndjson_line(&line)?;
     }
 
     CAP_CACHE.lock().unwrap().clear();

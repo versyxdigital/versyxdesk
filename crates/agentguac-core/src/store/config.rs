@@ -15,36 +15,118 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 use url::Url;
 
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Migrates a legacy `config.json` from `legacy_dir` into `target_dir` atomically if the target
+/// `config.json` does not exist yet. Returns `true` if a migration copy was performed.
+pub fn migrate_legacy_config_if_needed(legacy_dir: &Path, target_dir: &Path) -> bool {
+    let target_cfg = target_dir.join("config.json");
+    let legacy_cfg = legacy_dir.join("config.json");
+    if target_cfg.exists() || !legacy_cfg.is_file() {
+        return false;
+    }
+    match fs::read(&legacy_cfg) {
+        Ok(bytes) => {
+            if let Err(err) = atomic_write_bytes(&target_cfg, &bytes) {
+                tracing::warn!(
+                    "Failed migrating legacy config from {} to {}: {err}",
+                    legacy_cfg.display(),
+                    target_cfg.display()
+                );
+                false
+            } else {
+                tracing::info!(
+                    "Migrated legacy config from {} to {}",
+                    legacy_cfg.display(),
+                    target_cfg.display()
+                );
+                true
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Failed reading legacy config {}: {err}",
+                legacy_cfg.display()
+            );
+            false
+        }
+    }
+}
+
 pub fn resolve_data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("AGENTGUAC_DATA_DIR") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    // 1. Explicit environment override (VersyxDesk primary, legacy AgentGuac fallback)
+    for env_key in ["VERSYXDESK_DATA_DIR", "AGENTGUAC_DATA_DIR"] {
+        if let Ok(explicit) = std::env::var(env_key) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
 
     if let Ok(exe_path) = std::env::current_exe() {
-        // 1. Running from inside a Cargo workspace checkout (target/debug, target/release, target/*/deps)
+        // 2. Running from inside a Cargo workspace checkout (target/debug, target/release, target/*/deps)
         for ancestor in exe_path.ancestors().skip(1).take(5) {
             if ancestor.join("Cargo.toml").is_file() && ancestor.join("crates").is_dir() {
-                return ancestor.join(".agentguac");
+                let versyx_dir = ancestor.join(".versyxdesk");
+                if versyx_dir.is_dir() {
+                    return versyx_dir;
+                }
+                let legacy_dir = ancestor.join(".agentguac");
+                if legacy_dir.is_dir() {
+                    return legacy_dir;
+                }
+                return versyx_dir;
             }
         }
-        // 2. Standalone portable mode: if `.agentguac` already sits alongside the copied exe, use it
+        // 3. Standalone portable mode: prefer `.versyxdesk`, fall back to legacy `.agentguac` next to exe
         if let Some(exe_dir) = exe_path.parent() {
-            let portable = exe_dir.join(".agentguac");
-            if portable.is_dir() {
-                return portable;
+            let portable_versyx = exe_dir.join(".versyxdesk");
+            if portable_versyx.is_dir() {
+                return portable_versyx;
+            }
+            let portable_legacy = exe_dir.join(".agentguac");
+            if portable_legacy.is_dir() {
+                return portable_legacy;
             }
         }
     }
 
-    // 3. Standalone installed/copied exe on another PC: store cleanly in per-user LocalAppData
+    // 4. Standalone installed/copied exe: store in per-user LocalAppData\VersyxDesk (auto-migrating legacy AgentGuac)
     #[cfg(target_os = "windows")]
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let trimmed = local_app_data.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("AgentGuac");
+            let base = PathBuf::from(trimmed);
+            let target = base.join("VersyxDesk");
+            let legacy = base.join("AgentGuac");
+            migrate_legacy_config_if_needed(&legacy, &target);
+            return target;
         }
     }
 
@@ -52,13 +134,24 @@ pub fn resolve_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".agentguac");
+            let base = PathBuf::from(trimmed);
+            let target = base.join(".versyxdesk");
+            let legacy = base.join(".agentguac");
+            migrate_legacy_config_if_needed(&legacy, &target);
+            return target;
         }
     }
 
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".agentguac")
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd_versyx = cwd.join(".versyxdesk");
+    if cwd_versyx.is_dir() {
+        return cwd_versyx;
+    }
+    let cwd_legacy = cwd.join(".agentguac");
+    if cwd_legacy.is_dir() {
+        return cwd_legacy;
+    }
+    cwd_versyx
 }
 
 pub fn normalize_ollama_base_url(raw: Option<&str>) -> String {
@@ -403,7 +496,7 @@ impl ConfigStore {
         if !config_file.exists() {
             Self::ensure_dir(data_dir);
             if let Ok(json) = serde_json::to_string_pretty(&defaults) {
-                let _ = fs::write(config_file, json);
+                let _ = atomic_write_bytes(config_file, json.as_bytes());
             }
             return defaults;
         }
@@ -414,6 +507,24 @@ impl ConfigStore {
             // Attempt partial hydration via Value if missing optional fields
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_text) {
                 return Self::hydrate_partial(val, defaults);
+            }
+            // Syntactically corrupt JSON: back up original file before falling back to defaults
+            let backup = data_dir.join(format!(
+                "config.json.corrupt.{}",
+                Utc::now().timestamp_millis()
+            ));
+            if let Err(err) = fs::copy(config_file, &backup) {
+                tracing::warn!(
+                    "Failed backing up corrupt config {} to {}: {err}",
+                    config_file.display(),
+                    backup.display()
+                );
+            } else {
+                tracing::warn!(
+                    "Backed up corrupt config {} to {}; loading defaults",
+                    config_file.display(),
+                    backup.display()
+                );
             }
             return defaults;
         };
@@ -479,8 +590,10 @@ impl ConfigStore {
 
     fn save_locked(&self, cfg: &AppConfig) {
         Self::ensure_dir(&self.data_dir);
-        if let Ok(json) = serde_json::to_string_pretty(cfg) {
-            let _ = fs::write(&self.config_file, json);
+        if let Ok(json) = serde_json::to_string_pretty(cfg)
+            && let Err(err) = atomic_write_bytes(&self.config_file, json.as_bytes())
+        {
+            tracing::error!("Failed saving config atomically to {}: {err}", self.config_file.display());
         }
     }
 
@@ -618,15 +731,25 @@ impl ConfigStore {
 
         let proto = input.protocol.unwrap_or(HostProtocol::Rdp);
         let default_port = if proto == HostProtocol::Vnc { 5900 } else { 3389 };
+        let initial_password = match input.password.as_deref() {
+            None | Some("__UNCHANGED__") => String::new(),
+            Some(p) => p.to_string(),
+        };
+        let new_id = input.id.unwrap_or_else(|| loop {
+            let candidate = format!("host-{}", random_hex4());
+            if !cfg.hosts.iter().any(|h| h.id == candidate) {
+                break candidate;
+            }
+        });
         let created = HostConfig {
-            id: input.id.unwrap_or_else(|| format!("host-{}", random_hex4())),
+            id: new_id,
             name: input.name,
             description: Some(input.description.unwrap_or_default()),
             protocol: proto,
             hostname: input.hostname,
             port: input.port.filter(|&p| p > 0).unwrap_or(default_port),
             username: Some(input.username.unwrap_or_default()),
-            password: Some(input.password.unwrap_or_default()),
+            password: Some(initial_password),
             domain: Some(input.domain.unwrap_or_default()),
             security: Some(input.security.unwrap_or(RdpSecurity::Any)),
             ignore_cert: Some(input.ignore_cert.unwrap_or(true)),
@@ -839,8 +962,13 @@ impl ConfigStore {
                 if let Some(mt) = patch.get("maxTokens").and_then(|v| v.as_u64()) {
                     cfg.providers.anthropic.max_tokens = mt as u32;
                 }
-                if let Some(tb) = patch.get("thinkingBudget").and_then(|v| v.as_u64()) {
-                    cfg.providers.anthropic.thinking_budget = Some(tb as u32);
+                if let Some(tb_val) = patch.get("thinkingBudget") {
+                    if tb_val.is_null() {
+                        cfg.providers.anthropic.thinking_budget = None;
+                    } else if let Some(tb) = tb_val.as_u64() {
+                        cfg.providers.anthropic.thinking_budget =
+                            if tb == 0 { None } else { Some(tb as u32) };
+                    }
                 }
             }
             ProviderId::OpenAISub => {

@@ -85,7 +85,7 @@ pub fn resolve_keysym(key: &str) -> Option<u32> {
         "alt" | "altl" | "altleft" => Some(keysym::ALT),
         "altr" | "altright" => Some(keysym::ALT_RIGHT),
         "altgr" => Some(keysym::ALT_GR),
-        "win" | "windows" | "meta" | "metl" | "metaleft" | "super" | "cmd" | "command"
+        "win" | "windows" | "meta" | "metal" | "metaleft" | "super" | "cmd" | "command"
         | "superl" | "superleft" => Some(keysym::WIN),
         "superr" | "superright" | "metar" | "metaright" => Some(keysym::SUPER_RIGHT),
         "capslock" => Some(keysym::CAPS_LOCK),

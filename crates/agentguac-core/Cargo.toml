@@ -6,7 +6,7 @@ authors.workspace = true
 description.workspace = true
 
 [[bin]]
-name = "agentguac-server"
+name = "versyxdesk-server"
 path = "src/bin/agentguac-server.rs"
 
 [dependencies]

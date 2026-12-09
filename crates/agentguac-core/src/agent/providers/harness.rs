@@ -173,11 +173,12 @@ pub fn resolve_binary_path(command_or_path: &str) -> Option<PathBuf> {
 }
 
 async fn read_binary_version(path: &Path) -> (bool, Option<String>) {
-    let fut = build_platform_command(path, &["--version".to_string()])
+    let mut cmd = build_platform_command(path, &["--version".to_string()]);
+    cmd.kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .output();
+        .stdin(Stdio::null());
+    let fut = cmd.output();
 
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), fut).await else {
         return (true, None);
@@ -205,14 +206,16 @@ async fn read_binary_version(path: &Path) -> (bool, Option<String>) {
 }
 
 pub async fn scan_local_harnesses() -> Vec<DiscoveredHarness> {
-    let mut results = Vec::with_capacity(KNOWN_HARNESSES.len());
-    for &(id, name, binary, mcp) in KNOWN_HARNESSES {
-        let resolved = resolve_binary_path(binary);
+    let futs = KNOWN_HARNESSES.iter().map(|&(id, name, binary, mcp)| async move {
+        let resolved = tokio::task::spawn_blocking(move || resolve_binary_path(binary))
+            .await
+            .ok()
+            .flatten();
         let (found, version) = match &resolved {
             Some(p) => read_binary_version(p).await,
             None => (false, None),
         };
-        results.push(DiscoveredHarness {
+        DiscoveredHarness {
             id,
             name,
             binary,
@@ -224,9 +227,9 @@ pub async fn scan_local_harnesses() -> Vec<DiscoveredHarness> {
             },
             version,
             supports_mcp_native: mcp,
-        });
-    }
-    results
+        }
+    });
+    futures_util::future::join_all(futs).await
 }
 
 fn split_extra_args(raw: &str) -> Vec<String> {
@@ -366,17 +369,13 @@ async fn run_child_with_streaming(
         .spawn()
         .map_err(|e| format!("Failed spawning harness process: {e}"))?;
 
-    if let Some(prompt) = stdin_prompt
-        && let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
+    // Spawn stdout & stderr readers BEFORE writing stdin to avoid OS pipe buffer deadlocks
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
 
     let cb_out = on_output.clone();
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         let mut tail = BoundedTail::new(MAX_CAPTURE_BYTES);
         if let Some(out) = stdout_pipe {
             let mut reader = BufReader::new(out).lines();
@@ -391,7 +390,7 @@ async fn run_child_with_streaming(
         tail.into_string()
     });
 
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut tail = BoundedTail::new(MAX_CAPTURE_BYTES);
         if let Some(err) = stderr_pipe {
             let mut reader = BufReader::new(err).lines();
@@ -405,6 +404,14 @@ async fn run_child_with_streaming(
         }
         tail.into_string()
     });
+
+    let stdin_task = match (stdin_prompt, stdin_pipe) {
+        (Some(prompt), Some(mut stdin)) => Some(tokio::spawn(async move {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        })),
+        _ => None,
+    };
 
     let wait_res = tokio::select! {
         status_res = child.wait() => {
@@ -434,8 +441,23 @@ async fn run_child_with_streaming(
         }
     };
 
-    let stdout_str = stdout_task.await.unwrap_or_default();
-    let stderr_str = stderr_task.await.unwrap_or_default();
+    if let Some(t) = stdin_task {
+        t.abort();
+    }
+    let stdout_str = match tokio::time::timeout(Duration::from_millis(500), &mut stdout_task).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            stdout_task.abort();
+            String::new()
+        }
+    };
+    let stderr_str = match tokio::time::timeout(Duration::from_millis(500), &mut stderr_task).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            stderr_task.abort();
+            String::new()
+        }
+    };
 
     match wait_res {
         Ok(Ok(status)) => Ok((status.code().unwrap_or(-1), stdout_str, stderr_str)),
@@ -444,12 +466,34 @@ async fn run_child_with_streaming(
     }
 }
 
+fn resolve_custom_command(
+    cfg: &LocalHarnessProviderConfig,
+    expanded_template: &str,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let tokens = split_extra_args(expanded_template);
+    if !cfg.binary_path.trim().is_empty() {
+        let bin = resolve_configured_binary(cfg)?;
+        return Ok((bin, tokens));
+    }
+    let Some((first, rest)) = tokens.split_first() else {
+        return Err(
+            "Custom harness requires either a Binary Override path or a non-empty Custom Command Template."
+                .to_string(),
+        );
+    };
+    let bin = resolve_binary_path(first).ok_or_else(|| {
+        format!(
+            "Custom harness executable \"{first}\" was not found on PATH. Set Binary Override or provide a full path."
+        )
+    })?;
+    Ok((bin, rest.to_vec()))
+}
+
 pub async fn run_harness_step(
     ctx: &StepTurnContext,
     abort_rx: watch::Receiver<bool>,
 ) -> Result<ProviderTurnResult, String> {
     let cfg = CONFIG_STORE.get_config().providers.local_harness;
-    let bin_path = resolve_configured_binary(&cfg)?;
 
     let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -478,39 +522,56 @@ pub async fn run_harness_step(
     let mut args = Vec::new();
     let stdin_prompt = Some(full_prompt);
 
-    match cfg.harness {
-        HarnessPreset::Claude => {
-            args.extend(["-p".into(), "--output-format".into(), "text".into()]);
-            if !cfg.model.trim().is_empty() {
-                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+    let bin_path = if cfg.harness == HarnessPreset::Custom
+        && !cfg.custom_command_template.trim().is_empty()
+    {
+        let expanded = cfg
+            .custom_command_template
+            .replace("{screenshot}", &shot_path.to_string_lossy())
+            .replace("{image}", &shot_path.to_string_lossy())
+            .replace("{model}", cfg.model.trim())
+            .replace("{goal}", &ctx.goal);
+        let (bin, tmpl_args) = resolve_custom_command(&cfg, &expanded)?;
+        args.extend(tmpl_args);
+        args.extend(extra);
+        bin
+    } else {
+        let bin = resolve_configured_binary(&cfg)?;
+        match cfg.harness {
+            HarnessPreset::Claude => {
+                args.extend(["-p".into(), "--output-format".into(), "text".into()]);
+                if !cfg.model.trim().is_empty() {
+                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                }
+                args.extend(extra);
             }
-            args.extend(extra);
-        }
-        HarnessPreset::Codex => {
-            args.extend([
-                "exec".into(),
-                "--skip-git-repo-check".into(),
-                "--dangerously-bypass-approvals-and-sandbox".into(),
-                "--image".into(),
-                shot_path.to_string_lossy().to_string(),
-            ]);
-            if !cfg.model.trim().is_empty() {
-                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            HarnessPreset::Codex => {
+                args.extend([
+                    "exec".into(),
+                    "--skip-git-repo-check".into(),
+                    "--dangerously-bypass-approvals-and-sandbox".into(),
+                    "--image".into(),
+                    shot_path.to_string_lossy().to_string(),
+                ]);
+                if !cfg.model.trim().is_empty() {
+                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                }
+                args.extend(extra);
+                args.push("-".into());
             }
-            args.extend(extra);
-            args.push("-".into());
-        }
-        HarnessPreset::Opencode => {
-            args.extend(["run".into(), "--file".into(), shot_path.to_string_lossy().to_string()]);
-            if !cfg.model.trim().is_empty() {
-                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            HarnessPreset::Opencode => {
+                args.extend(["run".into(), "--file".into(), shot_path.to_string_lossy().to_string()]);
+                if !cfg.model.trim().is_empty() {
+                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                }
+                args.extend(extra);
             }
-            args.extend(extra);
+            _ => {
+                args.extend(extra);
+            }
         }
-        _ => {
-            args.extend(extra);
-        }
-    }
+        bin
+    };
 
     let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
     let cmd = build_platform_command(&bin_path, &args);
@@ -554,14 +615,13 @@ pub async fn run_harness_mcp_task(
     abort_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
     let cfg = CONFIG_STORE.get_config().providers.local_harness;
-    let bin_path = resolve_configured_binary(&cfg)?;
     let mcp_url = format!("http://127.0.0.1:{server_port}/mcp?sessionId={session_id}");
 
     let mcp_prompt = [
         format!(
-            "You are operating a live remote Windows desktop (\"{host_name}\", {desktop_width}x{desktop_height}) via the AgentGuac MCP server."
+            "You are operating a live remote Windows desktop (\"{host_name}\", {desktop_width}x{desktop_height}) via the VersyxDesk MCP server."
         ),
-        format!("Active AgentGuac sessionId: {session_id}"),
+        format!("Active VersyxDesk sessionId: {session_id}"),
         format!("MCP URL: {mcp_url}"),
         if ask_only {
             "ASK-ONLY MODE: Inspect desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string()
@@ -577,72 +637,87 @@ pub async fn run_harness_mcp_task(
     let mut args = Vec::new();
     let mut _tmp_mcp_guard = TempPathGuard(None);
     let mut cmd_env: Vec<(&str, String)> = vec![
+        ("VERSYXDESK_MCP_URL", mcp_url.clone()),
+        ("VERSYXDESK_SESSION_ID", session_id.to_string()),
         ("AGENTGUAC_MCP_URL", mcp_url.clone()),
         ("AGENTGUAC_SESSION_ID", session_id.to_string()),
     ];
 
-    match cfg.harness {
-        HarnessPreset::Claude => {
-            let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
-            let _ = std::fs::create_dir_all(&tmp_dir);
-            let mcp_cfg_path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
-            let mcp_cfg_json = json!({
-                "mcpServers": {
-                    "agentguac": {
-                        "type": "http",
-                        "url": mcp_url,
+    let bin_path = if cfg.harness == HarnessPreset::Custom
+        && !cfg.custom_command_template.trim().is_empty()
+    {
+        let expanded = cfg
+            .custom_command_template
+            .replace("{mcp_url}", &mcp_url)
+            .replace("{session_id}", session_id)
+            .replace("{model}", cfg.model.trim())
+            .replace("{goal}", goal);
+        let (bin, tmpl_args) = resolve_custom_command(&cfg, &expanded)?;
+        args.extend(tmpl_args);
+        args.extend(extra);
+        bin
+    } else {
+        let bin = resolve_configured_binary(&cfg)?;
+        match cfg.harness {
+            HarnessPreset::Claude => {
+                let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
+                let _ = std::fs::create_dir_all(&tmp_dir);
+                let mcp_cfg_path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
+                let mcp_cfg_json = json!({
+                    "mcpServers": {
+                        "versyxdesk": {
+                            "type": "http",
+                            "url": mcp_url,
+                        }
                     }
-                }
-            });
-            std::fs::write(&mcp_cfg_path, serde_json::to_string_pretty(&mcp_cfg_json).unwrap())
-                .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
+                });
+                std::fs::write(&mcp_cfg_path, serde_json::to_string_pretty(&mcp_cfg_json).unwrap())
+                    .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
 
-            args.extend([
-                "-p".into(),
-                "--output-format".into(),
-                "text".into(),
-                "--mcp-config".into(),
-                mcp_cfg_path.to_string_lossy().to_string(),
-                "--allowedTools".into(),
-                "mcp__agentguac__*".into(),
-            ]);
-            if !cfg.model.trim().is_empty() {
-                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                args.extend([
+                    "-p".into(),
+                    "--output-format".into(),
+                    "text".into(),
+                    "--mcp-config".into(),
+                    mcp_cfg_path.to_string_lossy().to_string(),
+                    "--allowedTools".into(),
+                    "mcp__versyxdesk__*".into(),
+                ]);
+                if !cfg.model.trim().is_empty() {
+                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                }
+                args.extend(extra);
+                _tmp_mcp_guard = TempPathGuard(Some(mcp_cfg_path));
             }
-            args.extend(extra);
-            _tmp_mcp_guard = TempPathGuard(Some(mcp_cfg_path));
-        }
-        HarnessPreset::Codex => {
-            args.extend([
-                "exec".into(),
-                "--skip-git-repo-check".into(),
-                "--dangerously-bypass-approvals-and-sandbox".into(),
-                "-c".into(),
-                format!("mcp_servers.agentguac.url=\"{mcp_url}\""),
-                "-c".into(),
-                "mcp_servers.agentguac.default_tools_approval_mode=\"approve\"".into(),
-            ]);
-            if !cfg.model.trim().is_empty() {
-                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            HarnessPreset::Codex => {
+                args.extend([
+                    "exec".into(),
+                    "--skip-git-repo-check".into(),
+                    "--dangerously-bypass-approvals-and-sandbox".into(),
+                    "-c".into(),
+                    format!("mcp_servers.versyxdesk.url=\"{mcp_url}\""),
+                    "-c".into(),
+                    "mcp_servers.versyxdesk.default_tools_approval_mode=\"approve\"".into(),
+                ]);
+                if !cfg.model.trim().is_empty() {
+                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                }
+                args.extend(extra);
+                args.push("-".into());
             }
-            args.extend(extra);
-            args.push("-".into());
-        }
-        HarnessPreset::Opencode => {
-            args.push("run".into());
-            if !cfg.model.trim().is_empty() {
-                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            HarnessPreset::Opencode => {
+                args.push("run".into());
+                if !cfg.model.trim().is_empty() {
+                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                }
+                args.extend(extra);
             }
-            args.extend(extra);
+            _ => {
+                args.extend(extra);
+            }
         }
-        HarnessPreset::Custom if !cfg.custom_command_template.trim().is_empty() => {
-            args.extend(split_extra_args(&cfg.custom_command_template));
-            args.extend(extra);
-        }
-        _ => {
-            args.extend(extra);
-        }
-    }
+        bin
+    };
 
     let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
     let mut cmd = build_platform_command(&bin_path, &args);

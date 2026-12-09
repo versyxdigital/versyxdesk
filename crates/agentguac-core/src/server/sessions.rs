@@ -236,10 +236,15 @@ async fn execute_action(
         );
     };
 
-    let source = val
+    // Never allow untrusted REST callers to claim ActionSource::Human and bypass host guardrails
+    let requested_source = val
         .get("source")
         .and_then(|v| serde_json::from_value::<ActionSource>(v.clone()).ok())
         .unwrap_or(ActionSource::Api);
+    let source = match requested_source {
+        ActionSource::Human => ActionSource::Api,
+        other => other,
+    };
 
     let action_val = val.get("action").cloned().unwrap_or(val);
     let action: DesktopAction = match serde_json::from_value(action_val) {
@@ -285,10 +290,14 @@ async fn execute_action_sequence(
         );
     };
 
+    let source = match body.source.unwrap_or(ActionSource::Api) {
+        ActionSource::Human => ActionSource::Api,
+        other => other,
+    };
     match sess
         .execute_action_sequence(
             body.steps,
-            body.source.unwrap_or(ActionSource::Api),
+            source,
             body.pause_before_submit.unwrap_or(true),
             body.settle_ms,
             body.checkpoint_with_grid.unwrap_or(true),
@@ -563,7 +572,11 @@ async fn upload_file(
                 );
             }
         };
-        if let Ok(Some(field)) = mp.next_field().await {
+        while let Ok(Some(field)) = mp.next_field().await {
+            let is_file_field = field.file_name().is_some() || field.name() == Some("file");
+            if !is_file_field {
+                continue;
+            }
             let fname = field
                 .file_name()
                 .map(String::from)
@@ -574,7 +587,7 @@ async fn upload_file(
                     Json(json!({ "error": "Failed reading multipart file bytes" })),
                 );
             };
-            return match sess.save_transferred_file(&fname, &bytes) {
+            return match sess.save_transferred_file_async(&fname, bytes.to_vec()).await {
                 Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))),
                 Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
             };
@@ -623,7 +636,7 @@ async fn upload_file(
         );
     };
 
-    match sess.save_transferred_file(filename, &data) {
+    match sess.save_transferred_file_async(filename, data).await {
         Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
@@ -646,6 +659,15 @@ async fn download_file(
         )
             .into_response();
     };
+    let safe_disp: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n') && (*c as u32) >= 0x20)
+        .collect();
+    let disp_name = if safe_disp.is_empty() {
+        "download.bin".to_string()
+    } else {
+        safe_disp
+    };
     match tokio::fs::read(&path).await {
         Ok(bytes) => (
             StatusCode::OK,
@@ -653,7 +675,7 @@ async fn download_file(
                 (header::CONTENT_TYPE, "application/octet-stream".to_string()),
                 (
                     header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{filename}\""),
+                    format!("attachment; filename=\"{disp_name}\""),
                 ),
             ],
             bytes,

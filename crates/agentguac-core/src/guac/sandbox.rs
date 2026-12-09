@@ -152,6 +152,8 @@ pub struct SandboxGuacdSession {
     hit_regions: Vec<HitRegion>,
 
     last_png: Option<Vec<u8>>,
+    wallpaper_cache: Option<(u32, u32, Vec<u8>)>,
+    guac_stream_enabled: bool,
     latest_frame: Arc<RgbaFrame>,
     frame_seq: u64,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
@@ -186,8 +188,8 @@ impl SandboxGuacdSession {
             active_explorer_folder: ExplorerFolder::Documents,
             notepad_file_name: "welcome.txt".to_string(),
             notepad_text: concat!(
-                "Welcome to AgentGuac - Windows 11 Agent Sandbox!\n\n",
-                "This desktop is streamed over authentic Apache Guacamole protocol.\n",
+                "Welcome to VersyxDesk - Windows 11 Agent Sandbox!\n\n",
+                "This desktop is rendered by the built-in VersyxDesk Windows 11 simulator.\n",
                 "Try asking the AI agent in the sidebar to:\n",
                 "  - Edit this note or write a summary\n",
                 "  - Open Calculator and compute an equation\n",
@@ -199,7 +201,7 @@ impl SandboxGuacdSession {
                 "Windows PowerShell".to_string(),
                 "Copyright (C) Microsoft Corporation. All rights reserved.".to_string(),
                 String::new(),
-                "AgentGuac Virtual Host: WIN11-AGENT-01 (RDP-Guacamole Bridge Ready)".to_string(),
+                "VersyxDesk Virtual Host: WIN11-AGENT-01 (Native Remote Desktop Engine Ready)".to_string(),
                 "Type \"help\" for available commands.".to_string(),
                 String::new(),
             ],
@@ -216,25 +218,25 @@ impl SandboxGuacdSession {
                 VirtualFile {
                     name: "welcome.txt".into(),
                     folder: ExplorerFolder::Documents,
-                    content: "Welcome to AgentGuac - Windows 11 Agent Sandbox!\n\nThis desktop is streamed over authentic Apache Guacamole protocol.\n".into(),
+                    content: "Welcome to VersyxDesk - Windows 11 Agent Sandbox!\n\nThis desktop is rendered by the built-in VersyxDesk Windows 11 simulator.\n".into(),
                     modified: "Today, 09:15".into(),
                 },
                 VirtualFile {
                     name: "quarterly-metrics.txt".into(),
                     folder: ExplorerFolder::Documents,
-                    content: "Q4 Operations Summary\n=====================\nActive Windows Nodes: 14\nAutomated Tasks Completed: 1,284\nMedian Task Latency: 11.4s\nGuacamole Protocol Uptime: 99.98%\n".into(),
+                    content: "Q4 Operations Summary\n=====================\nActive Windows Nodes: 14\nAutomated Tasks Completed: 1,284\nMedian Task Latency: 11.4s\nRemote Desktop Uptime: 99.98%\n".into(),
                     modified: "Yesterday, 16:40".into(),
                 },
                 VirtualFile {
                     name: "deploy-checklist.txt".into(),
                     folder: ExplorerFolder::Desktop,
-                    content: "Windows RDP Agent Checklist\n[x] Enable Remote Desktop (3389)\n[x] Launch guacd container (4822)\n[x] Connect AgentGuac workbench\n[ ] Run autonomous verification task\n".into(),
+                    content: "Windows RDP Agent Checklist\n[x] Enable Remote Desktop (3389)\n[x] Configure Direct RDP / VNC host\n[x] Connect VersyxDesk workbench\n[ ] Run autonomous verification task\n".into(),
                     modified: "Today, 08:02".into(),
                 },
                 VirtualFile {
                     name: "agent-telemetry.log".into(),
                     folder: ExplorerFolder::Downloads,
-                    content: "[08:00:01] INFO  guacd tunnel established (1280x720 @ 24bpp)\n[08:00:02] INFO  MCP server listening on /mcp\n[08:00:05] INFO  Clipboard bridge synchronized\n".into(),
+                    content: "[08:00:01] INFO  VersyxDesk session established (1280x720 @ 32bpp)\n[08:00:02] INFO  MCP server listening on /mcp\n[08:00:05] INFO  Clipboard bridge synchronized\n".into(),
                     modified: "Today, 08:00".into(),
                 },
             ],
@@ -251,6 +253,8 @@ impl SandboxGuacdSession {
             incoming_clipboard: HashMap::new(),
             hit_regions: Vec::new(),
             last_png: None,
+            wallpaper_cache: None,
+            guac_stream_enabled: true,
             latest_frame: initial_frame,
             frame_seq: 0,
             frame_tx,
@@ -277,11 +281,15 @@ impl SandboxGuacdSession {
         (self.width, self.height)
     }
 
+    pub fn set_guac_stream_enabled(&mut self, enabled: bool) {
+        self.guac_stream_enabled = enabled;
+    }
+
     pub fn start(&mut self) {
         if self.closed {
             return;
         }
-        self.send_to_client(encode_instruction_owned("name", ["Windows 11 Agent Sandbox"]));
+        self.send_to_client(encode_instruction_owned("name", ["VersyxDesk Sandbox"]));
         self.send_to_client(encode_instruction_owned(
             "size",
             ["0".to_string(), self.width.to_string(), self.height.to_string()],
@@ -301,8 +309,14 @@ impl SandboxGuacdSession {
         if let Some(ref png) = self.last_png {
             return png.clone();
         }
-        self.flush_frame();
-        self.last_png.clone().unwrap_or_default()
+        let png = encode_rgba_as_png(
+            self.latest_frame.width,
+            self.latest_frame.height,
+            &self.latest_frame.data,
+        )
+        .unwrap_or_default();
+        self.last_png = Some(png.clone());
+        png
     }
 
     pub fn receive_from_client(&mut self, raw: &str) {
@@ -391,7 +405,13 @@ impl SandboxGuacdSession {
             return;
         }
         let canvas = self.render_canvas();
-        let png = encode_rgba_as_png(canvas.width, canvas.height, &canvas.data).unwrap_or_default();
+        let should_stream_guac = self.guac_stream_enabled && self.event_tx.receiver_count() > 0;
+        let png = if should_stream_guac {
+            Some(encode_rgba_as_png(canvas.width, canvas.height, &canvas.data).unwrap_or_default())
+        } else {
+            None
+        };
+
         self.frame_seq += 1;
         let frame = Arc::new(RgbaFrame {
             width: canvas.width,
@@ -402,16 +422,18 @@ impl SandboxGuacdSession {
         self.latest_frame = frame.clone();
         self.frame_tx.send_replace(frame);
 
-        let stream_idx = self.stream_seq;
-        self.stream_seq += 1;
-        for raw in encode_image_stream(stream_idx, 0, "image/png", 0, 0, &png, 6048) {
-            self.send_to_client(raw);
+        if let Some(ref png_bytes) = png {
+            let stream_idx = self.stream_seq;
+            self.stream_seq += 1;
+            for raw in encode_image_stream(stream_idx, 0, "image/png", 0, 0, png_bytes, 6048) {
+                self.send_to_client(raw);
+            }
+            self.send_to_client(encode_instruction_owned(
+                "sync",
+                [chrono::Utc::now().timestamp_millis().to_string()],
+            ));
         }
-        self.send_to_client(encode_instruction_owned(
-            "sync",
-            [chrono::Utc::now().timestamp_millis().to_string()],
-        ));
-        self.last_png = Some(png);
+        self.last_png = png;
     }
 
     fn push_clipboard_to_client(&mut self, text: String) {
@@ -867,16 +889,16 @@ impl SandboxGuacdSession {
             "echo" | "write-output" => self.ps_history.push(arg),
             "systeminfo" => {
                 self.ps_history.push("Host Name:                 WIN11-AGENT-01".into());
-                self.ps_history.push("OS Name:                   Microsoft Windows 11 Pro (AgentGuac Sandbox)".into());
+                self.ps_history.push("OS Name:                   Microsoft Windows 11 Pro (VersyxDesk Sandbox)".into());
                 self.ps_history.push("OS Version:                10.0.26100 N/A Build 26100".into());
                 self.ps_history.push("System Type:               x64-based PC".into());
                 self.ps_history.push("Total Physical Memory:     16,384 MB".into());
-                self.ps_history.push("Remote Protocol:           Apache Guacamole 1.5 (RDP Compatible)".into());
+                self.ps_history.push("Remote Protocol:           VersyxDesk Native Engine (RDP / VNC)".into());
                 self.ps_history.push(format!("Display Resolution:        {}x{}", self.width, self.height));
             }
             "ipconfig" => {
                 self.ps_history.push("Ethernet adapter Ethernet0:".into());
-                self.ps_history.push("   Connection-specific DNS Suffix  . : agentguac.local".into());
+                self.ps_history.push("   Connection-specific DNS Suffix  . : versyxdesk.local".into());
                 self.ps_history.push("   IPv4 Address. . . . . . . . . . . : 10.24.0.15".into());
                 self.ps_history.push("   Subnet Mask . . . . . . . . . . . : 255.255.255.0".into());
                 self.ps_history.push("   Default Gateway . . . . . . . . . : 10.24.0.1".into());
@@ -885,7 +907,7 @@ impl SandboxGuacdSession {
                 self.ps_history.push("Handles  NPM(K)    WS(M)   ProcessName".into());
                 self.ps_history.push("-------  ------    -----   -----------".into());
                 self.ps_history.push("    412      28     94.2   explorer".into());
-                self.ps_history.push("    298      19     48.6   guacd-bridge".into());
+                self.ps_history.push("    298      19     48.6   versyxdesk-core".into());
                 self.ps_history.push("    184      14     32.1   powershell".into());
                 for w in &self.windows {
                     self.ps_history.push(format!("    120      10     24.0   {}", w.app.as_str()));
@@ -1105,20 +1127,33 @@ impl SandboxGuacdSession {
         canvas
     }
 
-    fn draw_wallpaper(&self, canvas: &mut RgbaCanvas) {
-        canvas.fill_diagonal_gradient([6, 12, 31, 255], [12, 27, 61, 255], [7, 16, 36, 255]);
-        let cx = self.width as f32 * 0.56;
-        let cy = self.height as f32 * 0.48;
-        canvas.fill_radial_glow(cx, cy, self.width as f32 * 0.44, [56, 189, 248, 72]);
-        canvas.fill_radial_glow(cx - 140.0, cy + 80.0, self.width as f32 * 0.32, [34, 197, 94, 42]);
-        canvas.draw_text(
-            "Windows 11 Pro • AgentGuac Guacamole Sandbox",
-            self.width as i32 - 18,
-            18,
-            1,
-            [255, 255, 255, 95],
-            TextAlign::Right,
-        );
+    fn draw_wallpaper(&mut self, canvas: &mut RgbaCanvas) {
+        let needs_rebuild = match self.wallpaper_cache {
+            Some((cw, ch, ref data)) => {
+                cw != self.width || ch != self.height || data.len() != canvas.data.len()
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let mut bg = RgbaCanvas::new(self.width, self.height);
+            bg.fill_diagonal_gradient([6, 12, 31, 255], [12, 27, 61, 255], [7, 16, 36, 255]);
+            let cx = self.width as f32 * 0.56;
+            let cy = self.height as f32 * 0.48;
+            bg.fill_radial_glow(cx, cy, self.width as f32 * 0.44, [56, 189, 248, 72]);
+            bg.fill_radial_glow(cx - 140.0, cy + 80.0, self.width as f32 * 0.32, [34, 197, 94, 42]);
+            bg.draw_text(
+                "Windows 11 Pro • VersyxDesk Sandbox",
+                self.width as i32 - 18,
+                18,
+                1,
+                [255, 255, 255, 95],
+                TextAlign::Right,
+            );
+            self.wallpaper_cache = Some((self.width, self.height, bg.data));
+        }
+        if let Some((_, _, ref cached)) = self.wallpaper_cache {
+            canvas.data.copy_from_slice(cached);
+        }
     }
 
     fn draw_desktop_icons(&mut self, canvas: &mut RgbaCanvas) {
@@ -1217,6 +1252,7 @@ impl SandboxGuacdSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_notepad_body(
         &mut self,
         canvas: &mut RgbaCanvas,
@@ -1269,6 +1305,7 @@ impl SandboxGuacdSession {
         canvas.draw_text_clipped(&status, x + 12, y + h - 15, 1, [100, 116, 139, 255], TextAlign::Left, clip);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_powershell_body(
         &self,
         canvas: &mut RgbaCanvas,
@@ -1438,7 +1475,7 @@ impl SandboxGuacdSession {
         clip: (i32, i32, i32, i32),
     ) {
         canvas.fill_rect(x, y, w, h, [15, 19, 27, 255]);
-        canvas.draw_text("System  >  Remote Desktop & AgentGuac", x + 24, y + 26, 2, [248, 250, 252, 255], TextAlign::Left);
+        canvas.draw_text("System  >  Remote Desktop & VersyxDesk", x + 24, y + 26, 2, [248, 250, 252, 255], TextAlign::Left);
 
         let clip_str = if self.clipboard_text.is_empty() {
             "Ready (Two-Way Sync)".to_string()
@@ -1448,10 +1485,10 @@ impl SandboxGuacdSession {
         let geom_str = format!("{} x {} @ 96 DPI", self.width, self.height);
         let cards = [
             ("Device Name", "WIN11-AGENT-01 (Windows 11 Pro Sandbox)"),
-            ("Remote Desktop Protocol", "Apache Guacamole Wire Protocol 1.5 (Active)"),
+            ("Remote Desktop Engine", "VersyxDesk Native Direct RDP / VNC (Active)"),
             ("Display Geometry", &geom_str),
             ("Clipboard Bridge", &clip_str),
-            ("Real Windows PC Mode", "Add any Windows 10/11 RDP IP in Host Launcher via guacd:4822"),
+            ("Real Windows PC Mode", "Add any Windows 10/11 RDP or VNC host in Host Launcher"),
         ];
 
         for (i, (title, val)) in cards.iter().enumerate() {
@@ -1463,6 +1500,7 @@ impl SandboxGuacdSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_run_body(
         &mut self,
         canvas: &mut RgbaCanvas,

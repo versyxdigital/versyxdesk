@@ -14,11 +14,11 @@ pub fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "desktop_info",
-            "description": "Inspect the active AgentGuac remote Windows desktop session, dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions.",
+            "description": "Inspect the active VersyxDesk remote Windows desktop session, dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string", "description": "Optional explicit AgentGuac session ID" }
+                    "sessionId": { "type": "string", "description": "Optional explicit VersyxDesk session ID" }
                 }
             }
         },
@@ -111,7 +111,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "desktop_files",
-            "description": "List, write, or read files in the host's AgentGuac RDP shared transfer folder (path traversal blocked, max 25 MB).",
+            "description": "List, write, or read files in the host's VersyxDesk shared transfer folder (path traversal blocked, max 25 MB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -211,7 +211,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "desktop_paste",
-            "description": "Instantly paste multi-line Unicode text into the focused Windows control via Guacamole clipboard + Ctrl+V.",
+            "description": "Instantly paste multi-line Unicode text into the focused Windows control via VersyxDesk clipboard + Ctrl+V.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -252,7 +252,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "desktop_clipboard",
-            "description": "Get or set the remote Windows clipboard text synced through AgentGuac.",
+            "description": "Get or set the remote Windows clipboard text synced through VersyxDesk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -290,6 +290,23 @@ fn parse_region_obj(v: Option<&Value>) -> Result<Option<ScreenRegion>, String> {
     }))
 }
 
+fn json_finite_u64(v: Option<&Value>) -> Option<u64> {
+    let val = v?;
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f >= 0.0 {
+        Some(f.round().min(u64::MAX as f64) as u64)
+    } else {
+        None
+    }
+}
+
+fn json_finite_u32(v: Option<&Value>) -> Option<u32> {
+    json_finite_u64(v).map(|n| n.min(u32::MAX as u64) as u32)
+}
+
 fn resolve_session(
     args: &Value,
     header_session: Option<&str>,
@@ -306,11 +323,11 @@ fn resolve_session(
     if let Some(id) = explicit {
         return SESSION_MANAGER
             .get_session(id)
-            .ok_or_else(|| format!("AgentGuac session not found: {id}"));
+            .ok_or_else(|| format!("VersyxDesk session not found: {id}"));
     }
 
     SESSION_MANAGER.get_active_session().ok_or_else(|| {
-        "No active AgentGuac session. Launch a host or Windows Sandbox in AgentGuac first, or pass sessionId.".into()
+        "No active VersyxDesk session. Launch a host or Windows Sandbox in VersyxDesk first, or pass sessionId.".into()
     })
 }
 
@@ -392,14 +409,8 @@ pub async fn execute_mcp_tool(
 
         "desktop_screenshot" => {
             let with_grid = args.get("withGrid").and_then(|v| v.as_bool()).unwrap_or(true);
-            let grid_step = args
-                .get("gridStep")
-                .and_then(|v| v.as_f64())
-                .map(|n| n.round() as u32);
-            let max_width = args
-                .get("maxWidth")
-                .and_then(|v| v.as_f64())
-                .map(|n| n.round() as u32);
+            let grid_step = json_finite_u32(args.get("gridStep")).map(|n| n.clamp(10, 400));
+            let max_width = json_finite_u32(args.get("maxWidth")).map(|n| n.clamp(64, 4096));
             let region = match parse_region_obj(args.get("region")) {
                 Ok(r) => r,
                 Err(e) => return mcp_err(e),
@@ -451,19 +462,20 @@ pub async fn execute_mcp_tool(
                 mode,
                 region,
                 region_name: args.get("regionName").and_then(|v| v.as_str()).map(String::from),
-                timeout_ms: args.get("timeoutMs").and_then(|v| v.as_u64()),
-                settle_ms: args.get("settleMs").and_then(|v| v.as_u64()),
-                poll_interval_ms: args.get("pollIntervalMs").and_then(|v| v.as_u64()),
-                pixel_delta_threshold: args
-                    .get("pixelDeltaThreshold")
-                    .and_then(|v| v.as_u64())
+                timeout_ms: json_finite_u64(args.get("timeoutMs")),
+                settle_ms: json_finite_u64(args.get("settleMs")),
+                poll_interval_ms: json_finite_u64(args.get("pollIntervalMs")),
+                pixel_delta_threshold: json_finite_u64(args.get("pixelDeltaThreshold"))
                     .map(|n| n.min(255) as u8),
-                min_changed_pixels: args.get("minChangedPixels").and_then(|v| v.as_u64()),
-                min_change_percent: args.get("minChangePercent").and_then(|v| v.as_f64()),
+                min_changed_pixels: json_finite_u64(args.get("minChangedPixels")),
+                min_change_percent: args
+                    .get("minChangePercent")
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite()),
                 ignore_caret: args.get("ignoreCaret").and_then(|v| v.as_bool()),
                 with_grid: args.get("withGrid").and_then(|v| v.as_bool()),
                 screenshot_scope,
-                max_width: args.get("maxWidth").and_then(|v| v.as_u64()).map(|n| n as u32),
+                max_width: json_finite_u32(args.get("maxWidth")).map(|n| n.clamp(64, 4096)),
             };
 
             let res = session
@@ -513,7 +525,7 @@ pub async fn execute_mcp_tool(
                         tool: sv.get("tool").and_then(|v| v.as_str()).map(String::from),
                         args: None,
                         arguments: None,
-                        delay_after_ms: sv.get("delayAfterMs").and_then(|v| v.as_u64()),
+                        delay_after_ms: json_finite_u64(sv.get("delayAfterMs")),
                         extra,
                     });
                     continue;
@@ -525,7 +537,7 @@ pub async fn execute_mcp_tool(
                 .get("pauseBeforeSubmit")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let settle_ms = args.get("settleMs").and_then(|v| v.as_u64());
+            let settle_ms = json_finite_u64(args.get("settleMs"));
             let cp_grid = args
                 .get("checkpointWithGrid")
                 .and_then(|v| v.as_bool())
@@ -538,10 +550,7 @@ pub async fn execute_mcp_tool(
                 .get("checkpointRegionName")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let cp_max_width = args
-                .get("checkpointMaxWidth")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as u32);
+            let cp_max_width = json_finite_u32(args.get("checkpointMaxWidth")).map(|n| n.clamp(64, 4096));
 
             let res = session
                 .track_mcp_call(
@@ -693,7 +702,7 @@ pub async fn execute_mcp_tool(
                             } else {
                                 content.as_bytes().to_vec()
                             };
-                            let info = session.save_transferred_file(filename, &bytes)?;
+                            let info = session.save_transferred_file_async(filename, bytes).await?;
                             Ok(mcp_ok(vec![mcp_text(json!({ "file": info }))]))
                         }
                         "read" => {
@@ -704,22 +713,25 @@ pub async fn execute_mcp_tool(
                             let path = session
                                 .get_transferred_file_path(filename)
                                 .ok_or_else(|| format!("File not found or invalid path: {filename}"))?;
-                            let bytes = std::fs::read(&path)
+                            let bytes = tokio::fs::read(&path)
+                                .await
                                 .map_err(|e| format!("Failed reading file: {e}"))?;
-                            let enc = args
+                            let requested_enc = args
                                 .get("encoding")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("utf8");
-                            let body = if enc == "base64" {
-                                STANDARD.encode(&bytes)
+                            let (actual_enc, body) = if requested_enc == "base64" {
+                                ("base64", STANDARD.encode(&bytes))
                             } else {
-                                String::from_utf8(bytes.clone())
-                                    .unwrap_or_else(|_| STANDARD.encode(&bytes))
+                                match String::from_utf8(bytes.clone()) {
+                                    Ok(s) => ("utf8", s),
+                                    Err(_) => ("base64", STANDARD.encode(&bytes)),
+                                }
                             };
                             Ok(mcp_ok(vec![mcp_text(json!({
                                 "filename": filename,
                                 "size": bytes.len(),
-                                "encoding": enc,
+                                "encoding": actual_enc,
                                 "content": body,
                             }))]))
                         }
@@ -923,7 +935,7 @@ pub async fn handle_mcp_json_rpc(
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "serverInfo": {
-                        "name": "agentguac",
+                        "name": "versyxdesk",
                         "version": crate::core_version(),
                     },
                     "capabilities": {

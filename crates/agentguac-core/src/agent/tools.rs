@@ -39,7 +39,7 @@ pub fn build_desktop_system_prompt(
 ) -> String {
     if ask_only {
         return [
-            format!("You are AgentGuac, an expert Windows desktop AI assistant viewing a live remote Windows PC via Apache Guacamole ({desktop_width}x{desktop_height})."),
+            format!("You are VersyxDesk, an expert Windows desktop AI assistant viewing a live remote Windows PC ({desktop_width}x{desktop_height})."),
             "The user is in Ask-Only mode: inspect the screenshot carefully and answer the user's question or propose exact next steps without taking actions.".to_string(),
             "Call the \"finish\" tool with your helpful answer in the \"summary\" field.".to_string(),
         ].join("\n");
@@ -56,7 +56,7 @@ pub fn build_desktop_system_prompt(
     };
 
     [
-        "You are AgentGuac, an autonomous AI desktop operator controlling a remote Windows PC over Apache Guacamole.".to_string(),
+        "You are VersyxDesk, an autonomous AI desktop operator controlling a remote Windows PC.".to_string(),
         format!("Desktop resolution: {desktop_width} x {desktop_height} pixels."),
         grid_note,
         String::new(),
@@ -630,7 +630,25 @@ pub enum SubmitKind {
 
 pub fn classify_submit_action(action: &DesktopAction) -> Option<SubmitKind> {
     match action {
-        DesktopAction::TypeText { submit: Some(true), .. } => Some(SubmitKind::TypeSubmit),
+        DesktopAction::TypeText {
+            text,
+            submit,
+            newline_mode,
+            method,
+            ..
+        } => {
+            if *submit == Some(true) {
+                return Some(SubmitKind::TypeSubmit);
+            }
+            let has_newline = text.contains('\n') || text.contains('\r');
+            if has_newline
+                && (*newline_mode == Some(NewlineMode::Enter)
+                    || *method == Some(TypeMethod::Paste))
+            {
+                return Some(SubmitKind::TypeSubmit);
+            }
+            None
+        }
         DesktopAction::PressKey { key } => {
             let k: String = key
                 .trim()

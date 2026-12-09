@@ -1,3 +1,5 @@
+use agentguac_core::agent::runner::AGENT_RUNNER;
+use agentguac_core::guac::session_manager::SESSION_MANAGER;
 use agentguac_core::server::start_server;
 use std::path::PathBuf;
 
@@ -15,9 +17,14 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4680);
-    let mut web_dist: Option<PathBuf> = std::env::var("AGENTGUAC_WEB_DIST")
+    let mut web_dist: Option<PathBuf> = std::env::var("VERSYXDESK_WEB_DIST")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AGENTGUAC_WEB_DIST")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .map(PathBuf::from);
 
     let mut args = std::env::args().skip(1);
@@ -30,9 +37,10 @@ async fn main() -> anyhow::Result<()> {
             }
             "--port" => {
                 if let Some(v) = args.next()
-                    && let Ok(p) = v.parse() {
-                        port = p;
-                    }
+                    && let Ok(p) = v.parse()
+                {
+                    port = p;
+                }
             }
             "--web-dist" => {
                 if let Some(v) = args.next() {
@@ -45,12 +53,14 @@ async fn main() -> anyhow::Result<()> {
 
     let handle = start_server(&host, port, web_dist).await?;
     tracing::info!(
-        "AgentGuac Rust headless server listening on http://{} (MCP: /mcp)",
+        "VersyxDesk headless server listening on http://{} (MCP: /mcp)",
         handle.local_addr
     );
 
     tokio::signal::ctrl_c().await?;
-    tracing::info!("Shutting down AgentGuac server...");
+    tracing::info!("Shutting down VersyxDesk server and disposing active sessions...");
+    AGENT_RUNNER.stop_run();
+    SESSION_MANAGER.dispose_all();
     handle.shutdown();
     Ok(())
 }

@@ -607,7 +607,7 @@ async fn live_http_and_mcp_16_tools_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "agentguac");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "versyxdesk");
 
     let list_resp: Value = client
         .post(format!("{base}/mcp?sessionId={sess_id}"))
@@ -1212,4 +1212,541 @@ async fn direct_rdp_reports_clean_error_on_unreachable_port() {
 
     SESSION_MANAGER.delete_session(&sess.id);
     CONFIG_STORE.delete_host(&host_id);
+}
+
+#[test]
+fn guac_parser_malformed_multibyte_utf8_never_panics() {
+    let mut parser = GuacParser::new();
+    // After 1 code point 'a', terminator is the multi-byte emoji '🚀' (not ',' or ';').
+    // Must not panic on UTF-8 char boundary and must resync to the next valid instruction.
+    let parsed = parser.receive("1.a🚀;4.sync,1.1;");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].opcode, "sync");
+    assert_eq!(parsed[0].args, vec!["1"]);
+
+    // Malformed multibyte without semicolon yet, completed in next chunk
+    assert!(parser.receive("1.x🔥").is_empty());
+    let resumed = parser.receive("bad;3.nop;");
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].opcode, "nop");
+
+    // Non-numeric length prefix with multibyte content
+    let recovered = parser.receive("🔥.bad;4.size,1.0,2.10,2.20;");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].opcode, "size");
+    assert_eq!(recovered[0].args, vec!["0", "10", "20"]);
+}
+
+#[test]
+fn classify_submit_action_newline_enter_and_paste() {
+    use agentguac_core::agent::tools::{SubmitKind, classify_submit_action};
+
+    // Newline with NewlineMode::Enter is a submit action
+    assert_eq!(
+        classify_submit_action(&DesktopAction::TypeText {
+            text: "echo hi\n".into(),
+            submit: Some(false),
+            newline_mode: Some(NewlineMode::Enter),
+            method: Some(TypeMethod::Keys),
+            restore_clipboard: None,
+        }),
+        Some(SubmitKind::TypeSubmit)
+    );
+    assert_eq!(
+        classify_submit_action(&DesktopAction::TypeText {
+            text: "line1\rline2".into(),
+            submit: Some(false),
+            newline_mode: Some(NewlineMode::Enter),
+            method: None,
+            restore_clipboard: None,
+        }),
+        Some(SubmitKind::TypeSubmit)
+    );
+    // Newline with ShiftEnter is NOT a submit action
+    assert_eq!(
+        classify_submit_action(&DesktopAction::TypeText {
+            text: "line1\nline2".into(),
+            submit: Some(false),
+            newline_mode: Some(NewlineMode::ShiftEnter),
+            method: Some(TypeMethod::Keys),
+            restore_clipboard: None,
+        }),
+        None
+    );
+    // Paste with embedded newline IS a submit action; plain paste without newline is NOT
+    assert_eq!(
+        classify_submit_action(&DesktopAction::TypeText {
+            text: "cmd1\ncmd2".into(),
+            submit: Some(false),
+            newline_mode: None,
+            method: Some(TypeMethod::Paste),
+            restore_clipboard: None,
+        }),
+        Some(SubmitKind::TypeSubmit)
+    );
+    assert_eq!(
+        classify_submit_action(&DesktopAction::TypeText {
+            text: "single line".into(),
+            submit: Some(false),
+            newline_mode: None,
+            method: Some(TypeMethod::Paste),
+            restore_clipboard: None,
+        }),
+        None
+    );
+}
+
+#[test]
+fn config_atomic_writes_corrupt_backup_thinking_null_and_legacy_migration() {
+    use agentguac_core::store::config::{UpsertHostInput, migrate_legacy_config_if_needed};
+    use agentguac_core::types::{HostProtocol, ProviderId};
+
+    let base = std::env::temp_dir().join(format!("versyxdesk-mig-{}", uuid::Uuid::new_v4()));
+    let legacy_dir = base.join("AgentGuac");
+    let target_dir = base.join("VersyxDesk");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+
+    // Populate legacy config with a custom host
+    let legacy_store = ConfigStore::new_at(legacy_dir.clone());
+    legacy_store.upsert_host(UpsertHostInput {
+        id: Some("my-win11-box".into()),
+        name: "My Legacy Box".into(),
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "10.0.0.42".into(),
+        port: Some(3389),
+        password: Some("secret123".into()),
+        ..Default::default()
+    });
+
+    // Migrate legacy -> VersyxDesk
+    assert!(migrate_legacy_config_if_needed(&legacy_dir, &target_dir));
+    // Second call is a no-op because target config.json now exists
+    assert!(!migrate_legacy_config_if_needed(&legacy_dir, &target_dir));
+
+    let migrated_store = ConfigStore::new_at(target_dir.clone());
+    let host = migrated_store
+        .get_host("my-win11-box")
+        .expect("migrated host must exist");
+    assert_eq!(host.name, "My Legacy Box");
+    assert_eq!(host.password.as_deref(), Some("secret123"));
+
+    // Atomic overwrite + thinkingBudget null clearing
+    migrated_store
+        .update_provider_config(ProviderId::Anthropic, json!({ "thinkingBudget": 4096 }))
+        .unwrap();
+    assert_eq!(
+        migrated_store.get_config().providers.anthropic.thinking_budget,
+        Some(4096)
+    );
+    migrated_store
+        .update_provider_config(ProviderId::Anthropic, json!({ "thinkingBudget": null }))
+        .unwrap();
+    assert_eq!(
+        migrated_store.get_config().providers.anthropic.thinking_budget,
+        None
+    );
+
+    // Ensure no leftover .tmp.* files remain after atomic writes
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(&target_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "Unexpected temp files: {tmp_leftovers:?}");
+
+    // Corrupt JSON backup test
+    let corrupt_dir = base.join("corrupt-test");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("config.json"), "{ this is not valid json").unwrap();
+    let recovered = ConfigStore::new_at(corrupt_dir.clone());
+    assert!(!recovered.list_hosts().is_empty());
+    let backups: Vec<_> = std::fs::read_dir(&corrupt_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.corrupt."))
+        .collect();
+    assert_eq!(backups.len(), 1, "Expected corrupt config backup file");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn direct_vnc_stateful_zlib_tight_multi_rect_and_tight_security_16() {
+    use agentguac_core::store::config::UpsertHostInput;
+    use agentguac_core::types::HostProtocol;
+    use flate2::{Compress, Compression, FlushCompress};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // 1. Version
+        sock.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        sock.read_exact(&mut ver).await.unwrap();
+
+        // 2. Security: offer ONLY Tight (16) to exercise Tight Security + ServerInit capabilities
+        sock.write_all(&[1u8, 16u8]).await.unwrap();
+        let chosen = sock.read_u8().await.unwrap();
+        assert_eq!(chosen, 16);
+
+        // Tight security: 0 tunnels, 1 auth type (None = 1)
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // num_tunnels = 0
+        sock.write_all(&1u32.to_be_bytes()).await.unwrap(); // num_auth = 1
+        sock.write_all(&1u32.to_be_bytes()).await.unwrap(); // auth code 1 (None)
+        sock.write_all(&[0u8; 12]).await.unwrap(); // vendor + signature
+        let chosen_auth = sock.read_u32().await.unwrap();
+        assert_eq!(chosen_auth, 1);
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // SecurityResult OK
+
+        // 3. ClientInit
+        let _shared = sock.read_u8().await.unwrap();
+
+        // 4. ServerInit (200x120) + Tight interaction capabilities block (1 server msg, 0 client, 1 enc)
+        let mut si = Vec::new();
+        si.extend_from_slice(&200u16.to_be_bytes());
+        si.extend_from_slice(&120u16.to_be_bytes());
+        si.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+        let name = b"TightSec16Host";
+        si.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        si.extend_from_slice(name);
+        // Tight ServerInit caps header: ns=1, nc=0, ne=1, pad=0
+        si.extend_from_slice(&1u16.to_be_bytes());
+        si.extend_from_slice(&0u16.to_be_bytes());
+        si.extend_from_slice(&1u16.to_be_bytes());
+        si.extend_from_slice(&0u16.to_be_bytes());
+        si.extend_from_slice(&[0x55u8; 2 * 16]); // 2 * 16 capability bytes
+        sock.write_all(&si).await.unwrap();
+
+        let mut sent_frame = false;
+        let mut zlib_comp = Compress::new(Compression::fast(), true);
+        let mut tight_comp = Compress::new(Compression::fast(), true);
+
+        let compress_sync = |comp: &mut Compress, plain: &[u8]| -> Vec<u8> {
+            let start_out = comp.total_out();
+            let mut out = vec![0u8; plain.len() + 256];
+            let mut in_pos = 0usize;
+            let mut out_pos = 0usize;
+            while in_pos < plain.len() {
+                let b_in = comp.total_in();
+                let b_out = comp.total_out();
+                comp.compress(&plain[in_pos..], &mut out[out_pos..], FlushCompress::Sync)
+                    .unwrap();
+                in_pos += (comp.total_in() - b_in) as usize;
+                out_pos += (comp.total_out() - b_out) as usize;
+            }
+            // Final Sync flush ensures Z_SYNC_FLUSH trailer 0x00 0x00 0xFF 0xFF is emitted
+            let b_out = comp.total_out();
+            comp.compress(&[], &mut out[out_pos..], FlushCompress::Sync)
+                .unwrap();
+            out_pos += (comp.total_out() - b_out) as usize;
+            let _ = start_out;
+            out.truncate(out_pos);
+            assert!(
+                out.ends_with(&[0x00, 0x00, 0xFF, 0xFF]),
+                "Expected Z_SYNC_FLUSH trailer in compressed chunk"
+            );
+            out
+        };
+
+        while let Ok(msg_type) = sock.read_u8().await {
+            match msg_type {
+                0 => {
+                    let mut buf = [0u8; 19];
+                    sock.read_exact(&mut buf).await.unwrap();
+                }
+                2 => {
+                    let _pad = sock.read_u8().await.unwrap();
+                    let cnt = sock.read_u16().await.unwrap() as usize;
+                    let mut buf = vec![0u8; cnt * 4];
+                    sock.read_exact(&mut buf).await.unwrap();
+                }
+                3 => {
+                    let mut buf = [0u8; 9];
+                    sock.read_exact(&mut buf).await.unwrap();
+                    if !sent_frame {
+                        sent_frame = true;
+                        let mut fbu = Vec::new();
+                        fbu.push(0u8); // FramebufferUpdate
+                        fbu.push(0u8);
+                        fbu.extend_from_slice(&5u16.to_be_bytes()); // 5 rects
+
+                        // Rect 1: Zlib #1 (16x16 at 0,0) RGB(200, 10, 20) -> BGRX [20, 10, 200, 0]
+                        let mut z1_plain = Vec::with_capacity(16 * 16 * 4);
+                        for _ in 0..(16 * 16) {
+                            z1_plain.extend_from_slice(&[20u8, 10, 200, 0]);
+                        }
+                        let z1 = compress_sync(&mut zlib_comp, &z1_plain);
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&6i32.to_be_bytes());
+                        fbu.extend_from_slice(&(z1.len() as u32).to_be_bytes());
+                        fbu.extend_from_slice(&z1);
+
+                        // Rect 2: Zlib #2 on SAME stateful deflate stream! (16x16 at 20,0) RGB(10, 220, 40) -> BGRX [40, 220, 10, 0]
+                        let mut z2_plain = Vec::with_capacity(16 * 16 * 4);
+                        for _ in 0..(16 * 16) {
+                            z2_plain.extend_from_slice(&[40u8, 220, 10, 0]);
+                        }
+                        let z2 = compress_sync(&mut zlib_comp, &z2_plain);
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&6i32.to_be_bytes());
+                        fbu.extend_from_slice(&(z2.len() as u32).to_be_bytes());
+                        fbu.extend_from_slice(&z2);
+
+                        // Rect 3: Tight Basic CopyFilter #1 on stream 0 (16x16 at 40,0) RGB(30, 140, 250)
+                        let mut t1_plain = Vec::with_capacity(16 * 16 * 3);
+                        for _ in 0..(16 * 16) {
+                            t1_plain.extend_from_slice(&[30u8, 140, 250]);
+                        }
+                        let t1 = compress_sync(&mut tight_comp, &t1_plain);
+                        fbu.extend_from_slice(&40u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&7i32.to_be_bytes());
+                        fbu.push(0x00); // Basic, stream 0, CopyFilter
+                        fbu.push(t1.len() as u8); // < 128 bytes compact len
+                        fbu.extend_from_slice(&t1);
+
+                        // Rect 4: Tight Basic CopyFilter #2 on SAME stateful stream 0! (16x16 at 60,0) RGB(250, 200, 15)
+                        let mut t2_plain = Vec::with_capacity(16 * 16 * 3);
+                        for _ in 0..(16 * 16) {
+                            t2_plain.extend_from_slice(&[250u8, 200, 15]);
+                        }
+                        let t2 = compress_sync(&mut tight_comp, &t2_plain);
+                        fbu.extend_from_slice(&60u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&7i32.to_be_bytes());
+                        fbu.push(0x00); // Basic, stream 0 (NO reset bit!), CopyFilter
+                        fbu.push(t2.len() as u8);
+                        fbu.extend_from_slice(&t2);
+
+                        // Rect 5: Overlapping CopyRect downward (dst_y > src_y) from (60,0) -> (64,4) 16x16
+                        fbu.extend_from_slice(&64u16.to_be_bytes());
+                        fbu.extend_from_slice(&4u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&1i32.to_be_bytes());
+                        fbu.extend_from_slice(&60u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+
+                        sock.write_all(&fbu).await.unwrap();
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let host_id = format!("test-vnc-stateful-{}", uuid::Uuid::new_v4().simple());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(host_id.clone()),
+        name: "Test Stateful Zlib+Tight".into(),
+        protocol: Some(HostProtocol::Vnc),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        ..Default::default()
+    });
+
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(200), Some(120))
+        .expect("create VNC session");
+
+    let mut ready = false;
+    for _ in 0..40 {
+        if sess.get_info().headless_ready && sess.get_info().connected {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "Stateful Tight/Zlib VNC session failed to reach ready state (err={:?})",
+        sess.last_error()
+    );
+
+    let frame = sess.latest_rgba_frame();
+    let px = |x: u32, y: u32| {
+        let i = ((y * 200 + x) * 4) as usize;
+        [frame.data[i], frame.data[i + 1], frame.data[i + 2], frame.data[i + 3]]
+    };
+    assert_eq!(px(4, 4), [200, 10, 20, 255], "Zlib rect #1 mismatch");
+    assert_eq!(px(24, 4), [10, 220, 40, 255], "Zlib rect #2 stateful stream desync!");
+    assert_eq!(px(44, 4), [30, 140, 250, 255], "Tight rect #1 mismatch");
+    assert_eq!(px(62, 2), [250, 200, 15, 255], "Tight rect #2 stateful stream desync!");
+    assert_eq!(px(76, 18), [250, 200, 15, 255], "Overlapping in-place CopyRect mismatch!");
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    CONFIG_STORE.delete_host(&host_id);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_session_headers_cors_guardrails_and_binary_file_read() {
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("bind ephemeral test server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    // Create two sandbox sessions so header routing is unambiguous
+    let s1 = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .unwrap();
+    let s2 = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .unwrap();
+
+    let call_info = |hdrs: Vec<(&str, String)>| {
+        let client = client.clone();
+        let url = format!("{base}/mcp");
+        let owned: Vec<(String, String)> = hdrs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        async move {
+            let mut req = client.post(&url);
+            for (k, v) in owned {
+                req = req.header(k, v);
+            }
+            let resp: Value = req
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "desktop_info", "arguments": {} }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            let parsed: Value = serde_json::from_str(text).unwrap();
+            parsed["session"]["id"].as_str().unwrap().to_string()
+        }
+    };
+
+    // 1. Primary x-versyxdesk-session header selects s1
+    assert_eq!(
+        call_info(vec![("x-versyxdesk-session", s1.id.clone())]).await,
+        s1.id
+    );
+    // 2. Legacy x-agentguac-session header selects s1
+    assert_eq!(
+        call_info(vec![("x-agentguac-session", s1.id.clone())]).await,
+        s1.id
+    );
+    // 3. When both headers are sent, x-versyxdesk-session takes precedence
+    assert_eq!(
+        call_info(vec![
+            ("x-versyxdesk-session", s1.id.clone()),
+            ("x-agentguac-session", s2.id.clone()),
+        ])
+        .await,
+        s1.id
+    );
+
+    // 4. Non-UTF8 binary file read accurately reports encoding="base64"
+    let bin_bytes: &[u8] = &[0xFF, 0xFE, 0x00, 0x89, 0x50, 0x4E, 0x47];
+    s1.save_transferred_file("_bin_check.dat", bin_bytes).unwrap();
+    let bin_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .header("x-versyxdesk-session", &s1.id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_files",
+                "arguments": { "action": "read", "filename": "_bin_check.dat" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bin_meta: Value =
+        serde_json::from_str(bin_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bin_meta["encoding"], "base64");
+    assert_eq!(STANDARD.decode(bin_meta["content"].as_str().unwrap()).unwrap(), bin_bytes);
+    let _ = std::fs::remove_file(s1.get_transfers_dir().join("_bin_check.dat"));
+
+    // 5. Reserved Windows device names & trailing dots/spaces rejected
+    assert!(s1.save_transferred_file("CON", b"x").is_err());
+    assert!(s1.save_transferred_file("nul.txt", b"x").is_err());
+    assert!(s1.save_transferred_file("COM1", b"x").is_err());
+    assert!(s1.save_transferred_file("trailing.", b"x").is_err());
+    assert!(s1.save_transferred_file("trailing ", b"x").is_err());
+
+    // 6. Untrusted REST caller cannot bypass host guardrails by spoofing source="human"
+    let spoof = client
+        .post(format!("{base}/api/sessions/{}/action", s1.id))
+        .json(&json!({
+            "source": "human",
+            "action": { "type": "hotkey", "keys": ["win", "l"] }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 7. Localhost CORS allows localhost origin and blocks external origin
+    let local_cors = client
+        .get(format!("{base}/api/health"))
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        local_cors
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:5173")
+    );
+    let evil_cors = client
+        .get(format!("{base}/api/health"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert!(evil_cors.headers().get("access-control-allow-origin").is_none());
+
+    SESSION_MANAGER.delete_session(&s1.id);
+    SESSION_MANAGER.delete_session(&s2.id);
+    handle.shutdown();
+}
+
+#[test]
+fn direct_rdp_extended_scancodes_and_guardrail_aliases() {
+    use agentguac_core::guac::direct_rdp::keysym_to_rdp_scancode;
+
+    assert_eq!(keysym_to_rdp_scancode(keysym::ALT_GR), Some((true, 0x38)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::PAUSE), Some((true, 0x46)));
+    assert_eq!(keysym_to_rdp_scancode(0xFF95), Some((false, 0x47))); // KP_Home
+    assert_eq!(keysym_to_rdp_scancode(0xFF9F), Some((false, 0x53))); // KP_Delete
+    assert_eq!(keysym_to_rdp_scancode(0xFFCA), Some((false, 0x64))); // F13
+    assert_eq!(keysym_to_rdp_scancode(0xFFD5), Some((false, 0x76))); // F24
+
+    // Guardrail aliases & keysym meta_l fix
+    assert_eq!(resolve_keysym("Meta_L"), Some(keysym::WIN));
+    assert_eq!(normalize_hotkey_signature("Alt + PrtSc"), "alt+printscreen");
+    assert_eq!(normalize_hotkey_signature("Ctrl + PgUp"), "ctrl+pageup");
+    assert_eq!(normalize_hotkey_signature("Shift + ArrowDown"), "shift+down");
 }

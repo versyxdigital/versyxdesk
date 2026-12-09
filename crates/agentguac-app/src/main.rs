@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod host_modal;
 mod launcher;
 mod sidebar;
@@ -11,8 +13,8 @@ use gpui::{
     App, AppContext as _, Application, Bounds, Context, IntoElement, ParentElement as _, Render,
     Styled as _, Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
+use gpui_component::Root;
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{Root, Theme, ThemeMode};
 use state::AgentGuacWorkbench;
 use std::sync::Arc;
 
@@ -33,8 +35,8 @@ impl Render for AgentGuacWorkbench {
                 .child(resizable_panel().child(main_area))
                 .child(
                     resizable_panel()
-                        .size(px(390.))
-                        .size_range(px(300.)..px(680.))
+                        .size(px(400.))
+                        .size_range(px(330.)..px(580.))
                         .child(sidebar::render_sidebar(self, window, cx)),
                 )
                 .into_any_element()
@@ -47,7 +49,8 @@ impl Render for AgentGuacWorkbench {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::bg_canvas())
+            .bg(theme::bg_app())
+            .text_color(theme::text_primary())
             .child(topbar::render_topbar(self, window, cx))
             .child(div().flex_1().min_h(px(0.)).w_full().child(body))
             .when_some(topbar::render_topbar_popovers(self, window, cx), |root, pop| {
@@ -89,11 +92,15 @@ fn main() -> anyhow::Result<()> {
         server_handle.local_addr
     );
 
+    // CRITICAL: Keep the Tokio runtime entered on the GPUI main thread so any
+    // in-process session/agent call (`SESSION_MANAGER.create_session`, `AGENT_RUNNER.start_run`,
+    // `reconnect`, etc.) always has a live Tokio reactor!
+    let _tokio_guard = tokio_rt.enter();
+
     Application::new()
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
-            Theme::global_mut(cx).mode = ThemeMode::Dark;
 
             let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
             let rt_clone = tokio_rt.clone();
@@ -103,7 +110,8 @@ fn main() -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title("AgentGuac Native Workbench");
+                    theme::apply_agentguac_theme(window, cx);
+                    window.set_window_title("AgentGuac — Native Windows Control Workbench");
                     let wb = cx.new(|cx| AgentGuacWorkbench::new(rt_clone, bound_port, window, cx));
                     cx.new(|cx| Root::new(wb, window, cx))
                 },

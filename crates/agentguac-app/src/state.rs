@@ -8,7 +8,7 @@ use agentguac_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
 use agentguac_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
 use agentguac_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
 use agentguac_core::guac::bridge::{GuacdProbeResult, probe_guacd};
-use agentguac_core::guac::keysyms::{hotkey_to_key_events, keysym, resolve_keysym};
+use agentguac_core::guac::keysyms::{hotkey_to_key_events, keysym};
 use agentguac_core::guac::session_manager::{GuacSession, SESSION_MANAGER};
 use agentguac_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use agentguac_core::types::{
@@ -51,6 +51,7 @@ pub struct HudToast {
 
 pub struct HostModalInputs {
     pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
     pub hostname: Entity<InputState>,
     pub port: Entity<InputState>,
     pub username: Entity<InputState>,
@@ -93,6 +94,7 @@ pub struct ProviderInputs {
     pub harness_binary: Entity<InputState>,
     pub harness_model: Entity<InputState>,
     pub harness_extra_args: Entity<InputState>,
+    pub harness_custom_cmd: Entity<InputState>,
     pub harness_custom_mins: Entity<InputState>,
 
     pub ollama_base_url: Entity<InputState>,
@@ -130,6 +132,7 @@ pub struct AgentGuacWorkbench {
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
     pub prev_mods: Modifiers,
+    pub hover_coords: Option<(i32, i32)>,
 
     // View controls
     pub scale_mode: ScaleMode,
@@ -159,15 +162,17 @@ pub struct AgentGuacWorkbench {
     pub resize_w_input: Entity<InputState>,
     pub resize_h_input: Entity<InputState>,
 
-    // Overlays
+    // Overlays & copy badges
     pub agent_cursor: Option<CursorOverlay>,
     pub hud_toast: Option<HudToast>,
+    pub copied_badge: Option<(String, Instant)>,
 
     // Agent tab state
     pub agent_goal_input: Entity<InputState>,
     pub agent_autonomy_mode: AutonomyMode,
     pub agent_max_steps: u32,
     pub agent_grid_overlay: bool,
+    pub expanded_thoughts: HashSet<String>,
 
     // DVR state
     pub dvr_selected_index: Option<usize>,
@@ -175,6 +180,7 @@ pub struct AgentGuacWorkbench {
     pub dvr_last_tick: Instant,
     pub dvr_preview_id: Option<String>,
     pub dvr_preview_image: Option<Arc<RenderImage>>,
+    pub dvr_zoom_open: bool,
 
     // Controls tab state
     pub control_submit_enter: bool,
@@ -183,6 +189,7 @@ pub struct AgentGuacWorkbench {
 
     // Providers tab & telemetry state
     pub provider_inputs: ProviderInputs,
+    pub provider_banner: Option<(bool, String)>,
     pub openai_mode_draft: OpenAISubMode,
     pub harness_preset_draft: HarnessPreset,
     pub harness_mode_draft: HarnessMode,
@@ -194,20 +201,21 @@ pub struct AgentGuacWorkbench {
     pub ollama_discovery: Option<OllamaDiscoveryResult>,
     pub oauth_status: OAuthFlowStatus,
     pub device_code: Option<DeviceCodeResponse>,
-    pub host_test_results: std::collections::HashMap<String, String>,
 
-    // Event subscriber & ticker
     event_rx: Option<broadcast::Receiver<SessionStreamEvent>>,
 }
 
 fn single_input(
     placeholder: &str,
     initial: &str,
+    masked: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<InputState> {
     cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder(placeholder.to_string());
+        let mut s = InputState::new(window, cx)
+            .placeholder(placeholder.to_string())
+            .masked(masked);
         if !initial.is_empty() {
             s.set_value(initial.to_string(), window, cx);
         }
@@ -241,78 +249,147 @@ impl AgentGuacWorkbench {
         let sessions = SESSION_MANAGER.list_sessions();
 
         let host_modal_inputs = HostModalInputs {
-            name: single_input("Windows Workstation", "", window, cx),
-            hostname: single_input("192.168.1.50", "", window, cx),
-            port: single_input("3389", "3389", window, cx),
-            username: single_input("Administrator", "", window, cx),
-            password: single_input("Password (leave blank to keep)", "", window, cx),
-            domain: single_input("Optional domain", "", window, cx),
-            width: single_input("1920", "1920", window, cx),
-            height: single_input("1080", "1080", window, cx),
-            dpi: single_input("96", "96", window, cx),
-            guacd_host: single_input("Optional guacd host", "", window, cx),
-            guacd_port: single_input("4822", "", window, cx),
+            name: single_input("e.g. Lab Windows 11 Workstation", "", false, window, cx),
+            description: single_input("Optional notes", "", false, window, cx),
+            hostname: single_input("192.168.1.50", "", false, window, cx),
+            port: single_input("3389", "3389", false, window, cx),
+            username: single_input("Administrator", "", false, window, cx),
+            password: single_input("Password (leave blank to keep)", "", true, window, cx),
+            domain: single_input("Optional domain", "", false, window, cx),
+            width: single_input("1280", "1280", false, window, cx),
+            height: single_input("720", "720", false, window, cx),
+            dpi: single_input("96", "96", false, window, cx),
+            guacd_host: single_input("Default global guacd", "", false, window, cx),
+            guacd_port: single_input("4822", "", false, window, cx),
         };
 
         let control_inputs = ControlInputs {
-            type_text: multi_input("Type or paste text to inject into the remote desktop...", 2, window, cx),
-            region_name: single_input("e.g. chat_input", "", window, cx),
-            region_x: single_input("X", "0", window, cx),
-            region_y: single_input("Y", "0", window, cx),
-            region_w: single_input("W", "400", window, cx),
-            region_h: single_input("H", "200", window, cx),
-            zone_name: single_input("e.g. Power Menu", "", window, cx),
-            zone_x: single_input("X", "0", window, cx),
-            zone_y: single_input("Y", "0", window, cx),
-            zone_w: single_input("W", "200", window, cx),
-            zone_h: single_input("H", "100", window, cx),
-            blocked_hotkey: single_input("e.g. win+l or ctrl+alt+del", "", window, cx),
+            type_text: multi_input(
+                "Type or paste multiline text into the focused Windows control…",
+                2,
+                window,
+                cx,
+            ),
+            region_name: single_input("name (e.g. chat_input)", "", false, window, cx),
+            region_x: single_input("x", "100", false, window, cx),
+            region_y: single_input("y", "100", false, window, cx),
+            region_w: single_input("w", "500", false, window, cx),
+            region_h: single_input("h", "300", false, window, cx),
+            zone_name: single_input("No-click zone name", "", false, window, cx),
+            zone_x: single_input("x", "0", false, window, cx),
+            zone_y: single_input("y", "0", false, window, cx),
+            zone_w: single_input("w", "120", false, window, cx),
+            zone_h: single_input("h", "60", false, window, cx),
+            blocked_hotkey: single_input("Block hotkey (e.g. win+x)", "", false, window, cx),
         };
 
         let p = &cfg.providers;
         let provider_inputs = ProviderInputs {
-            anthropic_key: single_input("sk-ant-... (leave blank if unchanged)", "", window, cx),
-            anthropic_base_url: single_input("https://api.anthropic.com", &p.anthropic.base_url, window, cx),
-            anthropic_model: single_input("Model ID", &p.anthropic.model, window, cx),
-            anthropic_max_tokens: single_input("4096", &p.anthropic.max_tokens.to_string(), window, cx),
+            anthropic_key: single_input("sk-ant-api03-… (blank to keep)", "", true, window, cx),
+            anthropic_base_url: single_input(
+                "https://api.anthropic.com",
+                &p.anthropic.base_url,
+                false,
+                window,
+                cx,
+            ),
+            anthropic_model: single_input("Model ID", &p.anthropic.model, false, window, cx),
+            anthropic_max_tokens: single_input(
+                "4096",
+                &p.anthropic.max_tokens.to_string(),
+                false,
+                window,
+                cx,
+            ),
             anthropic_thinking: single_input(
                 "0 (off)",
                 &p.anthropic.thinking_budget.unwrap_or(0).to_string(),
+                false,
                 window,
                 cx,
             ),
-            openai_model: single_input("Model ID", &p.openai_sub.model, window, cx),
-            openai_api_key: single_input("sk-... (API Key mode)", "", window, cx),
-            openai_base_url: single_input("https://api.openai.com/v1", &p.openai_sub.base_url, window, cx),
+            openai_model: single_input("Model ID", &p.openai_sub.model, false, window, cx),
+            openai_api_key: single_input("sk-… (API Key mode)", "", true, window, cx),
+            openai_base_url: single_input(
+                "https://api.openai.com/v1",
+                &p.openai_sub.base_url,
+                false,
+                window,
+                cx,
+            ),
             openai_codex_base_url: single_input(
                 "https://chatgpt.com/backend-api",
                 &p.openai_sub.codex_base_url,
+                false,
                 window,
                 cx,
             ),
-            harness_binary: single_input("Optional explicit binary path", &p.local_harness.binary_path, window, cx),
-            harness_model: single_input("Optional model override", &p.local_harness.model, window, cx),
-            harness_extra_args: single_input("Optional extra CLI flags", &p.local_harness.extra_args, window, cx),
+            harness_binary: single_input(
+                "Auto-detected if blank",
+                &p.local_harness.binary_path,
+                false,
+                window,
+                cx,
+            ),
+            harness_model: single_input(
+                "Optional model override",
+                &p.local_harness.model,
+                false,
+                window,
+                cx,
+            ),
+            harness_extra_args: single_input(
+                "Optional extra CLI flags",
+                &p.local_harness.extra_args,
+                false,
+                window,
+                cx,
+            ),
+            harness_custom_cmd: single_input(
+                "Custom CLI template (optional)",
+                &p.local_harness.custom_command_template,
+                false,
+                window,
+                cx,
+            ),
             harness_custom_mins: single_input(
-                "Custom mins (0=Unlimited)",
+                "Minutes (0 = Unlimited)",
                 &(p.local_harness.timeout_ms / 60_000).to_string(),
+                false,
                 window,
                 cx,
             ),
-            ollama_base_url: single_input("http://127.0.0.1:11434", &p.ollama.base_url, window, cx),
-            ollama_model: single_input("e.g. qwen3-vl:8b", &p.ollama.model, window, cx),
-            ollama_num_ctx: single_input("16384", &p.ollama.num_ctx.to_string(), window, cx),
-            ollama_keep_alive: single_input("15m", &p.ollama.keep_alive, window, cx),
-            ollama_pull_model: single_input("Pull model tag (e.g. qwen2.5vl:7b)", "", window, cx),
-            guacd_host: single_input("127.0.0.1", &cfg.guacd.host, window, cx),
-            guacd_port: single_input("4822", &cfg.guacd.port.to_string(), window, cx),
+            ollama_base_url: single_input(
+                "http://127.0.0.1:11434",
+                &p.ollama.base_url,
+                false,
+                window,
+                cx,
+            ),
+            ollama_model: single_input("e.g. qwen3-vl:8b", &p.ollama.model, false, window, cx),
+            ollama_num_ctx: single_input(
+                "16384",
+                &p.ollama.num_ctx.to_string(),
+                false,
+                window,
+                cx,
+            ),
+            ollama_keep_alive: single_input("15m", &p.ollama.keep_alive, false, window, cx),
+            ollama_pull_model: single_input("e.g. qwen2.5vl:7b", "", false, window, cx),
+            guacd_host: single_input("127.0.0.1", &cfg.guacd.host, false, window, cx),
+            guacd_port: single_input("4822", &cfg.guacd.port.to_string(), false, window, cx),
         };
 
-        let clipboard_input = multi_input("Remote Windows clipboard contents...", 3, window, cx);
-        let resize_w_input = single_input("Width", "1280", window, cx);
-        let resize_h_input = single_input("Height", "720", window, cx);
+        let clipboard_input = multi_input(
+            "Paste text to push to remote Windows clipboard…",
+            3,
+            window,
+            cx,
+        );
+        let resize_w_input = single_input("Width", "1280", false, window, cx);
+        let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input(
-            "Describe a Windows desktop task for AgentGuac (e.g. Open Notepad, write release notes, and save)...",
+            "Tell the agent what to do on this Windows PC…",
             2,
             window,
             cx,
@@ -321,8 +398,14 @@ impl AgentGuacWorkbench {
         let viewport_focus = cx.focus_handle();
         let sidebar_resizable = cx.new(|_| ResizableState::default());
 
-        // Start background UI refresh / frame loop & initial infrastructure discovery
-        Self::start_background_loops(&tokio_rt, window, cx);
+        let initial_subtab = match cfg.agent.active_provider {
+            ProviderId::Anthropic => ProvidersSubTab::Anthropic,
+            ProviderId::OpenAISub => ProvidersSubTab::OpenAISub,
+            ProviderId::LocalHarness => ProvidersSubTab::LocalHarness,
+            ProviderId::Ollama => ProvidersSubTab::Ollama,
+        };
+
+        Self::start_background_loops(cx);
 
         let mut wb = Self {
             tokio_rt,
@@ -345,11 +428,12 @@ impl AgentGuacWorkbench {
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
             prev_mods: Modifiers::default(),
+            hover_coords: None,
             scale_mode: ScaleMode::Fit,
             show_grid: false,
             show_sidebar: true,
             sidebar_tab: SidebarTab::Agent,
-            providers_subtab: ProvidersSubTab::Anthropic,
+            providers_subtab: initial_subtab,
             sidebar_resizable,
             clipboard_popover_open: false,
             display_popover_open: false,
@@ -369,19 +453,23 @@ impl AgentGuacWorkbench {
             resize_h_input,
             agent_cursor: None,
             hud_toast: None,
+            copied_badge: None,
             agent_goal_input,
             agent_autonomy_mode: cfg.agent.autonomy_mode,
             agent_max_steps: cfg.agent.max_steps,
             agent_grid_overlay: cfg.agent.grid_overlay_for_vision,
+            expanded_thoughts: HashSet::new(),
             dvr_selected_index: None,
             dvr_playing: false,
             dvr_last_tick: Instant::now(),
             dvr_preview_id: None,
             dvr_preview_image: None,
-            control_submit_enter: false,
+            dvr_zoom_open: false,
+            control_submit_enter: true,
             control_restore_clipboard: true,
             control_inputs,
             provider_inputs,
+            provider_banner: None,
             openai_mode_draft: p.openai_sub.mode,
             harness_preset_draft: p.local_harness.harness,
             harness_mode_draft: p.local_harness.mode,
@@ -393,11 +481,9 @@ impl AgentGuacWorkbench {
             ollama_discovery: None,
             oauth_status: openai_sub::get_openai_oauth_flow_status(),
             device_code: None,
-            host_test_results: std::collections::HashMap::new(),
             event_rx: None,
         };
 
-        // Release held remote modifiers if user Alt+Tabs away from window (critical invariant!)
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.release_held_modifiers(cx);
@@ -409,11 +495,7 @@ impl AgentGuacWorkbench {
         wb
     }
 
-    fn start_background_loops(
-        _rt: &Arc<tokio::runtime::Runtime>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_background_loops(cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(33)).await;
@@ -429,8 +511,6 @@ impl AgentGuacWorkbench {
     }
 
     fn background_tick(&mut self, cx: &mut Context<Self>) {
-        // Need window handle to drop old RenderImage GPU textures cleanly on swap:
-        // Actual GPU image swap + drop happens inside `sync_textures_before_render(window)` in `render()`.
         let mut changed = false;
 
         let next_sessions = SESSION_MANAGER.list_sessions();
@@ -452,11 +532,6 @@ impl AgentGuacWorkbench {
             changed = true;
         }
 
-        if let Some(ref rx) = self.event_rx {
-            let _ = rx;
-        }
-
-        // Drain session broadcast events cleanly
         let mut collected = Vec::new();
         if let Some(ref mut rx) = self.event_rx {
             while let Ok(evt) = rx.try_recv() {
@@ -519,7 +594,8 @@ impl AgentGuacWorkbench {
                         self.transferred_files = s.list_transferred_files();
                     }
                 }
-                SessionStreamEvent::SessionUpdate { .. } | SessionStreamEvent::ClipboardUpdate { .. } => {
+                SessionStreamEvent::SessionUpdate { .. }
+                | SessionStreamEvent::ClipboardUpdate { .. } => {
                     if let Some(ref s) = self.active_session {
                         self.timeline_frames = s.timeline_frames();
                         self.mcp_activities = s.mcp_activities();
@@ -537,22 +613,33 @@ impl AgentGuacWorkbench {
 
         let now = Instant::now();
         if let Some(ref c) = self.agent_cursor
-            && now >= c.expires_at {
-                self.agent_cursor = None;
-                changed = true;
-            }
+            && now >= c.expires_at
+        {
+            self.agent_cursor = None;
+            changed = true;
+        }
         if let Some(ref h) = self.hud_toast
-            && now >= h.expires_at {
-                self.hud_toast = None;
-                changed = true;
-            }
+            && now >= h.expires_at
+        {
+            self.hud_toast = None;
+            changed = true;
+        }
+        if let Some((_, exp)) = self.copied_badge
+            && now >= exp
+        {
+            self.copied_badge = None;
+            changed = true;
+        }
 
-        if self.dvr_playing && now.duration_since(self.dvr_last_tick) >= Duration::from_millis(650) {
+        if self.dvr_playing && now.duration_since(self.dvr_last_tick) >= Duration::from_millis(850) {
             self.dvr_last_tick = now;
             if !self.timeline_frames.is_empty() {
                 let next = match self.dvr_selected_index {
                     Some(i) if i + 1 < self.timeline_frames.len() => i + 1,
-                    _ => 0,
+                    _ => {
+                        self.dvr_playing = false;
+                        self.timeline_frames.len() - 1
+                    }
                 };
                 self.dvr_selected_index = Some(next);
                 changed = true;
@@ -581,18 +668,18 @@ impl AgentGuacWorkbench {
         if let Some(ref s) = self.active_session {
             let frame = s.latest_rgba_frame();
             if (frame.seq != self.current_frame_seq || self.current_render_image.is_none())
-                && let Some(next_img) = rgba_to_render_image(&frame) {
-                    if let Some(prev) = self.current_render_image.replace(next_img) {
-                        let _ = window.drop_image(prev);
-                    }
-                    self.current_frame_seq = frame.seq;
+                && let Some(next_img) = rgba_to_render_image(&frame)
+            {
+                if let Some(prev) = self.current_render_image.replace(next_img) {
+                    let _ = window.drop_image(prev);
                 }
+                self.current_frame_seq = frame.seq;
+            }
         } else if let Some(prev) = self.current_render_image.take() {
             let _ = window.drop_image(prev);
             self.current_frame_seq = 0;
         }
 
-        // Sync DVR selected frame image cleanly
         let target_frame = self
             .dvr_selected_index
             .and_then(|ix| self.timeline_frames.get(ix))
@@ -609,6 +696,21 @@ impl AgentGuacWorkbench {
                 self.dvr_preview_id = None;
             }
         }
+    }
+
+    pub fn copy_to_local(&mut self, tag: &str, text: &str, cx: &mut Context<Self>) {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text.to_string());
+        }
+        self.copied_badge = Some((tag.to_string(), Instant::now() + Duration::from_millis(1800)));
+        cx.notify();
+    }
+
+    pub fn is_copied(&self, tag: &str) -> bool {
+        self.copied_badge
+            .as_ref()
+            .map(|(t, exp)| t == tag && Instant::now() < *exp)
+            .unwrap_or(false)
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, kind: &str, cx: &mut Context<Self>) {
@@ -636,6 +738,7 @@ impl AgentGuacWorkbench {
     }
 
     pub fn launch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
         let existing = SESSION_MANAGER
             .list_sessions()
             .into_iter()
@@ -654,7 +757,12 @@ impl AgentGuacWorkbench {
         }
     }
 
-    pub fn attach_session(&mut self, sess: Arc<GuacSession>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn attach_session(
+        &mut self,
+        sess: Arc<GuacSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_session_id = Some(sess.id.clone());
         self.event_rx = Some(sess.subscribe_events());
         self.mcp_activities = sess.mcp_activities();
@@ -671,8 +779,33 @@ impl AgentGuacWorkbench {
             .update(cx, |s, cx| s.set_value(clip, window, cx));
         self.active_session = Some(sess);
         self.current_frame_seq = 0;
+        self.host_switcher_open = false;
         self.refresh_all_snapshots(cx);
         window.focus(&self.viewport_focus);
+    }
+
+    pub fn reconnect_active_session(&mut self, cx: &mut Context<Self>) {
+        let _tokio_guard = self.tokio_rt.enter();
+        if let Some(ref s) = self.active_session {
+            s.reconnect();
+            self.current_frame_seq = 0;
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn match_viewport_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(b), Some(s)) = (self.viewport_bounds.get(), self.active_session.clone()) {
+            let vw: f32 = b.size.width.into();
+            let vh: f32 = b.size.height.into();
+            let target_w = ((vw.round() as u32).saturating_sub(20)).clamp(800, 2560);
+            let target_h = ((vh.round() as u32).saturating_sub(20)).clamp(600, 1600);
+            let (nw, nh) = s.request_resize(target_w, target_h);
+            self.resize_w_input
+                .update(cx, |st, cx| st.set_value(nw.to_string(), window, cx));
+            self.resize_h_input
+                .update(cx, |st, cx| st.set_value(nh.to_string(), window, cx));
+            self.refresh_all_snapshots(cx);
+        }
     }
 
     pub fn detach_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -681,9 +814,21 @@ impl AgentGuacWorkbench {
         self.active_session = None;
         self.event_rx = None;
         self.current_frame_seq = 0;
+        self.hover_coords = None;
+        self.timeline_frames.clear();
+        self.mcp_activities.clear();
+        self.transferred_files.clear();
+        self.recorded_actions.clear();
+        self.dvr_selected_index = None;
+        self.dvr_playing = false;
+        self.dvr_zoom_open = false;
         if let Some(prev) = self.current_render_image.take() {
             let _ = window.drop_image(prev);
         }
+        if let Some(prev) = self.dvr_preview_image.take() {
+            let _ = window.drop_image(prev);
+        }
+        self.dvr_preview_id = None;
         self.clipboard_popover_open = false;
         self.display_popover_open = false;
         self.host_switcher_open = false;
@@ -718,7 +863,22 @@ impl AgentGuacWorkbench {
         self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
     }
 
-    pub fn handle_viewport_key_down(&mut self, event: &KeyDownEvent, _cx: &mut Context<Self>) {
+    pub fn handle_viewport_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // Esc stops an active autonomous agent run immediately (human takeover)
+        if event.keystroke.key.eq_ignore_ascii_case("escape")
+            && let Some(ref run) = self.active_run
+            && matches!(
+                run.status,
+                agentguac_core::types::AgentRunStatus::Running
+                    | agentguac_core::types::AgentRunStatus::AwaitingApproval
+            )
+        {
+            AGENT_RUNNER.stop_run();
+            self.show_toast("Agent stopped — human takeover", "warning", cx);
+            self.refresh_all_snapshots(cx);
+            return;
+        }
+
         let Some(ref s) = self.active_session else {
             return;
         };
@@ -736,7 +896,11 @@ impl AgentGuacWorkbench {
         }
     }
 
-    pub fn handle_modifiers_changed(&mut self, event: &ModifiersChangedEvent, _cx: &mut Context<Self>) {
+    pub fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _cx: &mut Context<Self>,
+    ) {
         let next = event.modifiers;
         let checks = [
             (self.prev_mods.control, next.control, keysym::CTRL),
@@ -796,22 +960,29 @@ impl AgentGuacWorkbench {
             ent.update(cx, |s, cx| s.set_value(v.to_string(), w, cx));
         };
         set(&self.host_modal_inputs.name, "", window, cx);
+        set(&self.host_modal_inputs.description, "", window, cx);
         set(&self.host_modal_inputs.hostname, "", window, cx);
         set(&self.host_modal_inputs.port, "3389", window, cx);
         set(&self.host_modal_inputs.username, "", window, cx);
         set(&self.host_modal_inputs.password, "", window, cx);
         set(&self.host_modal_inputs.domain, "", window, cx);
-        set(&self.host_modal_inputs.width, "1920", window, cx);
-        set(&self.host_modal_inputs.height, "1080", window, cx);
+        set(&self.host_modal_inputs.width, "1280", window, cx);
+        set(&self.host_modal_inputs.height, "720", window, cx);
         set(&self.host_modal_inputs.dpi, "96", window, cx);
         set(&self.host_modal_inputs.guacd_host, "", window, cx);
         set(&self.host_modal_inputs.guacd_port, "", window, cx);
 
+        self.host_switcher_open = false;
         self.host_modal_open = true;
         cx.notify();
     }
 
-    pub fn open_edit_host_modal(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_edit_host_modal(
+        &mut self,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(h) = CONFIG_STORE.get_host(host_id) else {
             return;
         };
@@ -828,15 +999,51 @@ impl AgentGuacWorkbench {
             ent.update(cx, |s, cx| s.set_value(v, w, cx));
         };
         set(&self.host_modal_inputs.name, h.name, window, cx);
+        set(
+            &self.host_modal_inputs.description,
+            h.description.unwrap_or_default(),
+            window,
+            cx,
+        );
         set(&self.host_modal_inputs.hostname, h.hostname, window, cx);
         set(&self.host_modal_inputs.port, h.port.to_string(), window, cx);
-        set(&self.host_modal_inputs.username, h.username.unwrap_or_default(), window, cx);
+        set(
+            &self.host_modal_inputs.username,
+            h.username.unwrap_or_default(),
+            window,
+            cx,
+        );
         set(&self.host_modal_inputs.password, String::new(), window, cx);
-        set(&self.host_modal_inputs.domain, h.domain.unwrap_or_default(), window, cx);
-        set(&self.host_modal_inputs.width, h.width.unwrap_or(1920).to_string(), window, cx);
-        set(&self.host_modal_inputs.height, h.height.unwrap_or(1080).to_string(), window, cx);
-        set(&self.host_modal_inputs.dpi, h.dpi.unwrap_or(96).to_string(), window, cx);
-        set(&self.host_modal_inputs.guacd_host, h.guacd_host.unwrap_or_default(), window, cx);
+        set(
+            &self.host_modal_inputs.domain,
+            h.domain.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.width,
+            h.width.unwrap_or(1280).to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.height,
+            h.height.unwrap_or(720).to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.dpi,
+            h.dpi.unwrap_or(96).to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.guacd_host,
+            h.guacd_host.unwrap_or_default(),
+            window,
+            cx,
+        );
         set(
             &self.host_modal_inputs.guacd_port,
             h.guacd_port.map(|p| p.to_string()).unwrap_or_default(),
@@ -851,15 +1058,20 @@ impl AgentGuacWorkbench {
     pub fn save_host_modal(&mut self, cx: &mut Context<Self>) {
         let get = |ent: &Entity<InputState>, cx: &App| ent.read(cx).value().to_string();
         let name = get(&self.host_modal_inputs.name, cx).trim().to_string();
-        let hostname = get(&self.host_modal_inputs.hostname, cx).trim().to_string();
+        let hostname = if self.host_modal_protocol == HostProtocol::Sandbox {
+            "sandbox.local".to_string()
+        } else {
+            get(&self.host_modal_inputs.hostname, cx).trim().to_string()
+        };
         if name.is_empty() || hostname.is_empty() {
             self.show_toast("Name and hostname are required.", "warning", cx);
             return;
         }
-        let port = get(&self.host_modal_inputs.port, cx)
-            .trim()
-            .parse::<u16>()
-            .ok();
+        let description = {
+            let d = get(&self.host_modal_inputs.description, cx).trim().to_string();
+            if d.is_empty() { None } else { Some(d) }
+        };
+        let port = get(&self.host_modal_inputs.port, cx).trim().parse::<u16>().ok();
         let username = {
             let u = get(&self.host_modal_inputs.username, cx).trim().to_string();
             if u.is_empty() { None } else { Some(u) }
@@ -893,7 +1105,7 @@ impl AgentGuacWorkbench {
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
-            description: None,
+            description,
             protocol: Some(self.host_modal_protocol),
             hostname,
             port,
@@ -922,36 +1134,52 @@ impl AgentGuacWorkbench {
         self.show_toast(format!("Saved host \"{}\"", saved.name), "info", cx);
     }
 
-    pub fn start_agent_run(&mut self, cx: &mut Context<Self>) {
+    pub fn start_agent_run_with_goal(
+        &mut self,
+        goal: String,
+        mode: AutonomyMode,
+        clear_input: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let _tokio_guard = self.tokio_rt.enter();
         let Some(ref sess_id) = self.active_session_id else {
             return;
         };
-        let goal = self.agent_goal_input.read(cx).value().to_string();
+        let trimmed = goal.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
         let _ = CONFIG_STORE.update_agent_defaults(json!({
-            "autonomyMode": self.agent_autonomy_mode,
+            "autonomyMode": mode,
             "maxSteps": self.agent_max_steps,
             "gridOverlayForVision": self.agent_grid_overlay,
         }));
         match AGENT_RUNNER.start_run(StartAgentRunInput {
             session_id: sess_id.clone(),
-            goal,
+            goal: trimmed,
             provider: None,
-            autonomy_mode: Some(self.agent_autonomy_mode),
+            autonomy_mode: Some(mode),
             max_steps: Some(self.agent_max_steps),
             grid_overlay: Some(self.agent_grid_overlay),
         }) {
             Ok(run) => {
                 self.active_run = Some(run);
-                self.agent_goal_input.update(cx, |s, _cx| {
-                    let _ = s;
-                });
+                if let Some(window) = clear_input {
+                    self.agent_goal_input
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                }
                 cx.notify();
             }
             Err(e) => self.show_toast(e, "warning", cx),
         }
     }
 
-    pub fn inject_text(&mut self, as_paste: bool, cx: &mut Context<Self>) {
+    pub fn start_agent_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let goal = self.agent_goal_input.read(cx).value().to_string();
+        self.start_agent_run_with_goal(goal, self.agent_autonomy_mode, Some(window), cx);
+    }
+
+    pub fn inject_text(&mut self, as_paste: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
@@ -959,6 +1187,9 @@ impl AgentGuacWorkbench {
         if text.is_empty() {
             return;
         }
+        self.control_inputs
+            .type_text
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         let submit = self.control_submit_enter;
         let restore = self.control_restore_clipboard;
         let action = DesktopAction::TypeText {
@@ -990,12 +1221,45 @@ impl AgentGuacWorkbench {
         .detach();
     }
 
+    pub fn replay_recorded_actions(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let actions: Vec<DesktopAction> = self
+            .recorded_actions
+            .iter()
+            .map(|r| r.action.clone())
+            .collect();
+        if actions.is_empty() {
+            return;
+        }
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        self.show_toast(format!("Replaying {} recorded actions…", actions.len()), "info", cx);
+        cx.spawn(async move |_, cx| {
+            let count = actions.len();
+            let _ = rt
+                .spawn(async move {
+                    for act in actions {
+                        let _ = sess.execute_action(act, ActionSource::Human).await;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.show_toast(format!("Replayed {count} actions"), "info", cx);
+                this.refresh_all_snapshots(cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn sync_clipboard_to_remote(&mut self, cx: &mut Context<Self>) {
         let text = self.clipboard_input.read(cx).value().to_string();
         if let Some(ref s) = self.active_session {
             s.set_clipboard(&text);
             self.clipboard_popover_open = false;
-            self.show_toast("Clipboard sent to Windows PC", "info", cx);
+            self.show_toast("Clipboard pushed to Windows PC", "info", cx);
         }
     }
 
@@ -1009,21 +1273,22 @@ impl AgentGuacWorkbench {
         if let Ok(mut cb) = arboard::Clipboard::new() {
             let _ = cb.set_text(clip);
         }
-        self.show_toast("Copied remote clipboard to local Windows clipboard", "info", cx);
+        self.show_toast("Copied remote clipboard to local PC", "info", cx);
     }
 
     pub fn paste_from_local_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(mut cb) = arboard::Clipboard::new()
-            && let Ok(txt) = cb.get_text() {
-                self.clipboard_input
-                    .update(cx, |st, cx| st.set_value(txt.clone(), window, cx));
-                if let Some(ref s) = self.active_session {
-                    s.set_clipboard(&txt);
-                }
-                self.show_toast("Pasted local Windows clipboard to remote session", "info", cx);
-                return;
+            && let Ok(txt) = cb.get_text()
+        {
+            self.clipboard_input
+                .update(cx, |st, cx| st.set_value(txt.clone(), window, cx));
+            if let Some(ref s) = self.active_session {
+                s.set_clipboard(&txt);
             }
-        self.show_toast("Local Windows clipboard is empty or unavailable", "warning", cx);
+            self.show_toast("Local → PC clipboard synced!", "info", cx);
+            return;
+        }
+        self.show_toast("Local clipboard is empty or unavailable", "warning", cx);
     }
 
     pub fn save_png_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -1061,7 +1326,9 @@ impl AgentGuacWorkbench {
             if let Some(path) = picked {
                 let res = std::fs::write(&path, &shot.buffer);
                 let _ = weak.update(cx, |this, cx| match res {
-                    Ok(()) => this.show_toast(format!("Saved PNG snapshot to {}", path.display()), "info", cx),
+                    Ok(()) => {
+                        this.show_toast(format!("Saved PNG snapshot to {}", path.display()), "info", cx)
+                    }
                     Err(e) => this.show_toast(format!("Save failed: {e}"), "warning", cx),
                 });
             }
@@ -1077,25 +1344,29 @@ impl AgentGuacWorkbench {
         cx.spawn(async move |_, cx| {
             let picked = cx
                 .background_executor()
-                .spawn(async move { rfd::FileDialog::new().pick_file() })
+                .spawn(async move { rfd::FileDialog::new().pick_files() })
                 .await;
-            let Some(path) = picked else {
+            let Some(paths) = picked else {
                 return;
             };
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("upload.bin")
-                .to_string();
-            let res = std::fs::read(&path)
-                .map_err(|e| format!("Read failed: {e}"))
-                .and_then(|bytes| sess.save_transferred_file(&fname, &bytes));
-            let _ = weak.update(cx, |this, cx| {
-                match res {
-                    Ok(info) => this.show_toast(format!("Uploaded {} ({} bytes)", info.name, info.size), "info", cx),
-                    Err(e) => this.show_toast(e, "warning", cx),
+            let mut uploaded = 0usize;
+            for path in paths {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin")
+                    .to_string();
+                if let Ok(bytes) = std::fs::read(&path)
+                    && sess.save_transferred_file(&fname, &bytes).is_ok()
+                {
+                    uploaded += 1;
                 }
-                this.refresh_all_snapshots(cx);
+            }
+            let _ = weak.update(cx, |this, cx| {
+                if uploaded > 0 {
+                    this.show_toast(format!("Uploaded {uploaded} file(s)"), "info", cx);
+                    this.refresh_all_snapshots(cx);
+                }
             });
         })
         .detach();
@@ -1115,13 +1386,14 @@ impl AgentGuacWorkbench {
                 .and_then(|s| s.to_str())
                 .unwrap_or("dropped.bin");
             if let Ok(bytes) = std::fs::read(p)
-                && sess.save_transferred_file(fname, &bytes).is_ok() {
-                    count += 1;
-                }
+                && sess.save_transferred_file(fname, &bytes).is_ok()
+            {
+                count += 1;
+            }
         }
         if count > 0 {
             self.refresh_all_snapshots(cx);
-            self.show_toast(format!("Transferred {count} file(s) to host folder"), "info", cx);
+            self.show_toast(format!("Transferred {count} file(s) to AgentGuac drive"), "info", cx);
         }
     }
 
@@ -1156,63 +1428,27 @@ impl AgentGuacWorkbench {
         .detach();
     }
 
-    pub fn test_host_connection(&mut self, host_id: String, cx: &mut Context<Self>) {
-        let Some(host) = CONFIG_STORE.get_host(&host_id) else {
-            return;
-        };
-        let rt = self.tokio_rt.clone();
-        let g_cfg = CONFIG_STORE.get_guacd_config();
-        let weak = cx.entity().downgrade();
-        self.host_test_results
-            .insert(host_id.clone(), "Probing...".into());
-        cx.notify();
-
-        cx.spawn(async move |_, cx| {
-            let msg = rt
-                .spawn(async move {
-                    if host.protocol == HostProtocol::Sandbox {
-                        return "Sandbox Ready (In-process)".to_string();
-                    }
-                    let gh = host.guacd_host.clone().unwrap_or(g_cfg.host);
-                    let gp = host.guacd_port.unwrap_or(g_cfg.port);
-                    let gp_res = probe_guacd(&gh, gp, 2000).await;
-                    let target_res = tokio::time::timeout(
-                        Duration::from_millis(2000),
-                        tokio::net::TcpStream::connect(format!("{}:{}", host.hostname, host.port)),
-                    )
-                    .await;
-                    let target_ok = matches!(target_res, Ok(Ok(_)));
-                    format!(
-                        "guacd({}:{}): {} | target({}:{}): {}",
-                        gh,
-                        gp,
-                        if gp_res.reachable { "OK" } else { "DOWN" },
-                        host.hostname,
-                        host.port,
-                        if target_ok { "OK" } else { "UNREACHABLE" }
-                    )
-                })
-                .await
-                .unwrap_or_else(|e| e.to_string());
-
-            let _ = weak.update(cx, |this, cx| {
-                this.host_test_results.insert(host_id, msg);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn add_saved_region(&mut self, cx: &mut Context<Self>) {
+    pub fn add_saved_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
             return;
         };
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
         let name = get(&self.control_inputs.region_name).trim().to_string();
-        let Ok(x) = get(&self.control_inputs.region_x).trim().parse::<u32>() else { return };
-        let Ok(y) = get(&self.control_inputs.region_y).trim().parse::<u32>() else { return };
-        let Ok(width) = get(&self.control_inputs.region_w).trim().parse::<u32>() else { return };
-        let Ok(height) = get(&self.control_inputs.region_h).trim().parse::<u32>() else { return };
+        if name.is_empty() {
+            return;
+        }
+        let x = get(&self.control_inputs.region_x).trim().parse::<u32>().unwrap_or(0);
+        let y = get(&self.control_inputs.region_y).trim().parse::<u32>().unwrap_or(0);
+        let width = get(&self.control_inputs.region_w)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(200)
+            .max(1);
+        let height = get(&self.control_inputs.region_h)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(200)
+            .max(1);
         match CONFIG_STORE.upsert_host_region(
             &s.host.id,
             SavedRegion {
@@ -1225,6 +1461,9 @@ impl AgentGuacWorkbench {
             },
         ) {
             Ok(_) => {
+                self.control_inputs
+                    .region_name
+                    .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 self.refresh_all_snapshots(cx);
                 self.show_toast(format!("Saved region \"{name}\""), "info", cx);
             }
@@ -1232,16 +1471,44 @@ impl AgentGuacWorkbench {
         }
     }
 
-    pub fn add_protected_zone(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_blocked_hotkey(&mut self, sig: &str, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let mut current = CONFIG_STORE
+            .get_host(&s.host.id)
+            .and_then(|h| h.guardrails)
+            .unwrap_or_default();
+        if current.blocked_hotkeys.iter().any(|k| k == sig) {
+            current.blocked_hotkeys.retain(|k| k != sig);
+        } else {
+            current.blocked_hotkeys.push(sig.to_string());
+        }
+        let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, Some(current.blocked_hotkeys), None);
+        self.refresh_all_snapshots(cx);
+    }
+
+    pub fn add_protected_zone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
             return;
         };
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
         let name = get(&self.control_inputs.zone_name).trim().to_string();
-        let Ok(x) = get(&self.control_inputs.zone_x).trim().parse::<i32>() else { return };
-        let Ok(y) = get(&self.control_inputs.zone_y).trim().parse::<i32>() else { return };
-        let Ok(width) = get(&self.control_inputs.zone_w).trim().parse::<u32>() else { return };
-        let Ok(height) = get(&self.control_inputs.zone_h).trim().parse::<u32>() else { return };
+        if name.is_empty() {
+            return;
+        }
+        let x = get(&self.control_inputs.zone_x).trim().parse::<i32>().unwrap_or(0);
+        let y = get(&self.control_inputs.zone_y).trim().parse::<i32>().unwrap_or(0);
+        let width = get(&self.control_inputs.zone_w)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(120)
+            .max(1);
+        let height = get(&self.control_inputs.zone_h)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(60)
+            .max(1);
         let mut current = CONFIG_STORE
             .get_host(&s.host.id)
             .and_then(|h| h.guardrails)
@@ -1254,11 +1521,14 @@ impl AgentGuacWorkbench {
             height,
         });
         let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, None, Some(current.protected_zones));
+        self.control_inputs
+            .zone_name
+            .update(cx, |st, cx| st.set_value(String::new(), window, cx));
         self.refresh_all_snapshots(cx);
-        self.show_toast(format!("Added protected zone \"{name}\""), "info", cx);
+        self.show_toast(format!("Protected zone \"{name}\" saved"), "info", cx);
     }
 
-    pub fn add_blocked_hotkey(&mut self, cx: &mut Context<Self>) {
+    pub fn add_blocked_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
             return;
         };
@@ -1278,6 +1548,9 @@ impl AgentGuacWorkbench {
             .unwrap_or_default();
         current.blocked_hotkeys.push(hk.clone());
         let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, Some(current.blocked_hotkeys), None);
+        self.control_inputs
+            .blocked_hotkey
+            .update(cx, |st, cx| st.set_value(String::new(), window, cx));
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Blocked hotkey \"{hk}\""), "info", cx);
     }
@@ -1285,7 +1558,7 @@ impl AgentGuacWorkbench {
     pub fn save_provider_settings(&mut self, cx: &mut Context<Self>) {
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
 
-        match self.providers_subtab {
+        let msg = match self.providers_subtab {
             ProvidersSubTab::Anthropic => {
                 let key = get(&self.provider_inputs.anthropic_key).trim().to_string();
                 let mut patch = json!({
@@ -1298,7 +1571,9 @@ impl AgentGuacWorkbench {
                     patch["apiKey"] = json!(key);
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch);
-                let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": ProviderId::Anthropic }));
+                let _ = CONFIG_STORE
+                    .update_agent_defaults(json!({ "activeProvider": ProviderId::Anthropic }));
+                "Anthropic settings saved & set active."
             }
             ProvidersSubTab::OpenAISub => {
                 let key = get(&self.provider_inputs.openai_api_key).trim().to_string();
@@ -1312,7 +1587,9 @@ impl AgentGuacWorkbench {
                     patch["apiKey"] = json!(key);
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);
-                let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": ProviderId::OpenAISub }));
+                let _ = CONFIG_STORE
+                    .update_agent_defaults(json!({ "activeProvider": ProviderId::OpenAISub }));
+                "OpenAI Sub settings saved & set active."
             }
             ProvidersSubTab::LocalHarness => {
                 let patch = json!({
@@ -1321,10 +1598,13 @@ impl AgentGuacWorkbench {
                     "binaryPath": get(&self.provider_inputs.harness_binary).trim(),
                     "model": get(&self.provider_inputs.harness_model).trim(),
                     "extraArgs": get(&self.provider_inputs.harness_extra_args).trim(),
+                    "customCommandTemplate": get(&self.provider_inputs.harness_custom_cmd).trim(),
                     "timeoutMs": self.harness_timeout_ms_draft,
                 });
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch);
-                let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": ProviderId::LocalHarness }));
+                let _ = CONFIG_STORE
+                    .update_agent_defaults(json!({ "activeProvider": ProviderId::LocalHarness }));
+                "Local Harness settings saved & set active."
             }
             ProvidersSubTab::Ollama => {
                 let raw_url = get(&self.provider_inputs.ollama_base_url);
@@ -1336,17 +1616,19 @@ impl AgentGuacWorkbench {
                     "keepAlive": get(&self.provider_inputs.ollama_keep_alive).trim(),
                 });
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch);
-                let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": ProviderId::Ollama }));
+                let _ = CONFIG_STORE
+                    .update_agent_defaults(json!({ "activeProvider": ProviderId::Ollama }));
+                "Local Ollama settings saved & set active."
             }
-        }
+        };
 
         let gh = get(&self.provider_inputs.guacd_host).trim().to_string();
         let gp = get(&self.provider_inputs.guacd_port).trim().parse::<u16>().ok();
         CONFIG_STORE.update_guacd_config(if gh.is_empty() { None } else { Some(gh) }, gp);
 
+        self.provider_banner = Some((true, msg.to_string()));
         self.refresh_all_snapshots(cx);
         self.trigger_discovery(cx);
-        self.show_toast("Saved provider configuration", "info", cx);
     }
 
     pub fn open_system_url(&self, url: &str) {
@@ -1361,9 +1643,4 @@ impl AgentGuacWorkbench {
             let _ = std::process::Command::new("xdg-open").arg(url).spawn();
         }
     }
-}
-
-#[allow(dead_code)]
-fn _keep_resolve_import() -> Option<u32> {
-    resolve_keysym("enter")
 }

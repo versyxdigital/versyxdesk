@@ -1,722 +1,980 @@
 use crate::state::AgentGuacWorkbench;
-use crate::theme::{
-    ProvidersSubTab, accent_cyan, bg_card, bg_elevated, border_subtle, status_amber, status_green,
-    text_muted, text_primary,
-};
+use crate::theme::{self, ProvidersSubTab};
 use agentguac_core::agent::providers::harness::HARNESS_TIMEOUT_PRESETS;
 use agentguac_core::agent::providers::ollama;
 use agentguac_core::agent::providers::openai_sub;
 use agentguac_core::store::config::CONFIG_STORE;
 use agentguac_core::types::{HarnessMode, HarnessPreset, OpenAISubMode, ProviderId};
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::Sizable as _;
-
-fn lbl_input(title: &'static str, input: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_xs().text_color(text_muted()).child(title))
-        .child(input)
-}
 
 pub fn render_providers_tab(
     wb: &AgentGuacWorkbench,
     _window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
 ) -> impl IntoElement {
-    let subtabs = [
-        ("pt-anth", "Anthropic", ProvidersSubTab::Anthropic),
-        ("pt-oai", "OpenAI", ProvidersSubTab::OpenAISub),
-        ("pt-cli", "Harness", ProvidersSubTab::LocalHarness),
-        ("pt-ol", "Ollama", ProvidersSubTab::Ollama),
-    ];
-
     let cfg = &wb.sanitized_config;
+    let active_prov = cfg.agent.active_provider;
     let anth = &cfg.providers.anthropic;
     let oai = &cfg.providers.openai_sub;
+    let guacd_ok = wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false);
+    let guacd_ms = wb
+        .guacd_probe
+        .as_ref()
+        .and_then(|p| p.latency_ms)
+        .unwrap_or(0);
+
+    let cards: [(&str, &str, ProvidersSubTab, ProviderId); 4] = [
+        ("Anthropic API", "Claude Vision", ProvidersSubTab::Anthropic, ProviderId::Anthropic),
+        ("OpenAI Sub", "ChatGPT / Codex", ProvidersSubTab::OpenAISub, ProviderId::OpenAISub),
+        ("Local Harness", "CLI + MCP", ProvidersSubTab::LocalHarness, ProviderId::LocalHarness),
+        ("Local Ollama", "Self-Hosted VL", ProvidersSubTab::Ollama, ProviderId::Ollama),
+    ];
 
     div()
-        .id("providers-tab-scroll")
+        .id("providers-scroll")
         .size_full()
-        .p_3()
         .overflow_y_scrollbar()
-        .flex()
-        .flex_col()
-        .gap_3()
-        // Provider Subtab Pills
         .child(
             div()
-                .grid()
-                .grid_cols(4)
-                .gap_1()
-                .children(subtabs.into_iter().map(|(id, lbl, st)| {
-                    let b = Button::new(id).label(lbl).xsmall();
-                    (if wb.providers_subtab == st {
-                        b.primary()
-                    } else {
-                        b.ghost()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.providers_subtab = st;
-                        cx.notify();
-                    }))
-                })),
-        )
-        // Active Subtab Body
-        .child(match wb.providers_subtab {
-            ProvidersSubTab::Anthropic => div()
-                .p_3()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
+                .w_full()
+                .p(px(12.))
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap(px(12.))
+                // ---------------- 2x2 PROVIDER SELECTOR CARDS ----------------
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(text_primary())
-                                .child("Anthropic Messages API"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if anth.has_api_key { status_green() } else { status_amber() })
-                                .child(if anth.has_api_key {
-                                    format!("Key: {}", anth.api_key_preview)
-                                } else {
-                                    "No Key Set".into()
-                                }),
-                        ),
-                )
-                .child(lbl_input("API Key (leave blank to keep existing)", Input::new(&wb.provider_inputs.anthropic_key).small()))
-                .child(lbl_input("Base URL", Input::new(&wb.provider_inputs.anthropic_base_url).small()))
-                .child(lbl_input("Model", Input::new(&wb.provider_inputs.anthropic_model).small()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(wb.anthropic_models.iter().take(6).enumerate().map(|(i, m)| {
-                            let mid = m.id.clone();
-                            Button::new(("anth-m", i))
-                                .label(m.display_name.clone())
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.provider_inputs
-                                        .anthropic_model
-                                        .update(cx, |st, cx| st.set_value(mid.clone(), window, cx));
-                                }))
-                        })),
-                )
-                .child(
-                    div()
+                        .w_full()
                         .grid()
                         .grid_cols(2)
-                        .gap_2()
-                        .child(lbl_input("Max Tokens", Input::new(&wb.provider_inputs.anthropic_max_tokens).small()))
-                        .child(lbl_input("Thinking Budget", Input::new(&wb.provider_inputs.anthropic_thinking).small())),
-                )
-                .into_any_element(),
-
-            ProvidersSubTab::OpenAISub => div()
-                .p_3()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
+                        .gap(px(8.))
+                        .children(cards.into_iter().enumerate().map(|(ix, (title, sub, st, pid))| {
+                            let selected = wb.providers_subtab == st;
+                            let is_active_engine = active_prov == pid;
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(text_primary())
-                                .child("OpenAI / ChatGPT Subscription"),
-                        )
+                                .id(("prov-card", ix))
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(9.))
+                                .rounded_xl()
+                                .bg(if selected {
+                                    theme::emerald_bg_soft()
+                                } else {
+                                    theme::bg_card()
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    theme::emerald_border()
+                                } else {
+                                    theme::border_hairline()
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.providers_subtab = st;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_white())
+                                                .child(title),
+                                        )
+                                        .when(is_active_engine, |r| {
+                                            r.child(
+                                                div()
+                                                    .size(px(7.))
+                                                    .rounded_full()
+                                                    .bg(theme::emerald_400()),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted())
+                                        .child(sub),
+                                )
+                        })),
+                )
+                // ---------------- STATUS FEEDBACK BANNER ----------------
+                .when_some(wb.provider_banner.as_ref(), |col, (ok, msg)| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded_lg()
+                            .bg(if *ok {
+                                theme::emerald_bg_soft()
+                            } else {
+                                theme::amber_bg()
+                            })
+                            .border_1()
+                            .border_color(if *ok {
+                                theme::emerald_border()
+                            } else {
+                                theme::amber_border()
+                            })
+                            .text_size(px(11.))
+                            .text_color(if *ok {
+                                theme::emerald_200()
+                            } else {
+                                theme::amber_200()
+                            })
+                            .child(msg.clone()),
+                    )
+                })
+                // ---------------- DEDICATED PROVIDER CONFIG CARD ----------------
+                .child(match wb.providers_subtab {
+                    ProvidersSubTab::Anthropic => div()
+                        .rounded_xl()
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .justify_between()
                                 .child(
-                                    Button::new("oai-mode-sub")
-                                        .label("Subscription")
-                                        .xsmall()
-                                        .with_variant(if wb.openai_mode_draft == OpenAISubMode::Subscription {
-                                            gpui_component::button::ButtonVariant::Primary
-                                        } else {
-                                            gpui_component::button::ButtonVariant::Ghost
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.openai_mode_draft = OpenAISubMode::Subscription;
-                                            cx.notify();
-                                        })),
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_white())
+                                        .child("Anthropic Messages API"),
                                 )
                                 .child(
-                                    Button::new("oai-mode-key")
-                                        .label("API Key")
-                                        .xsmall()
-                                        .with_variant(if wb.openai_mode_draft == OpenAISubMode::ApiKey {
-                                            gpui_component::button::ButtonVariant::Primary
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.))
+                                        .text_color(if anth.has_api_key {
+                                            theme::emerald_300()
                                         } else {
-                                            gpui_component::button::ButtonVariant::Ghost
+                                            theme::amber_300()
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.openai_mode_draft = OpenAISubMode::ApiKey;
-                                            cx.notify();
-                                        })),
+                                        .child(if anth.has_api_key {
+                                            format!("Key {}", anth.api_key_preview)
+                                        } else {
+                                            "No Key".to_string()
+                                        }),
                                 ),
-                        ),
-                )
-                .child(
-                    div()
-                        .p_2()
-                        .rounded_sm()
-                        .bg(bg_elevated())
-                        .text_xs()
-                        .text_color(if oai.oauth_connected { status_green() } else { text_muted() })
-                        .child(if oai.oauth_connected {
-                            format!(
-                                "Connected: {} ({})",
-                                oai.oauth_email.as_deref().unwrap_or("ChatGPT Account"),
-                                oai.oauth_plan_type.as_deref().unwrap_or("Subscription")
-                            )
-                        } else if oai.codex_cli_auth_found {
-                            format!("Detected Codex CLI session at {}", oai.codex_cli_auth_path)
-                        } else {
-                            "Not connected. Sign in via Browser, Device Code, or Import Codex CLI.".into()
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .child(
-                            Button::new("oai-browser-login")
-                                .label("Sign in with ChatGPT")
-                                .xsmall()
-                                .primary()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let rt = this.tokio_rt.clone();
-                                    let weak = cx.entity().downgrade();
-                                    cx.spawn(async move |_, cx| {
-                                        let res = rt
-                                            .spawn(openai_sub::start_openai_oauth_browser_flow())
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()));
-                                        let _ = weak.update(cx, |this, cx| match res {
-                                            Ok(st) => {
-                                                if let Some(ref url) = st.authorize_url {
-                                                    this.open_system_url(url);
-                                                }
-                                                this.oauth_status = st;
-                                                cx.notify();
-                                            }
-                                            Err(e) => this.show_toast(e, "warning", cx),
-                                        });
-                                    })
-                                    .detach();
-                                })),
                         )
-                        .child(
-                            Button::new("oai-import-codex")
-                                .label("Import Codex CLI")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    match openai_sub::import_codex_cli_auth() {
-                                        Ok(t) => {
-                                            this.refresh_all_snapshots(cx);
-                                            this.show_toast(
-                                                format!("Imported Codex auth ({})", t.email.unwrap_or_default()),
-                                                "info",
-                                                cx,
-                                            );
-                                        }
-                                        Err(e) => this.show_toast(e, "warning", cx),
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("oai-device-start")
-                                .label("Device Code")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let rt = this.tokio_rt.clone();
-                                    let weak = cx.entity().downgrade();
-                                    cx.spawn(async move |_, cx| {
-                                        let res = rt
-                                            .spawn(openai_sub::start_openai_device_auth())
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()));
-                                        let _ = weak.update(cx, |this, cx| match res {
-                                            Ok(dc) => {
-                                                this.open_system_url(&dc.verification_uri);
-                                                this.device_code = Some(dc);
-                                                cx.notify();
-                                            }
-                                            Err(e) => this.show_toast(e, "warning", cx),
-                                        });
-                                    })
-                                    .detach();
-                                })),
-                        )
-                        .when(oai.oauth_connected, |row| {
-                            row.child(
-                                Button::new("oai-disconnect")
-                                    .label("Disconnect")
-                                    .xsmall()
-                                    .danger()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        CONFIG_STORE.set_openai_oauth_tokens(None);
-                                        this.refresh_all_snapshots(cx);
-                                    })),
-                            )
-                        }),
-                )
-                .when_some(wb.device_code.as_ref(), |col, dc| {
-                    let da_id = dc.device_auth_id.clone();
-                    let u_code = dc.user_code.clone();
-                    col.child(
-                        div()
-                            .p_2()
-                            .rounded_sm()
-                            .bg(bg_elevated())
-                            .border_1()
-                            .border_color(accent_cyan())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(text_primary()).child(format!("Enter code: {}", dc.user_code)))
-                            .child(
-                                Button::new("oai-device-poll")
-                                    .label("Complete Sign-In")
-                                    .xsmall()
-                                    .primary()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let rt = this.tokio_rt.clone();
-                                        let da = da_id.clone();
-                                        let uc = u_code.clone();
-                                        let weak = cx.entity().downgrade();
-                                        cx.spawn(async move |_, cx| {
-                                            let res = rt
-                                                .spawn(async move { openai_sub::poll_openai_device_auth(&da, &uc).await })
-                                                .await
-                                                .unwrap_or_else(|e| Err(e.to_string()));
-                                            let _ = weak.update(cx, |this, cx| match res {
-                                                Ok(r) if r.status == "authorized" => {
-                                                    this.device_code = None;
-                                                    this.refresh_all_snapshots(cx);
-                                                    this.show_toast("Device sign-in complete!", "info", cx);
-                                                }
-                                                Ok(r) => this.show_toast(
-                                                    r.error.unwrap_or_else(|| "Still pending in browser...".into()),
-                                                    "info",
-                                                    cx,
-                                                ),
-                                                Err(e) => this.show_toast(e, "warning", cx),
-                                            });
-                                        })
-                                        .detach();
-                                    })),
-                            ),
-                    )
-                })
-                .child(lbl_input("Model", Input::new(&wb.provider_inputs.openai_model).small()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(wb.openai_models.iter().take(6).enumerate().map(|(i, m)| {
-                            let mid = m.id.clone();
-                            Button::new(("oai-m", i))
-                                .label(m.display_name.clone())
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.provider_inputs
-                                        .openai_model
-                                        .update(cx, |st, cx| st.set_value(mid.clone(), window, cx));
-                                }))
-                        })),
-                )
-                .when(wb.openai_mode_draft == OpenAISubMode::ApiKey, |col| {
-                    col.child(lbl_input("OpenAI API Key", Input::new(&wb.provider_inputs.openai_api_key).small()))
-                })
-                .into_any_element(),
-
-            ProvidersSubTab::LocalHarness => {
-                let presets = [
-                    HarnessPreset::Claude,
-                    HarnessPreset::Codex,
-                    HarnessPreset::Opencode,
-                    HarnessPreset::Gemini,
-                    HarnessPreset::Copilot,
-                    HarnessPreset::Aider,
-                    HarnessPreset::Goose,
-                    HarnessPreset::Custom,
-                ];
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(bg_card())
-                    .border_1()
-                    .border_color(border_subtle())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(text_primary())
-                                    .child("Local CLI Agent Harness"),
-                            )
-                            .child(
-                                Button::new("cli-scan")
-                                    .label("Scan CLIs")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_discovery(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(presets.into_iter().enumerate().map(|(i, hp)| {
-                                Button::new(("hp", i))
-                                    .label(hp.command_name())
-                                    .xsmall()
-                                    .with_variant(if wb.harness_preset_draft == hp {
-                                        gpui_component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_component::button::ButtonVariant::Ghost
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.harness_preset_draft = hp;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Button::new("hm-mcp")
-                                    .label("MCP Native")
-                                    .xsmall()
-                                    .with_variant(if wb.harness_mode_draft == HarnessMode::Mcp {
-                                        gpui_component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_component::button::ButtonVariant::Ghost
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.harness_mode_draft = HarnessMode::Mcp;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("hm-vis")
-                                    .label("Vision Loop")
-                                    .xsmall()
-                                    .with_variant(if wb.harness_mode_draft == HarnessMode::VisionLoop {
-                                        gpui_component::button::ButtonVariant::Primary
-                                    } else {
-                                        gpui_component::button::ButtonVariant::Ghost
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.harness_mode_draft = HarnessMode::VisionLoop;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(text_muted()).child("Harness Timeout"))
-                            .child(
+                        .child(field("API Key", Input::new(&wb.provider_inputs.anthropic_key).small()))
+                        .child(field("Base URL", Input::new(&wb.provider_inputs.anthropic_base_url).small()))
+                        .child(field("Model ID", Input::new(&wb.provider_inputs.anthropic_model).small()))
+                        .when(!wb.anthropic_models.is_empty(), |c| {
+                            c.child(
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap_1()
-                                    .children(HARNESS_TIMEOUT_PRESETS.iter().enumerate().map(|(i, tp)| {
-                                        let active = wb.harness_timeout_ms_draft == tp.timeout_ms;
-                                        let ms = tp.timeout_ms;
-                                        Button::new(("htp", i))
-                                            .label(tp.label)
-                                            .xsmall()
-                                            .with_variant(if active {
-                                                gpui_component::button::ButtonVariant::Primary
-                                            } else {
-                                                gpui_component::button::ButtonVariant::Ghost
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.harness_timeout_ms_draft = ms;
-                                                this.provider_inputs.harness_custom_mins.update(
-                                                    cx,
-                                                    |st, cx| st.set_value((ms / 60_000).to_string(), window, cx),
-                                                );
+                                    .gap(px(4.))
+                                    .children(wb.anthropic_models.iter().take(6).enumerate().map(
+                                        |(ix, m)| {
+                                            let mid = m.id.clone();
+                                            chip_btn(("anth-m", ix), m.display_name.clone(), false, cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.provider_inputs.anthropic_model.update(cx, |st, cx| {
+                                                        st.set_value(mid.clone(), window, cx)
+                                                    });
+                                                },
+                                            ))
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().child(field("Max Tokens", Input::new(&wb.provider_inputs.anthropic_max_tokens).small())))
+                                .child(div().flex_1().child(field("Thinking Budget", Input::new(&wb.provider_inputs.anthropic_thinking).small()))),
+                        )
+                        .into_any_element(),
+
+                    ProvidersSubTab::OpenAISub => div()
+                        .rounded_xl()
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_white())
+                                        .child("OpenAI / ChatGPT Subscription"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.))
+                                        .child(chip_btn(
+                                            ("oai-mode", 0),
+                                            "Sub".to_string(),
+                                            wb.openai_mode_draft == OpenAISubMode::Subscription,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.openai_mode_draft = OpenAISubMode::Subscription;
                                                 cx.notify();
+                                            }),
+                                        ))
+                                        .child(chip_btn(
+                                            ("oai-mode", 1),
+                                            "API Key".to_string(),
+                                            wb.openai_mode_draft == OpenAISubMode::ApiKey,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.openai_mode_draft = OpenAISubMode::ApiKey;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded_lg()
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(if oai.oauth_connected {
+                                    theme::emerald_border()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .text_size(px(11.))
+                                .text_color(if oai.oauth_connected {
+                                    theme::emerald_300()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(if oai.oauth_connected {
+                                    format!(
+                                        "Connected: {} ({})",
+                                        oai.oauth_email.as_deref().unwrap_or("ChatGPT Account"),
+                                        oai.oauth_plan_type.as_deref().unwrap_or("Subscription")
+                                    )
+                                } else if oai.codex_cli_auth_found {
+                                    "Detected ~/.codex/auth.json — click Import Codex CLI.".to_string()
+                                } else {
+                                    "Sign in with ChatGPT OAuth, Device Code, or Import Codex CLI.".to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("oai-browser-login")
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded_lg()
+                                        .bg(theme::emerald_500())
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_dark())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let rt = this.tokio_rt.clone();
+                                            let weak = cx.entity().downgrade();
+                                            cx.spawn(async move |_, cx| {
+                                                let res = rt
+                                                    .spawn(openai_sub::start_openai_oauth_browser_flow())
+                                                    .await
+                                                    .unwrap_or_else(|e| Err(e.to_string()));
+                                                let _ = weak.update(cx, |this, cx| match res {
+                                                    Ok(st) => {
+                                                        if let Some(ref url) = st.authorize_url {
+                                                            this.open_system_url(url);
+                                                        }
+                                                        this.oauth_status = st;
+                                                        cx.notify();
+                                                    }
+                                                    Err(e) => {
+                                                        this.provider_banner = Some((false, e));
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                        }))
+                                        .child("Sign in with ChatGPT"),
+                                )
+                                .child(chip_btn(
+                                    ("oai-act", 0),
+                                    "Import Codex CLI".to_string(),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        match openai_sub::import_codex_cli_auth() {
+                                            Ok(t) => {
+                                                this.provider_banner = Some((
+                                                    true,
+                                                    format!(
+                                                        "Imported Codex auth ({})",
+                                                        t.email.unwrap_or_default()
+                                                    ),
+                                                ));
+                                                this.refresh_all_snapshots(cx);
+                                            }
+                                            Err(e) => {
+                                                this.provider_banner = Some((false, e));
+                                                cx.notify();
+                                            }
+                                        }
+                                    }),
+                                ))
+                                .child(chip_btn(
+                                    ("oai-act", 1),
+                                    "Device Code".to_string(),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        let rt = this.tokio_rt.clone();
+                                        let weak = cx.entity().downgrade();
+                                        cx.spawn(async move |_, cx| {
+                                            let res = rt
+                                                .spawn(openai_sub::start_openai_device_auth())
+                                                .await
+                                                .unwrap_or_else(|e| Err(e.to_string()));
+                                            let _ = weak.update(cx, |this, cx| match res {
+                                                Ok(dc) => {
+                                                    this.open_system_url(&dc.verification_uri);
+                                                    this.device_code = Some(dc);
+                                                    cx.notify();
+                                                }
+                                                Err(e) => {
+                                                    this.provider_banner = Some((false, e));
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                                .when(oai.oauth_connected, |r| {
+                                    r.child(
+                                        div()
+                                            .id("oai-disconnect")
+                                            .px(px(9.))
+                                            .py(px(5.))
+                                            .rounded_lg()
+                                            .bg(theme::rose_bg())
+                                            .border_1()
+                                            .border_color(theme::rose_border())
+                                            .text_size(px(11.))
+                                            .text_color(theme::rose_300())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                CONFIG_STORE.set_openai_oauth_tokens(None);
+                                                this.provider_banner = Some((true, "Disconnected OpenAI OAuth.".into()));
+                                                this.refresh_all_snapshots(cx);
                                             }))
+                                            .child("Disconnect"),
+                                    )
+                                }),
+                        )
+                        .when_some(wb.device_code.as_ref(), |col, dc| {
+                            let da_id = dc.device_auth_id.clone();
+                            let u_code = dc.user_code.clone();
+                            col.child(
+                                div()
+                                    .p(px(9.))
+                                    .rounded_lg()
+                                    .bg(theme::sky_bg_soft())
+                                    .border_1()
+                                    .border_color(theme::sky_border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(12.))
+                                            .text_color(theme::sky_200())
+                                            .child(format!("Code: {}", dc.user_code)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("oai-device-poll")
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded_md()
+                                            .bg(theme::emerald_500())
+                                            .text_size(px(11.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_dark())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let rt = this.tokio_rt.clone();
+                                                let da = da_id.clone();
+                                                let uc = u_code.clone();
+                                                let weak = cx.entity().downgrade();
+                                                cx.spawn(async move |_, cx| {
+                                                    let res = rt
+                                                        .spawn(async move {
+                                                            openai_sub::poll_openai_device_auth(&da, &uc).await
+                                                        })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(e.to_string()));
+                                                    let _ = weak.update(cx, |this, cx| match res {
+                                                        Ok(r) if r.status == "authorized" => {
+                                                            this.device_code = None;
+                                                            this.provider_banner =
+                                                                Some((true, "Device sign-in complete!".into()));
+                                                            this.refresh_all_snapshots(cx);
+                                                        }
+                                                        Ok(r) => {
+                                                            this.provider_banner = Some((
+                                                                false,
+                                                                r.error.unwrap_or_else(|| "Still waiting in browser…".into()),
+                                                            ));
+                                                            cx.notify();
+                                                        }
+                                                        Err(e) => {
+                                                            this.provider_banner = Some((false, e));
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child("Complete"),
+                                    ),
+                            )
+                        })
+                        .child(field("Model", Input::new(&wb.provider_inputs.openai_model).small()))
+                        .when(!wb.openai_models.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(wb.openai_models.iter().take(6).enumerate().map(|(ix, m)| {
+                                        let mid = m.id.clone();
+                                        chip_btn(("oai-m", ix), m.display_name.clone(), false, cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.provider_inputs.openai_model.update(cx, |st, cx| {
+                                                    st.set_value(mid.clone(), window, cx)
+                                                });
+                                            },
+                                        ))
                                     })),
                             )
+                        })
+                        .when(wb.openai_mode_draft == OpenAISubMode::ApiKey, |col| {
+                            col.child(field("OpenAI API Key", Input::new(&wb.provider_inputs.openai_api_key).small()))
+                        })
+                        .into_any_element(),
+
+                    ProvidersSubTab::LocalHarness => {
+                        let presets = [
+                            HarnessPreset::Claude,
+                            HarnessPreset::Codex,
+                            HarnessPreset::Opencode,
+                            HarnessPreset::Gemini,
+                            HarnessPreset::Copilot,
+                            HarnessPreset::Aider,
+                            HarnessPreset::Goose,
+                            HarnessPreset::Custom,
+                        ];
+                        div()
+                            .rounded_xl()
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .p(px(12.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .child(div().flex_1().child(Input::new(&wb.provider_inputs.harness_custom_mins).xsmall()))
+                                    .justify_between()
                                     .child(
-                                        Button::new("ht-apply-mins")
-                                            .label("Set Mins")
-                                            .xsmall()
-                                            .ghost()
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_white())
+                                            .child("Local CLI Harness"),
+                                    )
+                                    .child(chip_btn(
+                                        ("cli-scan", 0),
+                                        "Rescan CLIs".to_string(),
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_discovery(cx);
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.))
+                                    .children(presets.into_iter().enumerate().map(|(ix, hp)| {
+                                        chip_btn(
+                                            ("hp", ix),
+                                            hp.command_name().to_string(),
+                                            wb.harness_preset_draft == hp,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.harness_preset_draft = hp;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.))
+                                    .child(chip_btn(
+                                        ("hmode", 0),
+                                        "MCP Native".to_string(),
+                                        wb.harness_mode_draft == HarnessMode::Mcp,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.harness_mode_draft = HarnessMode::Mcp;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(chip_btn(
+                                        ("hmode", 1),
+                                        "Vision Loop".to_string(),
+                                        wb.harness_mode_draft == HarnessMode::VisionLoop,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.harness_mode_draft = HarnessMode::VisionLoop;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            // Timeout chips + custom mins
+                            .child(
+                                field(
+                                    "Run Timeout",
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.))
+                                                .children(HARNESS_TIMEOUT_PRESETS.iter().enumerate().map(
+                                                    |(ix, tp)| {
+                                                        let ms = tp.timeout_ms;
+                                                        chip_btn(
+                                                            ("htp", ix),
+                                                            tp.label.to_string(),
+                                                            wb.harness_timeout_ms_draft == ms,
+                                                            cx.listener(move |this, _, window, cx| {
+                                                                this.harness_timeout_ms_draft = ms;
+                                                                this.provider_inputs
+                                                                    .harness_custom_mins
+                                                                    .update(cx, |st, cx| {
+                                                                        st.set_value(
+                                                                            (ms / 60_000).to_string(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    });
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div().flex_1().child(
+                                                        Input::new(&wb.provider_inputs.harness_custom_mins)
+                                                            .xsmall(),
+                                                    ),
+                                                )
+                                                .child(chip_btn(
+                                                    ("ht-set", 0),
+                                                    "Set Mins".to_string(),
+                                                    false,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let mins = this
+                                                            .provider_inputs
+                                                            .harness_custom_mins
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .parse::<u64>()
+                                                            .unwrap_or(2);
+                                                        this.harness_timeout_ms_draft = if mins == 0 {
+                                                            0
+                                                        } else {
+                                                            (mins * 60_000).min(2_147_000_000)
+                                                        };
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                ),
+                            )
+                            .child(field("Binary Override", Input::new(&wb.provider_inputs.harness_binary).small()))
+                            .child(field("Model Override", Input::new(&wb.provider_inputs.harness_model).small()))
+                            .child(field("Extra CLI Args", Input::new(&wb.provider_inputs.harness_extra_args).small()))
+                            .when(wb.harness_preset_draft == HarnessPreset::Custom, |c| {
+                                c.child(field(
+                                    "Custom Command Template",
+                                    Input::new(&wb.provider_inputs.harness_custom_cmd).small(),
+                                ))
+                            })
+                            // Discovered local CLIs list
+                            .child(
+                                div()
+                                    .pt(px(4.))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .children(wb.discovered_harnesses.iter().map(|h| {
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.))
+                                            .text_color(if h.found {
+                                                theme::emerald_300()
+                                            } else {
+                                                theme::text_dim()
+                                            })
+                                            .child(if h.found {
+                                                format!(
+                                                    "✓ {} ({})",
+                                                    h.name,
+                                                    h.version
+                                                        .as_deref()
+                                                        .or(h.path.as_deref())
+                                                        .unwrap_or("installed")
+                                                )
+                                            } else {
+                                                format!("· {} — not on PATH", h.name)
+                                            })
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+
+                    ProvidersSubTab::Ollama => div()
+                        .rounded_xl()
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_white())
+                                        .child("Local Ollama (Vision + Tools)"),
+                                )
+                                .child(chip_btn(
+                                    ("ol-probe", 0),
+                                    "Probe".to_string(),
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.trigger_discovery(cx);
+                                    }),
+                                )),
+                        )
+                        .child(field("Ollama Base URL", Input::new(&wb.provider_inputs.ollama_base_url).small()))
+                        .child(field("Active Model", Input::new(&wb.provider_inputs.ollama_model).small()))
+                        .when_some(wb.ollama_discovery.as_ref(), |col, disc| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .children(disc.models.iter().enumerate().map(|(ix, m)| {
+                                        let mname = m.name.clone();
+                                        let caps = &m.capabilities;
+                                        div()
+                                            .id(("ol-m", ix))
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded_md()
+                                            .bg(theme::bg_white_03())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_white_06()))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.provider_inputs.ollama_model.update(cx, |st, cx| {
+                                                    st.set_value(mname.clone(), window, cx)
+                                                });
+                                            }))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::text_primary())
+                                                    .child(m.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(3.))
+                                                    .when(caps.vision, |b| b.child(cap_pill("VL", theme::emerald_300())))
+                                                    .when(caps.tools, |b| b.child(cap_pill("Tools", theme::sky_300())))
+                                                    .when(caps.thinking, |b| b.child(cap_pill("Think", theme::violet_300()))),
+                                            )
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().child(field("Context (num_ctx)", Input::new(&wb.provider_inputs.ollama_num_ctx).small())))
+                                .child(div().flex_1().child(field("Keep Alive", Input::new(&wb.provider_inputs.ollama_keep_alive).small()))),
+                        )
+                        .child(
+                            field(
+                                "Pull New Model",
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().child(Input::new(&wb.provider_inputs.ollama_pull_model).xsmall()))
+                                    .child(
+                                        div()
+                                            .id("ol-pull")
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded_md()
+                                            .bg(theme::sky_bg_soft())
+                                            .border_1()
+                                            .border_color(theme::sky_border())
+                                            .text_size(px(11.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::sky_300())
+                                            .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let mins = this
+                                                let tag = this
                                                     .provider_inputs
-                                                    .harness_custom_mins
+                                                    .ollama_pull_model
                                                     .read(cx)
                                                     .value()
                                                     .trim()
-                                                    .parse::<u64>()
-                                                    .unwrap_or(2);
-                                                this.harness_timeout_ms_draft =
-                                                    if mins == 0 { 0 } else { (mins * 60_000).min(2_147_000_000) };
+                                                    .to_string();
+                                                let url = this
+                                                    .provider_inputs
+                                                    .ollama_base_url
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if tag.is_empty() {
+                                                    return;
+                                                }
+                                                let rt = this.tokio_rt.clone();
+                                                let weak = cx.entity().downgrade();
+                                                this.provider_banner = Some((true, format!("Pulling {tag}…")));
                                                 cx.notify();
-                                            })),
+                                                cx.spawn(async move |_, cx| {
+                                                    let res = rt
+                                                        .spawn(async move {
+                                                            ollama::pull_ollama_model(&tag, Some(&url)).await
+                                                        })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(e.to_string()));
+                                                    let _ = weak.update(cx, |this, cx| match res {
+                                                        Ok(_) => {
+                                                            this.provider_banner =
+                                                                Some((true, "Ollama model pulled successfully!".into()));
+                                                            this.trigger_discovery(cx);
+                                                        }
+                                                        Err(e) => {
+                                                            this.provider_banner = Some((false, e));
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child("Pull"),
                                     ),
                             ),
-                    )
-                    .child(lbl_input("Binary Path Override", Input::new(&wb.provider_inputs.harness_binary).small()))
-                    .child(lbl_input("Model Override", Input::new(&wb.provider_inputs.harness_model).small()))
-                    .child(lbl_input("Extra Args", Input::new(&wb.provider_inputs.harness_extra_args).small()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(wb.discovered_harnesses.iter().map(|h| {
-                                div()
-                                    .text_xs()
-                                    .text_color(if h.found { status_green() } else { text_muted() })
-                                    .child(if h.found {
-                                        format!(
-                                            "✓ {} — {}",
-                                            h.name,
-                                            h.version.as_deref().unwrap_or(h.path.as_deref().unwrap_or("found"))
-                                        )
-                                    } else {
-                                        format!("· {} (not found)", h.name)
-                                    })
-                            })),
-                    )
-                    .into_any_element()
-            }
-
-            ProvidersSubTab::Ollama => div()
-                .p_3()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
-                .flex()
-                .flex_col()
-                .gap_2p5()
+                        )
+                        .into_any_element(),
+                })
+                // ---------------- SAVE & ACTIVATE BUTTON ----------------
                 .child(
                     div()
+                        .id("prov-save-btn")
+                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .justify_center()
+                        .px_3()
+                        .py(px(9.))
+                        .rounded_xl()
+                        .bg(theme::emerald_500())
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_dark())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::emerald_400()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_provider_settings(cx);
+                        }))
+                        .child("Save & Set Active Provider"),
+                )
+                // ---------------- APACHE GUACD DAEMON CARD ----------------
+                .child(
+                    div()
+                        .rounded_xl()
+                        .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .p(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(text_primary())
-                                .child("Local Ollama (Vision + Tools)"),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child("Apache guacd Daemon"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.))
+                                        .text_color(if guacd_ok {
+                                            theme::emerald_300()
+                                        } else {
+                                            theme::amber_300()
+                                        })
+                                        .child(if guacd_ok {
+                                            format!("ONLINE · {guacd_ms}ms")
+                                        } else {
+                                            "OFFLINE · SANDBOX OK".to_string()
+                                        }),
+                                ),
                         )
                         .child(
-                            Button::new("ol-refresh")
-                                .label("Probe Models")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_discovery(cx);
-                                })),
-                        ),
-                )
-                .child(lbl_input("Ollama URL", Input::new(&wb.provider_inputs.ollama_base_url).small()))
-                .child(lbl_input("Active Model", Input::new(&wb.provider_inputs.ollama_model).small()))
-                .when_some(wb.ollama_discovery.as_ref(), |col, disc| {
-                    col.children(disc.models.iter().enumerate().map(|(i, m)| {
-                        let mname = m.name.clone();
-                        let caps = &m.capabilities;
-                        let badges = format!(
-                            "{}{}{}",
-                            if caps.vision { "[Vision] " } else { "" },
-                            if caps.tools { "[Tools] " } else { "" },
-                            if caps.thinking { "[Think]" } else { "" },
-                        );
-                        Button::new(("ol-m", i))
-                            .label(format!("{}  {}", m.name, badges))
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.provider_inputs
-                                    .ollama_model
-                                    .update(cx, |st, cx| st.set_value(mname.clone(), window, cx));
-                            }))
-                    }))
-                })
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(2)
-                        .gap_2()
-                        .child(lbl_input("Context Size", Input::new(&wb.provider_inputs.ollama_num_ctx).small()))
-                        .child(lbl_input("Keep Alive", Input::new(&wb.provider_inputs.ollama_keep_alive).small())),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().flex_1().child(Input::new(&wb.provider_inputs.ollama_pull_model).xsmall()))
-                        .child(
-                            Button::new("ol-pull")
-                                .label("Pull Model")
-                                .xsmall()
-                                .primary()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let tag = this
-                                        .provider_inputs
-                                        .ollama_pull_model
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    let url = this
-                                        .provider_inputs
-                                        .ollama_base_url
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_string();
-                                    if tag.is_empty() {
-                                        return;
-                                    }
-                                    let rt = this.tokio_rt.clone();
-                                    let weak = cx.entity().downgrade();
-                                    this.show_toast(format!("Pulling {tag}..."), "info", cx);
-                                    cx.spawn(async move |_, cx| {
-                                        let res = rt
-                                            .spawn(async move { ollama::pull_ollama_model(&tag, Some(&url)).await })
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()));
-                                        let _ = weak.update(cx, |this, cx| match res {
-                                            Ok(_) => {
-                                                this.trigger_discovery(cx);
-                                                this.show_toast("Ollama model pull complete!", "info", cx);
-                                            }
-                                            Err(e) => this.show_toast(e, "warning", cx),
-                                        });
-                                    })
-                                    .detach();
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        })
-        // Apache guacd Daemon Configuration
-        .child(
-            div()
-                .p_2p5()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(text_primary()).child("Apache guacd Daemon"))
-                        .child(
                             div()
-                                .text_xs()
-                                .text_color(if wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false) {
-                                    status_green()
-                                } else {
-                                    accent_cyan()
-                                })
-                                .child(if wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false) {
-                                    "ONLINE"
-                                } else {
-                                    "OFFLINE / SANDBOX OK"
-                                }),
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().child(field("Host", Input::new(&wb.provider_inputs.guacd_host).xsmall())))
+                                .child(div().w(px(96.)).child(field("Port", Input::new(&wb.provider_inputs.guacd_port).xsmall()))),
                         ),
-                )
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(2)
-                        .gap_2()
-                        .child(lbl_input("guacd Host", Input::new(&wb.provider_inputs.guacd_host).xsmall()))
-                        .child(lbl_input("guacd Port", Input::new(&wb.provider_inputs.guacd_port).xsmall())),
                 ),
         )
-        // Save All Settings Action Button
+}
+
+fn field(label: &'static str, content: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
         .child(
-            Button::new("prov-save")
-                .label("Save & Activate Provider")
-                .small()
-                .primary()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.save_provider_settings(cx);
-                })),
+            div()
+                .text_size(px(10.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .child(label),
         )
-        .when(
-            wb.sanitized_config.agent.active_provider != ProviderId::LocalHarness,
-            |d| d,
-        )
+        .child(content)
+}
+
+fn chip_btn(
+    id: (&'static str, usize),
+    label: String,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(8.))
+        .py(px(4.))
+        .rounded_md()
+        .bg(if active {
+            theme::emerald_bg()
+        } else {
+            theme::bg_pill()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::emerald_border()
+        } else {
+            theme::border_subtle()
+        })
+        .font_family("Consolas")
+        .text_size(px(10.))
+        .text_color(if active {
+            theme::emerald_300()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::bg_pill_hover()))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn cap_pill(label: &'static str, col: gpui::Hsla) -> impl IntoElement + use<> {
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded_sm()
+        .bg(theme::bg_white_06())
+        .font_family("Consolas")
+        .text_size(px(9.))
+        .text_color(col)
+        .child(label)
 }

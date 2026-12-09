@@ -1,492 +1,817 @@
 use crate::state::AgentGuacWorkbench;
-use crate::theme::{
-    accent_cyan, bg_card, bg_elevated, border_subtle, status_red, text_muted, text_primary,
-};
+use crate::theme;
+use agentguac_core::guac::keysyms::WINDOWS_SHORTCUTS;
 use agentguac_core::store::config::CONFIG_STORE;
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::Disableable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::Sizable as _;
+use gpui_component::{Icon, IconName, Sizable as _};
+
+const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
+    ("win+l", "Win+L (Lock)"),
+    ("ctrl+alt+delete", "Ctrl+Alt+Del"),
+    ("alt+f4", "Alt+F4 (Close)"),
+];
 
 pub fn render_controls_tab(
     wb: &AgentGuacWorkbench,
     _window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
 ) -> impl IntoElement {
-    let sess = wb.active_session.clone();
-    let host_id = sess.as_ref().map(|s| s.host.id.clone());
-    let host_pub = host_id
-        .as_deref()
-        .and_then(|id| CONFIG_STORE.get_host(id))
-        .map(|h| agentguac_core::store::config::ConfigStore::to_public_host(&h));
-    let mcp_url = sess
+    let active_host = wb
+        .active_session
         .as_ref()
-        .map(|s| format!("http://127.0.0.1:{}/mcp?sessionId={}", wb.server_port, s.id))
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", wb.server_port));
+        .and_then(|s| CONFIG_STORE.get_host(&s.host.id));
+    let saved_regions = active_host
+        .as_ref()
+        .and_then(|h| h.saved_regions.clone())
+        .unwrap_or_default();
+    let guardrails = active_host
+        .as_ref()
+        .and_then(|h| h.guardrails.clone())
+        .unwrap_or_default();
+    let has_session = wb.active_session.is_some();
 
-    let quick_keys: &[(&str, &[&str])] = &[
-        ("Win", &["win"]),
-        ("Win+R", &["win", "r"]),
-        ("Alt+Tab", &["alt", "tab"]),
-        ("Alt+F4", &["alt", "f4"]),
-        ("Ctrl+C", &["ctrl", "c"]),
-        ("Ctrl+V", &["ctrl", "v"]),
-        ("Ctrl+S", &["ctrl", "s"]),
-        ("TaskMgr", &["ctrl", "shift", "esc"]),
-        ("Ctrl+Alt+Del", &["ctrl", "alt", "del"]),
-    ];
-
-    let recent_actions: Vec<_> = wb.recorded_actions.iter().rev().take(12).cloned().collect();
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", wb.server_port);
+    let rest_cmd = format!(
+        "curl -s http://127.0.0.1:{}/api/sessions",
+        wb.server_port
+    );
 
     div()
-        .id("controls-tab-scroll")
+        .id("controls-scroll")
         .size_full()
-        .p_3()
         .overflow_y_scrollbar()
-        .flex()
-        .flex_col()
-        .gap_3()
-        // Windows Key Deck
         .child(
             div()
-                .p_2p5()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
+                .w_full()
+                .p(px(12.))
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(14.))
+                // ---------------- 1. WINDOWS KEY DECK ----------------
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(text_primary())
-                        .child("Windows Shortcut Deck"),
+                    section_card(
+                        "Windows Key Deck",
+                        None,
+                        div()
+                            .w_full()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(6.))
+                            .children(WINDOWS_SHORTCUTS.iter().enumerate().map(|(ix, sc)| {
+                                let keys = sc.keys;
+                                div()
+                                    .id(("ctrl-sc", ix))
+                                    .w_full()
+                                    .px(px(9.))
+                                    .py(px(7.))
+                                    .rounded_lg()
+                                    .bg(theme::bg_white_03())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_white_06())
+                                            .border_color(theme::sky_border())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send_human_hotkey(keys, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(sc.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.))
+                                            .text_color(theme::sky_300())
+                                            .child(sc.combo),
+                                    )
+                            })),
+                    ),
                 )
+                // ---------------- 2. TEXT & INSTANT PASTE INJECTOR ----------------
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .children(quick_keys.iter().enumerate().map(|(i, (lbl, keys))| {
-                            let keys: Vec<&'static str> = keys.to_vec();
-                            Button::new(("deck-hk", i))
-                                .label(*lbl)
-                                .xsmall()
-                                .ghost()
-                                .disabled(sess.is_none())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send_human_hotkey(&keys, cx);
-                                }))
-                        })),
-                ),
-        )
-        // Text & Instant Paste Injector
-        .child(
-            div()
-                .p_2p5()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(text_primary())
-                        .child("Text & Instant Paste Injector"),
+                    section_card(
+                        "Text & Instant Paste Injector",
+                        None,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(Input::new(&wb.control_inputs.type_text).small())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                Checkbox::new("ctrl-enter")
+                                                    .checked(wb.control_submit_enter)
+                                                    .label("Enter")
+                                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                        this.control_submit_enter = *v;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Checkbox::new("ctrl-restore-cb")
+                                                    .checked(wb.control_restore_clipboard)
+                                                    .label("Restore CB")
+                                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                        this.control_restore_clipboard = *v;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("ctrl-paste-btn")
+                                                    .px(px(10.))
+                                                    .py(px(5.))
+                                                    .rounded_lg()
+                                                    .bg(theme::sky_bg_soft())
+                                                    .border_1()
+                                                    .border_color(theme::sky_border())
+                                                    .text_size(px(11.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::sky_300())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::sky_bg()))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.inject_text(true, window, cx);
+                                                    }))
+                                                    .child("Paste"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ctrl-type-btn")
+                                                    .px(px(10.))
+                                                    .py(px(5.))
+                                                    .rounded_lg()
+                                                    .bg(theme::emerald_500())
+                                                    .text_size(px(11.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_dark())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::emerald_400()))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.inject_text(false, window, cx);
+                                                    }))
+                                                    .child("Type Keys"),
+                                            ),
+                                    ),
+                            ),
+                    ),
                 )
-                .child(Input::new(&wb.control_inputs.type_text))
+                // ---------------- 3. FILE TRANSFER (AGENTGUAC RDP DRIVE) ----------------
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            Checkbox::new("ctrl-submit")
-                                .label("Submit Enter")
-                                .checked(wb.control_submit_enter)
-                                .on_click(cx.listener(|this, checked, _, cx| {
-                                    this.control_submit_enter = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("ctrl-restore-clip")
-                                .label("Restore Clipboard")
-                                .checked(wb.control_restore_clipboard)
-                                .on_click(cx.listener(|this, checked, _, cx| {
-                                    this.control_restore_clipboard = *checked;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            Button::new("ctrl-type-keys")
-                                .label("Type (Keys)")
-                                .xsmall()
-                                .ghost()
-                                .disabled(sess.is_none())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inject_text(false, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("ctrl-paste")
-                                .label("Instant Paste")
-                                .xsmall()
-                                .primary()
-                                .disabled(sess.is_none())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inject_text(true, cx);
-                                })),
-                        ),
-                ),
-        )
-        // RDP Shared File Transfers
-        .child(
-            div()
-                .p_2p5()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
+                    section_card(
+                        "File Transfer (AgentGuac Drive)",
+                        Some(
                             div()
-                                .text_xs()
+                                .id("ctrl-upload")
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .bg(theme::emerald_bg())
+                                .border_1()
+                                .border_color(theme::emerald_border())
+                                .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(text_primary())
-                                .child(format!("Shared Transfers ({})", wb.transferred_files.len())),
-                        )
-                        .child(
-                            Button::new("ctrl-upload-file")
-                                .label("Upload File...")
-                                .xsmall()
-                                .primary()
-                                .disabled(sess.is_none())
+                                .text_color(theme::emerald_300())
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_and_upload_file(cx);
-                                })),
+                                }))
+                                .child("+ Upload")
+                                .into_any_element(),
                         ),
-                )
-                .when(wb.transferred_files.is_empty(), |el| {
-                    el.child(
                         div()
-                            .text_xs()
-                            .text_color(text_muted())
-                            .child("Drop files onto desktop or click Upload File (max 25 MB)."),
-                    )
-                })
-                .children(wb.transferred_files.iter().enumerate().map(|(ix, f)| {
-                    let fpath = f.path.clone();
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .when(wb.transferred_files.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_dim())
+                                        .child(if has_session {
+                                            "Drop files onto the viewport or click + Upload (max 25 MB)."
+                                        } else {
+                                            "Connect to a session to stage files."
+                                        }),
+                                )
+                            })
+                            .children(wb.transferred_files.iter().enumerate().map(|(ix, f)| {
+                                let fname = f.name.clone();
+                                div()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .rounded_md()
+                                    .bg(theme::bg_white_03())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                Icon::new(IconName::File)
+                                                    .size(px(12.))
+                                                    .text_color(theme::sky_400()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::text_primary())
+                                                    .child(f.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_dim())
+                                                    .child(format!("{} KB", f.size.div_ceil(1024))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("file-del", ix))
+                                                    .p(px(3.))
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::rose_bg()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ref s) = this.active_session
+                                                            && let Some(path) = s.get_transferred_file_path(&fname)
+                                                        {
+                                                            let _ = std::fs::remove_file(path);
+                                                            this.refresh_all_snapshots(cx);
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Close)
+                                                            .size(px(11.))
+                                                            .text_color(theme::rose_300()),
+                                                    ),
+                                            ),
+                                    )
+                            })),
+                    ),
+                )
+                // ---------------- 4. NAMED REGIONS ----------------
+                .child(
+                    section_card(
+                        "Named Regions",
+                        None,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(Input::new(&wb.control_inputs.region_name).xsmall())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_x).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_y).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_w).xsmall()))
+                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_h).xsmall()))
+                                    .child(
+                                        div()
+                                            .id("ctrl-add-region")
+                                            .px(px(9.))
+                                            .py(px(4.))
+                                            .rounded_md()
+                                            .bg(theme::sky_bg_soft())
+                                            .border_1()
+                                            .border_color(theme::sky_border())
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::sky_300())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_saved_region(window, cx);
+                                            }))
+                                            .child("Save"),
+                                    ),
+                            )
+                            .children(saved_regions.into_iter().enumerate().map(|(ix, reg)| {
+                                let rname = reg.name.clone();
+                                let rname_del = reg.name.clone();
+                                let coords = format!("{}×{} @ ({}, {})", reg.width, reg.height, reg.x, reg.y);
+                                div()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .rounded_md()
+                                    .bg(theme::bg_white_03())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::sky_300())
+                                                    .child(reg.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::text_dim())
+                                                    .child(coords),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(("reg-copy", ix))
+                                                    .p(px(4.))
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::bg_white_06()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.copy_to_local("region", &rname, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Copy)
+                                                            .size(px(11.))
+                                                            .text_color(theme::text_muted()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("reg-del", ix))
+                                                    .p(px(4.))
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::rose_bg()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ref s) = this.active_session {
+                                                            let _ = CONFIG_STORE.delete_host_region(
+                                                                &s.host.id,
+                                                                &rname_del,
+                                                            );
+                                                            this.refresh_all_snapshots(cx);
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Close)
+                                                            .size(px(11.))
+                                                            .text_color(theme::rose_300()),
+                                                    ),
+                                            ),
+                                    )
+                            })),
+                    ),
+                )
+                // ---------------- 5. AGENT GUARDRAILS (#141310 Amber Card) ----------------
+                .child(
                     div()
-                        .p_1p5()
-                        .rounded_sm()
-                        .bg(bg_elevated())
+                        .rounded_xl()
+                        .bg(theme::bg_guardrail_card())
+                        .border_1()
+                        .border_color(theme::amber_border())
+                        .p(px(12.))
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
+                        .gap(px(10.))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(text_primary())
-                                .child(format!("{} ({} B)", f.name, f.size)),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(13.))
+                                        .text_color(theme::amber_400()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::amber_200())
+                                        .child("Agent Guardrails (Blocked for AI / MCP)"),
+                                ),
                         )
+                        // Quick Toggle Blocked Hotkey Presets
                         .child(
-                            Button::new(("del-file", ix))
-                                .label("Delete")
-                                .xsmall()
-                                .danger()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = std::fs::remove_file(&fpath);
-                                    this.refresh_all_snapshots(cx);
-                                })),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(GUARDRAIL_HOTKEY_PRESETS.into_iter().enumerate().map(
+                                    |(ix, (sig, label))| {
+                                        let active =
+                                            guardrails.blocked_hotkeys.iter().any(|k| k == sig);
+                                        div()
+                                            .id(("gr-preset", ix))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded_md()
+                                            .bg(if active {
+                                                theme::amber_bg()
+                                            } else {
+                                                theme::bg_white_03()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme::amber_border()
+                                            } else {
+                                                theme::border_subtle()
+                                            })
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if active {
+                                                theme::amber_200()
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_blocked_hotkey(sig, cx);
+                                            }))
+                                            .child(if active {
+                                                format!("✓ {label}")
+                                            } else {
+                                                label.to_string()
+                                            })
+                                    },
+                                )),
                         )
-                })),
+                        // Custom blocked hotkey input
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&wb.control_inputs.blocked_hotkey).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .id("gr-add-hk")
+                                        .px(px(9.))
+                                        .py(px(4.))
+                                        .rounded_md()
+                                        .bg(theme::amber_bg())
+                                        .border_1()
+                                        .border_color(theme::amber_border())
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::amber_200())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_blocked_hotkey(window, cx);
+                                        }))
+                                        .child("Block"),
+                                ),
+                        )
+                        // Protected No-Click Zones
+                        .child(
+                            div()
+                                .pt(px(6.))
+                                .border_t_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::amber_300())
+                                        .child("PROTECTED NO-CLICK ZONES"),
+                                )
+                                .child(Input::new(&wb.control_inputs.zone_name).xsmall())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_x).xsmall()))
+                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_y).xsmall()))
+                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_w).xsmall()))
+                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_h).xsmall()))
+                                        .child(
+                                            div()
+                                                .id("gr-add-zone")
+                                                .px(px(9.))
+                                                .py(px(4.))
+                                                .rounded_md()
+                                                .bg(theme::amber_bg())
+                                                .border_1()
+                                                .border_color(theme::amber_border())
+                                                .text_size(px(10.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme::amber_200())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.add_protected_zone(window, cx);
+                                                }))
+                                                .child("Add"),
+                                        ),
+                                )
+                                .children(guardrails.protected_zones.into_iter().enumerate().map(
+                                    |(ix, z)| {
+                                        let zname = z.name.clone();
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded_md()
+                                            .bg(theme::bg_white_03())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_size(px(10.))
+                                                    .text_color(theme::amber_200())
+                                                    .child(format!(
+                                                        "{} ({},{} {}×{})",
+                                                        z.name, z.x, z.y, z.width, z.height
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("zone-del", ix))
+                                                    .p(px(2.))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(ref s) = this.active_session {
+                                                            let mut cur = CONFIG_STORE
+                                                                .get_host(&s.host.id)
+                                                                .and_then(|h| h.guardrails)
+                                                                .unwrap_or_default();
+                                                            cur.protected_zones.retain(|p| p.name != zname);
+                                                            let _ = CONFIG_STORE.update_host_guardrails(
+                                                                &s.host.id,
+                                                                None,
+                                                                Some(cur.protected_zones),
+                                                            );
+                                                            this.refresh_all_snapshots(cx);
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Close)
+                                                            .size(px(11.))
+                                                            .text_color(theme::rose_300()),
+                                                    ),
+                                            )
+                                    },
+                                )),
+                        ),
+                )
+                // ---------------- 6. MCP & REST SNIPPETS ----------------
+                .child(
+                    section_card(
+                        "MCP & REST Endpoints",
+                        None,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(copy_snippet_row(
+                                wb,
+                                0,
+                                "mcp-url",
+                                "Streamable HTTP MCP",
+                                mcp_url,
+                                cx,
+                            ))
+                            .child(copy_snippet_row(
+                                wb,
+                                1,
+                                "rest-url",
+                                "REST Sessions API",
+                                rest_cmd,
+                                cx,
+                            )),
+                    ),
+                )
+                // ---------------- 7. RECORDED ACTIONS ----------------
+                .child(
+                    section_card(
+                        "Recorded Actions",
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("ctrl-replay")
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded_md()
+                                        .bg(theme::emerald_bg())
+                                        .border_1()
+                                        .border_color(theme::emerald_border())
+                                        .text_size(px(10.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::emerald_300())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.replay_recorded_actions(cx);
+                                        }))
+                                        .child("▶ Replay"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctrl-rec-clear")
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded_md()
+                                        .bg(theme::bg_white_03())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .text_size(px(10.))
+                                        .text_color(theme::text_muted())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(ref s) = this.active_session {
+                                                s.clear_recorded_actions();
+                                                this.refresh_all_snapshots(cx);
+                                            }
+                                        }))
+                                        .child("Clear"),
+                                )
+                                .into_any_element(),
+                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .when(wb.recorded_actions.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_dim())
+                                        .child("Actions executed on this session appear here for 1-click replay."),
+                                )
+                            })
+                            .children(wb.recorded_actions.iter().rev().take(12).map(|rec| {
+                                div()
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded_md()
+                                    .bg(theme::bg_white_03())
+                                    .font_family("Consolas")
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_secondary())
+                                    .child(rec.label.clone())
+                            })),
+                    ),
+                ),
         )
-        // Named Regions & Guardrails when host active
-        .when_some(host_pub, |col, hp| {
-            let hid_reg_del = hp.id.clone();
-            let hid_hk_del = hp.id.clone();
-            let hid_zone_del = hp.id.clone();
-            col.child(
-                div()
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(bg_card())
-                    .border_1()
-                    .border_color(border_subtle())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(text_primary())
-                            .child(format!("Named Regions ({})", hp.saved_regions.len())),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(5)
-                            .gap_1()
-                            .child(Input::new(&wb.control_inputs.region_name).xsmall())
-                            .child(Input::new(&wb.control_inputs.region_x).xsmall())
-                            .child(Input::new(&wb.control_inputs.region_y).xsmall())
-                            .child(Input::new(&wb.control_inputs.region_w).xsmall())
-                            .child(Input::new(&wb.control_inputs.region_h).xsmall()),
-                    )
-                    .child(
-                        Button::new("ctrl-save-reg")
-                            .label("Save Region")
-                            .xsmall()
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_saved_region(cx);
-                            })),
-                    )
-                    .children(hp.saved_regions.into_iter().enumerate().map(|(ix, r)| {
-                        let hid = hid_reg_del.clone();
-                        let rname = r.name.clone();
-                        div()
-                            .p_1p5()
-                            .rounded_sm()
-                            .bg(bg_elevated())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(text_primary())
-                                    .child(format!("{} ({},{} {}×{})", r.name, r.x, r.y, r.width, r.height)),
-                            )
-                            .child(
-                                Button::new(("del-reg", ix))
-                                    .label("×")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = CONFIG_STORE.delete_host_region(&hid, &rname);
-                                        this.refresh_all_snapshots(cx);
-                                    })),
-                            )
-                    })),
-            )
-            .child(
-                div()
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(bg_card())
-                    .border_1()
-                    .border_color(border_subtle())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(text_primary())
-                            .child("Agent Guardrails"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().flex_1().child(Input::new(&wb.control_inputs.blocked_hotkey).xsmall()))
-                            .child(
-                                Button::new("ctrl-add-hk")
-                                    .label("Block Hotkey")
-                                    .xsmall()
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_blocked_hotkey(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(hp.guardrails.blocked_hotkeys.iter().enumerate().map(|(ix, hk)| {
-                                let hid = hid_hk_del.clone();
-                                let hk_val = hk.clone();
-                                Button::new(("blk-hk", ix))
-                                    .label(format!("{hk} ×"))
-                                    .xsmall()
-                                    .danger()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(h) = CONFIG_STORE.get_host(&hid) {
-                                            let next: Vec<_> = h
-                                                .guardrails
-                                                .unwrap_or_default()
-                                                .blocked_hotkeys
-                                                .into_iter()
-                                                .filter(|x| x != &hk_val)
-                                                .collect();
-                                            let _ = CONFIG_STORE.update_host_guardrails(&hid, Some(next), None);
-                                            this.refresh_all_snapshots(cx);
-                                        }
-                                    }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(5)
-                            .gap_1()
-                            .child(Input::new(&wb.control_inputs.zone_name).xsmall())
-                            .child(Input::new(&wb.control_inputs.zone_x).xsmall())
-                            .child(Input::new(&wb.control_inputs.zone_y).xsmall())
-                            .child(Input::new(&wb.control_inputs.zone_w).xsmall())
-                            .child(Input::new(&wb.control_inputs.zone_h).xsmall()),
-                    )
-                    .child(
-                        Button::new("ctrl-add-zone")
-                            .label("Protect Zone")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_protected_zone(cx);
-                            })),
-                    )
-                    .children(hp.guardrails.protected_zones.into_iter().enumerate().map(|(ix, z)| {
-                        let hid = hid_zone_del.clone();
-                        div()
-                            .p_1p5()
-                            .rounded_sm()
-                            .bg(bg_elevated())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(status_red())
-                                    .child(format!("Zone {} ({},{} {}×{})", z.name, z.x, z.y, z.width, z.height)),
-                            )
-                            .child(
-                                Button::new(("del-zone", ix))
-                                    .label("×")
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(h) = CONFIG_STORE.get_host(&hid) {
-                                            let next: Vec<_> = h
-                                                .guardrails
-                                                .unwrap_or_default()
-                                                .protected_zones
-                                                .into_iter()
-                                                .enumerate()
-                                                .filter(|(i, _)| *i != ix)
-                                                .map(|(_, v)| v)
-                                                .collect();
-                                            let _ = CONFIG_STORE.update_host_guardrails(&hid, None, Some(next));
-                                            this.refresh_all_snapshots(cx);
-                                        }
-                                    })),
-                            )
-                    })),
-            )
-        })
-        // MCP Endpoint + Recorded Actions
+}
+
+fn section_card(
+    title: &'static str,
+    header_right: Option<gpui::AnyElement>,
+    body: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .rounded_xl()
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .p(px(12.))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
         .child(
             div()
-                .p_2p5()
-                .rounded_md()
-                .bg(bg_card())
-                .border_1()
-                .border_color(border_subtle())
                 .flex()
-                .flex_col()
+                .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(text_primary()).child("MCP Streamable HTTP"))
-                        .child(
-                            Button::new("ctrl-copy-mcp")
-                                .label("Copy URL")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                                        let _ = cb.set_text(mcp_url.clone());
-                                    }
-                                    this.show_toast("Copied MCP URL to clipboard", "info", cx);
-                                })),
-                        ),
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(title),
+                )
+                .when_some(header_right, |h, r| h.child(r)),
+        )
+        .child(body)
+}
+
+fn copy_snippet_row(
+    wb: &AgentGuacWorkbench,
+    ix: usize,
+    tag: &'static str,
+    label: &'static str,
+    value: String,
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    let copied = wb.is_copied(tag);
+    let val_copy = value.clone();
+    div()
+        .px(px(9.))
+        .py(px(6.))
+        .rounded_lg()
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(theme::text_dim())
+                        .child(label),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(accent_cyan())
-                        .child(if let Some(ref s) = wb.active_session {
-                            format!("http://127.0.0.1:{}/mcp?sessionId={}", wb.server_port, s.id)
-                        } else {
-                            format!("http://127.0.0.1:{}/mcp", wb.server_port)
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .pt_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(text_muted())
-                                .child(format!("Recorded Actions ({})", wb.recorded_actions.len())),
-                        )
-                        .child(
-                            Button::new("ctrl-clear-act")
-                                .label("Clear")
-                                .xsmall()
-                                .ghost()
-                                .disabled(wb.recorded_actions.is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ref s) = this.active_session {
-                                        s.clear_recorded_actions();
-                                    }
-                                    this.refresh_all_snapshots(cx);
-                                })),
-                        ),
-                )
-                .children(recent_actions.into_iter().map(|a| {
-                    div()
-                        .text_xs()
-                        .text_color(text_muted())
-                        .child(format!("• {}", a.label))
-                })),
+                        .truncate()
+                        .font_family("Consolas")
+                        .text_size(px(10.))
+                        .text_color(theme::emerald_300())
+                        .child(value),
+                ),
+        )
+        .child(
+            div()
+                .id(("copy-snip", ix))
+                .flex_none()
+                .px(px(7.))
+                .py(px(3.))
+                .rounded_md()
+                .bg(theme::bg_white_06())
+                .text_size(px(10.))
+                .text_color(if copied {
+                    theme::emerald_300()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_to_local(tag, &val_copy, cx);
+                }))
+                .child(if copied { "Copied" } else { "Copy" }),
         )
 }

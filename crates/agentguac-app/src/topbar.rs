@@ -1,618 +1,1244 @@
 use crate::state::AgentGuacWorkbench;
-use crate::theme::{
-    ScaleMode, accent_cyan, accent_indigo, bg_card, bg_elevated, bg_surface, border_subtle,
-    status_green, status_red, text_muted, text_primary,
-};
-use agentguac_core::types::{ControlMode, HostProtocol, MonitorPreset};
+use crate::theme::{self, ScaleMode, SidebarTab};
+use agentguac_core::types::{ControlMode, HostProtocol};
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder as _, px, rgba,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
-use gpui_component::{IconName, Sizable as _};
-
-fn pill_btn(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-) -> Button {
-    let b = Button::new(id).label(label).xsmall();
-    if active { b.primary() } else { b.ghost() }
-}
+use gpui_component::{Icon, IconName, Sizable as _};
 
 pub fn render_topbar(
     wb: &AgentGuacWorkbench,
     _window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
 ) -> impl IntoElement {
-    let session = wb.active_session.as_ref().map(|s| s.get_info());
-    let has_sess = session.is_some();
+    let active_info = wb.active_session.as_ref().map(|s| s.get_info());
+    let is_connected = active_info.as_ref().map(|i| i.connected).unwrap_or(false);
+    let is_connecting = wb
+        .active_session
+        .as_ref()
+        .map(|s| s.is_connecting())
+        .unwrap_or(false);
+    let current_mode = active_info
+        .as_ref()
+        .map(|i| i.control_mode)
+        .unwrap_or(ControlMode::Copilot);
+
+    let guacd_ok = wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false);
+    let guacd_ms = wb
+        .guacd_probe
+        .as_ref()
+        .and_then(|p| p.latency_ms)
+        .unwrap_or(0);
 
     div()
+        .h(px(48.))
         .w_full()
-        .h(px(46.))
+        .flex_none()
+        .bg(theme::bg_topbar())
+        .border_b_1()
+        .border_color(theme::border_hairline())
         .px_3()
         .flex()
         .items_center()
         .justify_between()
-        .bg(bg_surface())
-        .border_b_1()
-        .border_color(border_subtle())
-        // Left: Brand + Active Session Badge + Detach/End
+        .gap_2()
+        // ---------------- LEFT CLUSTER ----------------
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
+                // Brand button (clicks back to Mission Control / Detach)
                 .child(
                     div()
-                        .id("brand-logo")
-                        .cursor_pointer()
+                        .id("topbar-brand")
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(bg_card())
-                        .border_1()
-                        .border_color(border_subtle())
+                        .gap_2()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_white_03()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.active_session.is_some() {
                                 this.detach_session(window, cx);
+                            } else {
+                                this.host_switcher_open = false;
+                                this.clipboard_popover_open = false;
+                                this.display_popover_open = false;
+                                cx.notify();
                             }
                         }))
-                        .child(div().size(px(8.)).rounded_full().bg(accent_indigo()))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(text_primary())
+                                .size(px(28.))
+                                .rounded(px(8.))
+                                .bg(linear_gradient(
+                                    135.,
+                                    linear_color_stop(theme::emerald_500(), 0.),
+                                    linear_color_stop(theme::teal_600(), 1.),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::LayoutDashboard)
+                                        .size(px(15.))
+                                        .text_color(theme::text_white()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_white())
                                 .child("AgentGuac"),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(accent_cyan())
-                                .child("NATIVE"),
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(theme::emerald_bg())
+                                .border_1()
+                                .border_color(theme::emerald_border())
+                                .text_size(px(9.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::emerald_300())
+                                .child("GUAC"),
                         ),
                 )
-                .when_some(session.as_ref(), |row, info| {
-                    let proto_label = match info.protocol {
+                // Hairline divider
+                .child(div().w(px(1.)).h(px(20.)).bg(theme::border_hairline()))
+                // Always-visible Host / Session Picker
+                .child(
+                    div()
+                        .id("topbar-host-switcher")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded_lg()
+                        .bg(if wb.host_switcher_open {
+                            theme::bg_pill_hover()
+                        } else {
+                            theme::bg_pill()
+                        })
+                        .border_1()
+                        .border_color(if wb.host_switcher_open {
+                            theme::emerald_border()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.host_switcher_open = !this.host_switcher_open;
+                            this.clipboard_popover_open = false;
+                            this.display_popover_open = false;
+                            cx.notify();
+                        }))
+                        .child(div().size(px(7.)).rounded_full().bg(if is_connected {
+                            theme::emerald_400()
+                        } else if is_connecting {
+                            theme::amber_400()
+                        } else {
+                            theme::text_dim()
+                        }))
+                        .child(
+                            div()
+                                .max_w(px(180.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if active_info.is_some() {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(
+                                    active_info
+                                        .as_ref()
+                                        .map(|i| i.host_name.clone())
+                                        .unwrap_or_else(|| "Select Windows PC…".to_string()),
+                                ),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(12.))
+                                .text_color(theme::text_muted()),
+                        ),
+                )
+                // Resolution/protocol pill when connected OR guacd daemon pill on Mission Control
+                .child(if let Some(ref info) = active_info {
+                    let proto = match info.protocol {
                         HostProtocol::Sandbox => "SANDBOX",
                         HostProtocol::Rdp => "RDP",
                         HostProtocol::Vnc => "VNC",
                     };
-                    let sess_id_end = info.id.clone();
-                    row.child(
-                        div()
-                            .id("top-host-switcher")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(bg_card())
-                            .border_1()
-                            .border_color(if wb.host_switcher_open {
-                                accent_indigo()
-                            } else {
-                                border_subtle()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.host_switcher_open = !this.host_switcher_open;
-                                this.clipboard_popover_open = false;
-                                this.display_popover_open = false;
-                                cx.notify();
-                            }))
-                            .child(div().size(px(7.)).rounded_full().bg(if info.connected {
-                                status_green()
-                            } else {
-                                status_red()
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(text_primary())
-                                    .child(info.host_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded_sm()
-                                    .bg(bg_elevated())
-                                    .text_color(accent_cyan())
-                                    .text_xs()
-                                    .child(proto_label),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(text_muted())
-                                    .child(format!("{}×{} ▾", info.width, info.height)),
-                            ),
-                    )
-                    .child(
-                        Button::new("top-detach")
-                            .label("Detach")
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Return to Mission Control while keeping this session running headless for AI/MCP agents")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.detach_session(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("top-end-session")
-                            .label("End")
-                            .xsmall()
-                            .danger()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.end_session(&sess_id_end, window, cx);
-                            })),
-                    )
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded_md()
+                        .bg(theme::bg_white_03())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .font_family("Consolas")
+                        .text_size(px(11.))
+                        .text_color(theme::text_muted())
+                        .child(format!("{}×{} · {proto}", info.width, info.height))
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("topbar-guacd-pill")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded_md()
+                        .bg(if guacd_ok {
+                            theme::emerald_bg_soft()
+                        } else {
+                            theme::amber_bg()
+                        })
+                        .border_1()
+                        .border_color(if guacd_ok {
+                            theme::emerald_border()
+                        } else {
+                            theme::amber_border()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_sidebar = true;
+                            this.sidebar_tab = SidebarTab::Providers;
+                            cx.notify();
+                        }))
+                        .child(div().size(px(6.)).rounded_full().bg(if guacd_ok {
+                            theme::emerald_400()
+                        } else {
+                            theme::amber_400()
+                        }))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(10.))
+                                .text_color(if guacd_ok {
+                                    theme::emerald_300()
+                                } else {
+                                    theme::amber_300()
+                                })
+                                .child(if guacd_ok {
+                                    format!("guacd {guacd_ms}ms")
+                                } else {
+                                    "guacd offline".to_string()
+                                }),
+                        )
+                        .into_any_element()
                 }),
         )
-        // Center: Control Mode Segmented Bar
-        .when_some(session.as_ref(), |bar, info| {
-            let mode = info.control_mode;
-            let modes = [
-                ("cm-human", "Human", ControlMode::Human),
-                ("cm-copilot", "Co-Pilot", ControlMode::Copilot),
-                ("cm-auto", "Auto", ControlMode::Autonomous),
-                ("cm-watch", "Watch", ControlMode::Watch),
-            ];
+        // ---------------- CENTER CLUSTER (Control Mode Switcher) ----------------
+        .when(active_info.is_some(), |bar| {
             bar.child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(bg_card())
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded_lg()
+                    .bg(rgba(0x0a0d13ff))
                     .border_1()
-                    .border_color(border_subtle())
-                    .children(modes.into_iter().map(|(id, label, m)| {
-                        pill_btn(id, label, mode == m).on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(ref s) = this.active_session {
-                                s.set_control_mode(m);
-                                this.refresh_all_snapshots(cx);
-                            }
-                        }))
-                    })),
+                    .border_color(theme::border_hairline())
+                    .children([
+                        control_mode_pill(
+                            0,
+                            "Human",
+                            ControlMode::Human,
+                            current_mode,
+                            theme::sky_bg(),
+                            theme::sky_border(),
+                            theme::sky_300(),
+                            cx,
+                        ),
+                        control_mode_pill(
+                            1,
+                            "Co-Pilot",
+                            ControlMode::Copilot,
+                            current_mode,
+                            theme::amber_bg(),
+                            theme::amber_border(),
+                            theme::amber_300(),
+                            cx,
+                        ),
+                        control_mode_pill(
+                            2,
+                            "Auto",
+                            ControlMode::Autonomous,
+                            current_mode,
+                            theme::emerald_bg(),
+                            theme::emerald_border(),
+                            theme::emerald_300(),
+                            cx,
+                        ),
+                        control_mode_pill(
+                            3,
+                            "Watch",
+                            ControlMode::Watch,
+                            current_mode,
+                            theme::bg_white_06(),
+                            theme::border_strong(),
+                            theme::text_primary(),
+                            cx,
+                        ),
+                    ]),
             )
         })
-        // Right: Quick Keys, Clipboard, Grid, Scale, Display, PNG, Sidebar
+        // ---------------- RIGHT CLUSTER ----------------
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .when(has_sess, |row| {
-                    row.child(
-                        Button::new("top-hk-win")
-                            .label("Win")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_human_hotkey(&["win"], cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("top-hk-winr")
-                            .label("Win+R")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_human_hotkey(&["win", "r"], cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("top-hk-cad")
-                            .label("CAD")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.send_human_hotkey(&["ctrl", "alt", "del"], cx);
-                            })),
-                    )
-                    .child(
-                        pill_btn("top-clip", "Clip", wb.clipboard_popover_open).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.clipboard_popover_open = !this.clipboard_popover_open;
-                                this.display_popover_open = false;
-                                if this.clipboard_popover_open
-                                    && let Some(ref s) = this.active_session {
-                                        let txt = s.clipboard_text();
-                                        this.clipboard_input
-                                            .update(cx, |st, cx| st.set_value(txt, window, cx));
-                                    }
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        pill_btn("top-grid", "Grid", wb.show_grid).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.show_grid = !this.show_grid;
-                                cx.notify();
-                            },
-                        )),
-                    )
+                .gap(px(5.))
+                .when(active_info.is_some(), |r| {
+                    let scale_label = match wb.scale_mode {
+                        ScaleMode::Fit => "FIT",
+                        ScaleMode::Fill => "FILL",
+                        ScaleMode::Native => "1:1",
+                    };
+                    r.child(hotkey_chip(
+                        "tb-win",
+                        "Win",
+                        theme::sky_bg_soft(),
+                        theme::sky_border(),
+                        theme::sky_300(),
+                        &["win"],
+                        cx,
+                    ))
+                    .child(hotkey_chip(
+                        "tb-run",
+                        "Run",
+                        theme::emerald_bg_soft(),
+                        theme::emerald_border(),
+                        theme::emerald_300(),
+                        &["win", "r"],
+                        cx,
+                    ))
+                    .child(hotkey_chip(
+                        "tb-cad",
+                        "CAD",
+                        theme::amber_bg(),
+                        theme::amber_border(),
+                        theme::amber_300(),
+                        &["ctrl", "alt", "delete"],
+                        cx,
+                    ))
+                    .child(div().w(px(1.)).h(px(18.)).bg(theme::border_hairline()))
+                    // Clipboard Sync popover trigger
                     .child(
                         div()
+                            .id("tb-clipboard")
                             .flex()
                             .items_center()
-                            .gap_0p5()
-                            .px_1()
-                            .py_0p5()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .py(px(4.))
                             .rounded_md()
-                            .bg(bg_card())
+                            .bg(if wb.clipboard_popover_open {
+                                theme::bg_tab_active()
+                            } else {
+                                theme::bg_pill()
+                            })
                             .border_1()
-                            .border_color(border_subtle())
+                            .border_color(if wb.clipboard_popover_open {
+                                theme::sky_border()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .text_size(px(11.))
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clipboard_popover_open = !this.clipboard_popover_open;
+                                this.display_popover_open = false;
+                                this.host_switcher_open = false;
+                                if this.clipboard_popover_open
+                                    && let Some(ref s) = this.active_session
+                                {
+                                    let clip = s.clipboard_text();
+                                    this.clipboard_input
+                                        .update(cx, |st, cx| st.set_value(clip, window, cx));
+                                }
+                                cx.notify();
+                            }))
                             .child(
-                                pill_btn("top-fit", "FIT", wb.scale_mode == ScaleMode::Fit).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.scale_mode = ScaleMode::Fit;
-                                        cx.notify();
-                                    }),
-                                ),
+                                Icon::new(IconName::Copy)
+                                    .size(px(12.))
+                                    .text_color(theme::text_muted()),
                             )
-                            .child(
-                                pill_btn("top-fill", "FILL", wb.scale_mode == ScaleMode::Fill).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.scale_mode = ScaleMode::Fill;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                pill_btn("top-1to1", "1:1", wb.scale_mode == ScaleMode::Native).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.scale_mode = ScaleMode::Native;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
+                            .child("Clip"),
                     )
+                    // Coordinate Grid toggle
                     .child(
-                        pill_btn("top-display", "Display", wb.display_popover_open).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        div()
+                            .id("tb-grid")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded_md()
+                            .bg(if wb.show_grid {
+                                theme::sky_bg()
+                            } else {
+                                theme::bg_pill()
+                            })
+                            .border_1()
+                            .border_color(if wb.show_grid {
+                                theme::sky_border()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if wb.show_grid {
+                                theme::sky_300()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_grid = !this.show_grid;
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::Frame).size(px(12.)).text_color(
+                                if wb.show_grid {
+                                    theme::sky_300()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            ))
+                            .child("Grid"),
+                    )
+                    // FIT / FILL / 1:1 Emerald Monospace Cycle Pill
+                    .child(
+                        div()
+                            .id("tb-scale")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded_md()
+                            .bg(theme::emerald_bg_soft())
+                            .border_1()
+                            .border_color(theme::emerald_border())
+                            .font_family("Consolas")
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::emerald_300())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::emerald_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scale_mode = match this.scale_mode {
+                                    ScaleMode::Fit => ScaleMode::Fill,
+                                    ScaleMode::Fill => ScaleMode::Native,
+                                    ScaleMode::Native => ScaleMode::Fit,
+                                };
+                                cx.notify();
+                            }))
+                            .child(scale_label),
+                    )
+                    // Display & Multi-Monitor popover trigger
+                    .child(
+                        div()
+                            .id("tb-display")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded_md()
+                            .bg(if wb.display_popover_open {
+                                theme::bg_tab_active()
+                            } else {
+                                theme::bg_pill()
+                            })
+                            .border_1()
+                            .border_color(if wb.display_popover_open {
+                                theme::emerald_border()
+                            } else {
+                                theme::border_hairline()
+                            })
+                            .text_size(px(11.))
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.display_popover_open = !this.display_popover_open;
                                 this.clipboard_popover_open = false;
+                                this.host_switcher_open = false;
                                 cx.notify();
-                            }),
-                        ),
+                            }))
+                            .child("Display")
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(11.))
+                                    .text_color(theme::text_muted()),
+                            ),
                     )
+                    // PNG Snapshot
                     .child(
-                        Button::new("top-png")
-                            .label("PNG")
-                            .xsmall()
-                            .ghost()
+                        div()
+                            .id("tb-snap")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded_md()
+                            .bg(theme::bg_pill())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .text_size(px(11.))
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_pill_hover()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_png_snapshot(cx);
-                            })),
+                            }))
+                            .child("PNG"),
                     )
+                    // Fullscreen toggle
+                    .child(
+                        div()
+                            .id("tb-fullscreen")
+                            .p(px(5.))
+                            .rounded_md()
+                            .bg(theme::bg_pill())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                            .on_click(cx.listener(|_this, _, window, _cx| {
+                                window.toggle_fullscreen();
+                            }))
+                            .child(
+                                Icon::new(IconName::Maximize)
+                                    .size(px(12.))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    )
+                    .child(div().w(px(1.)).h(px(18.)).bg(theme::border_hairline()))
                 })
+                // AI Sidebar Toggle Button
                 .child(
-                    Button::new("top-sidebar-toggle")
-                        .icon(if wb.show_sidebar {
-                            IconName::PanelRightClose
+                    div()
+                        .id("tb-ai-sidebar")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded_lg()
+                        .bg(if wb.show_sidebar {
+                            theme::emerald_bg()
                         } else {
-                            IconName::PanelRightOpen
+                            theme::bg_pill()
                         })
-                        .xsmall()
-                        .ghost()
+                        .border_1()
+                        .border_color(if wb.show_sidebar {
+                            theme::emerald_border()
+                        } else {
+                            theme::border_hairline()
+                        })
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if wb.show_sidebar {
+                            theme::emerald_300()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(if wb.show_sidebar {
+                                theme::emerald_bg()
+                            } else {
+                                theme::bg_pill_hover()
+                            })
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = !this.show_sidebar;
                             cx.notify();
-                        })),
+                        }))
+                        .child(Icon::new(IconName::Bot).size(px(13.)).text_color(
+                            if wb.show_sidebar {
+                                theme::emerald_300()
+                            } else {
+                                theme::text_muted()
+                            },
+                        ))
+                        .child("AI"),
                 ),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn control_mode_pill(
+    ix: usize,
+    label: &'static str,
+    mode: ControlMode,
+    current: ControlMode,
+    active_bg: gpui::Hsla,
+    active_border: gpui::Hsla,
+    active_text: gpui::Hsla,
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = mode == current;
+    div()
+        .id(("tb-mode", ix))
+        .px(px(10.))
+        .py(px(4.))
+        .rounded_md()
+        .text_size(px(11.))
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .bg(if active {
+            active_bg
+        } else {
+            rgba(0x00000000).into()
+        })
+        .border_1()
+        .border_color(if active {
+            active_border
+        } else {
+            rgba(0x00000000).into()
+        })
+        .text_color(if active {
+            active_text
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.text_color(theme::text_primary()).bg(theme::bg_white_03())
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(ref s) = this.active_session {
+                s.set_control_mode(mode);
+                this.refresh_all_snapshots(cx);
+            }
+        }))
+        .child(label)
+}
+
+fn hotkey_chip(
+    id: &'static str,
+    label: &'static str,
+    bg: gpui::Hsla,
+    border: gpui::Hsla,
+    text: gpui::Hsla,
+    keys: &'static [&'static str],
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .px(px(7.))
+        .py(px(4.))
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family("Consolas")
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(text)
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.send_human_hotkey(keys, cx);
+        }))
+        .child(label)
+}
+
+/// Floating popovers anchored directly under the TopBar with transparent click-away backdrop.
 pub fn render_topbar_popovers(
     wb: &AgentGuacWorkbench,
     _window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
-) -> Option<impl IntoElement> {
-    if !wb.clipboard_popover_open && !wb.display_popover_open && !wb.host_switcher_open {
+) -> Option<AnyElement> {
+    if !wb.host_switcher_open && !wb.clipboard_popover_open && !wb.display_popover_open {
         return None;
     }
 
+    let mut layer = div()
+        .id("topbar-popover-backdrop")
+        .absolute()
+        .top(px(48.))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.host_switcher_open = false;
+                this.clipboard_popover_open = false;
+                this.display_popover_open = false;
+                cx.notify();
+            }),
+        );
+
+    // 1. Host / Session Switcher Dropdown
     if wb.host_switcher_open {
-        let hosts = wb.hosts.clone();
-        let active_hid = wb.active_session.as_ref().map(|s| s.host.id.clone());
-        return Some(
+        let active_host_id = wb.active_session.as_ref().map(|s| s.host.id.clone());
+        let active_sess_id = wb.active_session_id.clone();
+
+        layer = layer.child(
             div()
-                .id("topbar-host-popover")
+                .id("popover-host-switcher")
                 .absolute()
-                .top(px(52.))
-                .left(px(120.))
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .top(px(6.))
+                .left(px(164.))
+                .w(px(304.))
+                .rounded_xl()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .w(px(300.))
-                        .p_2p5()
-                        .rounded_lg()
-                        .bg(bg_card())
-                        .border_1()
-                        .border_color(border_subtle())
-                        .shadow_lg()
                         .flex()
-                        .flex_col()
-                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(theme::border_subtle())
                         .child(
                             div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dim())
+                                .child("REMOTE WINDOWS TARGETS"),
+                        )
+                        .child(
+                            div()
+                                .id("sw-add-pc")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded_md()
+                                .bg(theme::emerald_bg())
+                                .border_1()
+                                .border_color(theme::emerald_border())
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::emerald_300())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_host_modal(window, cx);
+                                }))
+                                .child("+ Add PC"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(wb.hosts.iter().enumerate().map(|(ix, host)| {
+                            let hid = host.id.clone();
+                            let is_active = active_host_id.as_deref() == Some(host.id.as_str());
+                            let has_session = wb.sessions.iter().any(|s| s.host_id == host.id);
+                            let proto = match host.protocol {
+                                HostProtocol::Sandbox => "SANDBOX",
+                                HostProtocol::Rdp => "RDP",
+                                HostProtocol::Vnc => "VNC",
+                            };
+                            let subtitle = if host.protocol == HostProtocol::Sandbox {
+                                "Built-in Windows 11 Simulator".to_string()
+                            } else {
+                                format!("{}:{} · {proto}", host.hostname, host.port)
+                            };
+                            div()
+                                .id(("sw-host", ix))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .pb_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(text_primary())
-                                        .child("Switch Host / Session"),
-                                )
-                                .child(
-                                    Button::new("hs-close")
-                                        .icon(IconName::Close)
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.host_switcher_open = false;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .children(hosts.into_iter().enumerate().map(|(ix, h)| {
-                            let is_cur = active_hid.as_deref() == Some(h.id.as_str());
-                            let hid = h.id.clone();
-                            Button::new(("hs-item", ix))
-                                .label(format!(
-                                    "{} ({})",
-                                    h.name,
-                                    if h.protocol == HostProtocol::Sandbox {
-                                        "Sandbox"
-                                    } else if h.protocol == HostProtocol::Vnc {
-                                        "VNC"
-                                    } else {
-                                        "RDP"
-                                    }
-                                ))
-                                .xsmall()
-                                .with_variant(if is_cur {
-                                    gpui_component::button::ButtonVariant::Primary
+                                .px_2()
+                                .py(px(6.))
+                                .rounded_lg()
+                                .bg(if is_active {
+                                    theme::emerald_bg_soft()
                                 } else {
-                                    gpui_component::button::ButtonVariant::Ghost
+                                    rgba(0x00000000).into()
                                 })
+                                .border_1()
+                                .border_color(if is_active {
+                                    theme::emerald_border()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_white_06()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.host_switcher_open = false;
                                     this.launch_host(&hid, window, cx);
                                 }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(div().size(px(7.)).rounded_full().bg(if is_active {
+                                            theme::emerald_400()
+                                        } else if has_session {
+                                            theme::sky_400()
+                                        } else {
+                                            theme::text_dim()
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_primary())
+                                                        .child(host.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(10.))
+                                                        .font_family("Consolas")
+                                                        .text_color(theme::text_dim())
+                                                        .child(subtitle),
+                                                ),
+                                        ),
+                                )
+                                .when(has_session && !is_active, |row| {
+                                    row.child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(theme::sky_bg())
+                                            .text_size(px(9.))
+                                            .text_color(theme::sky_300())
+                                            .child("LIVE"),
+                                    )
+                                })
                         })),
+                )
+                .when_some(active_sess_id, |card, sid| {
+                    card.child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("sw-detach")
+                                    .flex_1()
+                                    .py(px(6.))
+                                    .rounded_lg()
+                                    .bg(theme::sky_bg_soft())
+                                    .border_1()
+                                    .border_color(theme::sky_border())
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::sky_300())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::sky_bg()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.detach_session(window, cx);
+                                    }))
+                                    .child("Detach (Keep Alive)"),
+                            )
+                            .child(
+                                div()
+                                    .id("sw-end")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded_lg()
+                                    .bg(theme::rose_bg())
+                                    .border_1()
+                                    .border_color(theme::rose_border())
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::rose_300())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.end_session(&sid, window, cx);
+                                    }))
+                                    .child("End"),
+                            ),
+                    )
+                }),
+        );
+    }
+
+    // 2. Clipboard Sync Popover
+    if wb.clipboard_popover_open {
+        layer = layer.child(
+            div()
+                .id("popover-clipboard")
+                .absolute()
+                .top(px(6.))
+                .right(px(180.))
+                .w(px(344.))
+                .rounded_xl()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("Guacamole Clipboard Sync"),
+                        )
+                        .child(
+                            div()
+                                .id("clip-close")
+                                .p(px(2.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_white_06()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clipboard_popover_open = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(px(13.))
+                                        .text_color(theme::text_muted()),
+                                ),
+                        ),
+                )
+                .child(Input::new(&wb.clipboard_input).small())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("clip-local-to-pc")
+                                .px(px(9.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::sky_bg_soft())
+                                .border_1()
+                                .border_color(theme::sky_border())
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::sky_300())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::sky_bg()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.paste_from_local_clipboard(window, cx);
+                                }))
+                                .child("Sync Local → PC"),
+                        )
+                        .child(
+                            div()
+                                .id("clip-copy-local")
+                                .px(px(9.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::bg_pill())
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .text_size(px(11.))
+                                .text_color(theme::text_secondary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pull_remote_clipboard_to_local(window, cx);
+                                }))
+                                .child("Copy Local"),
+                        )
+                        .child(
+                            div()
+                                .id("clip-push-pc")
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::emerald_500())
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dark())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::emerald_400()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_clipboard_to_remote(cx);
+                                }))
+                                .child("Push to PC"),
+                        ),
                 ),
         );
     }
 
-    let content = if wb.clipboard_popover_open {
-        div()
-            .w(px(360.))
-            .p_3()
-            .rounded_lg()
-            .bg(bg_card())
-            .border_1()
-            .border_color(border_subtle())
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(text_primary())
-                            .child("Remote Windows Clipboard Sync"),
-                    )
-                    .child(
-                        Button::new("clip-close")
-                            .icon(IconName::Close)
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clipboard_popover_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(Input::new(&wb.clipboard_input))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        Button::new("clip-send")
-                            .label("Send to PC")
-                            .xsmall()
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_clipboard_to_remote(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("clip-from-local")
-                            .label("From Local PC")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.paste_from_local_clipboard(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("clip-to-local")
-                            .label("Copy to Local")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pull_remote_clipboard_to_local(window, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    } else {
-        let info = wb.active_session.as_ref().map(|s| s.get_info());
-        let presets: &[(&str, u32, u32)] = &[
-            ("1280×720 (HD)", 1280, 720),
+    // 3. Display Resolution & Multi-Monitor Popover
+    if wb.display_popover_open {
+        let presets: [(&str, u32, u32); 3] = [
+            ("1280×720", 1280, 720),
             ("1600×900", 1600, 900),
-            ("1920×1080 (FHD)", 1920, 1080),
-            ("2560×1440 (QHD)", 2560, 1440),
+            ("1920×1080", 1920, 1080),
         ];
-        let monitors = [
-            ("mon-primary", "Primary", MonitorPreset::Primary),
-            ("mon-all", "All Monitors", MonitorPreset::All),
-            ("mon-1", "Display 1", MonitorPreset::Monitor1),
-            ("mon-2", "Display 2", MonitorPreset::Monitor2),
-        ];
-        div()
-            .w(px(340.))
-            .p_3()
-            .rounded_lg()
-            .bg(bg_card())
-            .border_1()
-            .border_color(border_subtle())
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(text_primary())
-                            .child("Display Resolution & Monitors"),
-                    )
-                    .child(
-                        Button::new("disp-close")
-                            .icon(IconName::Close)
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.display_popover_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(div().text_xs().text_color(text_muted()).child("Resolution Presets"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(presets.iter().enumerate().map(|(i, (lbl, w, h))| {
-                        let w = *w;
-                        let h = *h;
-                        Button::new(("res-preset", i))
-                            .label(*lbl)
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(ref s) = this.active_session {
-                                    let (nw, nh) = s.request_resize(w, h);
-                                    this.resize_w_input
-                                        .update(cx, |st, cx| st.set_value(nw.to_string(), window, cx));
-                                    this.resize_h_input
-                                        .update(cx, |st, cx| st.set_value(nh.to_string(), window, cx));
-                                    this.refresh_all_snapshots(cx);
-                                }
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().w(px(80.)).child(Input::new(&wb.resize_w_input).small()))
-                    .child(div().text_xs().text_color(text_muted()).child("×"))
-                    .child(div().w(px(80.)).child(Input::new(&wb.resize_h_input).small()))
-                    .child(
-                        Button::new("res-apply")
-                            .label("Apply")
-                            .xsmall()
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let w = this
-                                    .resize_w_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .parse::<u32>()
-                                    .unwrap_or(1280);
-                                let h = this
-                                    .resize_h_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .parse::<u32>()
-                                    .unwrap_or(720);
-                                if let Some(ref s) = this.active_session {
-                                    s.request_resize(w, h);
-                                    this.refresh_all_snapshots(cx);
-                                }
-                            })),
-                    ),
-            )
-            .child(div().text_xs().text_color(text_muted()).child("Monitor Preset (RDP)"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(monitors.into_iter().map(|(id, lbl, preset)| {
-                        let active = info
-                            .as_ref()
-                            .map(|i| i.monitor_preset == preset)
-                            .unwrap_or(false);
-                        pill_btn(id, lbl, active).on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(ref s) = this.active_session {
-                                s.set_monitor_preset(preset);
-                                this.refresh_all_snapshots(cx);
-                            }
-                        }))
-                    })),
-            )
-            .into_any_element()
-    };
+        layer = layer.child(
+            div()
+                .id("popover-display")
+                .absolute()
+                .top(px(6.))
+                .right(px(64.))
+                .w(px(332.))
+                .rounded_xl()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("Display & Multi-Monitor"),
+                        )
+                        .child(
+                            div()
+                                .id("disp-close")
+                                .p(px(2.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_white_06()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.display_popover_open = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(px(13.))
+                                        .text_color(theme::text_muted()),
+                                ),
+                        ),
+                )
+                // Resolution presets
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dim())
+                                .child("RESOLUTION PRESETS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(presets.into_iter().enumerate().map(|(ix, (lbl, w, h))| {
+                                    div()
+                                        .id(("disp-preset", ix))
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .rounded_md()
+                                        .bg(theme::bg_pill())
+                                        .border_1()
+                                        .border_color(theme::border_hairline())
+                                        .font_family("Consolas")
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_secondary())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(ref s) = this.active_session {
+                                                let (nw, nh) = s.request_resize(w, h);
+                                                this.resize_w_input.update(cx, |st, cx| {
+                                                    st.set_value(nw.to_string(), window, cx)
+                                                });
+                                                this.resize_h_input.update(cx, |st, cx| {
+                                                    st.set_value(nh.to_string(), window, cx)
+                                                });
+                                                this.refresh_all_snapshots(cx);
+                                            }
+                                        }))
+                                        .child(lbl)
+                                }))
+                                .child(
+                                    div()
+                                        .id("disp-match-window")
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .rounded_md()
+                                        .bg(theme::sky_bg_soft())
+                                        .border_1()
+                                        .border_color(theme::sky_border())
+                                        .text_size(px(11.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::sky_300())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::sky_bg()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.match_viewport_size(window, cx);
+                                        }))
+                                        .child("Match Window"),
+                                ),
+                        ),
+                )
+                // Custom Width x Height
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&wb.resize_w_input).small()))
+                        .child(div().text_size(px(11.)).text_color(theme::text_dim()).child("×"))
+                        .child(div().flex_1().child(Input::new(&wb.resize_h_input).small()))
+                        .child(
+                            div()
+                                .id("disp-apply")
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::emerald_500())
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dark())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::emerald_400()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let w = this
+                                        .resize_w_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<u32>()
+                                        .unwrap_or(1280);
+                                    let h = this
+                                        .resize_h_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<u32>()
+                                        .unwrap_or(720);
+                                    if let Some(ref s) = this.active_session {
+                                        s.request_resize(w, h);
+                                        this.display_popover_open = false;
+                                        this.refresh_all_snapshots(cx);
+                                    }
+                                }))
+                                .child("Apply"),
+                        ),
+                )
+                // Multi-monitor & Window Mover
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dim())
+                                .child("WINDOWS MULTI-MONITOR SHORTCUTS"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("disp-move-left")
+                                        .flex_1()
+                                        .py(px(5.))
+                                        .rounded_md()
+                                        .bg(theme::bg_pill())
+                                        .border_1()
+                                        .border_color(theme::border_hairline())
+                                        .text_center()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_secondary())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.send_human_hotkey(&["win", "shift", "left"], cx);
+                                        }))
+                                        .child("← Move App Left"),
+                                )
+                                .child(
+                                    div()
+                                        .id("disp-move-right")
+                                        .flex_1()
+                                        .py(px(5.))
+                                        .rounded_md()
+                                        .bg(theme::bg_pill())
+                                        .border_1()
+                                        .border_color(theme::border_hairline())
+                                        .text_center()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_secondary())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.send_human_hotkey(&["win", "shift", "right"], cx);
+                                        }))
+                                        .child("Move App Right →"),
+                                ),
+                        ),
+                ),
+        );
+    }
 
-    Some(
-        div()
-            .id("topbar-popover-layer")
-            .absolute()
-            .top(px(52.))
-            .right(px(16.))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .child(content),
-    )
+    Some(layer.into_any_element())
 }

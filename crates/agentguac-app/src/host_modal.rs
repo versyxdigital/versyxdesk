@@ -1,44 +1,32 @@
 use crate::state::AgentGuacWorkbench;
-use crate::theme::{bg_card, border_subtle, text_muted, text_primary};
-use agentguac_core::types::{HostProtocol, RdpSecurity, ResizeMethod};
+use crate::theme;
+use agentguac_core::types::{HostProtocol, RdpSecurity};
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px, rgba,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    rgba,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::Input;
-use gpui_component::{IconName, Sizable as _};
-
-fn field_col(label: &'static str, input: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_xs().text_color(text_muted()).child(label))
-        .child(input)
-}
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{Icon, IconName, Sizable as _};
 
 pub fn render_host_modal(
     wb: &AgentGuacWorkbench,
     _window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
-) -> Option<impl IntoElement> {
+) -> Option<AnyElement> {
     if !wb.host_modal_open {
         return None;
     }
 
     let is_edit = wb.host_modal_edit_id.is_some();
-    let protos = [
-        ("proto-rdp", "RDP (Windows 11)", HostProtocol::Rdp),
-        ("proto-vnc", "VNC", HostProtocol::Vnc),
-        ("proto-sb", "Sandbox", HostProtocol::Sandbox),
-    ];
-    let securities = [
-        ("sec-any", "Any", RdpSecurity::Any),
-        ("sec-nla", "NLA", RdpSecurity::Nla),
-        ("sec-tls", "TLS", RdpSecurity::Tls),
-        ("sec-rdp", "RDP", RdpSecurity::Rdp),
+    let is_rdp = wb.host_modal_protocol == HostProtocol::Rdp;
+    let res_presets: [(&str, &str, &str); 4] = [
+        ("1280×720", "1280", "720"),
+        ("1440×900", "1440", "900"),
+        ("1600×900", "1600", "900"),
+        ("1920×1080", "1920", "1080"),
     ];
 
     Some(
@@ -46,260 +34,508 @@ pub fn render_host_modal(
             .id("host-modal-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000099))
+            .bg(rgba(0x000000b8))
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
+            .p_6()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.host_modal_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
-                    .w(px(560.))
-                    .max_h(px(680.))
-                    .p_5()
-                    .rounded_xl()
-                    .bg(bg_card())
+                    .id("host-modal-card")
+                    .w(px(580.))
+                    .max_h(px(760.))
+                    .rounded_2xl()
+                    .bg(theme::bg_modal())
                     .border_1()
-                    .border_color(border_subtle())
-                    .shadow_xl()
+                    .border_color(theme::border_strong())
+                    .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap_3p5()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
                     .child(
                         div()
+                            .px(px(20.))
+                            .py(px(16.))
+                            .border_b_1()
+                            .border_color(theme::border_hairline())
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(text_primary())
-                                    .child(if is_edit {
-                                        "Edit Windows PC"
-                                    } else {
-                                        "Add Windows PC"
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .size(px(34.))
+                                            .rounded_lg()
+                                            .bg(theme::emerald_bg_soft())
+                                            .border_1()
+                                            .border_color(theme::emerald_border())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::LayoutDashboard)
+                                                    .size(px(16.))
+                                                    .text_color(theme::emerald_400()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_white())
+                                                    .child(if is_edit {
+                                                        "Edit Windows PC Target"
+                                                    } else {
+                                                        "Add Windows PC Target"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::text_muted())
+                                                    .child("Configure Apache Guacamole RDP or VNC connection"),
+                                            ),
+                                    ),
                             )
                             .child(
-                                Button::new("hm-close")
-                                    .icon(IconName::Close)
-                                    .xsmall()
-                                    .ghost()
+                                div()
+                                    .id("hm-close")
+                                    .p(px(5.))
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_white_06()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.host_modal_open = false;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Close)
+                                            .size(px(15.))
+                                            .text_color(theme::text_muted()),
+                                    ),
                             ),
                     )
+                    // Scrollable Body (wrapped child div so overflow_y_scrollbar preserves layout!)
                     .child(
                         div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("hm-scroll")
+                                    .size_full()
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p(px(20.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(14.))
+                                            // Protocol toggle
+                                            .child(
+                                                field_group(
+                                                    "Protocol",
+                                                    div()
+                                                        .flex()
+                                                        .gap_2()
+                                                        .child(protocol_pill(
+                                                            0,
+                                                            "RDP (Windows Native)",
+                                                            HostProtocol::Rdp,
+                                                            wb.host_modal_protocol,
+                                                            "3389",
+                                                            cx,
+                                                        ))
+                                                        .child(protocol_pill(
+                                                            1,
+                                                            "VNC",
+                                                            HostProtocol::Vnc,
+                                                            wb.host_modal_protocol,
+                                                            "5900",
+                                                            cx,
+                                                        )),
+                                                ),
+                                            )
+                                            // Display Name + Description
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap_3()
+                                                    .child(
+                                                        div().flex_1().child(field_group(
+                                                            "Display Name *",
+                                                            Input::new(&wb.host_modal_inputs.name).small(),
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        div().flex_1().child(field_group(
+                                                            "Description",
+                                                            Input::new(&wb.host_modal_inputs.description)
+                                                                .small(),
+                                                        )),
+                                                    ),
+                                            )
+                                            // Hostname + Port
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap_3()
+                                                    .child(
+                                                        div().flex_1().child(field_group(
+                                                            "Hostname / IP *",
+                                                            Input::new(&wb.host_modal_inputs.hostname)
+                                                                .small(),
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        div().w(px(120.)).child(field_group(
+                                                            "Port",
+                                                            Input::new(&wb.host_modal_inputs.port).small(),
+                                                        )),
+                                                    ),
+                                            )
+                                            // Credentials
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap_3()
+                                                    .when(is_rdp, |r| {
+                                                        r.child(div().flex_1().child(field_group(
+                                                            "Windows Username",
+                                                            Input::new(&wb.host_modal_inputs.username)
+                                                                .small(),
+                                                        )))
+                                                    })
+                                                    .child(
+                                                        div().flex_1().child(field_group(
+                                                            "Password",
+                                                            Input::new(&wb.host_modal_inputs.password)
+                                                                .small(),
+                                                        )),
+                                                    )
+                                                    .when(is_rdp, |r| {
+                                                        r.child(div().w(px(140.)).child(field_group(
+                                                            "Domain",
+                                                            Input::new(&wb.host_modal_inputs.domain)
+                                                                .small(),
+                                                        )))
+                                                    }),
+                                            )
+                                            // RDP Security Mode
+                                            .when(is_rdp, |col| {
+                                                col.child(field_group(
+                                                    "RDP Security Mode",
+                                                    div().flex().flex_wrap().gap(px(6.)).children([
+                                                        security_pill(0, "Any", RdpSecurity::Any, wb.host_modal_security, cx),
+                                                        security_pill(1, "NLA", RdpSecurity::Nla, wb.host_modal_security, cx),
+                                                        security_pill(2, "TLS", RdpSecurity::Tls, wb.host_modal_security, cx),
+                                                        security_pill(3, "RDP", RdpSecurity::Rdp, wb.host_modal_security, cx),
+                                                    ]),
+                                                ))
+                                            })
+                                            // Resolution presets + W / H / DPI
+                                            .child(
+                                                field_group(
+                                                    "Display Resolution",
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap(px(6.))
+                                                                .children(res_presets.into_iter().enumerate().map(
+                                                                    |(ix, (lbl, w, h))| {
+                                                                        div()
+                                                                            .id(("hm-res", ix))
+                                                                            .px(px(9.))
+                                                                            .py(px(4.))
+                                                                            .rounded_md()
+                                                                            .bg(theme::bg_pill())
+                                                                            .border_1()
+                                                                            .border_color(theme::border_hairline())
+                                                                            .font_family("Consolas")
+                                                                            .text_size(px(11.))
+                                                                            .text_color(theme::text_secondary())
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, window, cx| {
+                                                                                    this.host_modal_inputs
+                                                                                        .width
+                                                                                        .update(cx, |s, cx| {
+                                                                                            s.set_value(
+                                                                                                w.to_string(),
+                                                                                                window,
+                                                                                                cx,
+                                                                                            )
+                                                                                        });
+                                                                                    this.host_modal_inputs
+                                                                                        .height
+                                                                                        .update(cx, |s, cx| {
+                                                                                            s.set_value(
+                                                                                                h.to_string(),
+                                                                                                window,
+                                                                                                cx,
+                                                                                            )
+                                                                                        });
+                                                                                },
+                                                                            ))
+                                                                            .child(lbl)
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .gap_2()
+                                                                .child(div().flex_1().child(Input::new(&wb.host_modal_inputs.width).small()))
+                                                                .child(div().flex_1().child(Input::new(&wb.host_modal_inputs.height).small()))
+                                                                .child(div().w(px(100.)).child(Input::new(&wb.host_modal_inputs.dpi).small())),
+                                                        ),
+                                                ),
+                                            )
+                                            // RDP Feature Checkboxes
+                                            .when(is_rdp, |col| {
+                                                col.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap_4()
+                                                        .child(
+                                                            Checkbox::new("hm-ignore-cert")
+                                                                .checked(wb.host_modal_ignore_cert)
+                                                                .label("Ignore Self-Signed Cert")
+                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                                    this.host_modal_ignore_cert = *v;
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Checkbox::new("hm-wallpaper")
+                                                                .checked(wb.host_modal_wallpaper)
+                                                                .label("Wallpaper")
+                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                                    this.host_modal_wallpaper = *v;
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Checkbox::new("hm-fonts")
+                                                                .checked(wb.host_modal_font_smoothing)
+                                                                .label("ClearType")
+                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                                    this.host_modal_font_smoothing = *v;
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            Checkbox::new("hm-audio")
+                                                                .checked(wb.host_modal_audio)
+                                                                .label("Audio")
+                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                                                    this.host_modal_audio = *v;
+                                                                    cx.notify();
+                                                                })),
+                                                        ),
+                                                )
+                                            })
+                                            // Optional per-host guacd override
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap_3()
+                                                    .child(
+                                                        div().flex_1().child(field_group(
+                                                            "guacd Host Override (optional)",
+                                                            Input::new(&wb.host_modal_inputs.guacd_host)
+                                                                .small(),
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        div().w(px(120.)).child(field_group(
+                                                            "guacd Port",
+                                                            Input::new(&wb.host_modal_inputs.guacd_port)
+                                                                .small(),
+                                                        )),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Footer
+                    .child(
+                        div()
+                            .px(px(20.))
+                            .py(px(14.))
+                            .border_t_1()
+                            .border_color(theme::border_hairline())
+                            .bg(theme::bg_composer())
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .children(protos.into_iter().map(|(id, lbl, proto)| {
-                                let active = wb.host_modal_protocol == proto;
-                                let b = Button::new(id).label(lbl).xsmall();
-                                (if active { b.primary() } else { b.ghost() }).on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.host_modal_protocol = proto;
-                                        if proto == HostProtocol::Vnc {
-                                            this.host_modal_inputs
-                                                .port
-                                                .update(cx, |s, cx| s.set_value("5900", window, cx));
-                                        } else if proto == HostProtocol::Rdp {
-                                            this.host_modal_inputs
-                                                .port
-                                                .update(cx, |s, cx| s.set_value("3389", window, cx));
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(2)
-                            .gap_2p5()
-                            .child(field_col("Display Name", Input::new(&wb.host_modal_inputs.name).small()))
-                            .child(field_col("Hostname / IP", Input::new(&wb.host_modal_inputs.hostname).small())),
-                    )
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(3)
-                            .gap_2p5()
-                            .child(field_col("Port", Input::new(&wb.host_modal_inputs.port).small()))
-                            .child(field_col("Username", Input::new(&wb.host_modal_inputs.username).small()))
-                            .child(field_col("Domain", Input::new(&wb.host_modal_inputs.domain).small())),
-                    )
-                    .child(field_col(
-                        "Password (masked, optional)",
-                        Input::new(&wb.host_modal_inputs.password).small(),
-                    ))
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(3)
-                            .gap_2p5()
-                            .child(field_col("Width", Input::new(&wb.host_modal_inputs.width).small()))
-                            .child(field_col("Height", Input::new(&wb.host_modal_inputs.height).small()))
-                            .child(field_col("DPI", Input::new(&wb.host_modal_inputs.dpi).small())),
-                    )
-                    .when(wb.host_modal_protocol == HostProtocol::Rdp, |col| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(div().text_xs().text_color(text_muted()).child("Security:"))
-                                        .children(securities.into_iter().map(|(id, lbl, sec)| {
-                                            let active = wb.host_modal_security == sec;
-                                            let b = Button::new(id).label(lbl).xsmall();
-                                            (if active { b.primary() } else { b.ghost() }).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.host_modal_security = sec;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("hm-resize-du")
-                                                .label("Display Update")
-                                                .xsmall()
-                                                .with_variant(
-                                                    if wb.host_modal_resize_method
-                                                        == ResizeMethod::DisplayUpdate
-                                                    {
-                                                        gpui_component::button::ButtonVariant::Primary
-                                                    } else {
-                                                        gpui_component::button::ButtonVariant::Ghost
-                                                    },
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.host_modal_resize_method =
-                                                        ResizeMethod::DisplayUpdate;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("hm-resize-rc")
-                                                .label("Reconnect")
-                                                .xsmall()
-                                                .with_variant(
-                                                    if wb.host_modal_resize_method
-                                                        == ResizeMethod::Reconnect
-                                                    {
-                                                        gpui_component::button::ButtonVariant::Primary
-                                                    } else {
-                                                        gpui_component::button::ButtonVariant::Ghost
-                                                    },
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.host_modal_resize_method =
-                                                        ResizeMethod::Reconnect;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_3()
-                                .child(
-                                    Checkbox::new("hm-ignore-cert")
-                                        .label("Ignore TLS Cert")
-                                        .checked(wb.host_modal_ignore_cert)
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.host_modal_ignore_cert = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Checkbox::new("hm-wallpaper")
-                                        .label("Wallpaper")
-                                        .checked(wb.host_modal_wallpaper)
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.host_modal_wallpaper = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Checkbox::new("hm-fontsmooth")
-                                        .label("Font Smoothing")
-                                        .checked(wb.host_modal_font_smoothing)
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.host_modal_font_smoothing = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Checkbox::new("hm-audio")
-                                        .label("Audio")
-                                        .checked(wb.host_modal_audio)
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.host_modal_audio = *checked;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .grid()
-                            .grid_cols(2)
-                            .gap_2p5()
-                            .child(field_col(
-                                "guacd Host Override",
-                                Input::new(&wb.host_modal_inputs.guacd_host).small(),
-                            ))
-                            .child(field_col(
-                                "guacd Port Override",
-                                Input::new(&wb.host_modal_inputs.guacd_port).small(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
                             .justify_end()
                             .gap_2()
-                            .pt_2()
                             .child(
-                                Button::new("hm-cancel")
-                                    .label("Cancel")
-                                    .small()
-                                    .ghost()
+                                div()
+                                    .id("hm-cancel")
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded_lg()
+                                    .bg(theme::bg_pill())
+                                    .border_1()
+                                    .border_color(theme::border_hairline())
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_pill_hover()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.host_modal_open = false;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child("Cancel"),
                             )
                             .child(
-                                Button::new("hm-save")
-                                    .label("Save Host")
-                                    .small()
-                                    .primary()
+                                div()
+                                    .id("hm-save")
+                                    .px(px(16.))
+                                    .py(px(7.))
+                                    .rounded_lg()
+                                    .bg(theme::emerald_500())
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_dark())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::emerald_400()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_host_modal(cx);
-                                    })),
+                                    }))
+                                    .child(if is_edit {
+                                        "Save Changes"
+                                    } else {
+                                        "Save Windows Target"
+                                    }),
                             ),
                     ),
-            ),
+            )
+            .into_any_element(),
     )
+}
+
+fn field_group(label: &'static str, content: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .child(label),
+        )
+        .child(content)
+}
+
+fn protocol_pill(
+    ix: usize,
+    label: &'static str,
+    proto: HostProtocol,
+    current: HostProtocol,
+    default_port: &'static str,
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = proto == current;
+    div()
+        .id(("hm-proto", ix))
+        .flex_1()
+        .py(px(7.))
+        .rounded_lg()
+        .bg(if active {
+            theme::emerald_bg()
+        } else {
+            theme::bg_pill()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::emerald_border()
+        } else {
+            theme::border_hairline()
+        })
+        .text_center()
+        .text_size(px(12.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active {
+            theme::emerald_300()
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.host_modal_protocol = proto;
+            this.host_modal_inputs
+                .port
+                .update(cx, |s, cx| s.set_value(default_port.to_string(), window, cx));
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn security_pill(
+    ix: usize,
+    label: &'static str,
+    sec: RdpSecurity,
+    current: RdpSecurity,
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = sec == current;
+    div()
+        .id(("hm-sec", ix))
+        .px(px(12.))
+        .py(px(5.))
+        .rounded_md()
+        .bg(if active {
+            theme::sky_bg()
+        } else {
+            theme::bg_pill()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::sky_border()
+        } else {
+            theme::border_hairline()
+        })
+        .font_family("Consolas")
+        .text_size(px(11.))
+        .text_color(if active {
+            theme::sky_300()
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.host_modal_security = sec;
+            cx.notify();
+        }))
+        .child(label)
 }

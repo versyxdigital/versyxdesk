@@ -4,64 +4,167 @@ pub mod dvr_tab;
 pub mod providers_tab;
 
 use crate::state::AgentGuacWorkbench;
-use crate::theme::{SidebarTab, bg_surface, border_subtle};
-use gpui::{Context, IntoElement, ParentElement as _, Styled as _, Window, div, px};
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::Sizable as _;
+use crate::theme::{self, SidebarTab};
+use gpui::{
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    rgba,
+};
+use gpui_component::{Icon, IconName};
 
 pub fn render_sidebar(
     wb: &AgentGuacWorkbench,
     window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
 ) -> impl IntoElement {
-    let tabs = [
-        ("sb-tab-agent", "Agent", SidebarTab::Agent),
-        ("sb-tab-dvr", "DVR", SidebarTab::Dvr),
-        ("sb-tab-ctrl", "Controls", SidebarTab::Controls),
-        ("sb-tab-prov", "Providers", SidebarTab::Providers),
-    ];
+    let dvr_count = wb.timeline_frames.len();
+
+    let body = match wb.sidebar_tab {
+        SidebarTab::Agent => agent_tab::render_agent_tab(wb, window, cx).into_any_element(),
+        SidebarTab::Dvr => dvr_tab::render_dvr_tab(wb, window, cx).into_any_element(),
+        SidebarTab::Controls => controls_tab::render_controls_tab(wb, window, cx).into_any_element(),
+        SidebarTab::Providers => {
+            providers_tab::render_providers_tab(wb, window, cx).into_any_element()
+        }
+    };
 
     div()
         .size_full()
+        .bg(theme::bg_topbar())
+        .border_l_1()
+        .border_color(theme::border_hairline())
         .flex()
         .flex_col()
-        .bg(bg_surface())
-        .border_l_1()
-        .border_color(border_subtle())
-        // Top 4-Tab Selector
+        .overflow_hidden()
+        // Top 4-tab segmented bar (#0b0e15, exact match to AISidebar.tsx)
         .child(
             div()
                 .w_full()
-                .p_2()
+                .flex_none()
+                .bg(theme::bg_tabbar())
                 .border_b_1()
-                .border_color(border_subtle())
-                .grid()
-                .grid_cols(4)
-                .gap_1()
-                .children(tabs.into_iter().map(|(id, label, tab)| {
-                    let b = Button::new(id).label(label).xsmall();
-                    (if wb.sidebar_tab == tab {
-                        b.primary()
-                    } else {
-                        b.ghost()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sidebar_tab = tab;
-                        cx.notify();
-                    }))
-                })),
+                .border_color(theme::border_hairline())
+                .px(px(8.))
+                .py(px(7.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(sidebar_tab_btn(
+                    0,
+                    "Agent",
+                    IconName::Bot,
+                    SidebarTab::Agent,
+                    wb.sidebar_tab,
+                    None,
+                    cx,
+                ))
+                .child(sidebar_tab_btn(
+                    1,
+                    "DVR",
+                    IconName::GalleryVerticalEnd,
+                    SidebarTab::Dvr,
+                    wb.sidebar_tab,
+                    (dvr_count > 0).then_some(dvr_count),
+                    cx,
+                ))
+                .child(sidebar_tab_btn(
+                    2,
+                    "Controls",
+                    IconName::SquareTerminal,
+                    SidebarTab::Controls,
+                    wb.sidebar_tab,
+                    None,
+                    cx,
+                ))
+                .child(sidebar_tab_btn(
+                    3,
+                    "Providers",
+                    IconName::Settings,
+                    SidebarTab::Providers,
+                    wb.sidebar_tab,
+                    None,
+                    cx,
+                )),
         )
-        // Active Tab Body
+        // Tab body
+        .child(div().flex_1().min_h(px(0.)).w_full().child(body))
+}
+
+fn sidebar_tab_btn(
+    ix: usize,
+    label: &'static str,
+    icon: IconName,
+    tab: SidebarTab,
+    current: SidebarTab,
+    badge: Option<usize>,
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = tab == current;
+    div()
+        .id(("sb-tab", ix))
+        .flex_1()
+        .py(px(6.))
+        .px(px(6.))
+        .rounded_lg()
+        .bg(if active {
+            theme::bg_tab_active()
+        } else {
+            rgba(0x00000000).into()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::border_strong()
+        } else {
+            rgba(0x00000000).into()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.bg(theme::bg_white_03())
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.sidebar_tab = tab;
+            cx.notify();
+        }))
+        .child(Icon::new(icon).size(px(12.)).text_color(if active {
+            theme::emerald_400()
+        } else {
+            theme::text_dim()
+        }))
         .child(
             div()
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                .child(match wb.sidebar_tab {
-                    SidebarTab::Agent => agent_tab::render_agent_tab(wb, window, cx).into_any_element(),
-                    SidebarTab::Dvr => dvr_tab::render_dvr_tab(wb, window, cx).into_any_element(),
-                    SidebarTab::Controls => controls_tab::render_controls_tab(wb, window, cx).into_any_element(),
-                    SidebarTab::Providers => providers_tab::render_providers_tab(wb, window, cx).into_any_element(),
-                }),
+                .text_size(px(11.))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    theme::text_white()
+                } else {
+                    theme::text_muted()
+                })
+                .child(label),
         )
+        .when_some(badge, |el, count| {
+            el.child(
+                div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(theme::emerald_bg())
+                    .font_family("Consolas")
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::emerald_300())
+                    .child(count.to_string()),
+            )
+        })
 }

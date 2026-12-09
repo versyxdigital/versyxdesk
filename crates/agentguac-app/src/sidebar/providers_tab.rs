@@ -9,9 +9,7 @@ use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::Sizable as _;
 
 pub fn render_providers_tab(
     wb: &AgentGuacWorkbench,
@@ -146,10 +144,10 @@ pub fn render_providers_tab(
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
-                        .p(px(12.))
+                        .p(px(14.))
                         .flex()
                         .flex_col()
-                        .gap(px(10.))
+                        .gap(px(12.))
                         .child(
                             div()
                                 .flex()
@@ -178,15 +176,15 @@ pub fn render_providers_tab(
                                         }),
                                 ),
                         )
-                        .child(field("API Key", Input::new(&wb.provider_inputs.anthropic_key).small()))
-                        .child(field("Base URL", Input::new(&wb.provider_inputs.anthropic_base_url).small()))
-                        .child(field("Model ID", Input::new(&wb.provider_inputs.anthropic_model).small()))
+                        .child(field("API Key", theme::styled_secret_input(&wb.provider_inputs.anthropic_key)))
+                        .child(field("Base URL", theme::styled_input(&wb.provider_inputs.anthropic_base_url)))
+                        .child(field("Model ID", theme::styled_input(&wb.provider_inputs.anthropic_model)))
                         .when(!wb.anthropic_models.is_empty(), |c| {
                             c.child(
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .children(wb.anthropic_models.iter().take(6).enumerate().map(
                                         |(ix, m)| {
                                             let mid = m.id.clone();
@@ -204,9 +202,9 @@ pub fn render_providers_tab(
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(field("Max Tokens", Input::new(&wb.provider_inputs.anthropic_max_tokens).small())))
-                                .child(div().flex_1().child(field("Thinking Budget", Input::new(&wb.provider_inputs.anthropic_thinking).small()))),
+                                .gap(px(10.))
+                                .child(div().flex_1().child(field("Max Tokens", theme::styled_input(&wb.provider_inputs.anthropic_max_tokens))))
+                                .child(div().flex_1().child(field("Thinking Budget", theme::styled_input(&wb.provider_inputs.anthropic_thinking)))),
                         )
                         .into_any_element(),
 
@@ -215,10 +213,10 @@ pub fn render_providers_tab(
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
-                        .p(px(12.))
+                        .p(px(14.))
                         .flex()
                         .flex_col()
-                        .gap(px(10.))
+                        .gap(px(12.))
                         .child(
                             div()
                                 .flex()
@@ -468,13 +466,13 @@ pub fn render_providers_tab(
                                     ),
                             )
                         })
-                        .child(field("Model", Input::new(&wb.provider_inputs.openai_model).small()))
+                        .child(field("Model", theme::styled_input(&wb.provider_inputs.openai_model)))
                         .when(!wb.openai_models.is_empty(), |col| {
                             col.child(
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .children(wb.openai_models.iter().take(6).enumerate().map(|(ix, m)| {
                                         let mid = m.id.clone();
                                         chip_btn(("oai-m", ix), m.display_name.clone(), false, cx.listener(
@@ -488,7 +486,7 @@ pub fn render_providers_tab(
                             )
                         })
                         .when(wb.openai_mode_draft == OpenAISubMode::ApiKey, |col| {
-                            col.child(field("OpenAI API Key", Input::new(&wb.provider_inputs.openai_api_key).small()))
+                            col.child(field("OpenAI API Key", theme::styled_secret_input(&wb.provider_inputs.openai_api_key)))
                         })
                         .into_any_element(),
 
@@ -508,10 +506,10 @@ pub fn render_providers_tab(
                             .bg(theme::bg_card())
                             .border_1()
                             .border_color(theme::border_hairline())
-                            .p(px(12.))
+                            .p(px(14.))
                             .flex()
                             .flex_col()
-                            .gap(px(10.))
+                            .gap(px(12.))
                             .child(
                                 div()
                                     .flex()
@@ -614,44 +612,66 @@ pub fn render_providers_tab(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.))
+                                                .gap(px(8.))
                                                 .child(
-                                                    div().flex_1().child(
-                                                        Input::new(&wb.provider_inputs.harness_custom_mins)
-                                                            .xsmall(),
-                                                    ),
+                                                    div().flex_1().child(theme::styled_input(
+                                                        &wb.provider_inputs.harness_custom_mins,
+                                                    )),
                                                 )
-                                                .child(chip_btn(
-                                                    ("ht-set", 0),
-                                                    "Set Mins".to_string(),
-                                                    false,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        let mins = this
-                                                            .provider_inputs
-                                                            .harness_custom_mins
-                                                            .read(cx)
-                                                            .value()
-                                                            .trim()
-                                                            .parse::<u64>()
-                                                            .unwrap_or(2);
-                                                        this.harness_timeout_ms_draft = if mins == 0 {
-                                                            0
-                                                        } else {
-                                                            (mins * 60_000).min(2_147_000_000)
-                                                        };
-                                                        cx.notify();
-                                                    }),
-                                                )),
+                                                .child(
+                                                    div()
+                                                        .id("ht-set-mins")
+                                                        .h(px(34.))
+                                                        .px(px(14.))
+                                                        .rounded_lg()
+                                                        .bg(theme::bg_pill())
+                                                        .border_1()
+                                                        .border_color(theme::border_hairline())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .font_family("Consolas")
+                                                        .text_size(px(11.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_secondary())
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let mins = this
+                                                                .provider_inputs
+                                                                .harness_custom_mins
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .parse::<u64>()
+                                                                .unwrap_or(2);
+                                                            this.harness_timeout_ms_draft = if mins == 0 {
+                                                                0
+                                                            } else {
+                                                                (mins * 60_000).min(2_147_000_000)
+                                                            };
+                                                            this.provider_banner = Some((
+                                                                true,
+                                                                if mins == 0 {
+                                                                    "Harness timeout set to Unlimited (click Save to persist).".into()
+                                                                } else {
+                                                                    format!("Harness timeout set to {mins}m (click Save to persist).")
+                                                                },
+                                                            ));
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Set Mins"),
+                                                ),
                                         ),
                                 ),
                             )
-                            .child(field("Binary Override", Input::new(&wb.provider_inputs.harness_binary).small()))
-                            .child(field("Model Override", Input::new(&wb.provider_inputs.harness_model).small()))
-                            .child(field("Extra CLI Args", Input::new(&wb.provider_inputs.harness_extra_args).small()))
+                            .child(field("Binary Override", theme::styled_input(&wb.provider_inputs.harness_binary)))
+                            .child(field("Model Override", theme::styled_input(&wb.provider_inputs.harness_model)))
+                            .child(field("Extra CLI Args", theme::styled_input(&wb.provider_inputs.harness_extra_args)))
                             .when(wb.harness_preset_draft == HarnessPreset::Custom, |c| {
                                 c.child(field(
                                     "Custom Command Template",
-                                    Input::new(&wb.provider_inputs.harness_custom_cmd).small(),
+                                    theme::styled_input(&wb.provider_inputs.harness_custom_cmd),
                                 ))
                             })
                             // Discovered local CLIs list
@@ -694,10 +714,10 @@ pub fn render_providers_tab(
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
-                        .p(px(12.))
+                        .p(px(14.))
                         .flex()
                         .flex_col()
-                        .gap(px(10.))
+                        .gap(px(12.))
                         .child(
                             div()
                                 .flex()
@@ -719,8 +739,8 @@ pub fn render_providers_tab(
                                     }),
                                 )),
                         )
-                        .child(field("Ollama Base URL", Input::new(&wb.provider_inputs.ollama_base_url).small()))
-                        .child(field("Active Model", Input::new(&wb.provider_inputs.ollama_model).small()))
+                        .child(field("Ollama Base URL", theme::styled_input(&wb.provider_inputs.ollama_base_url)))
+                        .child(field("Active Model", theme::styled_input(&wb.provider_inputs.ollama_model)))
                         .when_some(wb.ollama_discovery.as_ref(), |col, disc| {
                             col.child(
                                 div()
@@ -771,9 +791,9 @@ pub fn render_providers_tab(
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(field("Context (num_ctx)", Input::new(&wb.provider_inputs.ollama_num_ctx).small())))
-                                .child(div().flex_1().child(field("Keep Alive", Input::new(&wb.provider_inputs.ollama_keep_alive).small()))),
+                                .gap(px(10.))
+                                .child(div().flex_1().child(field("Context (num_ctx)", theme::styled_input(&wb.provider_inputs.ollama_num_ctx))))
+                                .child(div().flex_1().child(field("Keep Alive", theme::styled_input(&wb.provider_inputs.ollama_keep_alive)))),
                         )
                         .child(
                             field(
@@ -781,21 +801,25 @@ pub fn render_providers_tab(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(div().flex_1().child(Input::new(&wb.provider_inputs.ollama_pull_model).xsmall()))
+                                    .gap(px(8.))
+                                    .child(div().flex_1().child(theme::styled_input(&wb.provider_inputs.ollama_pull_model)))
                                     .child(
                                         div()
                                             .id("ol-pull")
-                                            .px(px(10.))
-                                            .py(px(5.))
-                                            .rounded_md()
+                                            .h(px(34.))
+                                            .px(px(14.))
+                                            .rounded_lg()
                                             .bg(theme::sky_bg_soft())
                                             .border_1()
                                             .border_color(theme::sky_border())
-                                            .text_size(px(11.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(12.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::sky_300())
                                             .cursor_pointer()
+                                            .hover(|s| s.bg(theme::sky_bg()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let tag = this
                                                     .provider_inputs
@@ -853,17 +877,17 @@ pub fn render_providers_tab(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .px_3()
-                        .py(px(9.))
+                        .px_4()
+                        .py(px(10.))
                         .rounded_xl()
                         .bg(theme::emerald_500())
-                        .text_size(px(12.))
+                        .text_size(px(13.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_dark())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::emerald_400()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_provider_settings(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_provider_settings(window, cx);
                         }))
                         .child("Save & Set Active Provider"),
                 )
@@ -874,10 +898,10 @@ pub fn render_providers_tab(
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
-                        .p(px(12.))
+                        .p(px(14.))
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
+                        .gap(px(10.))
                         .child(
                             div()
                                 .flex()
@@ -909,9 +933,9 @@ pub fn render_providers_tab(
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
-                                .child(div().flex_1().child(field("Host", Input::new(&wb.provider_inputs.guacd_host).xsmall())))
-                                .child(div().w(px(96.)).child(field("Port", Input::new(&wb.provider_inputs.guacd_port).xsmall()))),
+                                .gap(px(10.))
+                                .child(div().flex_1().child(field("Host", theme::styled_input(&wb.provider_inputs.guacd_host))))
+                                .child(div().w(px(104.)).child(field("Port", theme::styled_input(&wb.provider_inputs.guacd_port)))),
                         ),
                 ),
         )
@@ -921,12 +945,12 @@ fn field(label: &'static str, content: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(6.))
         .child(
             div()
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text_muted())
+                .text_color(theme::text_secondary())
                 .child(label),
         )
         .child(content)
@@ -940,9 +964,9 @@ fn chip_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(8.))
-        .py(px(4.))
-        .rounded_md()
+        .px(px(9.))
+        .py(px(5.))
+        .rounded_lg()
         .bg(if active {
             theme::emerald_bg()
         } else {
@@ -955,7 +979,7 @@ fn chip_btn(
             theme::border_subtle()
         })
         .font_family("Consolas")
-        .text_size(px(10.))
+        .text_size(px(11.))
         .text_color(if active {
             theme::emerald_300()
         } else {

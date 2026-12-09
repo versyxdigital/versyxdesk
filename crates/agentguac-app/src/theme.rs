@@ -1,7 +1,8 @@
 use agentguac_core::guac::keysyms::resolve_keysym;
 use agentguac_core::types::RgbaFrame;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui::{App, Hsla, Keystroke, RenderImage, Window, px, rgba};
+use gpui::{App, Entity, Hsla, Keystroke, RenderImage, Styled as _, Window, px, rgba};
+use gpui_component::input::{Input, InputState};
 use gpui_component::{Theme, ThemeMode};
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
@@ -250,7 +251,7 @@ pub fn apply_agentguac_theme(window: &mut Window, cx: &mut App) {
     c.background = bg_input();
     c.foreground = text_primary();
     c.border = border_hairline();
-    c.input = rgba(0xffffff1a).into();
+    c.input = rgba(0xffffff24).into();
     c.ring = emerald_border();
     c.caret = emerald_400();
 
@@ -265,7 +266,7 @@ pub fn apply_agentguac_theme(window: &mut Window, cx: &mut App) {
     c.secondary_foreground = text_primary();
 
     c.muted = bg_card();
-    c.muted_foreground = text_muted();
+    c.muted_foreground = rgba(0x7c8ea8ff).into();
 
     c.accent = bg_white_06();
     c.accent_foreground = text_primary();
@@ -290,17 +291,65 @@ pub fn apply_agentguac_theme(window: &mut Window, cx: &mut App) {
     window.refresh();
 }
 
-/// Converts raw RGBA8888 bytes into a GPUI `RenderImage` (RGBA -> BGRA as expected by GPUI textures).
+/// Spacious, crisp Studio Dark single-line input matching AgentGuac's Tailwind `px-3 py-2 rounded-lg` inputs.
+pub fn styled_input(state: &Entity<InputState>) -> Input {
+    Input::new(state)
+        .h(px(34.))
+        .px(px(11.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .bg(bg_input())
+        .border_color(rgba(0xffffff24))
+        .text_size(px(13.))
+}
+
+/// Spacious masked input (passwords & API keys) with inline show/hide toggle eye icon.
+pub fn styled_secret_input(state: &Entity<InputState>) -> Input {
+    styled_input(state).mask_toggle()
+}
+
+/// Compact numeric/coordinate input (x, y, w, h) with generous vertical breathing room.
+pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
+    Input::new(state)
+        .h(px(32.))
+        .px(px(9.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(bg_input())
+        .border_color(rgba(0xffffff24))
+        .text_size(px(12.))
+}
+
+/// Spacious multiline textarea input with clean padding & height.
+pub fn styled_textarea(state: &Entity<InputState>, height: f32) -> Input {
+    Input::new(state)
+        .h(px(height))
+        .px(px(11.))
+        .py(px(8.))
+        .rounded(px(9.))
+        .bg(bg_input())
+        .border_color(rgba(0xffffff24))
+        .text_size(px(13.))
+}
+
+/// Single-pass RGBA8888 -> BGRA8888 conversion into a GPUI `RenderImage`
+/// (eliminates redundant full-frame clone + second write pass on 1080p/4K sessions).
 pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
-    if frame.width == 0
-        || frame.height == 0
-        || frame.data.len() < (frame.width * frame.height * 4) as usize
-    {
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if frame.width == 0 || frame.height == 0 || frame.data.len() < expected {
         return None;
     }
-    let mut bgra = (*frame.data).clone();
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+    let src = &frame.data[..expected];
+    let mut bgra = vec![0u8; expected];
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+    {
+        *d = [s[2], s[1], s[0], s[3]];
     }
     let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_raw(frame.width, frame.height, bgra)?;

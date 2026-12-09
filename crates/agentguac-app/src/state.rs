@@ -133,6 +133,9 @@ pub struct AgentGuacWorkbench {
     pub held_modifier_syms: HashSet<u32>,
     pub prev_mods: Modifiers,
     pub hover_coords: Option<(i32, i32)>,
+    pub last_hover_notify: Instant,
+    pub last_hover_send: Instant,
+    pub tick_counter: u64,
 
     // View controls
     pub scale_mode: ScaleMode,
@@ -429,6 +432,9 @@ impl AgentGuacWorkbench {
             held_modifier_syms: HashSet::new(),
             prev_mods: Modifiers::default(),
             hover_coords: None,
+            last_hover_notify: Instant::now(),
+            last_hover_send: Instant::now(),
+            tick_counter: 0,
             scale_mode: ScaleMode::Fit,
             show_grid: false,
             show_sidebar: true,
@@ -498,7 +504,8 @@ impl AgentGuacWorkbench {
     fn start_background_loops(cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
+                // 60 Hz frame/event check for responsive VNC/RDP streaming with minimal idle work
+                cx.background_executor().timer(Duration::from_millis(16)).await;
                 let res = weak.update(cx, |this, cx| {
                     this.background_tick(cx);
                 });
@@ -512,24 +519,28 @@ impl AgentGuacWorkbench {
 
     fn background_tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        self.tick_counter = self.tick_counter.wrapping_add(1);
 
-        let next_sessions = SESSION_MANAGER.list_sessions();
-        if next_sessions.len() != self.sessions.len()
-            || next_sessions
-                .iter()
-                .zip(self.sessions.iter())
-                .any(|(a, b)| {
-                    a.id != b.id
-                        || a.control_mode != b.control_mode
-                        || a.mcp_approval_mode != b.mcp_approval_mode
-                        || a.width != b.width
-                        || a.height != b.height
-                        || a.connected != b.connected
-                        || a.timeline_count != b.timeline_count
-                })
-        {
-            self.sessions = next_sessions;
-            changed = true;
+        // Poll global session list at ~4 Hz instead of every frame to avoid unnecessary clones
+        if self.tick_counter.is_multiple_of(15) {
+            let next_sessions = SESSION_MANAGER.list_sessions();
+            if next_sessions.len() != self.sessions.len()
+                || next_sessions
+                    .iter()
+                    .zip(self.sessions.iter())
+                    .any(|(a, b)| {
+                        a.id != b.id
+                            || a.control_mode != b.control_mode
+                            || a.mcp_approval_mode != b.mcp_approval_mode
+                            || a.width != b.width
+                            || a.height != b.height
+                            || a.connected != b.connected
+                            || a.timeline_count != b.timeline_count
+                    })
+            {
+                self.sessions = next_sessions;
+                changed = true;
+            }
         }
 
         let mut collected = Vec::new();
@@ -842,6 +853,27 @@ impl AgentGuacWorkbench {
             self.detach_session(window, cx);
         } else {
             self.refresh_all_snapshots(cx);
+        }
+    }
+
+    /// Coalesced mouse move handler: sends pure hover at <=60 Hz (button drags immediately)
+    /// and updates the `(x, y)` HUD pill at <=15 Hz to avoid full-tree GPUI re-layouts on every pixel.
+    pub fn handle_viewport_mouse_move(&mut self, rx: i32, ry: i32, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let coords_changed = self.hover_coords != Some((rx, ry));
+        if coords_changed {
+            self.hover_coords = Some((rx, ry));
+            if now.duration_since(self.last_hover_notify) >= Duration::from_millis(66) {
+                self.last_hover_notify = now;
+                cx.notify();
+            }
+        }
+        if let Some(ref s) = self.active_session
+            && (self.pressed_mouse_mask != 0
+                || now.duration_since(self.last_hover_send) >= Duration::from_millis(16))
+        {
+            self.last_hover_send = now;
+            s.send_human_mouse(rx, ry, i32::from(self.pressed_mouse_mask));
         }
     }
 
@@ -1555,20 +1587,23 @@ impl AgentGuacWorkbench {
         self.show_toast(format!("Blocked hotkey \"{hk}\""), "info", cx);
     }
 
-    pub fn save_provider_settings(&mut self, cx: &mut Context<Self>) {
-        let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
+    pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let get = |ent: &Entity<InputState>, cx: &App| ent.read(cx).value().to_string();
 
         let msg = match self.providers_subtab {
             ProvidersSubTab::Anthropic => {
-                let key = get(&self.provider_inputs.anthropic_key).trim().to_string();
+                let key = get(&self.provider_inputs.anthropic_key, cx).trim().to_string();
                 let mut patch = json!({
-                    "baseUrl": get(&self.provider_inputs.anthropic_base_url).trim(),
-                    "model": get(&self.provider_inputs.anthropic_model).trim(),
-                    "maxTokens": get(&self.provider_inputs.anthropic_max_tokens).trim().parse::<u32>().unwrap_or(4096),
-                    "thinkingBudget": get(&self.provider_inputs.anthropic_thinking).trim().parse::<u32>().unwrap_or(0),
+                    "baseUrl": get(&self.provider_inputs.anthropic_base_url, cx).trim(),
+                    "model": get(&self.provider_inputs.anthropic_model, cx).trim(),
+                    "maxTokens": get(&self.provider_inputs.anthropic_max_tokens, cx).trim().parse::<u32>().unwrap_or(4096),
+                    "thinkingBudget": get(&self.provider_inputs.anthropic_thinking, cx).trim().parse::<u32>().unwrap_or(0),
                 });
                 if !key.is_empty() {
                     patch["apiKey"] = json!(key);
+                    self.provider_inputs
+                        .anthropic_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch);
                 let _ = CONFIG_STORE
@@ -1576,15 +1611,18 @@ impl AgentGuacWorkbench {
                 "Anthropic settings saved & set active."
             }
             ProvidersSubTab::OpenAISub => {
-                let key = get(&self.provider_inputs.openai_api_key).trim().to_string();
+                let key = get(&self.provider_inputs.openai_api_key, cx).trim().to_string();
                 let mut patch = json!({
                     "mode": self.openai_mode_draft,
-                    "model": get(&self.provider_inputs.openai_model).trim(),
-                    "baseUrl": get(&self.provider_inputs.openai_base_url).trim(),
-                    "codexBaseUrl": get(&self.provider_inputs.openai_codex_base_url).trim(),
+                    "model": get(&self.provider_inputs.openai_model, cx).trim(),
+                    "baseUrl": get(&self.provider_inputs.openai_base_url, cx).trim(),
+                    "codexBaseUrl": get(&self.provider_inputs.openai_codex_base_url, cx).trim(),
                 });
                 if !key.is_empty() {
                     patch["apiKey"] = json!(key);
+                    self.provider_inputs
+                        .openai_api_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);
                 let _ = CONFIG_STORE
@@ -1592,13 +1630,22 @@ impl AgentGuacWorkbench {
                 "OpenAI Sub settings saved & set active."
             }
             ProvidersSubTab::LocalHarness => {
+                // Honor typed custom minutes even if the user clicked Save directly without pressing Set Mins
+                let raw_mins = get(&self.provider_inputs.harness_custom_mins, cx);
+                if let Ok(mins) = raw_mins.trim().parse::<u64>() {
+                    self.harness_timeout_ms_draft = if mins == 0 {
+                        0
+                    } else {
+                        (mins * 60_000).min(2_147_000_000)
+                    };
+                }
                 let patch = json!({
                     "harness": self.harness_preset_draft,
                     "mode": self.harness_mode_draft,
-                    "binaryPath": get(&self.provider_inputs.harness_binary).trim(),
-                    "model": get(&self.provider_inputs.harness_model).trim(),
-                    "extraArgs": get(&self.provider_inputs.harness_extra_args).trim(),
-                    "customCommandTemplate": get(&self.provider_inputs.harness_custom_cmd).trim(),
+                    "binaryPath": get(&self.provider_inputs.harness_binary, cx).trim(),
+                    "model": get(&self.provider_inputs.harness_model, cx).trim(),
+                    "extraArgs": get(&self.provider_inputs.harness_extra_args, cx).trim(),
+                    "customCommandTemplate": get(&self.provider_inputs.harness_custom_cmd, cx).trim(),
                     "timeoutMs": self.harness_timeout_ms_draft,
                 });
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch);
@@ -1607,13 +1654,13 @@ impl AgentGuacWorkbench {
                 "Local Harness settings saved & set active."
             }
             ProvidersSubTab::Ollama => {
-                let raw_url = get(&self.provider_inputs.ollama_base_url);
+                let raw_url = get(&self.provider_inputs.ollama_base_url, cx);
                 let normalized = normalize_ollama_base_url(Some(&raw_url));
                 let patch = json!({
                     "baseUrl": normalized,
-                    "model": get(&self.provider_inputs.ollama_model).trim(),
-                    "numCtx": get(&self.provider_inputs.ollama_num_ctx).trim().parse::<u32>().unwrap_or(16384),
-                    "keepAlive": get(&self.provider_inputs.ollama_keep_alive).trim(),
+                    "model": get(&self.provider_inputs.ollama_model, cx).trim(),
+                    "numCtx": get(&self.provider_inputs.ollama_num_ctx, cx).trim().parse::<u32>().unwrap_or(16384),
+                    "keepAlive": get(&self.provider_inputs.ollama_keep_alive, cx).trim(),
                 });
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch);
                 let _ = CONFIG_STORE
@@ -1622,8 +1669,8 @@ impl AgentGuacWorkbench {
             }
         };
 
-        let gh = get(&self.provider_inputs.guacd_host).trim().to_string();
-        let gp = get(&self.provider_inputs.guacd_port).trim().parse::<u16>().ok();
+        let gh = get(&self.provider_inputs.guacd_host, cx).trim().to_string();
+        let gp = get(&self.provider_inputs.guacd_port, cx).trim().parse::<u16>().ok();
         CONFIG_STORE.update_guacd_config(if gh.is_empty() { None } else { Some(gh) }, gp);
 
         self.provider_banner = Some((true, msg.to_string()));

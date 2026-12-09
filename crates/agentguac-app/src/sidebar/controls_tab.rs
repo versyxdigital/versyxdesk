@@ -7,9 +7,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::checkbox::Checkbox;
-use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName};
 
 const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
     ("win+l", "Win+L (Lock)"),
@@ -110,8 +109,8 @@ pub fn render_controls_tab(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
-                            .child(Input::new(&wb.control_inputs.type_text).small())
+                            .gap(px(10.))
+                            .child(theme::styled_textarea(&wb.control_inputs.type_text, 66.))
                             .child(
                                 div()
                                     .flex()
@@ -305,29 +304,33 @@ pub fn render_controls_tab(
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(Input::new(&wb.control_inputs.region_name).xsmall())
+                            .child(theme::styled_input(&wb.control_inputs.region_name))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
-                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_x).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_y).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_w).xsmall()))
-                                    .child(div().flex_1().child(Input::new(&wb.control_inputs.region_h).xsmall()))
+                                    .gap(px(6.))
+                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_x)))
+                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_y)))
+                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_w)))
+                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_h)))
                                     .child(
                                         div()
                                             .id("ctrl-add-region")
-                                            .px(px(9.))
-                                            .py(px(4.))
-                                            .rounded_md()
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .rounded_lg()
                                             .bg(theme::sky_bg_soft())
                                             .border_1()
                                             .border_color(theme::sky_border())
-                                            .text_size(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::sky_300())
                                             .cursor_pointer()
+                                            .hover(|s| s.bg(theme::sky_bg()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_saved_region(window, cx);
                                             }))
@@ -496,22 +499,25 @@ pub fn render_controls_tab(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(px(8.))
                                 .child(
                                     div()
                                         .flex_1()
-                                        .child(Input::new(&wb.control_inputs.blocked_hotkey).xsmall()),
+                                        .child(theme::styled_input(&wb.control_inputs.blocked_hotkey)),
                                 )
                                 .child(
                                     div()
                                         .id("gr-add-hk")
-                                        .px(px(9.))
-                                        .py(px(4.))
-                                        .rounded_md()
+                                        .h(px(34.))
+                                        .px(px(12.))
+                                        .rounded_lg()
                                         .bg(theme::amber_bg())
                                         .border_1()
                                         .border_color(theme::amber_border())
-                                        .text_size(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme::amber_200())
                                         .cursor_pointer()
@@ -524,12 +530,12 @@ pub fn render_controls_tab(
                         // Protected No-Click Zones
                         .child(
                             div()
-                                .pt(px(6.))
+                                .pt(px(8.))
                                 .border_t_1()
                                 .border_color(theme::border_subtle())
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.))
+                                .gap(px(8.))
                                 .child(
                                     div()
                                         .text_size(px(10.))
@@ -537,26 +543,29 @@ pub fn render_controls_tab(
                                         .text_color(theme::amber_300())
                                         .child("PROTECTED NO-CLICK ZONES"),
                                 )
-                                .child(Input::new(&wb.control_inputs.zone_name).xsmall())
+                                .child(theme::styled_input(&wb.control_inputs.zone_name))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
-                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_x).xsmall()))
-                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_y).xsmall()))
-                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_w).xsmall()))
-                                        .child(div().flex_1().child(Input::new(&wb.control_inputs.zone_h).xsmall()))
+                                        .gap(px(6.))
+                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_x)))
+                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_y)))
+                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_w)))
+                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_h)))
                                         .child(
                                             div()
                                                 .id("gr-add-zone")
-                                                .px(px(9.))
-                                                .py(px(4.))
-                                                .rounded_md()
+                                                .h(px(32.))
+                                                .px(px(12.))
+                                                .rounded_lg()
                                                 .bg(theme::amber_bg())
                                                 .border_1()
                                                 .border_color(theme::amber_border())
-                                                .text_size(px(10.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme::amber_200())
                                                 .cursor_pointer()

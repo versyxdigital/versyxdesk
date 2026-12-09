@@ -6,8 +6,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
     prelude::FluentBuilder as _, px, rgba,
 };
-use gpui_component::input::Input;
-use gpui_component::{Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName};
 
 pub fn render_topbar(
     wb: &AgentGuacWorkbench,
@@ -945,7 +944,7 @@ pub fn render_topbar_popovers(
                                 ),
                         ),
                 )
-                .child(Input::new(&wb.clipboard_input).small())
+                .child(theme::styled_textarea(&wb.clipboard_input, 78.))
                 .child(
                     div()
                         .flex()
@@ -1137,17 +1136,20 @@ pub fn render_topbar_popovers(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&wb.resize_w_input).small()))
-                        .child(div().text_size(px(11.)).text_color(theme::text_dim()).child("×"))
-                        .child(div().flex_1().child(Input::new(&wb.resize_h_input).small()))
+                        .child(div().flex_1().child(theme::styled_input(&wb.resize_w_input)))
+                        .child(div().text_size(px(12.)).text_color(theme::text_dim()).child("×"))
+                        .child(div().flex_1().child(theme::styled_input(&wb.resize_h_input)))
                         .child(
                             div()
                                 .id("disp-apply")
-                                .px(px(11.))
-                                .py(px(5.))
-                                .rounded_md()
+                                .h(px(34.))
+                                .px(px(14.))
+                                .rounded_lg()
                                 .bg(theme::emerald_500())
-                                .text_size(px(11.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text_dark())
                                 .cursor_pointer()

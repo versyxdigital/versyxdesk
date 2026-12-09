@@ -9,10 +9,9 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     rgba,
 };
-use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::text::TextView;
-use gpui_component::{Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName};
 
 const QUICK_RECIPES: [(&str, &str); 4] = [
     (
@@ -611,7 +610,7 @@ pub fn render_agent_tab(
                         ),
                 )
                 // Multiline Goal Input
-                .child(Input::new(&wb.agent_goal_input).small())
+                .child(theme::styled_textarea(&wb.agent_goal_input, 68.))
                 // Run / Stop CTA Row
                 .child(
                     div()

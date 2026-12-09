@@ -197,20 +197,14 @@ pub fn render_viewport(
             .absolute()
             .inset_0(),
         )
-        // Mouse events on canvas box
+        // Mouse events on canvas box (coalesced hover to eliminate high-Hz UI layout storms)
         .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
             let Some(cb) = cb_move.get() else {
                 return;
             };
             if let Some((rx, ry)) = map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
             {
-                if this.hover_coords != Some((rx, ry)) {
-                    this.hover_coords = Some((rx, ry));
-                    cx.notify();
-                }
-                if let Some(ref s) = this.active_session {
-                    s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
-                }
+                this.handle_viewport_mouse_move(rx, ry, cx);
             }
         }))
         .on_mouse_down(

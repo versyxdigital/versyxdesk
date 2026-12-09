@@ -7,9 +7,8 @@ use gpui::{
     rgba,
 };
 use gpui_component::checkbox::Checkbox;
-use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{Icon, IconName, Sizable as _};
+use gpui_component::{Icon, IconName};
 
 pub fn render_host_modal(
     wb: &AgentGuacWorkbench,
@@ -183,14 +182,13 @@ pub fn render_host_modal(
                                                     .child(
                                                         div().flex_1().child(field_group(
                                                             "Display Name *",
-                                                            Input::new(&wb.host_modal_inputs.name).small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.name),
                                                         )),
                                                     )
                                                     .child(
                                                         div().flex_1().child(field_group(
                                                             "Description",
-                                                            Input::new(&wb.host_modal_inputs.description)
-                                                                .small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.description),
                                                         )),
                                                     ),
                                             )
@@ -202,14 +200,13 @@ pub fn render_host_modal(
                                                     .child(
                                                         div().flex_1().child(field_group(
                                                             "Hostname / IP *",
-                                                            Input::new(&wb.host_modal_inputs.hostname)
-                                                                .small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.hostname),
                                                         )),
                                                     )
                                                     .child(
                                                         div().w(px(120.)).child(field_group(
                                                             "Port",
-                                                            Input::new(&wb.host_modal_inputs.port).small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.port),
                                                         )),
                                                     ),
                                             )
@@ -221,22 +218,19 @@ pub fn render_host_modal(
                                                     .when(is_rdp, |r| {
                                                         r.child(div().flex_1().child(field_group(
                                                             "Windows Username",
-                                                            Input::new(&wb.host_modal_inputs.username)
-                                                                .small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.username),
                                                         )))
                                                     })
                                                     .child(
                                                         div().flex_1().child(field_group(
                                                             "Password",
-                                                            Input::new(&wb.host_modal_inputs.password)
-                                                                .small(),
+                                                            theme::styled_secret_input(&wb.host_modal_inputs.password),
                                                         )),
                                                     )
                                                     .when(is_rdp, |r| {
                                                         r.child(div().w(px(140.)).child(field_group(
                                                             "Domain",
-                                                            Input::new(&wb.host_modal_inputs.domain)
-                                                                .small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.domain),
                                                         )))
                                                     }),
                                             )
@@ -310,9 +304,9 @@ pub fn render_host_modal(
                                                             div()
                                                                 .flex()
                                                                 .gap_2()
-                                                                .child(div().flex_1().child(Input::new(&wb.host_modal_inputs.width).small()))
-                                                                .child(div().flex_1().child(Input::new(&wb.host_modal_inputs.height).small()))
-                                                                .child(div().w(px(100.)).child(Input::new(&wb.host_modal_inputs.dpi).small())),
+                                                                .child(div().flex_1().child(theme::styled_input(&wb.host_modal_inputs.width)))
+                                                                .child(div().flex_1().child(theme::styled_input(&wb.host_modal_inputs.height)))
+                                                                .child(div().w(px(100.)).child(theme::styled_input(&wb.host_modal_inputs.dpi))),
                                                         ),
                                                 ),
                                             )
@@ -369,15 +363,13 @@ pub fn render_host_modal(
                                                     .child(
                                                         div().flex_1().child(field_group(
                                                             "guacd Host Override (optional)",
-                                                            Input::new(&wb.host_modal_inputs.guacd_host)
-                                                                .small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.guacd_host),
                                                         )),
                                                     )
                                                     .child(
                                                         div().w(px(120.)).child(field_group(
                                                             "guacd Port",
-                                                            Input::new(&wb.host_modal_inputs.guacd_port)
-                                                                .small(),
+                                                            theme::styled_input(&wb.host_modal_inputs.guacd_port),
                                                         )),
                                                     ),
                                             ),
@@ -446,12 +438,12 @@ fn field_group(label: &'static str, content: impl IntoElement) -> impl IntoEleme
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
+        .gap(px(6.))
         .child(
             div()
                 .text_size(px(11.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text_muted())
+                .text_color(theme::text_secondary())
                 .child(label),
         )
         .child(content)

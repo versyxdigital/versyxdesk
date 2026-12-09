@@ -22,10 +22,40 @@ pub fn resolve_data_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-        return repo_root.join(".agentguac");
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        // 1. Running from inside a Cargo workspace checkout (target/debug, target/release, target/*/deps)
+        for ancestor in exe_path.ancestors().skip(1).take(5) {
+            if ancestor.join("Cargo.toml").is_file() && ancestor.join("crates").is_dir() {
+                return ancestor.join(".agentguac");
+            }
+        }
+        // 2. Standalone portable mode: if `.agentguac` already sits alongside the copied exe, use it
+        if let Some(exe_dir) = exe_path.parent() {
+            let portable = exe_dir.join(".agentguac");
+            if portable.is_dir() {
+                return portable;
+            }
+        }
     }
+
+    // 3. Standalone installed/copied exe on another PC: store cleanly in per-user LocalAppData
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("AgentGuac");
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".agentguac");
+        }
+    }
+
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(".agentguac")

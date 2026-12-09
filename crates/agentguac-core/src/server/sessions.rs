@@ -1,0 +1,668 @@
+use crate::guac::session_manager::SESSION_MANAGER;
+use crate::types::{
+    ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, McpApprovalMode,
+    MonitorPreset, ScreenRegion, VisualWaitOptions,
+};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub fn router() -> Router<()> {
+    Router::new()
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
+        .route("/api/sessions/{id}/screenshot", get(screenshot))
+        .route("/api/sessions/{id}/wait-for-change", post(wait_for_change))
+        .route("/api/sessions/{id}/action", post(execute_action))
+        .route(
+            "/api/sessions/{id}/action-sequence",
+            post(execute_action_sequence),
+        )
+        .route("/api/sessions/{id}/control-mode", post(set_control_mode))
+        .route(
+            "/api/sessions/{id}/mcp-approval-mode",
+            post(set_mcp_approval_mode),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-activities",
+            get(list_mcp_activities),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-activities/{activityId}/approve",
+            post(approve_mcp_activity),
+        )
+        .route("/api/sessions/{id}/clipboard", post(set_clipboard))
+        .route("/api/sessions/{id}/resize", post(resize_session))
+        .route("/api/sessions/{id}/monitor-preset", post(set_monitor_preset))
+        .route(
+            "/api/sessions/{id}/actions",
+            get(list_actions).delete(clear_actions),
+        )
+        .route(
+            "/api/sessions/{id}/timeline",
+            get(list_timeline).delete(clear_timeline),
+        )
+        .route(
+            "/api/sessions/{id}/timeline/snapshot",
+            post(force_timeline_snapshot),
+        )
+        .route("/api/sessions/{id}/files", get(list_files))
+        .route(
+            "/api/sessions/{id}/files/upload",
+            post(upload_file).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route("/api/sessions/{id}/files/{filename}", get(download_file))
+}
+
+async fn list_sessions() -> impl IntoResponse {
+    Json(json!({ "sessions": SESSION_MANAGER.list_sessions() }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateSessionBody {
+    host_id: String,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+async fn create_session(Json(body): Json<CreateSessionBody>) -> impl IntoResponse {
+    match SESSION_MANAGER.create_session(&body.host_id, body.width, body.height) {
+        Ok(sess) => (
+            StatusCode::CREATED,
+            Json(json!({ "session": sess.get_info() })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn get_session(Path(id): Path<String>) -> impl IntoResponse {
+    match SESSION_MANAGER.get_session(&id) {
+        Some(sess) => (StatusCode::OK, Json(json!({ "session": sess.get_info() }))),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        ),
+    }
+}
+
+async fn delete_session(Path(id): Path<String>) -> impl IntoResponse {
+    if SESSION_MANAGER.delete_session(&id) {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenshotQuery {
+    grid: Option<String>,
+    with_grid: Option<String>,
+    grid_step: Option<u32>,
+    max_width: Option<u32>,
+    format: Option<String>,
+    region_name: Option<String>,
+    x: Option<u32>,
+    y: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+fn truthy_flag(v: Option<&str>) -> bool {
+    matches!(v, Some("1") | Some("true") | Some("yes"))
+}
+
+async fn screenshot(
+    Path(id): Path<String>,
+    Query(q): Query<ScreenshotQuery>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+
+    let with_grid = truthy_flag(q.grid.as_deref()) || truthy_flag(q.with_grid.as_deref());
+    let region = match (q.x, q.y, q.width, q.height) {
+        (Some(x), Some(y), Some(w), Some(h)) => Some(ScreenRegion {
+            x,
+            y,
+            width: w,
+            height: h,
+        }),
+        _ => None,
+    };
+
+    match sess
+        .capture_screenshot(
+            with_grid,
+            q.max_width,
+            region,
+            q.region_name.as_deref(),
+            q.grid_step,
+        )
+        .await
+    {
+        Ok(shot) => {
+            if q.format.as_deref() == Some("png") {
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "image/png"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    shot.buffer,
+                )
+                    .into_response();
+            }
+            let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&shot.buffer));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "dataUrl": data_url,
+                    "width": shot.width,
+                    "height": shot.height,
+                    "imageWidth": shot.image_width,
+                    "imageHeight": shot.image_height,
+                    "region": shot.region,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn wait_for_change(
+    Path(id): Path<String>,
+    Json(opts): Json<VisualWaitOptions>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+
+    match sess.wait_for_visual_change(opts).await {
+        Ok(res) => {
+            let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&res.screenshot.buffer));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": res.status,
+                    "mode": res.mode,
+                    "changed": res.changed,
+                    "settled": res.settled,
+                    "elapsedMs": res.elapsed_ms,
+                    "framesChecked": res.frames_checked,
+                    "peakChangePercent": res.peak_change_percent,
+                    "lastChangePercent": res.last_change_percent,
+                    "changedPixels": res.changed_pixels,
+                    "changedBounds": res.changed_bounds,
+                    "region": res.region,
+                    "desktopWidth": res.desktop_width,
+                    "desktopHeight": res.desktop_height,
+                    "dataUrl": data_url,
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn execute_action(
+    Path(id): Path<String>,
+    Json(val): Json<Value>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+
+    let source = val
+        .get("source")
+        .and_then(|v| serde_json::from_value::<ActionSource>(v.clone()).ok())
+        .unwrap_or(ActionSource::Api);
+
+    let action_val = val.get("action").cloned().unwrap_or(val);
+    let action: DesktopAction = match serde_json::from_value(action_val) {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid action payload: {e}") })),
+            );
+        }
+    };
+
+    match sess.execute_action(action, source).await {
+        Ok(label) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "action": label })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SequenceBody {
+    steps: Vec<ActionSequenceStepInput>,
+    source: Option<ActionSource>,
+    pause_before_submit: Option<bool>,
+    settle_ms: Option<u64>,
+    checkpoint_with_grid: Option<bool>,
+    checkpoint_region: Option<ScreenRegion>,
+    checkpoint_region_name: Option<String>,
+    checkpoint_max_width: Option<u32>,
+}
+
+async fn execute_action_sequence(
+    Path(id): Path<String>,
+    Json(body): Json<SequenceBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+
+    match sess
+        .execute_action_sequence(
+            body.steps,
+            body.source.unwrap_or(ActionSource::Api),
+            body.pause_before_submit.unwrap_or(true),
+            body.settle_ms,
+            body.checkpoint_with_grid.unwrap_or(true),
+            body.checkpoint_region,
+            body.checkpoint_region_name.as_deref(),
+            body.checkpoint_max_width,
+            false,
+        )
+        .await
+    {
+        Ok(seq) => {
+            let checkpoint_url = seq
+                .checkpoint
+                .as_ref()
+                .map(|c| format!("data:image/png;base64,{}", STANDARD.encode(&c.buffer)));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": seq.ok,
+                    "status": seq.status,
+                    "pausedBeforeSubmit": seq.paused_before_submit,
+                    "completedSteps": seq.completed_steps,
+                    "totalSteps": seq.total_steps,
+                    "steps": seq.steps,
+                    "checkpointDataUrl": checkpoint_url,
+                    "checkpointError": seq.checkpoint_error,
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ModeBody<T> {
+    mode: T,
+}
+
+async fn set_control_mode(
+    Path(id): Path<String>,
+    Json(body): Json<ModeBody<ControlMode>>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    sess.set_control_mode(body.mode);
+    (StatusCode::OK, Json(json!({ "session": sess.get_info() })))
+}
+
+async fn set_mcp_approval_mode(
+    Path(id): Path<String>,
+    Json(body): Json<ModeBody<McpApprovalMode>>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    sess.set_mcp_approval_mode(body.mode);
+    (StatusCode::OK, Json(json!({ "session": sess.get_info() })))
+}
+
+async fn list_mcp_activities(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "activities": sess.mcp_activities() })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct ApproveBody {
+    approved: bool,
+}
+
+async fn approve_mcp_activity(
+    Path((id, activity_id)): Path<(String, String)>,
+    Json(body): Json<ApproveBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    if sess.resolve_mcp_approval(&activity_id, body.approved) {
+        (StatusCode::OK, Json(json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Pending MCP approval not found." })),
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ClipboardBody {
+    text: String,
+}
+
+async fn set_clipboard(
+    Path(id): Path<String>,
+    Json(body): Json<ClipboardBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    sess.set_clipboard(&body.text);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "clipboardText": sess.clipboard_text() })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct ResizeBody {
+    width: u32,
+    height: u32,
+}
+
+async fn resize_session(
+    Path(id): Path<String>,
+    Json(body): Json<ResizeBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    let (w, h) = sess.request_resize(body.width, body.height);
+    (
+        StatusCode::OK,
+        Json(json!({ "width": w, "height": h, "session": sess.get_info() })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct PresetBody {
+    preset: MonitorPreset,
+}
+
+async fn set_monitor_preset(
+    Path(id): Path<String>,
+    Json(body): Json<PresetBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    sess.set_monitor_preset(body.preset);
+    (StatusCode::OK, Json(json!({ "session": sess.get_info() })))
+}
+
+async fn list_actions(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "actions": sess.recorded_actions() })),
+    )
+}
+
+async fn clear_actions(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    sess.clear_recorded_actions();
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn list_timeline(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({ "frames": sess.timeline_frames() })),
+    )
+}
+
+async fn clear_timeline(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    sess.clear_timeline();
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn force_timeline_snapshot(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    let frame = sess
+        .record_timeline_snapshot(ActionSource::Api, "snapshot", "Manual Snapshot", true)
+        .await;
+    (StatusCode::OK, Json(json!({ "frame": frame })))
+}
+
+async fn list_files(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "directory": sess.get_transfers_dir().to_string_lossy().to_string(),
+            "files": sess.list_transferred_files(),
+        })),
+    )
+}
+
+async fn upload_file(
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if content_type.starts_with("multipart/form-data") {
+        let mut mp = match <Multipart as axum::extract::FromRequest<()>>::from_request(req, &()).await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid multipart body: {e}") })),
+                );
+            }
+        };
+        if let Ok(Some(field)) = mp.next_field().await {
+            let fname = field
+                .file_name()
+                .map(String::from)
+                .unwrap_or_else(|| "upload.bin".into());
+            let Ok(bytes) = field.bytes().await else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Failed reading multipart file bytes" })),
+                );
+            };
+            return match sess.save_transferred_file(&fname, &bytes) {
+                Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+            };
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "No file field provided in multipart payload" })),
+        );
+    }
+
+    let bytes = match axum::body::to_bytes(req.into_body(), 36 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Failed reading request body: {e}") })),
+            );
+        }
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Expected JSON body { filename, contentBase64 } or multipart form-data" })),
+        );
+    };
+    let filename = val
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .unwrap_or("upload.bin");
+    let data = if let Some(b64) = val.get("contentBase64").and_then(|v| v.as_str()) {
+        match STANDARD.decode(b64) {
+            Ok(d) => d,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid contentBase64: {e}") })),
+                );
+            }
+        }
+    } else if let Some(txt) = val.get("content").and_then(|v| v.as_str()) {
+        txt.as_bytes().to_vec()
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing contentBase64 or content field" })),
+        );
+    };
+
+    match sess.save_transferred_file(filename, &data) {
+        Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn download_file(
+    Path((id, filename)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+    let Some(path) = sess.get_transferred_file_path(&filename) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "File not found" })),
+        )
+            .into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{filename}\""),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed reading file: {e}") })),
+        )
+            .into_response(),
+    }
+}

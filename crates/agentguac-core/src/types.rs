@@ -1,0 +1,838 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostProtocol {
+    Rdp,
+    Vnc,
+    Sandbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RdpSecurity {
+    Any,
+    Nla,
+    Tls,
+    Rdp,
+    Vmconnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MonitorPreset {
+    #[serde(rename = "primary")]
+    Primary,
+    #[serde(rename = "all")]
+    All,
+    #[serde(rename = "monitor-1")]
+    Monitor1,
+    #[serde(rename = "monitor-2")]
+    Monitor2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResizeMethod {
+    DisplayUpdate,
+    Reconnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedRegion {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectedZone {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGuardrails {
+    #[serde(default)]
+    pub blocked_hotkeys: Vec<String>,
+    #[serde(default)]
+    pub protected_zones: Vec<ProtectedZone>,
+}
+
+impl Default for HostGuardrails {
+    fn default() -> Self {
+        Self {
+            blocked_hotkeys: vec!["win+l".to_string()],
+            protected_zones: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub protocol: HostProtocol,
+    pub hostname: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<RdpSecurity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_cert: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resize_method: Option<ResizeMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_preset: Option<MonitorPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_wallpaper: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_font_smoothing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_desktop_composition: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_depth: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guacd_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guacd_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_regions: Option<Vec<SavedRegion>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<HostGuardrails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPublicConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub protocol: HostProtocol,
+    pub hostname: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<RdpSecurity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_cert: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resize_method: Option<ResizeMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_preset: Option<MonitorPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_wallpaper: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_font_smoothing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_desktop_composition: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_depth: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guacd_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guacd_port: Option<u16>,
+    pub saved_regions: Vec<SavedRegion>,
+    pub guardrails: HostGuardrails,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderId {
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "openai-sub")]
+    OpenAISub,
+    #[serde(rename = "local-harness")]
+    LocalHarness,
+    #[serde(rename = "ollama")]
+    Ollama,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnthropicProviderConfig {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAISubMode {
+    Subscription,
+    ApiKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAIOAuthTokens {
+    pub access_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAISubProviderConfig {
+    pub mode: OpenAISubMode,
+    pub model: String,
+    pub api_key: String,
+    pub base_url: String,
+    pub codex_base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_tokens: Option<OpenAIOAuthTokens>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessPreset {
+    Claude,
+    Opencode,
+    Codex,
+    Gemini,
+    Copilot,
+    Aider,
+    Goose,
+    Custom,
+}
+
+impl HarnessPreset {
+    pub fn command_name(self) -> &'static str {
+        match self {
+            HarnessPreset::Claude => "claude",
+            HarnessPreset::Opencode => "opencode",
+            HarnessPreset::Codex => "codex",
+            HarnessPreset::Gemini => "gemini",
+            HarnessPreset::Copilot => "copilot",
+            HarnessPreset::Aider => "aider",
+            HarnessPreset::Goose => "goose",
+            HarnessPreset::Custom => "custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessMode {
+    Mcp,
+    VisionLoop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalHarnessProviderConfig {
+    pub harness: HarnessPreset,
+    pub binary_path: String,
+    pub mode: HarnessMode,
+    pub model: String,
+    pub extra_args: String,
+    pub custom_command_template: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaProviderConfig {
+    pub base_url: String,
+    pub model: String,
+    pub num_ctx: u32,
+    pub keep_alive: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutonomyMode {
+    Autonomous,
+    Confirm,
+    Ask,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDefaultsConfig {
+    pub active_provider: ProviderId,
+    pub autonomy_mode: AutonomyMode,
+    pub max_steps: u32,
+    pub step_delay_ms: u64,
+    pub grid_overlay_for_vision: bool,
+    pub screenshot_max_width: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuacdGlobalConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvidersConfig {
+    pub anthropic: AnthropicProviderConfig,
+    #[serde(rename = "openai-sub")]
+    pub openai_sub: OpenAISubProviderConfig,
+    #[serde(rename = "local-harness")]
+    pub local_harness: LocalHarnessProviderConfig,
+    pub ollama: OllamaProviderConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub guacd: GuacdGlobalConfig,
+    pub hosts: Vec<HostConfig>,
+    pub agent: AgentDefaultsConfig,
+    pub providers: ProvidersConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedAnthropicConfig {
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+    pub base_url: String,
+    pub model: String,
+    pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedOpenAISubConfig {
+    pub mode: OpenAISubMode,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_preview: String,
+    pub base_url: String,
+    pub codex_base_url: String,
+    pub oauth_connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_plan_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_source: Option<String>,
+    pub codex_cli_auth_found: bool,
+    pub codex_cli_auth_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_cli_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_cli_plan_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedProvidersConfig {
+    pub anthropic: SanitizedAnthropicConfig,
+    #[serde(rename = "openai-sub")]
+    pub openai_sub: SanitizedOpenAISubConfig,
+    #[serde(rename = "local-harness")]
+    pub local_harness: LocalHarnessProviderConfig,
+    pub ollama: OllamaProviderConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedConfig {
+    pub guacd: GuacdGlobalConfig,
+    pub agent: AgentDefaultsConfig,
+    pub providers: SanitizedProvidersConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlMode {
+    Human,
+    Copilot,
+    Autonomous,
+    Watch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpApprovalMode {
+    Auto,
+    ConfirmSubmit,
+    ConfirmAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpActivityStatus {
+    AwaitingApproval,
+    Running,
+    Completed,
+    Denied,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpActivityRecord {
+    pub id: String,
+    pub tool: String,
+    pub label: String,
+    pub args_summary: String,
+    pub status: McpActivityStatus,
+    pub timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineFrame {
+    pub id: String,
+    pub timestamp: String,
+    pub source: ActionSource,
+    pub action_type: String,
+    pub label: String,
+    pub thumbnail_data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferredFileInfo {
+    pub name: String,
+    pub size: u64,
+    pub updated_at: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewlineMode {
+    ShiftEnter,
+    Enter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypeMethod {
+    Keys,
+    Paste,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualWaitMode {
+    Change,
+    ChangeThenSettle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotScope {
+    Region,
+    Full,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualWaitOptions {
+    pub mode: Option<VisualWaitMode>,
+    pub region: Option<ScreenRegion>,
+    pub region_name: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub settle_ms: Option<u64>,
+    pub poll_interval_ms: Option<u64>,
+    pub pixel_delta_threshold: Option<u8>,
+    pub min_changed_pixels: Option<u64>,
+    pub min_change_percent: Option<f64>,
+    pub ignore_caret: Option<bool>,
+    pub with_grid: Option<bool>,
+    pub screenshot_scope: Option<ScreenshotScope>,
+    pub max_width: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedScreenshot {
+    pub buffer: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub region: ScreenRegion,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisualWaitResult {
+    pub status: &'static str, // "changed" | "settled" | "timeout"
+    pub mode: VisualWaitMode,
+    pub changed: bool,
+    pub settled: bool,
+    pub elapsed_ms: u64,
+    pub frames_checked: u32,
+    pub peak_change_percent: f64,
+    pub last_change_percent: f64,
+    pub changed_pixels: u64,
+    pub changed_bounds: Option<ScreenRegion>,
+    pub region: ScreenRegion,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
+    pub screenshot: CapturedScreenshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionSequenceStepInput {
+    pub action: String,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub args: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub arguments: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub delay_after_ms: Option<u64>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequenceStepStatus {
+    Ok,
+    PausedBeforeSubmit,
+    Denied,
+    Error,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionSequenceStepResult {
+    pub index: usize,
+    pub requested_action: String,
+    pub status: SequenceStepStatus,
+    pub label: String,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSequenceStatus {
+    Completed,
+    PausedBeforeSubmit,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionSequenceResult {
+    pub ok: bool,
+    pub status: ActionSequenceStatus,
+    pub paused_before_submit: bool,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub steps: Vec<ActionSequenceStepResult>,
+    pub checkpoint: Option<CapturedScreenshot>,
+    pub checkpoint_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DesktopAction {
+    #[serde(rename = "click", rename_all = "camelCase")]
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        button: Option<MouseButton>,
+    },
+    #[serde(rename = "double_click", rename_all = "camelCase")]
+    DoubleClick { x: i32, y: i32 },
+    #[serde(rename = "right_click", rename_all = "camelCase")]
+    RightClick { x: i32, y: i32 },
+    #[serde(rename = "move_mouse", rename_all = "camelCase")]
+    MoveMouse { x: i32, y: i32 },
+    #[serde(rename = "drag", rename_all = "camelCase")]
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+    },
+    #[serde(rename = "scroll", rename_all = "camelCase")]
+    Scroll { x: i32, y: i32, delta_y: i32 },
+    #[serde(rename = "type_text", rename_all = "camelCase")]
+    TypeText {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        submit: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        newline_mode: Option<NewlineMode>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        method: Option<TypeMethod>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restore_clipboard: Option<bool>,
+    },
+    #[serde(rename = "press_key", rename_all = "camelCase")]
+    PressKey { key: String },
+    #[serde(rename = "hotkey", rename_all = "camelCase")]
+    Hotkey { keys: Vec<String> },
+    #[serde(rename = "wait", rename_all = "camelCase")]
+    Wait { ms: u64 },
+    #[serde(rename = "clipboard_set", rename_all = "camelCase")]
+    ClipboardSet { text: String },
+    #[serde(rename = "screenshot")]
+    Screenshot,
+    #[serde(rename = "finish", rename_all = "camelCase")]
+    Finish {
+        summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        success: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionSource {
+    Human,
+    Agent,
+    Api,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedAction {
+    pub id: String,
+    pub timestamp: String,
+    pub source: ActionSource,
+    pub action: DesktopAction,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStepStatus {
+    Thinking,
+    AwaitingApproval,
+    Executing,
+    Completed,
+    Denied,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStepRecord {
+    pub id: String,
+    pub step_number: u32,
+    pub timestamp: String,
+    pub status: AgentStepStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<DesktopAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatus {
+    Running,
+    Paused,
+    AwaitingApproval,
+    Completed,
+    Stopped,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunState {
+    pub run_id: String,
+    pub session_id: String,
+    pub goal: String,
+    pub provider: ProviderId,
+    pub model: String,
+    pub autonomy_mode: AutonomyMode,
+    pub max_steps: u32,
+    pub status: AgentRunStatus,
+    pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub steps: Vec<AgentStepRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_approval_step_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub protocol: HostProtocol,
+    pub width: u32,
+    pub height: u32,
+    pub connected: bool,
+    pub browser_attached: bool,
+    pub headless_ready: bool,
+    pub control_mode: ControlMode,
+    pub mcp_approval_mode: McpApprovalMode,
+    pub monitor_preset: MonitorPreset,
+    pub created_at: String,
+    pub last_activity_at: String,
+    pub clipboard_text: String,
+    pub recorded_action_count: usize,
+    pub timeline_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum SessionStreamEvent {
+    #[serde(rename = "session_update")]
+    SessionUpdate { session: SessionInfo },
+    #[serde(rename = "agent_cursor", rename_all = "camelCase")]
+    AgentCursor {
+        x: i32,
+        y: i32,
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_x: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_y: Option<i32>,
+        timestamp: i64,
+    },
+    #[serde(rename = "agent_hud")]
+    AgentHud {
+        text: String,
+        kind: String, // "key" | "type" | "info" | "warning"
+        timestamp: i64,
+    },
+    #[serde(rename = "agent_run_update")]
+    AgentRunUpdate { run: AgentRunState },
+    #[serde(rename = "agent_step_update", rename_all = "camelCase")]
+    AgentStepUpdate {
+        run_id: String,
+        step: AgentStepRecord,
+    },
+    #[serde(rename = "recorded_action")]
+    RecordedAction { record: RecordedAction },
+    #[serde(rename = "clipboard_update")]
+    ClipboardUpdate { text: String },
+    #[serde(rename = "mcp_activity")]
+    McpActivity { activity: McpActivityRecord },
+    #[serde(rename = "timeline_frame")]
+    TimelineFrame { frame: TimelineFrame },
+    #[serde(rename = "file_transferred")]
+    FileTransferred { file: TransferredFileInfo },
+}
+
+/// Raw RGBA8888 frame buffer shared cheaply across framebuffer, Sandbox, and GPUI viewport.
+#[derive(Debug, Clone)]
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed RGBA bytes (width * height * 4)
+    pub data: Arc<Vec<u8>>,
+    pub seq: u64,
+}

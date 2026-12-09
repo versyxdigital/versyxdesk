@@ -1,0 +1,734 @@
+use crate::guac::keysyms::resolve_keysym;
+use crate::types::{DesktopAction, MouseButton, NewlineMode, TypeMethod};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub step_number: u32,
+    pub action_summary: String,
+    pub thought: Option<String>,
+    pub result: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StepTurnContext {
+    pub goal: String,
+    pub desktop_width: u32,
+    pub desktop_height: u32,
+    pub grid_overlay_enabled: bool,
+    pub step_number: u32,
+    pub max_steps: u32,
+    pub screenshot_base64: String,
+    pub history: Vec<HistoryEntry>,
+    pub ask_only: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProviderTurnResult {
+    pub thought: Option<String>,
+    pub assistant_text: Option<String>,
+    pub action: Option<DesktopAction>,
+    pub raw_model: Option<String>,
+}
+
+pub fn build_desktop_system_prompt(
+    desktop_width: u32,
+    desktop_height: u32,
+    grid_overlay_enabled: bool,
+    ask_only: bool,
+) -> String {
+    if ask_only {
+        return [
+            format!("You are AgentGuac, an expert Windows desktop AI assistant viewing a live remote Windows PC via Apache Guacamole ({desktop_width}x{desktop_height})."),
+            "The user is in Ask-Only mode: inspect the screenshot carefully and answer the user's question or propose exact next steps without taking actions.".to_string(),
+            "Call the \"finish\" tool with your helpful answer in the \"summary\" field.".to_string(),
+        ].join("\n");
+    }
+
+    let grid_note = if grid_overlay_enabled {
+        "A light cyan coordinate grid with numeric pixel labels every 100px is overlaid on the screenshot to help you pinpoint exact (x, y) coordinates.".to_string()
+    } else {
+        format!(
+            "Coordinates are exact screen pixels from top-left (0, 0) to bottom-right ({}, {}).",
+            desktop_width.saturating_sub(1),
+            desktop_height.saturating_sub(1)
+        )
+    };
+
+    [
+        "You are AgentGuac, an autonomous AI desktop operator controlling a remote Windows PC over Apache Guacamole.".to_string(),
+        format!("Desktop resolution: {desktop_width} x {desktop_height} pixels."),
+        grid_note,
+        String::new(),
+        "Operating Rules:".to_string(),
+        "1. Inspect the current screenshot carefully before deciding your next single action.".to_string(),
+        "2. Call EXACTLY ONE desktop tool per turn so the screen updates before your next observation.".to_string(),
+        "3. Prefer reliable Windows workflows: single-clicking taskbar/buttons, double-clicking desktop icons, using hotkeys like [\"win\", \"r\"] for Run, [\"alt\", \"f4\"] to close, [\"ctrl\", \"c\"]/[\"ctrl\", \"v\"] for clipboard.".to_string(),
+        "4. When typing into Notepad, PowerShell, Run dialog, or an input box, verify the target window/field is focused first; use \"submit\": true on type_text when you want to press Enter immediately.".to_string(),
+        "5. Aim for the visual center of buttons, icons, and text fields.".to_string(),
+        "6. As soon as the user's goal is clearly achieved and visible on screen, call \"finish\" with a concise summary of what you did and what is shown on screen.".to_string(),
+        "7. Never repeat an ineffective click more than twice — try an alternate coordinate, taskbar icon, or hotkey instead.".to_string(),
+    ]
+    .join("\n")
+}
+
+pub fn build_turn_user_text(ctx: &StepTurnContext) -> String {
+    let mut lines = vec![
+        format!("Goal: {}", ctx.goal),
+        format!("Step {} of {}.", ctx.step_number, ctx.max_steps),
+    ];
+    if !ctx.history.is_empty() {
+        lines.push(String::new());
+        lines.push("Recent actions taken:".to_string());
+        let start = ctx.history.len().saturating_sub(8);
+        for h in &ctx.history[start..] {
+            lines.push(format!("- Step {}: {} -> {}", h.step_number, h.action_summary, h.result));
+        }
+    }
+    lines.push(String::new());
+    lines.push(if ctx.ask_only {
+        "Analyze the screenshot and respond via the \"finish\" tool.".to_string()
+    } else {
+        "Inspect the attached live screenshot and execute the next single tool call toward the goal (or call \"finish\" if complete).".to_string()
+    });
+    lines.join("\n")
+}
+
+pub fn build_json_fallback_suffix() -> String {
+    [
+        "Respond ONLY with a single JSON object (inside a ```json code block) representing ONE desktop action:",
+        r#"{"thought":"why","tool":"click|double_click|right_click|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|finish","args":{...}}"#,
+    ]
+    .join("\n")
+}
+
+pub fn desktop_tool_specs() -> Value {
+    json!([
+        {
+            "name": "click",
+            "description": "Left-click (or right/middle click) at exact desktop pixel coordinates (x, y).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "Horizontal pixel coordinate (0 to desktopWidth-1)" },
+                    "y": { "type": "number", "description": "Vertical pixel coordinate (0 to desktopHeight-1)" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default: left)" }
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "name": "double_click",
+            "description": "Double-click at exact desktop pixel coordinates (x, y) — useful for Windows desktop icons or files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "name": "right_click",
+            "description": "Right-click at (x, y) to open a Windows context menu.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                },
+                "required": ["x", "y"]
+            }
+        },
+        {
+            "name": "drag",
+            "description": "Drag with the left mouse button from (fromX, fromY) to (toX, toY).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fromX": { "type": "number" },
+                    "fromY": { "type": "number" },
+                    "toX": { "type": "number" },
+                    "toY": { "type": "number" }
+                },
+                "required": ["fromX", "fromY", "toX", "toY"]
+            }
+        },
+        {
+            "name": "scroll",
+            "description": "Scroll the mouse wheel at (x, y). Negative deltaY scrolls up, positive deltaY scrolls down.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "deltaY": { "type": "number" }
+                },
+                "required": ["x", "y", "deltaY"]
+            }
+        },
+        {
+            "name": "type_text",
+            "description": "Type text into the currently focused Windows control or terminal. Preserves multiline drafts via Shift+Enter by default; set submit: true to press Enter at the end.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "submit": { "type": "boolean" },
+                    "newlineMode": { "type": "string", "enum": ["shift_enter", "enter"] }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "press_key",
+            "description": "Press a single named key (Enter, Escape, Tab, Backspace, Delete, Win, Up, Down, Left, Right, F5).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "hotkey",
+            "description": "Press a Windows keyboard shortcut combination (e.g., [\"win\", \"r\"], [\"ctrl\", \"s\"], [\"alt\", \"f4\"]).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["keys"]
+            }
+        },
+        {
+            "name": "wait",
+            "description": "Wait briefly for a window, animation, or command output to settle.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ms": { "type": "number" }
+                },
+                "required": ["ms"]
+            }
+        },
+        {
+            "name": "clipboard_set",
+            "description": "Copy text directly into the remote Windows clipboard via Guacamole.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "finish",
+            "description": "Mark the task complete once verified on screen, or report the answer in Ask mode.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" },
+                    "success": { "type": "boolean" }
+                },
+                "required": ["summary"]
+            }
+        }
+    ])
+}
+
+pub fn to_anthropic_tools() -> Vec<Value> {
+    desktop_tool_specs()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t["name"],
+                "description": t["description"],
+                "input_schema": t["parameters"],
+            })
+        })
+        .collect()
+}
+
+pub fn to_openai_responses_tools() -> Vec<Value> {
+    desktop_tool_specs()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+            })
+        })
+        .collect()
+}
+
+pub fn to_ollama_tools() -> Vec<Value> {
+    desktop_tool_specs()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["parameters"],
+                }
+            })
+        })
+        .collect()
+}
+
+fn as_f64(v: Option<&Value>, fallback: f64) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(fallback),
+        Some(Value::String(s)) => s.parse::<f64>().ok().filter(|x| x.is_finite()).unwrap_or(fallback),
+        _ => fallback,
+    }
+}
+
+fn clamp_x(n: f64, width: u32) -> i32 {
+    n.round().clamp(0.0, width.saturating_sub(1) as f64) as i32
+}
+
+fn clamp_y(n: f64, height: u32) -> i32 {
+    n.round().clamp(0.0, height.saturating_sub(1) as f64) as i32
+}
+
+pub fn tool_call_to_desktop_action(
+    name: &str,
+    raw_args: &Value,
+    width: u32,
+    height: u32,
+) -> Option<DesktopAction> {
+    match name {
+        "click" => {
+            let button = match raw_args.get("button").and_then(|v| v.as_str()) {
+                Some("right") => Some(MouseButton::Right),
+                Some("middle") => Some(MouseButton::Middle),
+                _ => Some(MouseButton::Left),
+            };
+            Some(DesktopAction::Click {
+                x: clamp_x(as_f64(raw_args.get("x"), 0.0), width),
+                y: clamp_y(as_f64(raw_args.get("y"), 0.0), height),
+                button,
+            })
+        }
+        "double_click" => Some(DesktopAction::DoubleClick {
+            x: clamp_x(as_f64(raw_args.get("x"), 0.0), width),
+            y: clamp_y(as_f64(raw_args.get("y"), 0.0), height),
+        }),
+        "right_click" => Some(DesktopAction::RightClick {
+            x: clamp_x(as_f64(raw_args.get("x"), 0.0), width),
+            y: clamp_y(as_f64(raw_args.get("y"), 0.0), height),
+        }),
+        "move_mouse" => Some(DesktopAction::MoveMouse {
+            x: clamp_x(as_f64(raw_args.get("x"), 0.0), width),
+            y: clamp_y(as_f64(raw_args.get("y"), 0.0), height),
+        }),
+        "drag" => Some(DesktopAction::Drag {
+            from_x: clamp_x(as_f64(raw_args.get("fromX").or_else(|| raw_args.get("startX")), 0.0), width),
+            from_y: clamp_y(as_f64(raw_args.get("fromY").or_else(|| raw_args.get("startY")), 0.0), height),
+            to_x: clamp_x(as_f64(raw_args.get("toX").or_else(|| raw_args.get("endX")), 0.0), width),
+            to_y: clamp_y(as_f64(raw_args.get("toY").or_else(|| raw_args.get("endY")), 0.0), height),
+        }),
+        "scroll" => Some(DesktopAction::Scroll {
+            x: clamp_x(as_f64(raw_args.get("x"), width as f64 / 2.0), width),
+            y: clamp_y(as_f64(raw_args.get("y"), height as f64 / 2.0), height),
+            delta_y: as_f64(raw_args.get("deltaY"), 300.0).round() as i32,
+        }),
+        "type_text" => {
+            let newline_mode = match raw_args.get("newlineMode").and_then(|v| v.as_str()) {
+                Some("enter") => Some(NewlineMode::Enter),
+                Some("shift_enter") => Some(NewlineMode::ShiftEnter),
+                _ => None,
+            };
+            let method = match raw_args.get("method").and_then(|v| v.as_str()) {
+                Some("paste") => Some(TypeMethod::Paste),
+                Some("keys") => Some(TypeMethod::Keys),
+                _ => None,
+            };
+            let restore = raw_args
+                .get("restoreClipboard")
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b);
+            Some(DesktopAction::TypeText {
+                text: raw_args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                submit: Some(raw_args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+                newline_mode,
+                method,
+                restore_clipboard: restore,
+            })
+        }
+        "paste" => Some(DesktopAction::TypeText {
+            text: raw_args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            submit: Some(raw_args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+            newline_mode: None,
+            method: Some(TypeMethod::Paste),
+            restore_clipboard: raw_args
+                .get("restoreClipboard")
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b),
+        }),
+        "press_key" => Some(DesktopAction::PressKey {
+            key: raw_args.get("key").and_then(|v| v.as_str()).unwrap_or("Enter").to_string(),
+        }),
+        "hotkey" => {
+            let keys = if let Some(arr) = raw_args.get("keys").and_then(|v| v.as_array()) {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            } else if let Some(s) = raw_args.get("keys").and_then(|v| v.as_str()) {
+                s.split('+').map(|p| p.trim().to_string()).collect()
+            } else {
+                vec![]
+            };
+            Some(DesktopAction::Hotkey { keys })
+        }
+        "wait" => Some(DesktopAction::Wait {
+            ms: as_f64(raw_args.get("ms"), 1000.0).max(0.0).round() as u64,
+        }),
+        "clipboard_set" => Some(DesktopAction::ClipboardSet {
+            text: raw_args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        }),
+        "screenshot" => Some(DesktopAction::Screenshot),
+        "finish" => Some(DesktopAction::Finish {
+            summary: raw_args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Task completed.")
+                .to_string(),
+            success: Some(raw_args.get("success").and_then(|v| v.as_bool()).unwrap_or(true)),
+        }),
+        _ => None,
+    }
+}
+
+pub fn parse_strict_sequence_action(
+    raw_action_name: &str,
+    raw_args: &Value,
+    width: u32,
+    height: u32,
+) -> Result<DesktopAction, String> {
+    let mut normalized = raw_action_name.trim().to_lowercase();
+    if let Some(stripped) = normalized.strip_prefix("desktop_") {
+        normalized = stripped.to_string();
+    }
+    if normalized == "type" {
+        normalized = "type_text".to_string();
+    }
+
+    let allowed = matches!(
+        normalized.as_str(),
+        "click"
+            | "double_click"
+            | "right_click"
+            | "move_mouse"
+            | "drag"
+            | "scroll"
+            | "type_text"
+            | "paste"
+            | "press_key"
+            | "hotkey"
+            | "clipboard_set"
+            | "wait"
+    );
+    if !allowed {
+        return Err(format!(
+            "Unsupported sequence step action \"{raw_action_name}\". Allowed: click, double_click, right_click, move_mouse, drag, scroll, type, press_key, hotkey, clipboard_set, wait."
+        ));
+    }
+
+    let require_finite = |field: &str, fallback: Option<&str>| -> Result<f64, String> {
+        let val = raw_args
+            .get(field)
+            .or_else(|| fallback.and_then(|fb| raw_args.get(fb)));
+        let Some(v) = val else {
+            return Err(format!("Action \"{normalized}\" requires finite numeric \"{field}\"."));
+        };
+        if v.is_null() {
+            return Err(format!("Action \"{normalized}\" requires finite numeric \"{field}\"."));
+        }
+        let num = match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) if !s.trim().is_empty() => s.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        match num {
+            Some(n) if n.is_finite() => Ok(n),
+            _ => Err(format!("Action \"{normalized}\" requires finite numeric \"{field}\".")),
+        }
+    };
+
+    match normalized.as_str() {
+        "click" => {
+            let button = match raw_args.get("button") {
+                None | Some(Value::Null) => MouseButton::Left,
+                Some(Value::String(s)) if s == "left" => MouseButton::Left,
+                Some(Value::String(s)) if s == "right" => MouseButton::Right,
+                Some(Value::String(s)) if s == "middle" => MouseButton::Middle,
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid mouse button \"{other}\". Expected left, right, or middle."
+                    ));
+                }
+            };
+            Ok(DesktopAction::Click {
+                x: clamp_x(require_finite("x", None)?, width),
+                y: clamp_y(require_finite("y", None)?, height),
+                button: Some(button),
+            })
+        }
+        "double_click" => Ok(DesktopAction::DoubleClick {
+            x: clamp_x(require_finite("x", None)?, width),
+            y: clamp_y(require_finite("y", None)?, height),
+        }),
+        "right_click" => Ok(DesktopAction::RightClick {
+            x: clamp_x(require_finite("x", None)?, width),
+            y: clamp_y(require_finite("y", None)?, height),
+        }),
+        "move_mouse" => Ok(DesktopAction::MoveMouse {
+            x: clamp_x(require_finite("x", None)?, width),
+            y: clamp_y(require_finite("y", None)?, height),
+        }),
+        "drag" => Ok(DesktopAction::Drag {
+            from_x: clamp_x(require_finite("fromX", Some("startX"))?, width),
+            from_y: clamp_y(require_finite("fromY", Some("startY"))?, height),
+            to_x: clamp_x(require_finite("toX", Some("endX"))?, width),
+            to_y: clamp_y(require_finite("toY", Some("endY"))?, height),
+        }),
+        "scroll" => Ok(DesktopAction::Scroll {
+            x: clamp_x(require_finite("x", None)?, width),
+            y: clamp_y(require_finite("y", None)?, height),
+            delta_y: require_finite("deltaY", None)?.round() as i32,
+        }),
+        "type_text" => {
+            let text = raw_args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Action \"type_text\" requires a string \"text\" argument.".to_string())?
+                .to_string();
+            let newline_mode = match raw_args.get("newlineMode") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s == "shift_enter" => Some(NewlineMode::ShiftEnter),
+                Some(Value::String(s)) if s == "enter" => Some(NewlineMode::Enter),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid newlineMode \"{other}\". Expected \"shift_enter\" or \"enter\"."
+                    ));
+                }
+            };
+            let method = match raw_args.get("method") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s == "keys" => Some(TypeMethod::Keys),
+                Some(Value::String(s)) if s == "paste" => Some(TypeMethod::Paste),
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid method \"{other}\". Expected \"keys\" or \"paste\"."
+                    ));
+                }
+            };
+            Ok(DesktopAction::TypeText {
+                text,
+                submit: Some(raw_args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+                newline_mode,
+                method,
+                restore_clipboard: raw_args
+                    .get("restoreClipboard")
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b),
+            })
+        }
+        "paste" => {
+            let text = raw_args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Action \"paste\" requires a string \"text\" argument.".to_string())?
+                .to_string();
+            Ok(DesktopAction::TypeText {
+                text,
+                submit: Some(raw_args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false)),
+                newline_mode: None,
+                method: Some(TypeMethod::Paste),
+                restore_clipboard: raw_args
+                    .get("restoreClipboard")
+                    .and_then(|v| v.as_bool())
+                    .filter(|&b| b),
+            })
+        }
+        "press_key" => {
+            let key = raw_args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Action \"press_key\" requires a non-empty string \"key\".".to_string())?;
+            if resolve_keysym(&key).is_none() {
+                return Err(format!("Unknown key name: \"{key}\""));
+            }
+            Ok(DesktopAction::PressKey { key })
+        }
+        "hotkey" => {
+            let keys: Vec<String> = match raw_args.get("keys") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Some(Value::String(s)) => s
+                    .split('+')
+                    .map(|p| p.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                _ => vec![],
+            };
+            if keys.is_empty() {
+                return Err("Action \"hotkey\" requires a non-empty \"keys\" array.".to_string());
+            }
+            for k in &keys {
+                if resolve_keysym(k).is_none() {
+                    return Err(format!("Unknown key in hotkey: \"{k}\""));
+                }
+            }
+            Ok(DesktopAction::Hotkey { keys })
+        }
+        "clipboard_set" => {
+            let text = raw_args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Action \"clipboard_set\" requires a string \"text\" argument.".to_string())?
+                .to_string();
+            Ok(DesktopAction::ClipboardSet { text })
+        }
+        "wait" => {
+            let ms = require_finite("ms", None)?;
+            if ms <= 0.0 {
+                return Err("Action \"wait\" requires \"ms\" > 0.".to_string());
+            }
+            Ok(DesktopAction::Wait { ms: ms.round() as u64 })
+        }
+        _ => Err(format!("Unsupported sequence step action \"{raw_action_name}\".")),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitKind {
+    TypeSubmit,
+    KeySubmit,
+    HotkeySubmit,
+}
+
+pub fn classify_submit_action(action: &DesktopAction) -> Option<SubmitKind> {
+    match action {
+        DesktopAction::TypeText { submit: Some(true), .. } => Some(SubmitKind::TypeSubmit),
+        DesktopAction::PressKey { key } => {
+            let k: String = key
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+                .collect();
+            if k == "enter" || k == "return" {
+                Some(SubmitKind::KeySubmit)
+            } else {
+                None
+            }
+        }
+        DesktopAction::Hotkey { keys } => {
+            let normalized: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    k.trim()
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+                        .collect()
+                })
+                .collect();
+            let has_enter = normalized.iter().any(|k| k == "enter" || k == "return");
+            if !has_enter {
+                return None;
+            }
+            let non_enter: Vec<&String> = normalized
+                .iter()
+                .filter(|k| k.as_str() != "enter" && k.as_str() != "return")
+                .collect();
+            let is_shift_only = !non_enter.is_empty()
+                && non_enter
+                    .iter()
+                    .all(|k| matches!(k.as_str(), "shift" | "shiftleft" | "shiftright"));
+            if is_shift_only {
+                None
+            } else {
+                Some(SubmitKind::HotkeySubmit)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_json_action_from_text(
+    text: &str,
+    width: u32,
+    height: u32,
+) -> Option<(DesktopAction, Option<String>)> {
+    let mut candidates = Vec::new();
+
+    // Extract fenced ```json ... ``` blocks
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let trimmed = after
+            .strip_prefix("json")
+            .or_else(|| after.strip_prefix("JSON"))
+            .unwrap_or(after);
+        if let Some(end) = trimmed.find("```") {
+            candidates.push(trimmed[..end].trim().to_string());
+            rest = &trimmed[end + 3..];
+        } else {
+            break;
+        }
+    }
+
+    if let (Some(first), Some(last)) = (text.find('{'), text.rfind('}'))
+        && last > first {
+            candidates.push(text[first..=last].to_string());
+        }
+
+    for raw in candidates {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            let tool_name = parsed
+                .get("tool")
+                .or_else(|| parsed.get("action"))
+                .or_else(|| parsed.get("type"))
+                .or_else(|| parsed.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !tool_name.is_empty() {
+                let args = parsed
+                    .get("args")
+                    .or_else(|| parsed.get("arguments"))
+                    .or_else(|| parsed.get("input"))
+                    .unwrap_or(&parsed);
+                if let Some(action) = tool_call_to_desktop_action(tool_name, args, width, height) {
+                    let thought = parsed
+                        .get("thought")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    return Some((action, thought));
+                }
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,610 @@
+use crate::agent::tools::{
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_json_fallback_suffix,
+    build_turn_user_text, parse_json_action_from_text,
+};
+use crate::store::config::CONFIG_STORE;
+use crate::types::{HarnessPreset, LocalHarnessProviderConfig};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
+
+const MAX_CAPTURE_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessTimeoutPreset {
+    pub label: &'static str,
+    pub timeout_ms: u64,
+}
+
+pub const HARNESS_TIMEOUT_PRESETS: &[HarnessTimeoutPreset] = &[
+    HarnessTimeoutPreset { label: "2m", timeout_ms: 120_000 },
+    HarnessTimeoutPreset { label: "15m", timeout_ms: 900_000 },
+    HarnessTimeoutPreset { label: "1h", timeout_ms: 3_600_000 },
+    HarnessTimeoutPreset { label: "4h", timeout_ms: 14_400_000 },
+    HarnessTimeoutPreset { label: "12h", timeout_ms: 43_200_000 },
+    HarnessTimeoutPreset { label: "Unlimited", timeout_ms: 0 },
+];
+
+/// Resolves configured harness timeout.
+/// `0` -> `None` (unlimited). Negative/invalid -> `Some(120_000)`. Positive -> clamped `[5_000, 2_147_000_000]`.
+pub fn resolve_harness_timeout_ms(raw: Option<i64>) -> Option<u64> {
+    match raw {
+        None => Some(120_000),
+        Some(0) => None,
+        Some(v) if v < 0 => Some(120_000),
+        Some(v) => Some((v as u64).clamp(5_000, 2_147_000_000)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredHarness {
+    pub id: HarnessPreset,
+    pub name: &'static str,
+    pub binary: &'static str,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub supports_mcp_native: bool,
+}
+
+const KNOWN_HARNESSES: &[(HarnessPreset, &str, &str, bool)] = &[
+    (HarnessPreset::Claude, "Claude Code CLI", "claude", true),
+    (HarnessPreset::Codex, "OpenAI Codex CLI", "codex", true),
+    (HarnessPreset::Opencode, "OpenCode CLI", "opencode", true),
+    (HarnessPreset::Gemini, "Gemini CLI", "gemini", true),
+    (HarnessPreset::Copilot, "GitHub Copilot CLI", "copilot", false),
+    (HarnessPreset::Aider, "Aider CLI", "aider", false),
+    (HarnessPreset::Goose, "Goose CLI", "goose", true),
+];
+
+fn windows_candidate_rank(path: &Path) -> u8 {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("exe") => 0,
+        Some("cmd") => 1,
+        Some("bat") => 2,
+        Some("com") => 3,
+        Some(_) => 4,
+        None => 5, // Extensionless npm POSIX shim lowest on Windows
+    }
+}
+
+pub fn resolve_binary_path(command_or_path: &str) -> Option<PathBuf> {
+    let trimmed = command_or_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let direct = Path::new(trimmed);
+    if direct.components().count() > 1 || direct.is_absolute() {
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+        if cfg!(windows) {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = direct.with_extension(ext);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+        return None;
+    }
+
+    let locator = if cfg!(windows) { "where.exe" } else { "which" };
+    let output = std::process::Command::new(locator)
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut candidates: Vec<PathBuf> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+
+    if cfg!(windows) {
+        candidates.sort_by_key(|p| windows_candidate_rank(p));
+    }
+    candidates.into_iter().next()
+}
+
+async fn read_binary_version(path: &Path) -> Option<String> {
+    let fut = build_platform_command(path, &["--version".to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .output();
+
+    let out = tokio::time::timeout(Duration::from_secs(4), fut).await.ok()?.ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+pub async fn scan_local_harnesses() -> Vec<DiscoveredHarness> {
+    let mut results = Vec::with_capacity(KNOWN_HARNESSES.len());
+    for &(id, name, binary, mcp) in KNOWN_HARNESSES {
+        let resolved = resolve_binary_path(binary);
+        let version = match &resolved {
+            Some(p) => read_binary_version(p).await,
+            None => None,
+        };
+        results.push(DiscoveredHarness {
+            id,
+            name,
+            binary,
+            found: resolved.is_some(),
+            path: resolved.map(|p| p.to_string_lossy().to_string()),
+            version,
+            supports_mcp_native: mcp,
+        });
+    }
+    results
+}
+
+fn split_extra_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+fn build_platform_command(binary_path: &Path, args: &[String]) -> Command {
+    let is_win_batch = cfg!(windows)
+        && binary_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "cmd" | "bat"))
+            .unwrap_or(false);
+
+    if is_win_batch {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.arg("/d").arg("/s").arg("/c").arg(binary_path);
+        cmd.args(args);
+        cmd
+    } else {
+        let mut cmd = Command::new(binary_path);
+        cmd.args(args);
+        cmd
+    }
+}
+
+struct TempPathGuard(Option<PathBuf>);
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+async fn kill_process_tree(child: &mut Child) {
+    if cfg!(windows)
+        && let Some(pid) = child.id() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                Command::new("taskkill.exe")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+    let _ = child.kill().await;
+}
+
+struct BoundedTail {
+    buf: VecDeque<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(max_bytes.min(16 * 1024)),
+            max_bytes,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if self.buf.len() >= self.max_bytes {
+                self.buf.pop_front();
+            }
+            self.buf.push_back(b);
+        }
+    }
+
+    fn into_string(self) -> String {
+        let contiguous: Vec<u8> = self.buf.into_iter().collect();
+        String::from_utf8_lossy(&contiguous).to_string()
+    }
+}
+
+fn resolve_configured_binary(cfg: &LocalHarnessProviderConfig) -> Result<PathBuf, String> {
+    let target = if !cfg.binary_path.trim().is_empty() {
+        cfg.binary_path.trim()
+    } else {
+        cfg.harness.command_name()
+    };
+    resolve_binary_path(target).ok_or_else(|| {
+        format!(
+            "Local harness binary \"{target}\" was not found on PATH. Open Providers -> Local Harness to configure or verify installation."
+        )
+    })
+}
+
+pub type HarnessOutputCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+async fn run_child_with_streaming(
+    mut cmd: Command,
+    stdin_prompt: Option<String>,
+    timeout_ms: Option<u64>,
+    on_output: Option<HarnessOutputCallback>,
+    mut abort_rx: watch::Receiver<bool>,
+) -> Result<(i32, String, String), String> {
+    cmd.stdin(if stdin_prompt.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning harness process: {e}"))?;
+
+    if let Some(prompt) = stdin_prompt
+        && let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let cb_out = on_output.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut tail = BoundedTail::new(MAX_CAPTURE_BYTES);
+        if let Some(out) = stdout_pipe {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                tail.push_str(&line);
+                tail.push_str("\n");
+                if let Some(ref cb) = cb_out {
+                    cb(&line);
+                }
+            }
+        }
+        tail.into_string()
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut tail = BoundedTail::new(MAX_CAPTURE_BYTES);
+        if let Some(err) = stderr_pipe {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                tail.push_str(&line);
+                tail.push_str("\n");
+                if let Some(ref cb) = on_output {
+                    cb(&line);
+                }
+            }
+        }
+        tail.into_string()
+    });
+
+    let wait_res = tokio::select! {
+        status_res = child.wait() => {
+            Ok(status_res)
+        }
+        _ = async {
+            loop {
+                if *abort_rx.borrow() {
+                    break;
+                }
+                if abort_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            kill_process_tree(&mut child).await;
+            Err("Stopped by user.".to_string())
+        }
+        _ = async {
+            match timeout_ms {
+                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            kill_process_tree(&mut child).await;
+            Err(format!("Local harness timed out after {}s.", timeout_ms.unwrap_or(0) / 1000))
+        }
+    };
+
+    let stdout_str = stdout_task.await.unwrap_or_default();
+    let stderr_str = stderr_task.await.unwrap_or_default();
+
+    match wait_res {
+        Ok(Ok(status)) => Ok((status.code().unwrap_or(-1), stdout_str, stderr_str)),
+        Ok(Err(e)) => Err(format!("Failed waiting for harness: {e}")),
+        Err(reason) => Err(reason),
+    }
+}
+
+pub async fn run_harness_step(
+    ctx: &StepTurnContext,
+    abort_rx: watch::Receiver<bool>,
+) -> Result<ProviderTurnResult, String> {
+    let cfg = CONFIG_STORE.get_config().providers.local_harness;
+    let bin_path = resolve_configured_binary(&cfg)?;
+
+    let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let shot_path = tmp_dir.join(format!("shot-{}.png", uuid::Uuid::new_v4()));
+    let png_bytes = STANDARD
+        .decode(&ctx.screenshot_base64)
+        .map_err(|e| format!("Invalid screenshot base64: {e}"))?;
+    std::fs::write(&shot_path, png_bytes)
+        .map_err(|e| format!("Failed writing temp screenshot: {e}"))?;
+    let _guard = TempPathGuard(Some(shot_path.clone()));
+
+    let sys = build_desktop_system_prompt(
+        ctx.desktop_width,
+        ctx.desktop_height,
+        ctx.grid_overlay_enabled,
+        ctx.ask_only,
+    );
+    let user_txt = build_turn_user_text(ctx);
+    let full_prompt = format!(
+        "{sys}\n\n{}\n\nScreenshot file path (inspect this image): {}\n\n{user_txt}",
+        build_json_fallback_suffix(),
+        shot_path.display()
+    );
+
+    let extra = split_extra_args(&cfg.extra_args);
+    let mut args = Vec::new();
+    let stdin_prompt = Some(full_prompt);
+
+    match cfg.harness {
+        HarnessPreset::Claude => {
+            args.extend(["-p".into(), "--output-format".into(), "text".into()]);
+            if !cfg.model.trim().is_empty() {
+                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            }
+            args.extend(extra);
+        }
+        HarnessPreset::Codex => {
+            args.extend([
+                "exec".into(),
+                "--skip-git-repo-check".into(),
+                "--dangerously-bypass-approvals-and-sandbox".into(),
+                "--image".into(),
+                shot_path.to_string_lossy().to_string(),
+            ]);
+            if !cfg.model.trim().is_empty() {
+                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            }
+            args.extend(extra);
+            args.push("-".into());
+        }
+        HarnessPreset::Opencode => {
+            args.extend(["run".into(), "--file".into(), shot_path.to_string_lossy().to_string()]);
+            if !cfg.model.trim().is_empty() {
+                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            }
+            args.extend(extra);
+        }
+        _ => {
+            args.extend(extra);
+        }
+    }
+
+    let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
+    let cmd = build_platform_command(&bin_path, &args);
+    let (code, stdout, stderr) =
+        run_child_with_streaming(cmd, stdin_prompt, timeout, None, abort_rx).await?;
+
+    if code != 0 && stdout.trim().is_empty() {
+        return Err(format!(
+            "Harness exited with code {code}: {}",
+            stderr.trim().chars().take(400).collect::<String>()
+        ));
+    }
+
+    let parsed = parse_json_action_from_text(&stdout, ctx.desktop_width, ctx.desktop_height);
+    Ok(ProviderTurnResult {
+        thought: parsed.as_ref().and_then(|(_, t)| t.clone()),
+        assistant_text: if stdout.trim().is_empty() {
+            None
+        } else {
+            Some(stdout.trim().to_string())
+        },
+        action: parsed.map(|(a, _)| a),
+        raw_model: Some(if cfg.model.trim().is_empty() {
+            format!("harness:{}", cfg.harness.command_name())
+        } else {
+            cfg.model.clone()
+        }),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_harness_mcp_task(
+    session_id: &str,
+    host_name: &str,
+    desktop_width: u32,
+    desktop_height: u32,
+    goal: &str,
+    server_port: u16,
+    ask_only: bool,
+    on_output: Option<HarnessOutputCallback>,
+    abort_rx: watch::Receiver<bool>,
+) -> Result<String, String> {
+    let cfg = CONFIG_STORE.get_config().providers.local_harness;
+    let bin_path = resolve_configured_binary(&cfg)?;
+    let mcp_url = format!("http://127.0.0.1:{server_port}/mcp?sessionId={session_id}");
+
+    let mcp_prompt = [
+        format!(
+            "You are operating a live remote Windows desktop (\"{host_name}\", {desktop_width}x{desktop_height}) via the AgentGuac MCP server."
+        ),
+        format!("Active AgentGuac sessionId: {session_id}"),
+        format!("MCP URL: {mcp_url}"),
+        if ask_only {
+            "ASK-ONLY MODE: Inspect desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string()
+        } else {
+            "Use desktop_screenshot (with grid/region if needed), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string()
+        },
+        String::new(),
+        format!("User Goal: {goal}"),
+    ]
+    .join("\n");
+
+    let extra = split_extra_args(&cfg.extra_args);
+    let mut args = Vec::new();
+    let mut _tmp_mcp_guard = TempPathGuard(None);
+    let mut cmd_env: Vec<(&str, String)> = vec![
+        ("AGENTGUAC_MCP_URL", mcp_url.clone()),
+        ("AGENTGUAC_SESSION_ID", session_id.to_string()),
+    ];
+
+    match cfg.harness {
+        HarnessPreset::Claude => {
+            let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let mcp_cfg_path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
+            let mcp_cfg_json = json!({
+                "mcpServers": {
+                    "agentguac": {
+                        "type": "http",
+                        "url": mcp_url,
+                    }
+                }
+            });
+            std::fs::write(&mcp_cfg_path, serde_json::to_string_pretty(&mcp_cfg_json).unwrap())
+                .map_err(|e| format!("Failed writing Claude MCP config: {e}"))?;
+
+            args.extend([
+                "-p".into(),
+                "--output-format".into(),
+                "text".into(),
+                "--mcp-config".into(),
+                mcp_cfg_path.to_string_lossy().to_string(),
+                "--allowedTools".into(),
+                "mcp__agentguac__*".into(),
+            ]);
+            if !cfg.model.trim().is_empty() {
+                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            }
+            args.extend(extra);
+            _tmp_mcp_guard = TempPathGuard(Some(mcp_cfg_path));
+        }
+        HarnessPreset::Codex => {
+            args.extend([
+                "exec".into(),
+                "--skip-git-repo-check".into(),
+                "--dangerously-bypass-approvals-and-sandbox".into(),
+                "-c".into(),
+                format!("mcp_servers.agentguac.url=\"{mcp_url}\""),
+                "-c".into(),
+                "mcp_servers.agentguac.default_tools_approval_mode=\"approve\"".into(),
+            ]);
+            if !cfg.model.trim().is_empty() {
+                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            }
+            args.extend(extra);
+            args.push("-".into());
+        }
+        HarnessPreset::Opencode => {
+            args.push("run".into());
+            if !cfg.model.trim().is_empty() {
+                args.extend(["--model".into(), cfg.model.trim().to_string()]);
+            }
+            args.extend(extra);
+        }
+        HarnessPreset::Custom if !cfg.custom_command_template.trim().is_empty() => {
+            args.extend(split_extra_args(&cfg.custom_command_template));
+            args.extend(extra);
+        }
+        _ => {
+            args.extend(extra);
+        }
+    }
+
+    let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
+    let mut cmd = build_platform_command(&bin_path, &args);
+    for (k, v) in cmd_env.drain(..) {
+        cmd.env(k, v);
+    }
+
+    let (code, stdout, stderr) =
+        run_child_with_streaming(cmd, Some(mcp_prompt), timeout, on_output, abort_rx).await?;
+
+    if code != 0 && stdout.trim().is_empty() {
+        return Err(format!(
+            "Harness exited with code {code}: {}",
+            stderr.trim().chars().take(500).collect::<String>()
+        ));
+    }
+
+    Ok(if stdout.trim().is_empty() {
+        format!("Harness ({}) finished cleanly.", cfg.harness.command_name())
+    } else {
+        stdout.trim().to_string()
+    })
+}

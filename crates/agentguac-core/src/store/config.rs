@@ -1,0 +1,1005 @@
+use crate::guac::guardrails::{default_host_guardrails, normalize_hotkey_signature};
+use crate::types::{
+    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, GuacdGlobalConfig,
+    HarnessMode, HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
+    LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
+    OpenAISubMode, OpenAISubProviderConfig, ProviderId, ProvidersConfig, RdpSecurity,
+    ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
+    SanitizedProvidersConfig, SavedRegion,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::Utc;
+use rand::RngCore;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, RwLock};
+use url::Url;
+
+pub fn resolve_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("AGENTGUAC_DATA_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        return repo_root.join(".agentguac");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".agentguac")
+}
+
+pub fn normalize_ollama_base_url(raw: Option<&str>) -> String {
+    let input = raw.unwrap_or("").trim();
+    if input.is_empty() {
+        return "http://127.0.0.1:11434".to_string();
+    }
+    let with_scheme = if input.starts_with("http://") || input.starts_with("https://") {
+        input.to_string()
+    } else {
+        format!("http://{input}")
+    };
+    match Url::parse(&with_scheme) {
+        Ok(mut parsed) => {
+            if let Some(host) = parsed.host_str()
+                && matches!(host, "0.0.0.0" | "::" | "[::]" | "*") {
+                    let _ = parsed.set_host(Some("127.0.0.1"));
+                }
+            parsed.to_string().trim_end_matches('/').to_string()
+        }
+        Err(_) => "http://127.0.0.1:11434".to_string(),
+    }
+}
+
+fn random_hex4() -> String {
+    let mut b = [0u8; 4];
+    rand::rng().fill_bytes(&mut b);
+    format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
+}
+
+fn default_hosts() -> Vec<HostConfig> {
+    let now = Utc::now().to_rfc3339();
+    vec![
+        HostConfig {
+            id: "sandbox-win11".into(),
+            name: "Windows 11 Agent Sandbox".into(),
+            description: Some(
+                "Built-in Guacamole-protocol Windows 11 desktop simulator - zero setup required for testing AI agents & controls."
+                    .into(),
+            ),
+            protocol: HostProtocol::Sandbox,
+            hostname: "sandbox.local".into(),
+            port: 3389,
+            username: None,
+            password: None,
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            width: Some(1280),
+            height: Some(720),
+            dpi: Some(96),
+            resize_method: Some(ResizeMethod::DisplayUpdate),
+            monitor_preset: Some(MonitorPreset::Primary),
+            enable_wallpaper: Some(true),
+            enable_font_smoothing: Some(true),
+            enable_desktop_composition: Some(true),
+            enable_audio: Some(false),
+            color_depth: Some(24),
+            guacd_host: None,
+            guacd_port: None,
+            saved_regions: Some(vec![]),
+            guardrails: Some(default_host_guardrails()),
+            tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        HostConfig {
+            id: "win-workstation-sample".into(),
+            name: "Windows PC (RDP Template)".into(),
+            description: Some(
+                "Configure with your Windows 10/11 PC IP & credentials. Connects via real Apache Guacamole (guacd)."
+                    .into(),
+            ),
+            protocol: HostProtocol::Rdp,
+            hostname: "192.168.1.100".into(),
+            port: 3389,
+            username: Some("Administrator".into()),
+            password: Some(String::new()),
+            domain: Some(String::new()),
+            security: Some(RdpSecurity::Any),
+            ignore_cert: Some(true),
+            width: Some(1280),
+            height: Some(720),
+            dpi: Some(96),
+            resize_method: Some(ResizeMethod::DisplayUpdate),
+            monitor_preset: Some(MonitorPreset::Primary),
+            enable_wallpaper: Some(true),
+            enable_font_smoothing: Some(true),
+            enable_desktop_composition: Some(true),
+            enable_audio: Some(false),
+            color_depth: Some(24),
+            guacd_host: None,
+            guacd_port: None,
+            saved_regions: Some(vec![]),
+            guardrails: Some(default_host_guardrails()),
+            tags: Some(vec!["windows".into(), "rdp".into(), "guacd".into()]),
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ]
+}
+
+fn default_config() -> AppConfig {
+    let guacd_host = std::env::var("GUACD_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let guacd_port = std::env::var("GUACD_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(4822);
+
+    AppConfig {
+        guacd: GuacdGlobalConfig {
+            host: guacd_host,
+            port: guacd_port,
+        },
+        hosts: default_hosts(),
+        agent: AgentDefaultsConfig {
+            active_provider: ProviderId::Ollama,
+            autonomy_mode: AutonomyMode::Autonomous,
+            max_steps: 18,
+            step_delay_ms: 650,
+            grid_overlay_for_vision: true,
+            screenshot_max_width: 1280,
+        },
+        providers: ProvidersConfig {
+            anthropic: AnthropicProviderConfig {
+                api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+                base_url: std::env::var("ANTHROPIC_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "https://api.anthropic.com".into()),
+                model: "claude-sonnet-4-6".into(),
+                max_tokens: 2048,
+                thinking_budget: None,
+            },
+            openai_sub: OpenAISubProviderConfig {
+                mode: OpenAISubMode::Subscription,
+                model: "gpt-5.3-codex".into(),
+                api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+                base_url: std::env::var("OPENAI_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                codex_base_url: "https://chatgpt.com/backend-api/codex".into(),
+                oauth_tokens: None,
+            },
+            local_harness: LocalHarnessProviderConfig {
+                harness: HarnessPreset::Claude,
+                binary_path: String::new(),
+                mode: HarnessMode::Mcp,
+                model: String::new(),
+                extra_args: String::new(),
+                custom_command_template: String::new(),
+                timeout_ms: 120_000,
+            },
+            ollama: OllamaProviderConfig {
+                base_url: normalize_ollama_base_url(std::env::var("OLLAMA_HOST").ok().as_deref()),
+                model: "qwen3.5:9b".into(),
+                num_ctx: 16384,
+                keep_alive: "10m".into(),
+            },
+        },
+    }
+}
+
+pub fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+    let part = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(part.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenAIAccountMeta {
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub expires_at: Option<i64>,
+}
+
+pub fn extract_openai_account_meta(access_token: &str, id_token: Option<&str>) -> OpenAIAccountMeta {
+    let access_claims = decode_jwt_payload(access_token).unwrap_or(serde_json::Value::Null);
+    let id_claims = id_token
+        .and_then(decode_jwt_payload)
+        .unwrap_or(serde_json::Value::Null);
+
+    let auth_obj = access_claims
+        .get("https://api.openai.com/auth")
+        .or_else(|| id_claims.get("https://api.openai.com/auth"));
+    let profile_obj = access_claims
+        .get("https://api.openai.com/profile")
+        .or_else(|| id_claims.get("https://api.openai.com/profile"));
+
+    let account_id = auth_obj
+        .and_then(|o| o.get("chatgpt_account_id").or_else(|| o.get("chatgpt_account_user_id")))
+        .or_else(|| access_claims.get("chatgpt_account_id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let email = profile_obj
+        .and_then(|o| o.get("email"))
+        .or_else(|| id_claims.get("email"))
+        .or_else(|| access_claims.get("email"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let plan_type = auth_obj
+        .and_then(|o| o.get("chatgpt_plan_type"))
+        .or_else(|| access_claims.get("chatgpt_plan_type"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let expires_at = access_claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .map(|s| s * 1000);
+
+    OpenAIAccountMeta {
+        account_id,
+        email,
+        plan_type,
+        expires_at,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexCliDetection {
+    pub found: bool,
+    pub path: String,
+    pub tokens: Option<OpenAIOAuthTokens>,
+}
+
+pub fn detect_codex_cli_auth() -> CodexCliDetection {
+    let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let default_path = home_dir.join(".codex").join("auth.json");
+    let mut candidates = Vec::new();
+    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+        let trimmed = codex_home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("auth.json"));
+        }
+    }
+    candidates.push(default_path.clone());
+
+    for candidate in candidates {
+        if !candidate.exists() {
+            continue;
+        }
+        let Ok(raw_text) = fs::read_to_string(&candidate) else {
+            continue;
+        };
+        let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+            continue;
+        };
+        let t = raw_val.get("tokens").unwrap_or(&raw_val);
+        let access_token = t
+            .get("access_token")
+            .or_else(|| t.get("accessToken"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if access_token.is_empty() {
+            continue;
+        }
+        let refresh_token = t
+            .get("refresh_token")
+            .or_else(|| t.get("refreshToken"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let id_token = t
+            .get("id_token")
+            .or_else(|| t.get("idToken"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let meta = extract_openai_account_meta(&access_token, id_token.as_deref());
+        let explicit_account = t
+            .get("account_id")
+            .or_else(|| t.get("accountId"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        return CodexCliDetection {
+            found: true,
+            path: candidate.to_string_lossy().to_string(),
+            tokens: Some(OpenAIOAuthTokens {
+                access_token,
+                refresh_token,
+                id_token,
+                account_id: explicit_account.or(meta.account_id),
+                email: meta.email,
+                plan_type: meta.plan_type,
+                expires_at: meta.expires_at,
+                source: Some("codex-cli".into()),
+            }),
+        };
+    }
+
+    CodexCliDetection {
+        found: false,
+        path: default_path.to_string_lossy().to_string(),
+        tokens: None,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpsertHostInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub protocol: Option<HostProtocol>,
+    pub hostname: String,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub domain: Option<String>,
+    pub security: Option<RdpSecurity>,
+    pub ignore_cert: Option<bool>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub dpi: Option<u32>,
+    pub resize_method: Option<ResizeMethod>,
+    pub monitor_preset: Option<MonitorPreset>,
+    pub enable_wallpaper: Option<bool>,
+    pub enable_font_smoothing: Option<bool>,
+    pub enable_desktop_composition: Option<bool>,
+    pub enable_audio: Option<bool>,
+    pub color_depth: Option<u8>,
+    pub guacd_host: Option<String>,
+    pub guacd_port: Option<u16>,
+    pub tags: Option<Vec<String>>,
+}
+
+pub struct ConfigStore {
+    data_dir: PathBuf,
+    config_file: PathBuf,
+    inner: RwLock<AppConfig>,
+}
+
+impl ConfigStore {
+    pub fn new_at(data_dir: PathBuf) -> Self {
+        let config_file = data_dir.join("config.json");
+        let cfg = Self::load_from(&data_dir, &config_file);
+        Self {
+            data_dir,
+            config_file,
+            inner: RwLock::new(cfg),
+        }
+    }
+
+    fn ensure_dir(dir: &Path) {
+        if !dir.exists() {
+            let _ = fs::create_dir_all(dir);
+        }
+    }
+
+    fn load_from(data_dir: &Path, config_file: &Path) -> AppConfig {
+        let defaults = default_config();
+        if !config_file.exists() {
+            Self::ensure_dir(data_dir);
+            if let Ok(json) = serde_json::to_string_pretty(&defaults) {
+                let _ = fs::write(config_file, json);
+            }
+            return defaults;
+        }
+        let Ok(raw_text) = fs::read_to_string(config_file) else {
+            return defaults;
+        };
+        let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw_text) else {
+            // Attempt partial hydration via Value if missing optional fields
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_text) {
+                return Self::hydrate_partial(val, defaults);
+            }
+            return defaults;
+        };
+        if parsed.hosts.is_empty() {
+            parsed.hosts = defaults.hosts;
+        }
+        for h in &mut parsed.hosts {
+            if h.saved_regions.is_none() {
+                h.saved_regions = Some(Vec::new());
+            }
+            if h.guardrails.is_none() {
+                h.guardrails = Some(default_host_guardrails());
+            }
+        }
+        parsed.providers.ollama.base_url =
+            normalize_ollama_base_url(Some(&parsed.providers.ollama.base_url));
+        parsed
+    }
+
+    fn hydrate_partial(val: serde_json::Value, mut defaults: AppConfig) -> AppConfig {
+        if let Some(g) = val.get("guacd")
+            && let Ok(guacd) = serde_json::from_value(g.clone()) {
+                defaults.guacd = guacd;
+            }
+        if let Some(hosts_v) = val.get("hosts").and_then(|v| v.as_array()) {
+            let mut hydrated = Vec::new();
+            for hv in hosts_v {
+                if let Ok(mut h) = serde_json::from_value::<HostConfig>(hv.clone()) {
+                    if h.saved_regions.is_none() {
+                        h.saved_regions = Some(Vec::new());
+                    }
+                    if h.guardrails.is_none() {
+                        h.guardrails = Some(default_host_guardrails());
+                    }
+                    hydrated.push(h);
+                }
+            }
+            if !hydrated.is_empty() {
+                defaults.hosts = hydrated;
+            }
+        }
+        if let Some(a) = val.get("agent")
+            && let Ok(agent) = serde_json::from_value(a.clone()) {
+                defaults.agent = agent;
+            }
+        if let Some(p) = val.get("providers") {
+            if let Some(anth) = p.get("anthropic")
+                && let Ok(c) = serde_json::from_value(anth.clone()) {
+                    defaults.providers.anthropic = c;
+                }
+            if let Some(oai) = p.get("openai-sub")
+                && let Ok(c) = serde_json::from_value(oai.clone()) {
+                    defaults.providers.openai_sub = c;
+                }
+            if let Some(lh) = p.get("local-harness")
+                && let Ok(c) = serde_json::from_value(lh.clone()) {
+                    defaults.providers.local_harness = c;
+                }
+            if let Some(ol) = p.get("ollama")
+                && let Ok(mut c) = serde_json::from_value::<OllamaProviderConfig>(ol.clone()) {
+                    c.base_url = normalize_ollama_base_url(Some(&c.base_url));
+                    defaults.providers.ollama = c;
+                }
+        }
+        defaults
+    }
+
+    fn save_locked(&self, cfg: &AppConfig) {
+        Self::ensure_dir(&self.data_dir);
+        if let Ok(json) = serde_json::to_string_pretty(cfg) {
+            let _ = fs::write(&self.config_file, json);
+        }
+    }
+
+    pub fn reload(&self) {
+        let next = Self::load_from(&self.data_dir, &self.config_file);
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = next;
+        }
+    }
+
+    pub fn get_config(&self) -> AppConfig {
+        self.inner.read().expect("config rwlock").clone()
+    }
+
+    pub fn get_data_dir(&self) -> PathBuf {
+        Self::ensure_dir(&self.data_dir);
+        self.data_dir.clone()
+    }
+
+    pub fn get_transfers_dir(&self, host_id: &str) -> PathBuf {
+        let safe_id: String = host_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed = safe_id.trim_matches('-');
+        let final_id = if trimmed.is_empty() { "default" } else { trimmed };
+        let dir = self.get_data_dir().join("transfers").join(final_id);
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn get_guacd_config(&self) -> GuacdGlobalConfig {
+        self.inner.read().expect("config rwlock").guacd.clone()
+    }
+
+    pub fn update_guacd_config(&self, host: Option<String>, port: Option<u16>) -> GuacdGlobalConfig {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if let Some(h) = host {
+            let t = h.trim();
+            if !t.is_empty() {
+                cfg.guacd.host = t.to_string();
+            }
+        }
+        if let Some(p) = port
+            && p > 0 {
+                cfg.guacd.port = p;
+            }
+        let out = cfg.guacd.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn list_hosts(&self) -> Vec<HostConfig> {
+        self.inner.read().expect("config rwlock").hosts.clone()
+    }
+
+    pub fn list_public_hosts(&self) -> Vec<HostPublicConfig> {
+        self.list_hosts().into_iter().map(|h| Self::to_public_host(&h)).collect()
+    }
+
+    pub fn to_public_host(host: &HostConfig) -> HostPublicConfig {
+        HostPublicConfig {
+            id: host.id.clone(),
+            name: host.name.clone(),
+            description: host.description.clone(),
+            protocol: host.protocol,
+            hostname: host.hostname.clone(),
+            port: host.port,
+            username: host.username.clone(),
+            domain: host.domain.clone(),
+            security: host.security,
+            ignore_cert: host.ignore_cert,
+            width: host.width,
+            height: host.height,
+            dpi: host.dpi,
+            resize_method: host.resize_method,
+            monitor_preset: host.monitor_preset,
+            enable_wallpaper: host.enable_wallpaper,
+            enable_font_smoothing: host.enable_font_smoothing,
+            enable_desktop_composition: host.enable_desktop_composition,
+            enable_audio: host.enable_audio,
+            color_depth: host.color_depth,
+            guacd_host: host.guacd_host.clone(),
+            guacd_port: host.guacd_port,
+            saved_regions: host.saved_regions.clone().unwrap_or_default(),
+            guardrails: host.guardrails.clone().unwrap_or_else(default_host_guardrails),
+            tags: host.tags.clone(),
+            created_at: host.created_at.clone(),
+            updated_at: host.updated_at.clone(),
+            has_password: host.password.as_ref().map(|p| !p.is_empty()).unwrap_or(false),
+        }
+    }
+
+    pub fn get_host(&self, id: &str) -> Option<HostConfig> {
+        self.inner
+            .read()
+            .expect("config rwlock")
+            .hosts
+            .iter()
+            .find(|h| h.id == id)
+            .cloned()
+    }
+
+    pub fn upsert_host(&self, input: UpsertHostInput) -> HostConfig {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let now = Utc::now().to_rfc3339();
+        let existing_idx = input
+            .id
+            .as_deref()
+            .and_then(|id| cfg.hosts.iter().position(|h| h.id == id));
+
+        if let Some(idx) = existing_idx {
+            let existing = cfg.hosts[idx].clone();
+            let next_password = match input.password.as_deref() {
+                None | Some("__UNCHANGED__") => existing.password.clone(),
+                Some(p) => Some(p.to_string()),
+            };
+            let updated = HostConfig {
+                id: existing.id,
+                name: input.name,
+                description: input.description.or(existing.description),
+                protocol: input.protocol.unwrap_or(existing.protocol),
+                hostname: input.hostname,
+                port: input.port.unwrap_or(existing.port),
+                username: input.username.or(existing.username),
+                password: next_password,
+                domain: input.domain.or(existing.domain),
+                security: input.security.or(existing.security),
+                ignore_cert: input.ignore_cert.or(existing.ignore_cert),
+                width: input.width.or(existing.width),
+                height: input.height.or(existing.height),
+                dpi: input.dpi.or(existing.dpi),
+                resize_method: input.resize_method.or(existing.resize_method),
+                monitor_preset: input.monitor_preset.or(existing.monitor_preset),
+                enable_wallpaper: input.enable_wallpaper.or(existing.enable_wallpaper),
+                enable_font_smoothing: input.enable_font_smoothing.or(existing.enable_font_smoothing),
+                enable_desktop_composition: input
+                    .enable_desktop_composition
+                    .or(existing.enable_desktop_composition),
+                enable_audio: input.enable_audio.or(existing.enable_audio),
+                color_depth: input.color_depth.or(existing.color_depth),
+                guacd_host: input.guacd_host.or(existing.guacd_host),
+                guacd_port: input.guacd_port.or(existing.guacd_port),
+                saved_regions: existing.saved_regions.or_else(|| Some(vec![])),
+                guardrails: existing.guardrails.or_else(|| Some(default_host_guardrails())),
+                tags: input.tags.or(existing.tags),
+                created_at: existing.created_at,
+                updated_at: now,
+            };
+            cfg.hosts[idx] = updated.clone();
+            self.save_locked(&cfg);
+            return updated;
+        }
+
+        let proto = input.protocol.unwrap_or(HostProtocol::Rdp);
+        let default_port = if proto == HostProtocol::Vnc { 5900 } else { 3389 };
+        let created = HostConfig {
+            id: input.id.unwrap_or_else(|| format!("host-{}", random_hex4())),
+            name: input.name,
+            description: Some(input.description.unwrap_or_default()),
+            protocol: proto,
+            hostname: input.hostname,
+            port: input.port.filter(|&p| p > 0).unwrap_or(default_port),
+            username: Some(input.username.unwrap_or_default()),
+            password: Some(input.password.unwrap_or_default()),
+            domain: Some(input.domain.unwrap_or_default()),
+            security: Some(input.security.unwrap_or(RdpSecurity::Any)),
+            ignore_cert: Some(input.ignore_cert.unwrap_or(true)),
+            width: Some(input.width.filter(|&w| w > 0).unwrap_or(1280)),
+            height: Some(input.height.filter(|&h| h > 0).unwrap_or(720)),
+            dpi: Some(input.dpi.filter(|&d| d > 0).unwrap_or(96)),
+            resize_method: Some(input.resize_method.unwrap_or(ResizeMethod::DisplayUpdate)),
+            monitor_preset: Some(input.monitor_preset.unwrap_or(MonitorPreset::Primary)),
+            enable_wallpaper: Some(input.enable_wallpaper.unwrap_or(true)),
+            enable_font_smoothing: Some(input.enable_font_smoothing.unwrap_or(true)),
+            enable_desktop_composition: Some(input.enable_desktop_composition.unwrap_or(true)),
+            enable_audio: Some(input.enable_audio.unwrap_or(false)),
+            color_depth: Some(input.color_depth.unwrap_or(24)),
+            guacd_host: input.guacd_host,
+            guacd_port: input.guacd_port,
+            saved_regions: Some(vec![]),
+            guardrails: Some(default_host_guardrails()),
+            tags: Some(input.tags.unwrap_or_else(|| {
+                if proto == HostProtocol::Rdp {
+                    vec!["windows".into(), "rdp".into()]
+                } else {
+                    vec!["sandbox".into()]
+                }
+            })),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        cfg.hosts.push(created.clone());
+        self.save_locked(&cfg);
+        created
+    }
+
+    pub fn set_host_monitor_preset(&self, host_id: &str, preset: MonitorPreset) {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if let Some(h) = cfg.hosts.iter_mut().find(|h| h.id == host_id) {
+            h.monitor_preset = Some(preset);
+            h.updated_at = Utc::now().to_rfc3339();
+            self.save_locked(&cfg);
+        }
+    }
+
+    pub fn upsert_host_region(
+        &self,
+        host_id: &str,
+        region: SavedRegion,
+    ) -> Result<Vec<SavedRegion>, String> {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let host = cfg
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| format!("Host not found: {host_id}"))?;
+        let clean_name = region.name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err("Region name is required.".to_string());
+        }
+        let normalized = SavedRegion {
+            name: clean_name.clone(),
+            description: region
+                .description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            x: region.x,
+            y: region.y,
+            width: region.width.max(1),
+            height: region.height.max(1),
+        };
+        let list = host.saved_regions.get_or_insert_with(Vec::new);
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.name.eq_ignore_ascii_case(&clean_name))
+        {
+            *existing = normalized;
+        } else {
+            list.push(normalized);
+        }
+        let out = list.clone();
+        host.updated_at = Utc::now().to_rfc3339();
+        self.save_locked(&cfg);
+        Ok(out)
+    }
+
+    pub fn delete_host_region(
+        &self,
+        host_id: &str,
+        region_name: &str,
+    ) -> Result<Vec<SavedRegion>, String> {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let host = cfg
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| format!("Host not found: {host_id}"))?;
+        let target = region_name.trim().to_lowercase();
+        let list = host.saved_regions.get_or_insert_with(Vec::new);
+        list.retain(|r| r.name.to_lowercase() != target);
+        let out = list.clone();
+        host.updated_at = Utc::now().to_rfc3339();
+        self.save_locked(&cfg);
+        Ok(out)
+    }
+
+    pub fn update_host_guardrails(
+        &self,
+        host_id: &str,
+        blocked_hotkeys: Option<Vec<String>>,
+        protected_zones: Option<Vec<crate::types::ProtectedZone>>,
+    ) -> Result<HostGuardrails, String> {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let host = cfg
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| format!("Host not found: {host_id}"))?;
+        let mut current = host
+            .guardrails
+            .clone()
+            .unwrap_or_else(default_host_guardrails);
+
+        if let Some(raw_keys) = blocked_hotkeys {
+            let mut next = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for k in raw_keys {
+                let sig = normalize_hotkey_signature(k.as_str());
+                if !sig.is_empty() && seen.insert(sig.clone()) {
+                    next.push(sig);
+                }
+            }
+            current.blocked_hotkeys = next;
+        }
+
+        if let Some(zones) = protected_zones {
+            current.protected_zones = zones
+                .into_iter()
+                .filter_map(|z| {
+                    let name = z.name.trim().to_string();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(crate::types::ProtectedZone {
+                        name,
+                        x: z.x.max(0),
+                        y: z.y.max(0),
+                        width: z.width.max(1),
+                        height: z.height.max(1),
+                    })
+                })
+                .collect();
+        }
+
+        host.guardrails = Some(current.clone());
+        host.updated_at = Utc::now().to_rfc3339();
+        self.save_locked(&cfg);
+        Ok(current)
+    }
+
+    pub fn delete_host(&self, id: &str) -> bool {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let before = cfg.hosts.len();
+        cfg.hosts.retain(|h| h.id != id);
+        if cfg.hosts.len() != before {
+            self.save_locked(&cfg);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn update_agent_defaults(&self, patch: serde_json::Value) -> AgentDefaultsConfig {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if let Some(p) = patch.get("activeProvider").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+            cfg.agent.active_provider = p;
+        }
+        if let Some(m) = patch.get("autonomyMode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+            cfg.agent.autonomy_mode = m;
+        }
+        if let Some(n) = patch.get("maxSteps").and_then(|v| v.as_u64()) {
+            cfg.agent.max_steps = (n as u32).clamp(1, 50);
+        }
+        if let Some(n) = patch.get("stepDelayMs").and_then(|v| v.as_u64()) {
+            cfg.agent.step_delay_ms = n;
+        }
+        if let Some(b) = patch.get("gridOverlayForVision").and_then(|v| v.as_bool()) {
+            cfg.agent.grid_overlay_for_vision = b;
+        }
+        if let Some(n) = patch.get("screenshotMaxWidth").and_then(|v| v.as_u64()) {
+            cfg.agent.screenshot_max_width = n as u32;
+        }
+        let out = cfg.agent.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn update_provider_config(
+        &self,
+        provider: ProviderId,
+        patch: serde_json::Value,
+    ) -> Result<(), String> {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        match provider {
+            ProviderId::Anthropic => {
+                if let Some(k) = patch.get("apiKey").and_then(|v| v.as_str())
+                    && k != "__UNCHANGED__" {
+                        cfg.providers.anthropic.api_key = k.to_string();
+                    }
+                if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
+                    cfg.providers.anthropic.base_url = u.to_string();
+                }
+                if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
+                    cfg.providers.anthropic.model = m.to_string();
+                }
+                if let Some(mt) = patch.get("maxTokens").and_then(|v| v.as_u64()) {
+                    cfg.providers.anthropic.max_tokens = mt as u32;
+                }
+                if let Some(tb) = patch.get("thinkingBudget").and_then(|v| v.as_u64()) {
+                    cfg.providers.anthropic.thinking_budget = Some(tb as u32);
+                }
+            }
+            ProviderId::OpenAISub => {
+                if let Some(m) = patch.get("mode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                    cfg.providers.openai_sub.mode = m;
+                }
+                if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
+                    cfg.providers.openai_sub.model = m.to_string();
+                }
+                if let Some(k) = patch.get("apiKey").and_then(|v| v.as_str())
+                    && k != "__UNCHANGED__" {
+                        cfg.providers.openai_sub.api_key = k.to_string();
+                    }
+                if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
+                    cfg.providers.openai_sub.base_url = u.to_string();
+                }
+                if let Some(u) = patch.get("codexBaseUrl").and_then(|v| v.as_str()) {
+                    cfg.providers.openai_sub.codex_base_url = u.to_string();
+                }
+                if let Some(oauth_val) = patch.get("oauthTokens") {
+                    if oauth_val.is_null() {
+                        cfg.providers.openai_sub.oauth_tokens = None;
+                    } else if let Ok(tokens) = serde_json::from_value::<OpenAIOAuthTokens>(oauth_val.clone()) {
+                        cfg.providers.openai_sub.oauth_tokens = Some(tokens);
+                    }
+                }
+            }
+            ProviderId::LocalHarness => {
+                if let Some(h) = patch.get("harness").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                    cfg.providers.local_harness.harness = h;
+                }
+                if let Some(b) = patch.get("binaryPath").and_then(|v| v.as_str()) {
+                    cfg.providers.local_harness.binary_path = b.to_string();
+                }
+                if let Some(m) = patch.get("mode").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                    cfg.providers.local_harness.mode = m;
+                }
+                if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
+                    cfg.providers.local_harness.model = m.to_string();
+                }
+                if let Some(a) = patch.get("extraArgs").and_then(|v| v.as_str()) {
+                    cfg.providers.local_harness.extra_args = a.to_string();
+                }
+                if let Some(t) = patch.get("customCommandTemplate").and_then(|v| v.as_str()) {
+                    cfg.providers.local_harness.custom_command_template = t.to_string();
+                }
+                if let Some(ms_val) = patch.get("timeoutMs") {
+                    if let Some(ms) = ms_val.as_f64() {
+                        cfg.providers.local_harness.timeout_ms = if ms.is_finite() && ms >= 0.0 {
+                            ms.round().min(2_147_000_000.0) as u64
+                        } else {
+                            120_000
+                        };
+                    } else {
+                        cfg.providers.local_harness.timeout_ms = 120_000;
+                    }
+                }
+            }
+            ProviderId::Ollama => {
+                if let Some(u) = patch.get("baseUrl").and_then(|v| v.as_str()) {
+                    cfg.providers.ollama.base_url = normalize_ollama_base_url(Some(u));
+                }
+                if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
+                    cfg.providers.ollama.model = m.to_string();
+                }
+                if let Some(nc) = patch.get("numCtx").and_then(|v| v.as_u64()) {
+                    cfg.providers.ollama.num_ctx = nc as u32;
+                }
+                if let Some(ka) = patch.get("keepAlive").and_then(|v| v.as_str()) {
+                    cfg.providers.ollama.keep_alive = ka.to_string();
+                }
+            }
+        }
+        self.save_locked(&cfg);
+        Ok(())
+    }
+
+    pub fn set_openai_oauth_tokens(&self, tokens: Option<OpenAIOAuthTokens>) {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if tokens.is_some() {
+            cfg.providers.openai_sub.mode = OpenAISubMode::Subscription;
+        }
+        cfg.providers.openai_sub.oauth_tokens = tokens;
+        self.save_locked(&cfg);
+    }
+
+    pub fn get_sanitized_config(&self) -> SanitizedConfig {
+        let c = self.get_config();
+        let mask = |s: &str| -> String {
+            if s.is_empty() {
+                String::new()
+            } else if s.chars().count() <= 10 {
+                "••••••".into()
+            } else {
+                let first: String = s.chars().take(6).collect();
+                let last: String = s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                format!("{first}••••{last}")
+            }
+        };
+
+        let oauth = c.providers.openai_sub.oauth_tokens.as_ref();
+        let codex = detect_codex_cli_auth();
+
+        SanitizedConfig {
+            guacd: c.guacd,
+            agent: c.agent,
+            providers: SanitizedProvidersConfig {
+                anthropic: SanitizedAnthropicConfig {
+                    has_api_key: !c.providers.anthropic.api_key.is_empty(),
+                    api_key_preview: mask(&c.providers.anthropic.api_key),
+                    base_url: c.providers.anthropic.base_url,
+                    model: c.providers.anthropic.model,
+                    max_tokens: c.providers.anthropic.max_tokens,
+                    thinking_budget: c.providers.anthropic.thinking_budget,
+                },
+                openai_sub: SanitizedOpenAISubConfig {
+                    mode: c.providers.openai_sub.mode,
+                    model: c.providers.openai_sub.model,
+                    has_api_key: !c.providers.openai_sub.api_key.is_empty(),
+                    api_key_preview: mask(&c.providers.openai_sub.api_key),
+                    base_url: c.providers.openai_sub.base_url,
+                    codex_base_url: c.providers.openai_sub.codex_base_url,
+                    oauth_connected: oauth.map(|o| !o.access_token.is_empty()).unwrap_or(false),
+                    oauth_account_id: oauth.and_then(|o| o.account_id.clone()),
+                    oauth_email: oauth.and_then(|o| o.email.clone()),
+                    oauth_plan_type: oauth.and_then(|o| o.plan_type.clone()),
+                    oauth_expires_at: oauth.and_then(|o| o.expires_at),
+                    oauth_source: oauth.and_then(|o| o.source.clone()),
+                    codex_cli_auth_found: codex.found,
+                    codex_cli_auth_path: codex.path,
+                    codex_cli_email: codex.tokens.as_ref().and_then(|t| t.email.clone()),
+                    codex_cli_plan_type: codex.tokens.as_ref().and_then(|t| t.plan_type.clone()),
+                },
+                local_harness: c.providers.local_harness,
+                ollama: c.providers.ollama,
+            },
+        }
+    }
+}
+
+pub static CONFIG_STORE: LazyLock<ConfigStore> =
+    LazyLock::new(|| ConfigStore::new_at(resolve_data_dir()));

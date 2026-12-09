@@ -1,0 +1,620 @@
+use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
+use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
+use crate::guac::session_manager::{GuacSession, SESSION_MANAGER, format_action_label};
+use crate::store::config::CONFIG_STORE;
+use crate::types::{
+    ActionSource, AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode,
+    ControlMode, DesktopAction, HarnessMode, ProviderId, SessionStreamEvent,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch};
+
+#[derive(Debug, Clone)]
+pub struct StartAgentRunInput {
+    pub session_id: String,
+    pub goal: String,
+    pub provider: Option<ProviderId>,
+    pub autonomy_mode: Option<AutonomyMode>,
+    pub max_steps: Option<u32>,
+    pub grid_overlay: Option<bool>,
+}
+
+pub struct AgentRunner {
+    server_port: AtomicU16,
+    active_run: Mutex<Option<AgentRunState>>,
+    history: Mutex<Vec<AgentRunState>>,
+    abort_tx: Mutex<Option<watch::Sender<bool>>>,
+    pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+}
+
+impl AgentRunner {
+    pub fn new() -> Self {
+        Self {
+            server_port: AtomicU16::new(4680),
+            active_run: Mutex::new(None),
+            history: Mutex::new(Vec::new()),
+            abort_tx: Mutex::new(None),
+            pending_approvals: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_server_port(&self, port: u16) {
+        if port > 0 {
+            self.server_port.store(port, Ordering::Relaxed);
+        }
+    }
+
+    pub fn server_port(&self) -> u16 {
+        self.server_port.load(Ordering::Relaxed)
+    }
+
+    pub fn get_active_run(&self) -> Option<AgentRunState> {
+        self.active_run.lock().unwrap().clone()
+    }
+
+    pub fn get_run_history(&self) -> Vec<AgentRunState> {
+        self.history.lock().unwrap().clone()
+    }
+
+    pub fn resolve_approval(&self, step_id: &str, approved: bool) -> bool {
+        if let Some(tx) = self.pending_approvals.lock().unwrap().remove(step_id) {
+            let _ = tx.send(approved);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn stop_run(&self) -> Option<AgentRunState> {
+        if let Some(tx) = self.abort_tx.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+        for (_, tx) in self.pending_approvals.lock().unwrap().drain() {
+            let _ = tx.send(false);
+        }
+        let mut active = self.active_run.lock().unwrap();
+        if let Some(ref mut run) = *active
+            && matches!(
+                run.status,
+                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval | AgentRunStatus::Paused
+            ) {
+                run.status = AgentRunStatus::Stopped;
+                run.ended_at = Some(Utc::now().to_rfc3339());
+                run.pending_approval_step_id = None;
+                return Some(run.clone());
+            }
+        active.clone()
+    }
+
+    pub fn start_run(&self, input: StartAgentRunInput) -> Result<AgentRunState, String> {
+        let goal = input.goal.trim().to_string();
+        if goal.is_empty() {
+            return Err("Goal prompt cannot be empty.".into());
+        }
+
+        let session = SESSION_MANAGER
+            .get_session(&input.session_id)
+            .ok_or_else(|| format!("Session not found: {}", input.session_id))?;
+
+        {
+            let active = self.active_run.lock().unwrap();
+            if let Some(ref existing) = *active
+                && matches!(
+                    existing.status,
+                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+                ) {
+                    return Err("Another AI agent run is already active. Stop it before starting a new run.".into());
+                }
+        }
+
+        let cfg = CONFIG_STORE.get_config();
+        let provider = input.provider.unwrap_or(cfg.agent.active_provider);
+        let autonomy_mode = input.autonomy_mode.unwrap_or(cfg.agent.autonomy_mode);
+        let max_steps = input.max_steps.unwrap_or(cfg.agent.max_steps).clamp(1, 50);
+        let grid_overlay = input.grid_overlay.unwrap_or(cfg.agent.grid_overlay_for_vision);
+
+        let model = match provider {
+            ProviderId::Anthropic => cfg.providers.anthropic.model.clone(),
+            ProviderId::OpenAISub => cfg.providers.openai_sub.model.clone(),
+            ProviderId::Ollama => cfg.providers.ollama.model.clone(),
+            ProviderId::LocalHarness => {
+                if cfg.providers.local_harness.model.trim().is_empty() {
+                    format!("harness:{}", cfg.providers.local_harness.harness.command_name())
+                } else {
+                    cfg.providers.local_harness.model.clone()
+                }
+            }
+        };
+
+        let run_state = AgentRunState {
+            run_id: format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            session_id: session.id.clone(),
+            goal,
+            provider,
+            model,
+            autonomy_mode,
+            max_steps,
+            status: AgentRunStatus::Running,
+            started_at: Utc::now().to_rfc3339(),
+            ended_at: None,
+            final_summary: None,
+            error: None,
+            steps: Vec::new(),
+            pending_approval_step_id: None,
+        };
+
+        let (abort_tx, abort_rx) = watch::channel(false);
+        *self.abort_tx.lock().unwrap() = Some(abort_tx);
+        *self.active_run.lock().unwrap() = Some(run_state.clone());
+
+        session.broadcast_event(SessionStreamEvent::AgentRunUpdate {
+            run: run_state.clone(),
+        });
+
+        let spawned = run_state.clone();
+        tokio::spawn(async move {
+            AGENT_RUNNER
+                .execute_run_loop(session, spawned, grid_overlay, cfg.agent.step_delay_ms, cfg.agent.screenshot_max_width, abort_rx)
+                .await;
+        });
+
+        Ok(run_state)
+    }
+
+    fn sync_run(&self, session: &GuacSession, run: &AgentRunState) {
+        *self.active_run.lock().unwrap() = Some(run.clone());
+        session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: run.clone() });
+    }
+
+    fn sync_step(&self, session: &GuacSession, run: &mut AgentRunState, step: AgentStepRecord) {
+        if let Some(existing) = run.steps.iter_mut().find(|s| s.id == step.id) {
+            *existing = step.clone();
+        } else {
+            run.steps.push(step.clone());
+        }
+        *self.active_run.lock().unwrap() = Some(run.clone());
+        session.broadcast_event(SessionStreamEvent::AgentStepUpdate {
+            run_id: run.run_id.clone(),
+            step,
+        });
+        session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: run.clone() });
+    }
+
+    async fn execute_run_loop(
+        &self,
+        session: Arc<GuacSession>,
+        mut run: AgentRunState,
+        grid_overlay: bool,
+        step_delay_ms: u64,
+        screenshot_max_width: u32,
+        mut abort_rx: watch::Receiver<bool>,
+    ) {
+        let prev_mode = session.get_info().control_mode;
+        let switched_mode = if run.autonomy_mode == AutonomyMode::Autonomous
+            && prev_mode == ControlMode::Human
+        {
+            session.set_control_mode(ControlMode::Autonomous);
+            true
+        } else {
+            false
+        };
+
+        let cfg = CONFIG_STORE.get_config();
+        let use_harness_mcp = run.provider == ProviderId::LocalHarness
+            && cfg.providers.local_harness.mode == HarnessMode::Mcp;
+
+        if use_harness_mcp {
+            let (dw, dh) = session.dimensions();
+            let step_id = format!("step-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+            let mut step = AgentStepRecord {
+                id: step_id.clone(),
+                step_number: 1,
+                timestamp: Utc::now().to_rfc3339(),
+                status: AgentStepStatus::Executing,
+                thought: Some(format!(
+                    "Delegating goal to {} via native MCP streamable HTTP...",
+                    cfg.providers.local_harness.harness.command_name()
+                )),
+                assistant_text: Some(String::new()),
+                action: None,
+                action_summary: Some("MCP Native Harness Session".into()),
+                screenshot_data_url: None,
+                duration_ms: None,
+                error: None,
+            };
+            self.sync_step(&session, &mut run, step.clone());
+
+            let started = Instant::now();
+            let output_acc = Arc::new(Mutex::new(String::new()));
+            let out_clone = output_acc.clone();
+            let sess_clone = session.clone();
+
+            let on_line: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line| {
+                let mut acc = out_clone.lock().unwrap();
+                if acc.len() > 24_000 {
+                    let drop_n = acc.len() - 16_000;
+                    acc.drain(..drop_n);
+                }
+                if !acc.is_empty() {
+                    acc.push('\n');
+                }
+                acc.push_str(line);
+                sess_clone.broadcast_event(SessionStreamEvent::AgentHud {
+                    text: line.chars().take(110).collect(),
+                    kind: "info".into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            });
+
+            let port = self.server_port();
+            let res = harness::run_harness_mcp_task(
+                &session.id,
+                &session.host.name,
+                dw,
+                dh,
+                &run.goal,
+                port,
+                run.autonomy_mode == AutonomyMode::Ask,
+                Some(on_line),
+                abort_rx.clone(),
+            )
+            .await;
+
+            step.duration_ms = Some(started.elapsed().as_millis() as u64);
+            match res {
+                Ok(summary) => {
+                    step.status = AgentStepStatus::Completed;
+                    step.assistant_text = Some(summary.clone());
+                    self.sync_step(&session, &mut run, step);
+                    run.status = AgentRunStatus::Completed;
+                    run.final_summary = Some(summary);
+                }
+                Err(err) => {
+                    let stopped = *abort_rx.borrow();
+                    step.status = AgentStepStatus::Error;
+                    step.error = Some(err.clone());
+                    let streamed = output_acc.lock().unwrap().clone();
+                    if !streamed.is_empty() {
+                        step.assistant_text = Some(streamed);
+                    }
+                    self.sync_step(&session, &mut run, step);
+                    run.status = if stopped {
+                        AgentRunStatus::Stopped
+                    } else {
+                        AgentRunStatus::Error
+                    };
+                    run.error = Some(err);
+                }
+            }
+            run.ended_at = Some(Utc::now().to_rfc3339());
+            self.finish_run(&session, &mut run, switched_mode, prev_mode);
+            return;
+        }
+
+        let mut history: Vec<HistoryEntry> = Vec::new();
+        let max_steps = if run.autonomy_mode == AutonomyMode::Ask {
+            1
+        } else {
+            run.max_steps
+        };
+
+        for step_num in 1..=max_steps {
+            if *abort_rx.borrow() {
+                run.status = AgentRunStatus::Stopped;
+                break;
+            }
+
+            let step_started = Instant::now();
+            let step_id = format!("step-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+            let mut step = AgentStepRecord {
+                id: step_id.clone(),
+                step_number: step_num,
+                timestamp: Utc::now().to_rfc3339(),
+                status: AgentStepStatus::Thinking,
+                thought: None,
+                assistant_text: None,
+                action: None,
+                action_summary: None,
+                screenshot_data_url: None,
+                duration_ms: None,
+                error: None,
+            };
+            self.sync_step(&session, &mut run, step.clone());
+
+            let shot = match session
+                .capture_screenshot(
+                    grid_overlay,
+                    if screenshot_max_width > 0 {
+                        Some(screenshot_max_width)
+                    } else {
+                        None
+                    },
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    step.status = AgentStepStatus::Error;
+                    step.error = Some(err.clone());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    run.status = AgentRunStatus::Error;
+                    run.error = Some(err);
+                    break;
+                }
+            };
+
+            let b64 = STANDARD.encode(&shot.buffer);
+            step.screenshot_data_url = Some(format!("data:image/png;base64,{b64}"));
+            self.sync_step(&session, &mut run, step.clone());
+
+            let (dw, dh) = session.dimensions();
+            let turn_ctx = StepTurnContext {
+                goal: run.goal.clone(),
+                desktop_width: dw,
+                desktop_height: dh,
+                grid_overlay_enabled: grid_overlay,
+                step_number: step_num,
+                max_steps,
+                screenshot_base64: b64,
+                history: history.clone(),
+                ask_only: run.autonomy_mode == AutonomyMode::Ask,
+            };
+
+            let mut step_abort_rx = abort_rx.clone();
+            let turn_res: Result<ProviderTurnResult, String> = tokio::select! {
+                res = async {
+                    match run.provider {
+                        ProviderId::Anthropic => anthropic::run_anthropic_step(&turn_ctx).await,
+                        ProviderId::OpenAISub => openai_sub::run_openai_sub_step(&turn_ctx).await,
+                        ProviderId::Ollama => ollama::run_ollama_step(&turn_ctx).await,
+                        ProviderId::LocalHarness => harness::run_harness_step(&turn_ctx, abort_rx.clone()).await,
+                    }
+                } => res,
+                _ = async {
+                    loop {
+                        if *step_abort_rx.borrow() { break; }
+                        if step_abort_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => Err("Stopped by user.".to_string()),
+            };
+
+            if *abort_rx.borrow() {
+                step.status = AgentStepStatus::Denied;
+                step.error = Some("Stopped by user.".into());
+                step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                self.sync_step(&session, &mut run, step);
+                run.status = AgentRunStatus::Stopped;
+                break;
+            }
+
+            let turn = match turn_res {
+                Ok(t) => t,
+                Err(err) => {
+                    step.status = AgentStepStatus::Error;
+                    step.error = Some(err.clone());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    run.status = AgentRunStatus::Error;
+                    run.error = Some(err);
+                    break;
+                }
+            };
+
+            if let Some(m) = turn.raw_model {
+                run.model = m;
+            }
+            step.thought = turn.thought.clone();
+            step.assistant_text = turn.assistant_text.clone();
+
+            let Some(action) = turn.action else {
+                step.status = AgentStepStatus::Completed;
+                step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                self.sync_step(&session, &mut run, step);
+                run.status = AgentRunStatus::Completed;
+                run.final_summary = turn
+                    .assistant_text
+                    .or(turn.thought)
+                    .or_else(|| Some("Model returned no action.".into()));
+                break;
+            };
+
+            step.action = Some(action.clone());
+            let action_label = format_action_label(&action);
+            step.action_summary = Some(action_label.clone());
+
+            if let DesktopAction::Finish { summary, success } = action {
+                step.status = AgentStepStatus::Completed;
+                step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                self.sync_step(&session, &mut run, step);
+                if success == Some(false) {
+                    run.status = AgentRunStatus::Error;
+                    run.error = Some(summary.clone());
+                } else {
+                    run.status = AgentRunStatus::Completed;
+                }
+                run.final_summary = Some(summary);
+                break;
+            }
+
+            if run.autonomy_mode == AutonomyMode::Ask {
+                step.status = AgentStepStatus::Completed;
+                step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                self.sync_step(&session, &mut run, step);
+                run.status = AgentRunStatus::Completed;
+                run.final_summary = turn
+                    .assistant_text
+                    .or(turn.thought)
+                    .or_else(|| Some(format!("Suggested action: {action_label}")));
+                break;
+            }
+
+            if run.autonomy_mode == AutonomyMode::Confirm {
+                step.status = AgentStepStatus::AwaitingApproval;
+                run.status = AgentRunStatus::AwaitingApproval;
+                run.pending_approval_step_id = Some(step.id.clone());
+                self.sync_step(&session, &mut run, step.clone());
+
+                match &action {
+                    DesktopAction::Click { x, y, .. }
+                    | DesktopAction::DoubleClick { x, y }
+                    | DesktopAction::RightClick { x, y }
+                    | DesktopAction::MoveMouse { x, y }
+                    | DesktopAction::Scroll { x, y, .. } => {
+                        session.broadcast_event(SessionStreamEvent::AgentCursor {
+                            x: *x,
+                            y: *y,
+                            action: "preview".into(),
+                            label: Some(format!("Approve: {action_label}")),
+                            from_x: None,
+                            from_y: None,
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
+                    }
+                    _ => {}
+                }
+                session.broadcast_event(SessionStreamEvent::AgentHud {
+                    text: format!("Co-Pilot awaiting approval: {action_label}"),
+                    kind: "warning".into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+
+                let (tx, rx) = oneshot::channel();
+                self.pending_approvals
+                    .lock()
+                    .unwrap()
+                    .insert(step.id.clone(), tx);
+
+                let approved = tokio::select! {
+                    r = rx => r.unwrap_or(false),
+                    _ = async {
+                        loop {
+                            if *abort_rx.borrow() { break; }
+                            if abort_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => false,
+                };
+
+                self.pending_approvals.lock().unwrap().remove(&step.id);
+                run.pending_approval_step_id = None;
+
+                if !approved || *abort_rx.borrow() {
+                    step.status = AgentStepStatus::Denied;
+                    step.error = Some(if *abort_rx.borrow() {
+                        "Stopped by user.".into()
+                    } else {
+                        "Action denied by operator.".into()
+                    });
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    run.status = if *abort_rx.borrow() {
+                        AgentRunStatus::Stopped
+                    } else {
+                        AgentRunStatus::Completed
+                    };
+                    run.final_summary = Some(format!("Stopped after denial of: {action_label}"));
+                    break;
+                }
+                run.status = AgentRunStatus::Running;
+            }
+
+            step.status = AgentStepStatus::Executing;
+            self.sync_step(&session, &mut run, step.clone());
+
+            match session.execute_action(action, ActionSource::Agent).await {
+                Ok(lbl) => {
+                    step.status = AgentStepStatus::Completed;
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    history.push(HistoryEntry {
+                        step_number: step_num,
+                        action_summary: lbl,
+                        thought: turn.thought,
+                        result: "ok".into(),
+                    });
+                }
+                Err(err) => {
+                    step.status = AgentStepStatus::Error;
+                    step.error = Some(err.clone());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    history.push(HistoryEntry {
+                        step_number: step_num,
+                        action_summary: action_label,
+                        thought: turn.thought,
+                        result: format!("error: {err}"),
+                    });
+                }
+            }
+
+            if step_num == max_steps {
+                run.status = AgentRunStatus::Completed;
+                run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                break;
+            }
+
+            if step_delay_ms > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(step_delay_ms)) => {},
+                    _ = async {
+                        loop {
+                            if *abort_rx.borrow() { break; }
+                            if abort_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => {
+                        run.status = AgentRunStatus::Stopped;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if matches!(run.status, AgentRunStatus::Running | AgentRunStatus::AwaitingApproval) {
+            run.status = AgentRunStatus::Completed;
+        }
+        run.ended_at = Some(Utc::now().to_rfc3339());
+        self.finish_run(&session, &mut run, switched_mode, prev_mode);
+    }
+
+    fn finish_run(
+        &self,
+        session: &GuacSession,
+        run: &mut AgentRunState,
+        switched_mode: bool,
+        prev_mode: ControlMode,
+    ) {
+        if switched_mode && session.get_info().control_mode == ControlMode::Autonomous {
+            session.set_control_mode(prev_mode);
+        }
+        *self.abort_tx.lock().unwrap() = None;
+        self.sync_run(session, run);
+
+        let mut hist = self.history.lock().unwrap();
+        hist.insert(0, run.clone());
+        if hist.len() > 30 {
+            hist.truncate(30);
+        }
+    }
+}
+
+impl Default for AgentRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static AGENT_RUNNER: LazyLock<AgentRunner> = LazyLock::new(AgentRunner::new);

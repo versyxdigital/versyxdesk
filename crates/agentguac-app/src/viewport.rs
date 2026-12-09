@@ -582,6 +582,44 @@ pub fn render_viewport(
         )
         // Main remote desktop surface
         .child(desktop_content)
+        // ---------------- WAITING FOR FIRST GRAPHICAL FRAME OVERLAY ----------------
+        .when(info.connected && !info.headless_ready, |stage| {
+            stage.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(18.))
+                            .py(px(12.))
+                            .rounded_xl()
+                            .bg(rgba(0x0f1520eb))
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                Icon::new(IconName::LoaderCircle)
+                                    .size(px(16.))
+                                    .text_color(theme::emerald_400()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "Connected to {} — waiting for first desktop frame…",
+                                        info.host_name
+                                    )),
+                            ),
+                    ),
+            )
+        })
         // ---------------- CONNECTING OVERLAY ----------------
         .when(is_connecting && !info.connected, |stage| {
             stage.child(

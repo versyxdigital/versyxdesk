@@ -88,6 +88,7 @@ pub struct ProviderInputs {
 
     pub openai_model: Entity<InputState>,
     pub openai_api_key: Entity<InputState>,
+    pub openai_oauth_token: Entity<InputState>,
     pub openai_base_url: Entity<InputState>,
     pub openai_codex_base_url: Entity<InputState>,
 
@@ -201,6 +202,12 @@ pub struct AgentGuacWorkbench {
     pub discovered_harnesses: Vec<DiscoveredHarness>,
     pub anthropic_models: Vec<DiscoveredModel>,
     pub openai_models: Vec<DiscoveredModel>,
+    pub openai_models_source: String,
+    pub anthropic_model_dropdown_open: bool,
+    pub anthropic_custom_model_mode: bool,
+    pub openai_model_dropdown_open: bool,
+    pub openai_custom_model_mode: bool,
+    pub provider_testing: bool,
     pub ollama_discovery: Option<OllamaDiscoveryResult>,
     pub oauth_status: OAuthFlowStatus,
     pub device_code: Option<DeviceCodeResponse>,
@@ -313,6 +320,7 @@ impl AgentGuacWorkbench {
             ),
             openai_model: single_input("Model ID", &p.openai_sub.model, false, window, cx),
             openai_api_key: single_input("sk-… (API Key mode)", "", true, window, cx),
+            openai_oauth_token: single_input("Paste ChatGPT OAuth access token (optional)", "", true, window, cx),
             openai_base_url: single_input(
                 "https://api.openai.com/v1",
                 &p.openai_sub.base_url,
@@ -484,6 +492,12 @@ impl AgentGuacWorkbench {
             discovered_harnesses: Vec::new(),
             anthropic_models: Vec::new(),
             openai_models: Vec::new(),
+            openai_models_source: String::new(),
+            anthropic_model_dropdown_open: false,
+            anthropic_custom_model_mode: false,
+            openai_model_dropdown_open: false,
+            openai_custom_model_mode: false,
+            provider_testing: false,
             ollama_discovery: None,
             oauth_status: openai_sub::get_openai_oauth_flow_status(),
             device_code: None,
@@ -662,8 +676,14 @@ impl AgentGuacWorkbench {
         if self.oauth_status.state == "pending" {
             let next_oauth = openai_sub::get_openai_oauth_flow_status();
             if next_oauth.state != self.oauth_status.state {
+                let succeeded = next_oauth.state == "success";
                 self.oauth_status = next_oauth;
                 self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                if succeeded {
+                    self.provider_banner =
+                        Some((true, "Signed in with ChatGPT Subscription!".into()));
+                    self.refresh_openai_models_for_mode(OpenAISubMode::Subscription, cx);
+                }
                 changed = true;
             }
         }
@@ -1452,8 +1472,120 @@ impl AgentGuacWorkbench {
                 this.discovered_harnesses = harnesses;
                 this.anthropic_models = anth.0;
                 this.openai_models = oai.0;
+                this.openai_models_source = oai.1.to_string();
                 this.ollama_discovery = Some(ollama_res);
                 this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_provider_card(
+        &mut self,
+        subtab: ProvidersSubTab,
+        provider: ProviderId,
+        cx: &mut Context<Self>,
+    ) {
+        self.providers_subtab = subtab;
+        self.anthropic_model_dropdown_open = false;
+        self.openai_model_dropdown_open = false;
+        let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": provider }));
+        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        if provider == ProviderId::OpenAISub {
+            self.refresh_openai_models_for_mode(self.openai_mode_draft, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_openai_models_for_mode(
+        &mut self,
+        mode: OpenAISubMode,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (models, src) = rt
+                .spawn(openai_sub::fetch_openai_sub_models_for_mode(mode))
+                .await
+                .unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                this.openai_models = models;
+                this.openai_models_source = src.to_string();
+                this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn test_provider_connection(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+        self.provider_testing = true;
+        self.provider_banner = None;
+        cx.notify();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(agentguac_core::agent::providers::test_provider(provider))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                this.provider_testing = false;
+                this.provider_banner = Some(match res {
+                    Ok(msg) => (true, msg),
+                    Err(err) => (false, err),
+                });
+                this.sanitized_config = CONFIG_STORE.get_sanitized_config();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_and_probe_guacd(&mut self, cx: &mut Context<Self>) {
+        let gh = self.provider_inputs.guacd_host.read(cx).value().trim().to_string();
+        let gp = self
+            .provider_inputs
+            .guacd_port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok();
+        let updated = CONFIG_STORE.update_guacd_config(if gh.is_empty() { None } else { Some(gh) }, gp);
+        let host = updated.host.clone();
+        let port = updated.port;
+        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.provider_banner = Some((true, format!("Probing Apache guacd at {host}:{port}…")));
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let probe = rt
+                .spawn(async move { probe_guacd(&host, port, 2500).await })
+                .await
+                .ok();
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(p) = probe {
+                    let msg = if p.reachable {
+                        format!(
+                            "Apache guacd online at {}:{} ({}, {}ms).",
+                            p.host,
+                            p.port,
+                            p.protocol_version.as_deref().unwrap_or("ready"),
+                            p.latency_ms.unwrap_or(0)
+                        )
+                    } else {
+                        p.error
+                            .clone()
+                            .unwrap_or_else(|| format!("guacd unreachable at {}:{}", p.host, p.port))
+                    };
+                    this.provider_banner = Some((p.reachable, msg));
+                    this.guacd_probe = Some(p);
+                }
                 cx.notify();
             });
         })
@@ -1612,6 +1744,7 @@ impl AgentGuacWorkbench {
             }
             ProvidersSubTab::OpenAISub => {
                 let key = get(&self.provider_inputs.openai_api_key, cx).trim().to_string();
+                let oauth_tok = get(&self.provider_inputs.openai_oauth_token, cx).trim().to_string();
                 let mut patch = json!({
                     "mode": self.openai_mode_draft,
                     "model": get(&self.provider_inputs.openai_model, cx).trim(),
@@ -1622,6 +1755,12 @@ impl AgentGuacWorkbench {
                     patch["apiKey"] = json!(key);
                     self.provider_inputs
                         .openai_api_key
+                        .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                }
+                if !oauth_tok.is_empty() {
+                    patch["oauthAccessToken"] = json!(oauth_tok);
+                    self.provider_inputs
+                        .openai_oauth_token
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);

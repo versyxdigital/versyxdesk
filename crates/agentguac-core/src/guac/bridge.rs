@@ -185,21 +185,41 @@ pub fn connect_guacd(
         }
 
         let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<String>();
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
         let writer_task = tokio::spawn(async move {
+            let mut ready_rx = ready_rx;
+            let mut handshake_ready = false;
             loop {
-                tokio::select! {
-                    Some(msg) = internal_rx.recv() => {
-                        if writer.write_all(msg.as_bytes()).await.is_err() {
-                            break;
+                if !handshake_ready {
+                    tokio::select! {
+                        Some(msg) = internal_rx.recv() => {
+                            if writer.write_all(msg.as_bytes()).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                    Some(msg) = write_rx.recv() => {
-                        let is_disc = msg.ends_with(".disconnect;");
-                        if writer.write_all(msg.as_bytes()).await.is_err() || is_disc {
-                            break;
+                        res = ready_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            handshake_ready = *ready_rx.borrow();
                         }
+                        else => break,
                     }
-                    else => break,
+                } else {
+                    tokio::select! {
+                        Some(msg) = internal_rx.recv() => {
+                            if writer.write_all(msg.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(msg) = write_rx.recv() => {
+                            let is_disc = msg.ends_with(".disconnect;");
+                            if writer.write_all(msg.as_bytes()).await.is_err() || is_disc {
+                                break;
+                            }
+                        }
+                        else => break,
+                    }
                 }
             }
         });
@@ -295,6 +315,7 @@ pub fn connect_guacd(
                                 }
                                 "ready" => {
                                     handshake_complete = true;
+                                    ready_tx.send_replace(true);
                                     let _ = events_tx.send(GuacdEvent::Ready(
                                         instr.args.first().cloned().unwrap_or_default(),
                                     ));
@@ -338,6 +359,18 @@ pub fn connect_guacd(
                                     let text = String::from_utf8_lossy(&bytes).to_string();
                                     let _ = events_tx.send(GuacdEvent::Clipboard(text));
                                 }
+                            } else if instr.opcode == "required" {
+                                let missing = if instr.args.is_empty() {
+                                    "credentials".to_string()
+                                } else {
+                                    instr.args.join(", ")
+                                };
+                                let _ = events_tx.send(GuacdEvent::Error(format!(
+                                    "Remote host requires authentication ({missing}). Edit this host to enter credentials, then reconnect."
+                                )));
+                                let _ = internal_tx
+                                    .send(encode_instruction_owned("disconnect", [""; 0]));
+                                break;
                             } else if instr.opcode == "error" {
                                 let msg = instr
                                     .args

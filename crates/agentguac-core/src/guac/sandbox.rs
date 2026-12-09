@@ -400,7 +400,7 @@ impl SandboxGuacdSession {
             seq: self.frame_seq,
         });
         self.latest_frame = frame.clone();
-        let _ = self.frame_tx.send(frame);
+        self.frame_tx.send_replace(frame);
 
         let stream_idx = self.stream_seq;
         self.stream_seq += 1;

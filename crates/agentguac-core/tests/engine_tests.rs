@@ -738,3 +738,91 @@ async fn live_http_and_mcp_16_tools_end_to_end() {
         .unwrap();
     handle.shutdown();
 }
+
+#[test]
+fn codex_models_payload_parses_live_models_and_filters_hidden() {
+    let payload = json!({
+        "models": [
+            { "slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list" },
+            { "slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "visibility": "list" },
+            { "slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide" },
+            { "slug": "gpt-6.2-sol", "display_name": "Duplicate", "visibility": "list" },
+            { "slug": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra" }
+        ]
+    });
+    let parsed = agentguac_core::agent::providers::openai_sub::parse_codex_models_payload(&payload);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].id, "gpt-6.2-sol");
+    assert_eq!(parsed[0].display_name, "GPT-6.2-Sol");
+    assert_eq!(parsed[1].id, "gpt-6.2-astra");
+    assert_eq!(parsed[2].id, "gpt-6.1-terra");
+}
+
+#[tokio::test]
+async fn session_latest_rgba_frame_updates_without_active_frame_subscribers() {
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .expect("create sandbox session");
+    let seq_before = sess.latest_rgba_frame().seq;
+    // Trigger an action that repaints Sandbox while ZERO callers hold `subscribe_frames()`!
+    sess.execute_action(
+        DesktopAction::Hotkey {
+            keys: vec!["win".into(), "r".into()],
+        },
+        ActionSource::Human,
+    )
+    .await
+    .unwrap();
+    // Wait briefly for wire_sandbox_events task to forward via send_replace
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let seq_after = sess.latest_rgba_frame().seq;
+    assert!(
+        seq_after > seq_before,
+        "Expected latest_rgba_frame().seq to advance without subscribers (before={seq_before}, after={seq_after})"
+    );
+    SESSION_MANAGER.delete_session(&sess.id);
+}
+
+#[test]
+fn framebuffer_negative_buffer_auto_grows_on_larger_img() {
+    let mut fb = GuacFramebuffer::new(64, 64);
+    // First size negative buffer -1 to 8x8
+    for raw in [
+        encode_instruction("size", &["-1", "8", "8"]),
+        encode_instruction("size", &["0", "64", "64"]),
+    ] {
+        for i in GuacParser::new().receive(&raw) {
+            fb.apply_instruction(&i);
+        }
+    }
+    // Now stream a 24x24 solid red PNG into -1 WITHOUT a prior `size` instruction
+    let mut red = vec![0u8; 24 * 24 * 4];
+    for px in red.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[220, 40, 30, 255]);
+    }
+    let png = agentguac_core::guac::framebuffer::encode_rgba_as_png(24, 24, &red).unwrap();
+    let mut stream = agentguac_core::guac::protocol::encode_image_stream(
+        9,
+        -1,
+        "image/png",
+        0,
+        0,
+        &png,
+        4096,
+    );
+    stream.push(encode_instruction(
+        "copy",
+        &["-1", "0", "0", "24", "24", "12", "0", "10", "10"],
+    ));
+    stream.push(encode_instruction("sync", &["1000"]));
+    let mut p = GuacParser::new();
+    for raw in stream {
+        for i in p.receive(&raw) {
+            fb.apply_instruction(&i);
+        }
+    }
+    let frame = fb.latest_rgba_frame();
+    // Pixel (30, 30) is inside the 24x24 tile copied to (10, 10) -> must be red (220, 40, 30), NOT clipped at 8x8!
+    let off = ((30 * 64 + 30) * 4) as usize;
+    assert_eq!(&frame.data[off..off + 4], &[220, 40, 30, 255]);
+}

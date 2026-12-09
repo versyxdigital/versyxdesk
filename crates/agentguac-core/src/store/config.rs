@@ -198,7 +198,7 @@ fn default_config() -> AppConfig {
             },
             openai_sub: OpenAISubProviderConfig {
                 mode: OpenAISubMode::Subscription,
-                model: "gpt-5.3-codex".into(),
+                model: "gpt-6.2-sol".into(),
                 api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
                 base_url: std::env::var("OPENAI_BASE_URL")
                     .ok()
@@ -915,6 +915,22 @@ impl ConfigStore {
                         cfg.providers.openai_sub.oauth_tokens = None;
                     } else if let Ok(tokens) = serde_json::from_value::<OpenAIOAuthTokens>(oauth_val.clone()) {
                         cfg.providers.openai_sub.oauth_tokens = Some(tokens);
+                    }
+                }
+                if let Some(raw_tok) = patch.get("oauthAccessToken").and_then(|v| v.as_str()) {
+                    let trimmed = raw_tok.trim();
+                    if !trimmed.is_empty() && trimmed != "__UNCHANGED__" {
+                        let meta = extract_openai_account_meta(trimmed, None);
+                        cfg.providers.openai_sub.oauth_tokens = Some(OpenAIOAuthTokens {
+                            access_token: trimmed.to_string(),
+                            refresh_token: None,
+                            id_token: None,
+                            account_id: meta.account_id,
+                            email: meta.email,
+                            plan_type: meta.plan_type,
+                            expires_at: meta.expires_at,
+                            source: Some("manual-token".to_string()),
+                        });
                     }
                 }
             }

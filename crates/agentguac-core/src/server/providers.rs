@@ -18,6 +18,7 @@ pub fn router() -> Router<()> {
         .route("/api/providers/guacd/probe", post(probe_guacd_route))
         .route("/api/providers/agent-defaults", put(update_agent_defaults))
         .route("/api/providers/{provider}", put(update_provider))
+        .route("/api/providers/{provider}/test", post(test_provider_route))
         .route("/api/providers/anthropic/models", get(anthropic_models))
         .route("/api/providers/openai-sub/models", get(openai_sub_models))
         .route(
@@ -114,6 +115,25 @@ async fn update_provider(
     match CONFIG_STORE.update_provider_config(parsed, patch) {
         Ok(()) => (StatusCode::OK, Json(json!(CONFIG_STORE.get_sanitized_config()))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn test_provider_route(Path(provider): Path<String>) -> impl IntoResponse {
+    let parsed = match provider.as_str() {
+        "anthropic" => ProviderId::Anthropic,
+        "openai-sub" => ProviderId::OpenAISub,
+        "local-harness" => ProviderId::LocalHarness,
+        "ollama" => ProviderId::Ollama,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "message": format!("Unknown provider: {other}") })),
+            );
+        }
+    };
+    match crate::agent::providers::test_provider(parsed).await {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(err) => (StatusCode::OK, Json(json!({ "ok": false, "message": err }))),
     }
 }
 

@@ -2,7 +2,7 @@ use crate::guac::canvas::{RgbaCanvas, TextAlign};
 use crate::guac::protocol::{GuacInstruction, encode_image_stream, encode_instruction_owned};
 use crate::guac::visual_diff::{PartialRegion, normalize_region};
 use crate::types::{CapturedScreenshot, RgbaFrame, ScreenRegion};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{Engine as _, engine::general_purpose::{STANDARD, STANDARD_NO_PAD}};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -107,7 +107,7 @@ impl GuacFramebuffer {
                 seq: self.frame_seq,
             });
             self.latest_frame = frame.clone();
-            let _ = self.frame_tx.send(frame);
+            self.frame_tx.send_replace(frame);
         }
     }
 
@@ -204,23 +204,40 @@ impl GuacFramebuffer {
             "blob" => {
                 let stream_idx = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
                 if let (Some(pending), Some(b64)) = (self.image_streams.get_mut(&stream_idx), instr.args.get(1))
-                    && let Ok(decoded) = STANDARD.decode(b64) {
-                        pending.chunks.push(decoded);
-                    }
+                    && let Ok(decoded) = STANDARD.decode(b64).or_else(|_| STANDARD_NO_PAD.decode(b64.trim()))
+                {
+                    pending.chunks.push(decoded);
+                }
             }
             "end" => {
                 let stream_idx = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
                 if let Some(pending) = self.image_streams.remove(&stream_idx)
-                    && !pending.chunks.is_empty() {
-                        let total_len: usize = pending.chunks.iter().map(|c| c.len()).sum();
-                        let mut buf = Vec::with_capacity(total_len);
-                        for c in pending.chunks {
-                            buf.extend_from_slice(&c);
-                        }
-                        if let Ok(dyn_img) = image::load_from_memory(&buf) {
+                    && !pending.chunks.is_empty()
+                {
+                    let total_len: usize = pending.chunks.iter().map(|c| c.len()).sum();
+                    let mut buf = Vec::with_capacity(total_len);
+                    for c in pending.chunks {
+                        buf.extend_from_slice(&c);
+                    }
+                    match image::load_from_memory(&buf) {
+                        Ok(dyn_img) => {
                             let rgba = dyn_img.to_rgba8();
                             let (iw, ih) = rgba.dimensions();
-                            self.ensure_layer(pending.layer, Some(iw.max(1)), Some(ih.max(1)));
+                            let req_w = (pending.x.max(0) as u32).saturating_add(iw).max(1);
+                            let req_h = (pending.y.max(0) as u32).saturating_add(ih).max(1);
+                            if pending.layer < 0 {
+                                // Offscreen negative buffers in guacd can be reused with larger images without a prior `size`
+                                let need_grow = self
+                                    .layers
+                                    .get(&pending.layer)
+                                    .map(|s| s.canvas.width < req_w || s.canvas.height < req_h)
+                                    .unwrap_or(true);
+                                if need_grow {
+                                    self.resize_layer(pending.layer, req_w, req_h);
+                                }
+                            } else {
+                                self.ensure_layer(pending.layer, Some(iw.max(1)), Some(ih.max(1)));
+                            }
                             if let Some(surface) = self.layers.get_mut(&pending.layer) {
                                 // Only clear target rect when mask == 12 (GUAC_COMP_SRC)
                                 surface.canvas.draw_image_over(
@@ -237,7 +254,17 @@ impl GuacFramebuffer {
                                 self.dirty = true;
                             }
                         }
+                        Err(err) => {
+                            tracing::warn!(
+                                "GuacFramebuffer failed to decode image stream {} ({} bytes, layer {}): {}",
+                                stream_idx,
+                                buf.len(),
+                                pending.layer,
+                                err
+                            );
+                        }
                     }
+                }
             }
             "rect" => {
                 let layer = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);

@@ -40,19 +40,33 @@ pub fn render_dvr_tab(
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
+                        .gap(px(2.))
                         .child(
-                            Icon::new(IconName::GalleryVerticalEnd)
-                                .size(px(14.))
-                                .text_color(theme::emerald_400()),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::GalleryVerticalEnd)
+                                        .size(px(14.))
+                                        .text_color(theme::emerald_400()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_white())
+                                        .child("Session DVR Timeline"),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text_white())
-                                .child(format!("Session DVR Timeline ({total}/120)")),
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child(format!(
+                                    "Visual action checkpoints captured automatically during runs ({total}/120)"
+                                )),
                         ),
                 )
                 .when(total > 0, |hdr| {

@@ -17,10 +17,10 @@ pub struct DiscoveredModel {
 }
 
 const FALLBACK_MODELS: &[(&str, &str)] = &[
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+    ("claude-opus-4-6", "Claude Opus 4.6"),
     ("claude-sonnet-4-5-20250929", "Claude Sonnet 4.5"),
-    ("claude-opus-4-1-20250805", "Claude Opus 4.1"),
     ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
-    ("claude-3-7-sonnet-20250219", "Claude 3.7 Sonnet"),
 ];
 
 pub async fn fetch_anthropic_models() -> (Vec<DiscoveredModel>, &'static str) {

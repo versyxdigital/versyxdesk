@@ -353,7 +353,8 @@ impl GuacSession {
     fn start_keepalive_loop(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            let start = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut interval = tokio::time::interval_at(start, Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 let Some(sess) = weak.upgrade() else {
@@ -388,7 +389,7 @@ impl GuacSession {
                     break;
                 }
                 let frame = frame_rx.borrow().clone();
-                let _ = sess.frame_tx.send(frame);
+                sess.frame_tx.send_replace(frame);
             }
         });
         let weak2 = Arc::downgrade(self);
@@ -448,25 +449,11 @@ impl GuacSession {
             dpi,
             drive_path,
         );
-        let mut fb_rx = self.framebuffer.lock().unwrap().subscribe();
         *self.guacd_handle.lock().unwrap() = Some(handle.clone());
-
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            while fb_rx.changed().await.is_ok() {
-                let Some(sess) = weak.upgrade() else { break };
-                if sess.disposed.load(Ordering::Relaxed)
-                    || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
-                {
-                    break;
-                }
-                let f = fb_rx.borrow().clone();
-                let _ = sess.frame_tx.send(f);
-            }
-        });
 
         let weak2 = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut last_published_seq = 0u64;
             while let Some(ev) = ev_rx.recv().await {
                 let Some(sess) = weak2.upgrade() else { break };
                 if sess.disposed.load(Ordering::Relaxed)
@@ -493,12 +480,22 @@ impl GuacSession {
                         {
                             let _ = tx.send(instr.raw.clone());
                         }
-                        let (had_frame, now_frame) = {
+                        let (had_frame, now_frame, next_frame) = {
                             let mut fb = sess.framebuffer.lock().unwrap();
                             let before = fb.has_frame;
                             fb.apply_instruction(&instr);
-                            (before, fb.has_frame)
+                            let latest = fb.latest_rgba_frame();
+                            let maybe_next = if latest.seq != last_published_seq {
+                                last_published_seq = latest.seq;
+                                Some(latest)
+                            } else {
+                                None
+                            };
+                            (before, fb.has_frame, maybe_next)
                         };
+                        if let Some(frame) = next_frame {
+                            sess.frame_tx.send_replace(frame);
+                        }
                         if now_frame {
                             sess.has_frame.store(true, Ordering::Relaxed);
                         }

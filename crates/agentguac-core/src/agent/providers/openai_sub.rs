@@ -27,19 +27,23 @@ const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OPENAI_AUTH_ISSUER: &str = "https://auth.openai.com";
 const OPENAI_REDIRECT_PORT: u16 = 1455;
 const OPENAI_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
+const CODEX_CLIENT_VERSION: &str = "0.174.0";
 
 const SUBSCRIPTION_MODELS: &[(&str, &str)] = &[
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.4", "GPT-5.4"),
     ("gpt-5.3-codex", "GPT-5.3 Codex"),
-    ("gpt-5.2-codex", "GPT-5.2 Codex"),
-    ("gpt-5.2", "GPT-5.2"),
-    ("gpt-5.1-codex", "GPT-5.1 Codex"),
-    ("gpt-5.1", "GPT-5.1"),
-    ("gpt-5-codex", "GPT-5 Codex"),
-    ("gpt-5", "GPT-5"),
 ];
 
 const API_FALLBACK_MODELS: &[(&str, &str)] = &[
-    ("gpt-5.2", "GPT-5.2"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.4", "GPT-5.4"),
     ("gpt-4.1", "GPT-4.1"),
     ("gpt-4o", "GPT-4o"),
     ("o4-mini", "o4-mini"),
@@ -566,10 +570,112 @@ pub async fn get_valid_openai_oauth_tokens() -> Result<OpenAIOAuthTokens, String
     Ok(t)
 }
 
+pub fn parse_codex_models_payload(val: &Value) -> Vec<DiscoveredModel> {
+    let arr = val
+        .get("models")
+        .or_else(|| val.get("data"))
+        .and_then(|v| v.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in items {
+        if m.get("visibility").and_then(|v| v.as_str()) == Some("hide") {
+            continue;
+        }
+        let Some(slug) = m
+            .get("slug")
+            .or_else(|| m.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let display = m
+            .get("display_name")
+            .or_else(|| m.get("displayName"))
+            .or_else(|| m.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug);
+        out.push(DiscoveredModel {
+            id: slug.to_string(),
+            display_name: display.to_string(),
+            created_at: None,
+        });
+    }
+    out
+}
+
+async fn query_codex_models_endpoint(
+    codex_base_url: &str,
+    tokens: &OpenAIOAuthTokens,
+) -> Result<Vec<DiscoveredModel>, (u16, String)> {
+    let base = codex_base_url.trim_end_matches('/');
+    let endpoint = if base.ends_with("/codex") {
+        format!("{base}/models?client_version={CODEX_CLIENT_VERSION}")
+    } else {
+        format!("{base}/codex/models?client_version={CODEX_CLIENT_VERSION}")
+    };
+
+    let mut req = crate::agent::SHARED_HTTP
+        .get(&endpoint)
+        .timeout(Duration::from_secs(12))
+        .header("Authorization", format!("Bearer {}", tokens.access_token))
+        .header("Accept", "application/json")
+        .header("originator", "codex_cli_rs")
+        .header("version", CODEX_CLIENT_VERSION)
+        .header(
+            "User-Agent",
+            format!("codex_cli_rs/{CODEX_CLIENT_VERSION} (Windows 10.0; x86_64)"),
+        );
+
+    if let Some(ref account_id) = tokens.account_id
+        && !account_id.is_empty()
+    {
+        req = req.header("ChatGPT-Account-Id", account_id);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| (0u16, format!("Codex models request failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err((
+            status.as_u16(),
+            format!(
+                "Codex models error ({}): {}",
+                status.as_u16(),
+                txt.chars().take(240).collect::<String>()
+            ),
+        ));
+    }
+    let val = resp
+        .json::<Value>()
+        .await
+        .map_err(|e| (status.as_u16(), format!("Invalid Codex models JSON: {e}")))?;
+    Ok(parse_codex_models_payload(&val))
+}
+
 pub async fn fetch_openai_sub_models() -> (Vec<DiscoveredModel>, &'static str) {
     let cfg = CONFIG_STORE.get_config().providers.openai_sub;
-    if cfg.mode == OpenAISubMode::Subscription {
-        let models = SUBSCRIPTION_MODELS
+    fetch_openai_sub_models_for_mode(cfg.mode).await
+}
+
+pub async fn fetch_openai_sub_models_for_mode(
+    mode: OpenAISubMode,
+) -> (Vec<DiscoveredModel>, &'static str) {
+    let cfg = CONFIG_STORE.get_config().providers.openai_sub;
+    if mode == OpenAISubMode::Subscription {
+        let fallback: Vec<DiscoveredModel> = SUBSCRIPTION_MODELS
             .iter()
             .map(|(id, name)| DiscoveredModel {
                 id: (*id).to_string(),
@@ -577,7 +683,23 @@ pub async fn fetch_openai_sub_models() -> (Vec<DiscoveredModel>, &'static str) {
                 created_at: None,
             })
             .collect();
-        return (models, "subscription");
+
+        if let Ok(tokens) = get_valid_openai_oauth_tokens().await {
+            match query_codex_models_endpoint(&cfg.codex_base_url, &tokens).await {
+                Ok(models) if !models.is_empty() => return (models, "codex-live"),
+                Err((code, _)) if (code == 401 || code == 403) && tokens.refresh_token.is_some() => {
+                    if let Ok(refreshed) = refresh_openai_oauth_token(&tokens).await
+                        && let Ok(models) =
+                            query_codex_models_endpoint(&cfg.codex_base_url, &refreshed).await
+                        && !models.is_empty()
+                    {
+                        return (models, "codex-live");
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (fallback, "subscription-fallback");
     }
 
     let fallback: Vec<DiscoveredModel> = API_FALLBACK_MODELS
@@ -622,7 +744,8 @@ pub async fn fetch_openai_sub_models() -> (Vec<DiscoveredModel>, &'static str) {
                         || id.starts_with("o1")
                         || id.starts_with("o3")
                         || id.starts_with("o4")
-                        || id.starts_with("chatgpt"))
+                        || id.starts_with("chatgpt")
+                        || id.contains("codex"))
                     {
                         return None;
                     }
@@ -802,7 +925,12 @@ async fn run_codex_responses_sse(
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
         .header("OpenAI-Beta", "responses=experimental")
-        .header("originator", "codex_cli_rs");
+        .header("originator", "codex_cli_rs")
+        .header("version", CODEX_CLIENT_VERSION)
+        .header(
+            "User-Agent",
+            format!("codex_cli_rs/{CODEX_CLIENT_VERSION} (Windows 10.0; x86_64)"),
+        );
 
     if let Some(ref account_id) = tokens.account_id
         && !account_id.is_empty() {

@@ -53,13 +53,27 @@ pub fn render_agent_tab(
             theme::emerald_border(),
             theme::emerald_300(),
         ),
-        ProviderId::LocalHarness => (
-            "Local Harness",
-            format!("{:?}", wb.sanitized_config.providers.local_harness.harness),
-            theme::violet_bg(),
-            theme::violet_border(),
-            theme::violet_300(),
-        ),
+        ProviderId::LocalHarness => {
+            let h = &wb.sanitized_config.providers.local_harness;
+            let t_lbl = if h.timeout_ms == 0 {
+                "∞".to_string()
+            } else if h.timeout_ms >= 3_600_000 {
+                format!("{}h", h.timeout_ms / 3_600_000)
+            } else {
+                format!("{}m", (h.timeout_ms / 60_000).max(1))
+            };
+            let mode_str = match h.mode {
+                agentguac_core::types::HarnessMode::Mcp => "mcp",
+                agentguac_core::types::HarnessMode::VisionLoop => "vision",
+            };
+            (
+                "Local Harness",
+                format!("{} ({mode_str} · {t_lbl})", h.harness.command_name()),
+                theme::violet_bg(),
+                theme::violet_border(),
+                theme::violet_300(),
+            )
+        }
         ProviderId::Ollama => (
             "Local Ollama",
             wb.sanitized_config.providers.ollama.model.clone(),
@@ -115,11 +129,13 @@ pub fn render_agent_tab(
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                // Provider Quick Card
+                // Provider Quick Card (full-card click matching AgentChatTab.tsx)
                 .child(
                     div()
-                        .rounded_xl()
-                        .bg(theme::bg_card())
+                        .id("ag-switch-provider")
+                        .w_full()
+                        .rounded_lg()
+                        .bg(rgba(0x131924ff))
                         .border_1()
                         .border_color(theme::border_hairline())
                         .px(px(10.))
@@ -128,70 +144,98 @@ pub fn render_agent_tab(
                         .items_center()
                         .justify_between()
                         .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0x171f2dff)).border_color(theme::border_strong()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::Providers;
+                            cx.notify();
+                        }))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(8.))
                                 .min_w_0()
                                 .child(
-                                    div()
-                                        .px(px(7.))
-                                        .py(px(2.))
-                                        .rounded_md()
-                                        .bg(prov_bg)
-                                        .border_1()
-                                        .border_color(prov_border)
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(prov_col)
-                                        .child(prov_label),
+                                    Icon::new(IconName::Bot)
+                                        .size(px(14.))
+                                        .text_color(theme::emerald_400()),
                                 )
                                 .child(
                                     div()
-                                        .truncate()
-                                        .font_family("Consolas")
-                                        .text_size(px(11.))
-                                        .text_color(theme::text_secondary())
-                                        .child(prov_model),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(prov_bg)
+                                                        .border_1()
+                                                        .border_color(prov_border)
+                                                        .font_family("Consolas")
+                                                        .text_size(px(10.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(prov_col)
+                                                        .child(prov_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family("Consolas")
+                                                .text_size(px(11.))
+                                                .text_color(theme::text_secondary())
+                                                .child(prov_model),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
-                                .id("ag-switch-provider")
                                 .flex_none()
-                                .px(px(7.))
-                                .py(px(3.))
-                                .rounded_md()
-                                .bg(theme::bg_white_03())
-                                .border_1()
-                                .border_color(theme::border_subtle())
                                 .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_muted())
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme::text_white()).bg(theme::bg_white_06()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_tab = SidebarTab::Providers;
-                                    cx.notify();
-                                }))
                                 .child("Switch ›"),
                         ),
                 )
-                // MCP Gate selector (only when session attached)
+                // MCP Gate selector card (matching AgentChatTab.tsx)
                 .when(has_session, |col| {
                     col.child(
                         div()
+                            .rounded_lg()
+                            .bg(rgba(0x0e131cff))
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .px(px(8.))
+                            .py(px(6.))
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(10.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_dim())
-                                    .child("MCP GATE"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .size(px(11.))
+                                            .text_color(theme::amber_400()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_muted())
+                                            .child("MCP Gate"),
+                                    ),
                             )
                             .child(
                                 div()
@@ -199,10 +243,10 @@ pub fn render_agent_tab(
                                     .items_center()
                                     .gap(px(2.))
                                     .p(px(2.))
-                                    .rounded_lg()
-                                    .bg(theme::bg_input())
+                                    .rounded_md()
+                                    .bg(rgba(0x080b11ff))
                                     .border_1()
-                                    .border_color(theme::border_subtle())
+                                    .border_color(theme::border_hairline())
                                     .children([
                                         mcp_gate_pill(0, "Auto", McpApprovalMode::Auto, current_mcp_gate, cx),
                                         mcp_gate_pill(
@@ -848,32 +892,36 @@ fn mcp_gate_pill(
     cx: &mut Context<AgentGuacWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
+    let is_auto = mode == McpApprovalMode::Auto;
     div()
         .id(("mcp-gate", ix))
-        .px(px(8.))
-        .py(px(3.))
-        .rounded_md()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(4.))
         .bg(if active {
-            theme::violet_bg()
+            if is_auto {
+                theme::emerald_bg()
+            } else {
+                theme::amber_bg()
+            }
         } else {
             rgba(0x00000000).into()
         })
-        .border_1()
-        .border_color(if active {
-            theme::violet_border()
-        } else {
-            rgba(0x00000000).into()
-        })
-        .text_size(px(10.))
+        .font_family("Consolas")
+        .text_size(px(9.))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
         } else {
             gpui::FontWeight::MEDIUM
         })
         .text_color(if active {
-            theme::violet_300()
+            if is_auto {
+                theme::emerald_300()
+            } else {
+                theme::amber_200()
+            }
         } else {
-            theme::text_dim()
+            theme::text_muted()
         })
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {

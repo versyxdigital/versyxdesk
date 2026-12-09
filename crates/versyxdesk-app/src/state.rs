@@ -1,3 +1,7 @@
+use crate::color_picker::{
+    ColorInputMode, GridColorDrag, build_hsv_spectrum_image, format_hex, hsv_to_rgb,
+    normalized_point_in_bounds, parse_hex_color, rgb_to_hsv,
+};
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, keystroke_to_x11_keysym,
     rgba_to_render_image,
@@ -23,7 +27,7 @@ use gpui::{
     KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, Render, RenderImage,
     Styled as _, Task, Window, canvas, div,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::ResizableState;
 use serde_json::json;
 use std::cell::Cell;
@@ -213,6 +217,22 @@ pub struct VersyxDeskWorkbench {
     // View controls
     pub scale_mode: ScaleMode,
     pub show_grid: bool,
+    pub grid_popover_open: bool,
+    pub grid_hue: f32,
+    pub grid_sat: f32,
+    pub grid_val: f32,
+    pub grid_color_mode: ColorInputMode,
+    pub grid_mode_dropdown_open: bool,
+    pub grid_dragging: GridColorDrag,
+    pub grid_spectrum_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub grid_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub grid_spectrum_image: Arc<RenderImage>,
+    pub grid_hex_input: Entity<InputState>,
+    pub grid_ch1_input: Entity<InputState>,
+    pub grid_ch2_input: Entity<InputState>,
+    pub grid_ch3_input: Entity<InputState>,
+    pub grid_last_synced_hex: String,
+    pub grid_last_synced_channels: [String; 3],
     pub show_sidebar: bool,
     pub sidebar_tab: SidebarTab,
     pub providers_subtab: ProvidersSubTab,
@@ -479,6 +499,11 @@ impl VersyxDeskWorkbench {
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input("Describe a task for the agent…", 2, window, cx);
+        let grid_hex_input = single_input("#ECECEC", "#ECECEC", false, window, cx);
+        let grid_ch1_input = single_input("0", "236", false, window, cx);
+        let grid_ch2_input = single_input("0", "236", false, window, cx);
+        let grid_ch3_input = single_input("0", "236", false, window, cx);
+        let grid_spectrum_image = build_hsv_spectrum_image(200, 188);
 
         let viewport_focus = cx.focus_handle();
         let desktop_frame_view = cx.new(|_| DesktopFrameView::new());
@@ -527,6 +552,22 @@ impl VersyxDeskWorkbench {
             tick_counter: 0,
             scale_mode: ScaleMode::Fit,
             show_grid: false,
+            grid_popover_open: false,
+            grid_hue: 195.0,
+            grid_sat: 0.0,
+            grid_val: 236.0 / 255.0,
+            grid_color_mode: ColorInputMode::Rgb,
+            grid_mode_dropdown_open: false,
+            grid_dragging: GridColorDrag::None,
+            grid_spectrum_bounds: Rc::new(Cell::new(None)),
+            grid_slider_bounds: Rc::new(Cell::new(None)),
+            grid_spectrum_image,
+            grid_hex_input,
+            grid_ch1_input,
+            grid_ch2_input,
+            grid_ch3_input,
+            grid_last_synced_hex: "#ECECEC".to_string(),
+            grid_last_synced_channels: ["236".to_string(), "236".to_string(), "236".to_string()],
             show_sidebar: true,
             sidebar_tab: SidebarTab::Agent,
             providers_subtab: initial_subtab,
@@ -607,6 +648,30 @@ impl VersyxDeskWorkbench {
             this.release_held_modifiers(cx);
         })
         .detach();
+
+        // Live color picker input subscriptions — update the remote grid overlay immediately as values are typed
+        cx.subscribe_in(
+            &wb.grid_hex_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::Change) {
+                    this.on_grid_hex_changed(window, cx);
+                }
+            },
+        )
+        .detach();
+        for ch_input in [&wb.grid_ch1_input, &wb.grid_ch2_input, &wb.grid_ch3_input] {
+            cx.subscribe_in(
+                ch_input,
+                window,
+                |this, _, evt: &InputEvent, window, cx| {
+                    if matches!(evt, InputEvent::Change) {
+                        this.on_grid_channels_changed(window, cx);
+                    }
+                },
+            )
+            .detach();
+        }
 
         wb.trigger_discovery(cx);
         wb
@@ -1076,9 +1141,7 @@ impl VersyxDeskWorkbench {
         if let Some(ref active) = self.active_session
             && active.host.id == host_id
         {
-            self.host_switcher_open = false;
-            self.clipboard_popover_open = false;
-            self.display_popover_open = false;
+            self.close_topbar_popovers();
             window.focus(&self.viewport_focus);
             cx.notify();
             return;
@@ -1124,9 +1187,7 @@ impl VersyxDeskWorkbench {
         self.dvr_selected_index = None;
         self.dvr_playing = false;
         self.dvr_zoom_open = false;
-        self.clipboard_popover_open = false;
-        self.display_popover_open = false;
-        self.host_switcher_open = false;
+        self.close_topbar_popovers();
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
@@ -1200,9 +1261,7 @@ impl VersyxDeskWorkbench {
             let _ = window.drop_image(prev);
         }
         self.dvr_preview_id = None;
-        self.clipboard_popover_open = false;
-        self.display_popover_open = false;
-        self.host_switcher_open = false;
+        self.close_topbar_popovers();
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
@@ -1252,15 +1311,15 @@ impl VersyxDeskWorkbench {
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_focused = self.viewport_focus.is_focused(window);
-        let had_popover =
-            self.clipboard_popover_open || self.display_popover_open || self.host_switcher_open;
+        let had_popover = self.clipboard_popover_open
+            || self.display_popover_open
+            || self.host_switcher_open
+            || self.grid_popover_open;
         if !was_focused {
             window.focus(&self.viewport_focus);
         }
         if had_popover {
-            self.clipboard_popover_open = false;
-            self.display_popover_open = false;
-            self.host_switcher_open = false;
+            self.close_topbar_popovers();
         }
         if !was_focused || had_popover {
             cx.notify();
@@ -1312,10 +1371,17 @@ impl VersyxDeskWorkbench {
             cx.notify();
             return true;
         }
-        if self.clipboard_popover_open || self.display_popover_open || self.host_switcher_open {
-            self.clipboard_popover_open = false;
-            self.display_popover_open = false;
-            self.host_switcher_open = false;
+        if self.grid_mode_dropdown_open {
+            self.grid_mode_dropdown_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.clipboard_popover_open
+            || self.display_popover_open
+            || self.host_switcher_open
+            || self.grid_popover_open
+        {
+            self.close_topbar_popovers();
             cx.notify();
             return true;
         }
@@ -1326,6 +1392,181 @@ impl VersyxDeskWorkbench {
             return true;
         }
         false
+    }
+
+    pub fn close_topbar_popovers(&mut self) {
+        self.host_switcher_open = false;
+        self.clipboard_popover_open = false;
+        self.display_popover_open = false;
+        self.grid_popover_open = false;
+        self.grid_mode_dropdown_open = false;
+        self.grid_dragging = GridColorDrag::None;
+    }
+
+    pub fn grid_rgb(&self) -> (u8, u8, u8) {
+        hsv_to_rgb(self.grid_hue, self.grid_sat, self.grid_val)
+    }
+
+    pub fn sync_grid_color_inputs(
+        &mut self,
+        update_hex: bool,
+        update_channels: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (r, g, b) = self.grid_rgb();
+        if update_hex {
+            let hex = format_hex(r, g, b);
+            self.grid_last_synced_hex = hex.clone();
+            if self.grid_hex_input.read(cx).value().as_ref() != hex {
+                self.grid_hex_input
+                    .update(cx, |st, cx| st.set_value(hex, window, cx));
+            }
+        }
+        if update_channels {
+            let (c1, c2, c3) = match self.grid_color_mode {
+                ColorInputMode::Rgb => (r.to_string(), g.to_string(), b.to_string()),
+                ColorInputMode::Hsv => (
+                    (self.grid_hue.rem_euclid(360.0).round() as u32).to_string(),
+                    ((self.grid_sat.clamp(0.0, 1.0) * 100.0).round() as u32).to_string(),
+                    ((self.grid_val.clamp(0.0, 1.0) * 100.0).round() as u32).to_string(),
+                ),
+            };
+            self.grid_last_synced_channels = [c1.clone(), c2.clone(), c3.clone()];
+            if self.grid_ch1_input.read(cx).value().as_ref() != c1 {
+                self.grid_ch1_input
+                    .update(cx, |st, cx| st.set_value(c1, window, cx));
+            }
+            if self.grid_ch2_input.read(cx).value().as_ref() != c2 {
+                self.grid_ch2_input
+                    .update(cx, |st, cx| st.set_value(c2, window, cx));
+            }
+            if self.grid_ch3_input.read(cx).value().as_ref() != c3 {
+                self.grid_ch3_input
+                    .update(cx, |st, cx| st.set_value(c3, window, cx));
+            }
+        }
+    }
+
+    pub fn set_grid_rgb(
+        &mut self,
+        r: u8,
+        g: u8,
+        b: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (h, s, v) = rgb_to_hsv(r, g, b, self.grid_hue, self.grid_sat);
+        self.grid_hue = h;
+        self.grid_sat = s;
+        self.grid_val = v;
+        self.sync_grid_color_inputs(true, true, window, cx);
+        cx.notify();
+    }
+
+    pub fn set_grid_color_mode(
+        &mut self,
+        mode: ColorInputMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.grid_color_mode = mode;
+        self.grid_mode_dropdown_open = false;
+        self.sync_grid_color_inputs(false, true, window, cx);
+        cx.notify();
+    }
+
+    pub fn update_grid_from_spectrum_point(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.grid_spectrum_bounds.get() else {
+            return;
+        };
+        let (u, v) = normalized_point_in_bounds(pos, bounds);
+        self.grid_hue = (u * 360.0).clamp(0.0, 359.99);
+        self.grid_sat = (1.0 - v).clamp(0.0, 1.0);
+        // If brightness was previously dragged to pure black, keep it visible only when user picks a color?
+        // No: preserve exact Windows 11 picker behavior (brightness slider stays independent!).
+        self.sync_grid_color_inputs(true, true, window, cx);
+        cx.notify();
+    }
+
+    pub fn update_grid_from_slider_point(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.grid_slider_bounds.get() else {
+            return;
+        };
+        let (_u, v) = normalized_point_in_bounds(pos, bounds);
+        self.grid_val = (1.0 - v).clamp(0.0, 1.0);
+        self.sync_grid_color_inputs(true, true, window, cx);
+        cx.notify();
+    }
+
+    fn on_grid_hex_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.grid_hex_input.read(cx).value().to_string();
+        if raw == self.grid_last_synced_hex {
+            return;
+        }
+        self.grid_last_synced_hex = raw.clone();
+        if let Some((r, g, b)) = parse_hex_color(&raw) {
+            let (h, s, v) = rgb_to_hsv(r, g, b, self.grid_hue, self.grid_sat);
+            self.grid_hue = h;
+            self.grid_sat = s;
+            self.grid_val = v;
+            self.sync_grid_color_inputs(false, true, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_grid_channels_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s1 = self.grid_ch1_input.read(cx).value().trim().to_string();
+        let s2 = self.grid_ch2_input.read(cx).value().trim().to_string();
+        let s3 = self.grid_ch3_input.read(cx).value().trim().to_string();
+        let current = [s1, s2, s3];
+        if current == self.grid_last_synced_channels {
+            return;
+        }
+        self.grid_last_synced_channels = current.clone();
+
+        match self.grid_color_mode {
+            ColorInputMode::Rgb => {
+                let (Ok(r), Ok(g), Ok(b)) = (
+                    current[0].parse::<u16>(),
+                    current[1].parse::<u16>(),
+                    current[2].parse::<u16>(),
+                ) else {
+                    return;
+                };
+                let (r, g, b) = (r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+                let (h, s, v) = rgb_to_hsv(r, g, b, self.grid_hue, self.grid_sat);
+                self.grid_hue = h;
+                self.grid_sat = s;
+                self.grid_val = v;
+                self.sync_grid_color_inputs(true, false, window, cx);
+                cx.notify();
+            }
+            ColorInputMode::Hsv => {
+                let (Ok(h), Ok(s), Ok(v)) = (
+                    current[0].parse::<f32>(),
+                    current[1].parse::<f32>(),
+                    current[2].parse::<f32>(),
+                ) else {
+                    return;
+                };
+                self.grid_hue = h.clamp(0.0, 360.0).rem_euclid(360.0);
+                self.grid_sat = (s.clamp(0.0, 100.0)) / 100.0;
+                self.grid_val = (v.clamp(0.0, 100.0)) / 100.0;
+                self.sync_grid_color_inputs(true, false, window, cx);
+                cx.notify();
+            }
+        }
     }
 
     pub fn handle_viewport_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -1474,9 +1715,7 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.height, "720", window, cx);
         set(&self.host_modal_inputs.dpi, "96", window, cx);
 
-        self.host_switcher_open = false;
-        self.clipboard_popover_open = false;
-        self.display_popover_open = false;
+        self.close_topbar_popovers();
         self.host_modal_open = true;
         self.host_modal_inputs
             .name
@@ -1550,9 +1789,7 @@ impl VersyxDeskWorkbench {
             cx,
         );
 
-        self.host_switcher_open = false;
-        self.clipboard_popover_open = false;
-        self.display_popover_open = false;
+        self.close_topbar_popovers();
         self.host_modal_open = true;
         self.host_modal_inputs
             .name

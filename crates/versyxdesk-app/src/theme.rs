@@ -179,14 +179,6 @@ pub fn signal_live_text() -> Hsla {
     rgba(0x86efacff).into()
 }
 
-// Grid Overlay (high-contrast monochrome over remote wallpapers)
-pub fn grid_major() -> Hsla {
-    rgba(0xececec78).into()
-}
-pub fn grid_minor() -> Hsla {
-    rgba(0xececec30).into()
-}
-
 // Amber (Co-Pilot Approval / Warnings / Guardrails)
 pub fn amber_400() -> Hsla {
     rgba(0xfbbf24ff).into()

@@ -1,3 +1,4 @@
+use crate::color_picker;
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, ScaleMode};
 use crate::{ViewportShiftTab, ViewportTab};
@@ -355,10 +356,22 @@ pub fn render_viewport(
             .child(wb.desktop_frame_view.clone()),
     );
 
-    // Coordinate Grid Overlay (batched 1px quads instead of ~25 PathBuilder tessellation passes)
+    // Coordinate Grid Overlay (batched 1px quads tinted dynamically by the live Grid colour picker)
     if wb.show_grid {
         let sx = tf.scale_x;
         let sy = tf.scale_y;
+        let (gr, gg, gb) = wb.grid_rgb();
+        let major_col = color_picker::rgb_to_hsla(gr, gg, gb, 0x9e);
+        let minor_col = color_picker::rgb_to_hsla(gr, gg, gb, 0x48);
+        let is_dark_grid = color_picker::relative_luminance(gr, gg, gb) < 0.35;
+        let label_bg = if is_dark_grid {
+            rgba(0xf4f4f4e4)
+        } else {
+            rgba(0x060606dd)
+        };
+        let label_border = color_picker::rgb_to_hsla(gr, gg, gb, if is_dark_grid { 0x66 } else { 0x55 });
+        let label_fg = color_picker::rgb_to_hsla(gr, gg, gb, 0xff);
+
         frame_box = frame_box.child(
             canvas(
                 move |bounds, _, _| bounds,
@@ -374,9 +387,9 @@ pub fn render_viewport(
                     while x < remote_w {
                         let px_x = (ox + x as f32 * actual_sx).round();
                         let col = if x.is_multiple_of(200) {
-                            theme::grid_major()
+                            major_col
                         } else {
-                            theme::grid_minor()
+                            minor_col
                         };
                         window.paint_quad(fill(
                             Bounds::new(point(px(px_x), px(oy)), size(px(1.), px(h))),
@@ -389,9 +402,9 @@ pub fn render_viewport(
                     while y < remote_h {
                         let px_y = (oy + y as f32 * actual_sy).round();
                         let col = if y.is_multiple_of(200) {
-                            theme::grid_major()
+                            major_col
                         } else {
-                            theme::grid_minor()
+                            minor_col
                         };
                         window.paint_quad(fill(
                             Bounds::new(point(px(ox), px(px_y)), size(px(w), px(1.))),
@@ -417,10 +430,12 @@ pub fn render_viewport(
                     .px(px(4.))
                     .py(px(1.))
                     .rounded(px(3.))
-                    .bg(rgba(0x060606e0))
+                    .bg(label_bg)
+                    .border_1()
+                    .border_color(label_border)
                     .font_family(theme::MONO_FONT)
                     .text_size(px(theme::TEXT_2XS))
-                    .text_color(theme::text_primary())
+                    .text_color(label_fg)
                     .child(x_lbl.to_string()),
             );
             x_lbl += step;
@@ -436,10 +451,12 @@ pub fn render_viewport(
                     .px(px(4.))
                     .py(px(1.))
                     .rounded(px(3.))
-                    .bg(rgba(0x060606e0))
+                    .bg(label_bg)
+                    .border_1()
+                    .border_color(label_border)
                     .font_family(theme::MONO_FONT)
                     .text_size(px(theme::TEXT_2XS))
-                    .text_color(theme::text_primary())
+                    .text_color(label_fg)
                     .child(y_lbl.to_string()),
             );
             y_lbl += step;

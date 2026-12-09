@@ -1,10 +1,11 @@
+use crate::color_picker::{self, GridColorDrag};
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, ScaleMode};
 use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo};
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div,
-    prelude::FluentBuilder as _, px, rgba,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+    div, prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
@@ -61,9 +62,7 @@ pub fn render_topbar(
                             if this.active_session.is_some() {
                                 this.detach_session(window, cx);
                             } else {
-                                this.host_switcher_open = false;
-                                this.clipboard_popover_open = false;
-                                this.display_popover_open = false;
+                                this.close_topbar_popovers();
                                 cx.notify();
                             }
                         }))
@@ -102,9 +101,9 @@ pub fn render_topbar(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_pill_hover()).border_color(theme::border_strong()))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.host_switcher_open = !this.host_switcher_open;
-                            this.clipboard_popover_open = false;
-                            this.display_popover_open = false;
+                            let next = !this.host_switcher_open;
+                            this.close_topbar_popovers();
+                            this.host_switcher_open = next;
                             cx.notify();
                         }))
                         .child(div().flex_none().size(px(7.)).rounded_full().bg(
@@ -339,9 +338,9 @@ pub fn render_topbar(
                                     .text_color(theme::text_primary())
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.clipboard_popover_open = !this.clipboard_popover_open;
-                                this.display_popover_open = false;
-                                this.host_switcher_open = false;
+                                let next = !this.clipboard_popover_open;
+                                this.close_topbar_popovers();
+                                this.clipboard_popover_open = next;
                                 if this.clipboard_popover_open
                                     && let Some(ref s) = this.active_session
                                 {
@@ -364,8 +363,10 @@ pub fn render_topbar(
                             )
                             .child("Clip"),
                     )
-                    // Coordinate Grid toggle
-                    .child(
+                    // Coordinate Grid dropdown toggle (On|Off switch + live HSV/RGB colour picker)
+                    .child({
+                        let (gr, gg, gb) = wb.grid_rgb();
+                        let active_btn = wb.show_grid || wb.grid_popover_open;
                         div()
                             .id("tb-grid")
                             .h(px(CTRL_HEIGHT))
@@ -375,20 +376,20 @@ pub fn render_topbar(
                             .gap(px(5.))
                             .px(px(8.))
                             .rounded_lg()
-                            .bg(if wb.show_grid {
+                            .bg(if active_btn {
                                 theme::bg_tab_active()
                             } else {
                                 theme::bg_pill()
                             })
                             .border_1()
-                            .border_color(if wb.show_grid {
+                            .border_color(if active_btn {
                                 theme::border_strong()
                             } else {
                                 theme::border_hairline()
                             })
                             .text_size(px(theme::TEXT_XS))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if wb.show_grid {
+                            .text_color(if active_btn {
                                 theme::text_white()
                             } else {
                                 theme::text_secondary()
@@ -399,19 +400,41 @@ pub fn render_topbar(
                                     .border_color(theme::border_strong())
                                     .text_color(theme::text_primary())
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_grid = !this.show_grid;
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let next = !this.grid_popover_open;
+                                this.close_topbar_popovers();
+                                this.grid_popover_open = next;
+                                if next {
+                                    this.sync_grid_color_inputs(true, true, window, cx);
+                                }
                                 cx.notify();
                             }))
-                            .child(Icon::new(IconName::Frame).size(px(13.)).text_color(
-                                if wb.show_grid {
-                                    theme::text_white()
-                                } else {
-                                    theme::text_muted()
-                                },
-                            ))
-                            .child("Grid"),
-                    )
+                            .child(if wb.show_grid {
+                                div()
+                                    .flex_none()
+                                    .size(px(9.))
+                                    .rounded(px(2.5))
+                                    .bg(color_picker::rgb_to_hsla(gr, gg, gb, 0xff))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff55))
+                                    .into_any_element()
+                            } else {
+                                Icon::new(IconName::Frame)
+                                    .size(px(13.))
+                                    .text_color(if wb.grid_popover_open {
+                                        theme::text_white()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .into_any_element()
+                            })
+                            .child("Grid")
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(12.))
+                                    .text_color(theme::text_muted()),
+                            )
+                    })
                     // Segmented Scale Switch Toggle: FIT | FILL | 1:1
                     .child(
                         div()
@@ -466,9 +489,9 @@ pub fn render_topbar(
                                     .text_color(theme::text_primary())
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.display_popover_open = !this.display_popover_open;
-                                this.clipboard_popover_open = false;
-                                this.host_switcher_open = false;
+                                let next = !this.display_popover_open;
+                                this.close_topbar_popovers();
+                                this.display_popover_open = next;
                                 if this.display_popover_open
                                     && let Some(ref s) = this.active_session
                                 {
@@ -814,7 +837,11 @@ pub fn render_topbar_popovers(
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
-    if !wb.host_switcher_open && !wb.clipboard_popover_open && !wb.display_popover_open {
+    if !wb.host_switcher_open
+        && !wb.clipboard_popover_open
+        && !wb.display_popover_open
+        && !wb.grid_popover_open
+    {
         return None;
     }
 
@@ -828,19 +855,32 @@ pub fn render_topbar_popovers(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                this.host_switcher_open = false;
-                this.clipboard_popover_open = false;
-                this.display_popover_open = false;
+                this.close_topbar_popovers();
                 cx.notify();
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, _, cx| {
-                this.host_switcher_open = false;
-                this.clipboard_popover_open = false;
-                this.display_popover_open = false;
+                this.close_topbar_popovers();
                 cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, window, cx| {
+            match this.grid_dragging {
+                GridColorDrag::Spectrum => {
+                    this.update_grid_from_spectrum_point(evt.position, window, cx);
+                }
+                GridColorDrag::ValueSlider => {
+                    this.update_grid_from_slider_point(evt.position, window, cx);
+                }
+                GridColorDrag::None => {}
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _cx| {
+                this.grid_dragging = GridColorDrag::None;
             }),
         );
 
@@ -1085,7 +1125,12 @@ pub fn render_topbar_popovers(
         );
     }
 
-    // 2. Clipboard Sync Popover
+    // 2. Grid Overlay & Colour Picker Popover
+    if wb.grid_popover_open {
+        layer = layer.child(color_picker::render_grid_popover(wb, window, cx));
+    }
+
+    // 3. Clipboard Sync Popover
     if wb.clipboard_popover_open {
         layer = layer.child(
             div()

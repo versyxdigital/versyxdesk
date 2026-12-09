@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod color_picker;
 mod host_modal;
 mod launcher;
 mod markdown;

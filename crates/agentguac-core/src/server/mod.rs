@@ -3,11 +3,9 @@ pub mod providers;
 pub mod sessions;
 
 use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
-use crate::guac::bridge::probe_guacd;
 use crate::guac::protocol::{GuacParser, encode_instruction};
 use crate::guac::session_manager::SESSION_MANAGER;
 use crate::mcp::handle_mcp_json_rpc;
-use crate::store::config::CONFIG_STORE;
 use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Query;
@@ -74,20 +72,13 @@ async fn nocache_pwa_middleware(
 }
 
 async fn health_handler() -> impl IntoResponse {
-    let g_cfg = CONFIG_STORE.get_guacd_config();
-    let probe = probe_guacd(&g_cfg.host, g_cfg.port, 1200).await;
     let active_sessions = SESSION_MANAGER.list_sessions().len();
     let active_agent_run = AGENT_RUNNER.get_active_run();
     Json(json!({
         "ok": true,
         "engine": "rust",
+        "transport": "direct",
         "version": crate::core_version(),
-        "guacd": {
-            "reachable": probe.reachable,
-            "host": g_cfg.host,
-            "port": g_cfg.port,
-            "error": probe.error,
-        },
         "activeSessions": active_sessions,
         "activeAgentRun": active_agent_run,
     }))

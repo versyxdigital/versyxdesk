@@ -1,5 +1,4 @@
 use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
-use crate::guac::bridge::probe_guacd;
 use crate::store::config::CONFIG_STORE;
 use crate::types::ProviderId;
 use axum::extract::{Path, Query};
@@ -14,8 +13,6 @@ pub fn router() -> Router<()> {
     Router::new()
         .route("/api/providers", get(get_providers))
         .route("/api/providers/config", get(get_providers))
-        .route("/api/providers/guacd", put(update_guacd))
-        .route("/api/providers/guacd/probe", post(probe_guacd_route))
         .route("/api/providers/agent-defaults", put(update_agent_defaults))
         .route("/api/providers/{provider}", put(update_provider))
         .route("/api/providers/{provider}/test", post(test_provider_route))
@@ -56,38 +53,6 @@ pub fn router() -> Router<()> {
 
 async fn get_providers() -> impl IntoResponse {
     Json(CONFIG_STORE.get_sanitized_config())
-}
-
-#[derive(Debug, Deserialize)]
-struct GuacdUpdateBody {
-    host: Option<String>,
-    port: Option<u16>,
-}
-
-async fn update_guacd(Json(body): Json<GuacdUpdateBody>) -> impl IntoResponse {
-    let guacd = CONFIG_STORE.update_guacd_config(body.host, body.port);
-    Json(json!({ "guacd": guacd, "config": CONFIG_STORE.get_sanitized_config() }))
-}
-
-async fn probe_guacd_route(body: Option<Json<GuacdUpdateBody>>) -> impl IntoResponse {
-    let cfg = CONFIG_STORE.get_guacd_config();
-    let host = body
-        .as_ref()
-        .and_then(|b| b.host.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(cfg.host);
-    let port = body
-        .as_ref()
-        .and_then(|b| b.port)
-        .filter(|&p| p > 0)
-        .unwrap_or(cfg.port);
-    let res = probe_guacd(&host, port, 2000).await;
-    Json(json!({
-        "reachable": res.reachable,
-        "host": host,
-        "port": port,
-        "error": res.error,
-    }))
 }
 
 async fn update_agent_defaults(Json(patch): Json<Value>) -> impl IntoResponse {

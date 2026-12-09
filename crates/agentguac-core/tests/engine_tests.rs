@@ -295,14 +295,18 @@ fn config_store_isolation_guardrail_defaults_and_ollama_norm() {
 
     let tmp_dir = std::env::temp_dir().join(format!("agentguac-test-cfg-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    // Write legacy host missing guardrails & savedRegions
+    // Write legacy config with old guacd fields & missing guardrails/savedRegions to verify seamless migration
     std::fs::write(
         tmp_dir.join("config.json"),
         json!({
+            "guacd": { "host": "127.0.0.1", "port": 4822 },
             "hosts": [{
                 "id": "legacy-pc",
                 "name": "Legacy PC",
                 "protocol": "rdp",
+                "transport": "guacd",
+                "guacdHost": "10.0.0.2",
+                "guacdPort": 4822,
                 "hostname": "192.168.1.10",
                 "port": 3389,
                 "password": "super-secret-password",
@@ -828,9 +832,8 @@ fn framebuffer_negative_buffer_auto_grows_on_larger_img() {
 }
 
 #[test]
-fn direct_vnc_auth_des_and_transport_defaults() {
+fn direct_vnc_auth_des_golden_vector() {
     use agentguac_core::guac::direct_vnc::vnc_auth_encrypt_challenge;
-    use agentguac_core::types::{HostConfig, HostProtocol, HostTransport};
 
     let challenge = [
         0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
@@ -849,52 +852,6 @@ fn direct_vnc_auth_des_and_transport_defaults() {
     assert_eq!(resp_a, resp_a_extra);
     assert_ne!(resp_a, resp_b);
     assert_ne!(resp_a, challenge);
-
-    let make_host = |hostname: &str, transport: Option<HostTransport>| HostConfig {
-        id: "t".into(),
-        name: "T".into(),
-        description: None,
-        protocol: HostProtocol::Vnc,
-        transport,
-        hostname: hostname.into(),
-        port: 5900,
-        username: None,
-        password: None,
-        domain: None,
-        security: None,
-        ignore_cert: None,
-        width: None,
-        height: None,
-        dpi: None,
-        resize_method: None,
-        monitor_preset: None,
-        enable_wallpaper: None,
-        enable_font_smoothing: None,
-        enable_desktop_composition: None,
-        enable_audio: None,
-        color_depth: None,
-        guacd_host: None,
-        guacd_port: None,
-        saved_regions: None,
-        guardrails: None,
-        tags: None,
-        created_at: String::new(),
-        updated_at: String::new(),
-    };
-
-    assert_eq!(make_host("192.168.1.50", None).effective_transport(), HostTransport::Direct);
-    assert_eq!(
-        make_host("host.docker.internal", None).effective_transport(),
-        HostTransport::Guacd
-    );
-    assert_eq!(
-        make_host("host.docker.internal", Some(HostTransport::Direct)).effective_transport(),
-        HostTransport::Direct
-    );
-    assert_eq!(
-        make_host("192.168.1.50", Some(HostTransport::Guacd)).effective_transport(),
-        HostTransport::Guacd
-    );
 }
 
 #[test]
@@ -913,10 +870,10 @@ fn direct_rdp_keysym_to_scancode_mapping() {
 }
 
 #[tokio::test]
-async fn direct_vnc_end_to_end_live_session_without_guacd() {
+async fn direct_vnc_end_to_end_live_session() {
     use agentguac_core::guac::direct_vnc::vnc_auth_encrypt_challenge;
     use agentguac_core::store::config::UpsertHostInput;
-    use agentguac_core::types::{HostProtocol, HostTransport};
+    use agentguac_core::types::HostProtocol;
     use flate2::{Compress, Compression, FlushCompress};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1135,7 +1092,6 @@ async fn direct_vnc_end_to_end_live_session_without_guacd() {
         name: "Test Direct VNC".into(),
         description: None,
         protocol: Some(HostProtocol::Vnc),
-        transport: Some(HostTransport::Direct),
         hostname: "127.0.0.1".into(),
         port: Some(port),
         password: Some("testpass".into()),
@@ -1158,7 +1114,6 @@ async fn direct_vnc_end_to_end_live_session_without_guacd() {
     assert!(ready, "Direct VNC session did not reach connected+headless_ready state");
 
     let info = sess.get_info();
-    assert_eq!(info.transport, HostTransport::Direct);
     assert_eq!((info.width, info.height), (320, 200));
     assert_eq!(sess.clipboard_text(), "HELLO_FROM_VNC");
 
@@ -1217,7 +1172,7 @@ async fn direct_vnc_end_to_end_live_session_without_guacd() {
 #[tokio::test]
 async fn direct_rdp_reports_clean_error_on_unreachable_port() {
     use agentguac_core::store::config::UpsertHostInput;
-    use agentguac_core::types::{HostProtocol, HostTransport};
+    use agentguac_core::types::HostProtocol;
 
     // Bind & immediately drop a listener to pick a guaranteed closed local port
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1230,7 +1185,6 @@ async fn direct_rdp_reports_clean_error_on_unreachable_port() {
         name: "Test Direct RDP".into(),
         description: None,
         protocol: Some(HostProtocol::Rdp),
-        transport: Some(HostTransport::Direct),
         hostname: "127.0.0.1".into(),
         port: Some(closed_port),
         username: Some("User".into()),
@@ -1255,7 +1209,6 @@ async fn direct_rdp_reports_clean_error_on_unreachable_port() {
         "Expected clean connection error on closed RDP port"
     );
     assert!(!sess.get_info().connected);
-    assert_eq!(sess.get_info().transport, HostTransport::Direct);
 
     SESSION_MANAGER.delete_session(&sess.id);
     CONFIG_STORE.delete_host(&host_id);

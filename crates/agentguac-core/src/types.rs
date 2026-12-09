@@ -10,14 +10,6 @@ pub enum HostProtocol {
     Sandbox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HostTransport {
-    #[default]
-    Direct,
-    Guacd,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RdpSecurity {
@@ -95,8 +87,6 @@ pub struct HostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub protocol: HostProtocol,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<HostTransport>,
     pub hostname: String,
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,10 +120,6 @@ pub struct HostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_depth: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub guacd_host: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guacd_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_regions: Option<Vec<SavedRegion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<HostGuardrails>,
@@ -141,23 +127,6 @@ pub struct HostConfig {
     pub tags: Option<Vec<String>>,
     pub created_at: String,
     pub updated_at: String,
-}
-
-impl HostConfig {
-    /// Returns the effective transport for this host.
-    /// Defaults to `Direct` (pure-Rust native VNC/RDP), with automatic fallback to `Guacd`
-    /// only for legacy configs without `transport` that point at `host.docker.internal`.
-    pub fn effective_transport(&self) -> HostTransport {
-        if let Some(t) = self.transport {
-            return t;
-        }
-        if self.protocol != HostProtocol::Sandbox
-            && self.hostname.eq_ignore_ascii_case("host.docker.internal")
-        {
-            return HostTransport::Guacd;
-        }
-        HostTransport::Direct
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,8 +137,6 @@ pub struct HostPublicConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub protocol: HostProtocol,
-    #[serde(default)]
-    pub transport: HostTransport,
     pub hostname: String,
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,10 +167,6 @@ pub struct HostPublicConfig {
     pub enable_audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_depth: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guacd_host: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guacd_port: Option<u16>,
     pub saved_regions: Vec<SavedRegion>,
     pub guardrails: HostGuardrails,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -352,13 +315,6 @@ pub struct AgentDefaultsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GuacdGlobalConfig {
-    pub host: String,
-    pub port: u16,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ProvidersConfig {
     pub anthropic: AnthropicProviderConfig,
     #[serde(rename = "openai-sub")]
@@ -371,7 +327,6 @@ pub struct ProvidersConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
-    pub guacd: GuacdGlobalConfig,
     pub hosts: Vec<HostConfig>,
     pub agent: AgentDefaultsConfig,
     pub providers: ProvidersConfig,
@@ -431,7 +386,6 @@ pub struct SanitizedProvidersConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SanitizedConfig {
-    pub guacd: GuacdGlobalConfig,
     pub agent: AgentDefaultsConfig,
     pub providers: SanitizedProvidersConfig,
 }
@@ -798,8 +752,6 @@ pub struct SessionInfo {
     pub host_id: String,
     pub host_name: String,
     pub protocol: HostProtocol,
-    #[serde(default)]
-    pub transport: HostTransport,
     pub width: u32,
     pub height: u32,
     pub connected: bool,

@@ -1,9 +1,7 @@
-use crate::guac::bridge::probe_guacd;
 use crate::guac::direct_vnc::probe_direct_tcp;
 use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
 use crate::types::{
-    HostProtocol, HostTransport, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
-    SavedRegion,
+    HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -12,7 +10,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
 
 pub fn router() -> Router<()> {
     Router::new()
@@ -43,7 +40,6 @@ struct HostBody {
     name: Option<String>,
     description: Option<String>,
     protocol: Option<HostProtocol>,
-    transport: Option<HostTransport>,
     hostname: Option<String>,
     port: Option<u16>,
     username: Option<String>,
@@ -61,8 +57,6 @@ struct HostBody {
     enable_desktop_composition: Option<bool>,
     enable_audio: Option<bool>,
     color_depth: Option<u8>,
-    guacd_host: Option<String>,
-    guacd_port: Option<u16>,
     tags: Option<Vec<String>>,
 }
 
@@ -84,7 +78,6 @@ impl HostBody {
             name,
             description: self.description,
             protocol: self.protocol,
-            transport: self.transport,
             hostname,
             port: self.port,
             username: self.username,
@@ -102,8 +95,6 @@ impl HostBody {
             enable_desktop_composition: self.enable_desktop_composition,
             enable_audio: self.enable_audio,
             color_depth: self.color_depth,
-            guacd_host: self.guacd_host,
-            guacd_port: self.guacd_port,
             tags: self.tags,
         })
     }
@@ -163,17 +154,6 @@ async fn delete_host(Path(id): Path<String>) -> impl IntoResponse {
     }
 }
 
-async fn tcp_reachable(host: &str, port: u16) -> Result<(), String> {
-    let addr = format!("{host}:{port}");
-    match tokio::time::timeout(Duration::from_millis(2500), tokio::net::TcpStream::connect(&addr))
-        .await
-    {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!("Connection timed out ({addr})")),
-    }
-}
-
 async fn test_host(Path(id): Path<String>) -> impl IntoResponse {
     let Some(host) = CONFIG_STORE.get_host(&id) else {
         return (
@@ -189,58 +169,23 @@ async fn test_host(Path(id): Path<String>) -> impl IntoResponse {
                 "ok": true,
                 "protocol": "sandbox",
                 "transport": "direct",
-                "guacd": { "reachable": true, "host": "in-process", "port": 0 },
                 "target": { "reachable": true, "host": host.hostname, "port": host.port },
             })),
         );
     }
 
-    if host.effective_transport() == HostTransport::Direct {
-        let (reachable, latency_ms, err) = probe_direct_tcp(&host.hostname, host.port, 2500).await;
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": reachable,
-                "transport": "direct",
-                "guacd": {
-                    "reachable": true,
-                    "host": "direct-native",
-                    "port": 0,
-                    "error": serde_json::Value::Null,
-                },
-                "target": {
-                    "reachable": reachable,
-                    "host": host.hostname,
-                    "port": host.port,
-                    "latencyMs": latency_ms,
-                    "error": err,
-                }
-            })),
-        );
-    }
-
-    let g_cfg = CONFIG_STORE.get_guacd_config();
-    let gh = host.guacd_host.clone().unwrap_or(g_cfg.host);
-    let gp = host.guacd_port.unwrap_or(g_cfg.port);
-    let guacd_probe = probe_guacd(&gh, gp, 2500).await;
-    let target_res = tcp_reachable(&host.hostname, host.port).await;
-
+    let (reachable, latency_ms, err) = probe_direct_tcp(&host.hostname, host.port, 2500).await;
     (
         StatusCode::OK,
         Json(json!({
-            "ok": guacd_probe.reachable && target_res.is_ok(),
-            "transport": "guacd",
-            "guacd": {
-                "reachable": guacd_probe.reachable,
-                "host": gh,
-                "port": gp,
-                "error": guacd_probe.error,
-            },
+            "ok": reachable,
+            "transport": "direct",
             "target": {
-                "reachable": target_res.is_ok(),
+                "reachable": reachable,
                 "host": host.hostname,
                 "port": host.port,
-                "error": target_res.err(),
+                "latencyMs": latency_ms,
+                "error": err,
             }
         })),
     )

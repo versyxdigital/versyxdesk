@@ -1,6 +1,6 @@
 use crate::state::AgentGuacWorkbench;
-use crate::theme::{self, ScaleMode, SidebarTab};
-use agentguac_core::types::{ControlMode, HostProtocol, HostTransport};
+use crate::theme::{self, ScaleMode};
+use agentguac_core::types::{ControlMode, HostProtocol};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
@@ -24,13 +24,6 @@ pub fn render_topbar(
         .as_ref()
         .map(|i| i.control_mode)
         .unwrap_or(ControlMode::Copilot);
-
-    let guacd_ok = wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false);
-    let guacd_ms = wb
-        .guacd_probe
-        .as_ref()
-        .and_then(|p| p.latency_ms)
-        .unwrap_or(0);
 
     div()
         .h(px(48.))
@@ -108,7 +101,7 @@ pub fn render_topbar(
                                 .text_size(px(9.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::emerald_300())
-                                .child("GUAC"),
+                                .child("NATIVE"),
                         ),
                 )
                 // Hairline divider
@@ -176,15 +169,9 @@ pub fn render_topbar(
                 // Resolution/protocol pill when connected OR native engine pill on Mission Control
                 .child(if let Some(ref info) = active_info {
                     let proto = match info.protocol {
-                        HostProtocol::Sandbox => "SANDBOX".to_string(),
-                        HostProtocol::Rdp => match info.transport {
-                            HostTransport::Direct => "RDP · DIRECT".to_string(),
-                            HostTransport::Guacd => "RDP · GUACD".to_string(),
-                        },
-                        HostProtocol::Vnc => match info.transport {
-                            HostTransport::Direct => "VNC · DIRECT".to_string(),
-                            HostTransport::Guacd => "VNC · GUACD".to_string(),
-                        },
+                        HostProtocol::Sandbox => "SANDBOX",
+                        HostProtocol::Rdp => "RDP · DIRECT",
+                        HostProtocol::Vnc => "VNC · DIRECT",
                     };
                     div()
                         .px(px(8.))
@@ -200,7 +187,7 @@ pub fn render_topbar(
                         .into_any_element()
                 } else {
                     div()
-                        .id("topbar-guacd-pill")
+                        .id("topbar-native-pill")
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -210,23 +197,13 @@ pub fn render_topbar(
                         .bg(theme::emerald_bg_soft())
                         .border_1()
                         .border_color(theme::emerald_border())
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_sidebar = true;
-                            this.sidebar_tab = SidebarTab::Providers;
-                            cx.notify();
-                        }))
                         .child(div().size(px(6.)).rounded_full().bg(theme::emerald_400()))
                         .child(
                             div()
                                 .font_family("Consolas")
                                 .text_size(px(10.))
                                 .text_color(theme::emerald_300())
-                                .child(if guacd_ok {
-                                    format!("Direct · guacd {guacd_ms}ms")
-                                } else {
-                                    "Direct RDP/VNC".to_string()
-                                }),
+                                .child("Direct RDP / VNC"),
                         )
                         .into_any_element()
                 }),
@@ -754,14 +731,10 @@ pub fn render_topbar_popovers(
                                 HostProtocol::Rdp => "RDP",
                                 HostProtocol::Vnc => "VNC",
                             };
-                            let transport_tag = match host.transport {
-                                HostTransport::Direct => "DIRECT",
-                                HostTransport::Guacd => "GUACD",
-                            };
                             let subtitle = if host.protocol == HostProtocol::Sandbox {
                                 "Built-in Windows 11 Simulator".to_string()
                             } else {
-                                format!("{}:{} · {proto} ({transport_tag})", host.hostname, host.port)
+                                format!("{}:{} · {proto}", host.hostname, host.port)
                             };
                             div()
                                 .id(("sw-host", ix))

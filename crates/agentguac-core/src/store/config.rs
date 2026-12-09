@@ -1,9 +1,8 @@
 use crate::guac::guardrails::{default_host_guardrails, normalize_hotkey_signature};
 use crate::types::{
-    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, GuacdGlobalConfig,
-    HarnessMode, HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
-    HostTransport, LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig,
-    OpenAIOAuthTokens,
+    AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, HarnessMode,
+    HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
+    LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
     OpenAISubMode, OpenAISubProviderConfig, ProviderId, ProvidersConfig, RdpSecurity,
     ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
     SanitizedProvidersConfig, SavedRegion,
@@ -97,11 +96,10 @@ fn default_hosts() -> Vec<HostConfig> {
             id: "sandbox-win11".into(),
             name: "Windows 11 Agent Sandbox".into(),
             description: Some(
-                "Built-in Guacamole-protocol Windows 11 desktop simulator - zero setup required for testing AI agents & controls."
+                "Built-in pure-Rust Windows 11 desktop simulator — zero setup required for testing AI agents & controls."
                     .into(),
             ),
             protocol: HostProtocol::Sandbox,
-            transport: Some(HostTransport::Direct),
             hostname: "sandbox.local".into(),
             port: 3389,
             username: None,
@@ -119,8 +117,6 @@ fn default_hosts() -> Vec<HostConfig> {
             enable_desktop_composition: Some(true),
             enable_audio: Some(false),
             color_depth: Some(24),
-            guacd_host: None,
-            guacd_port: None,
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
             tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
@@ -131,11 +127,10 @@ fn default_hosts() -> Vec<HostConfig> {
             id: "win-workstation-sample".into(),
             name: "Windows PC (RDP Template)".into(),
             description: Some(
-                "Configure with your Windows 10/11 PC IP & credentials. Connects natively via built-in Rust RDP (or optional guacd fallback)."
+                "Configure with your Windows 10/11 PC IP & credentials. Connects natively via pure-Rust Direct RDP or VNC."
                     .into(),
             ),
             protocol: HostProtocol::Rdp,
-            transport: Some(HostTransport::Direct),
             hostname: "192.168.1.100".into(),
             port: 3389,
             username: Some("Administrator".into()),
@@ -153,8 +148,6 @@ fn default_hosts() -> Vec<HostConfig> {
             enable_desktop_composition: Some(true),
             enable_audio: Some(false),
             color_depth: Some(24),
-            guacd_host: None,
-            guacd_port: None,
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
             tags: Some(vec!["windows".into(), "rdp".into(), "direct".into()]),
@@ -165,20 +158,7 @@ fn default_hosts() -> Vec<HostConfig> {
 }
 
 fn default_config() -> AppConfig {
-    let guacd_host = std::env::var("GUACD_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "127.0.0.1".into());
-    let guacd_port = std::env::var("GUACD_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(4822);
-
     AppConfig {
-        guacd: GuacdGlobalConfig {
-            host: guacd_host,
-            port: guacd_port,
-        },
         hosts: default_hosts(),
         agent: AgentDefaultsConfig {
             active_provider: ProviderId::Ollama,
@@ -375,7 +355,6 @@ pub struct UpsertHostInput {
     pub name: String,
     pub description: Option<String>,
     pub protocol: Option<HostProtocol>,
-    pub transport: Option<HostTransport>,
     pub hostname: String,
     pub port: Option<u16>,
     pub username: Option<String>,
@@ -393,8 +372,6 @@ pub struct UpsertHostInput {
     pub enable_desktop_composition: Option<bool>,
     pub enable_audio: Option<bool>,
     pub color_depth: Option<u8>,
-    pub guacd_host: Option<String>,
-    pub guacd_port: Option<u16>,
     pub tags: Option<Vec<String>>,
 }
 
@@ -457,10 +434,6 @@ impl ConfigStore {
     }
 
     fn hydrate_partial(val: serde_json::Value, mut defaults: AppConfig) -> AppConfig {
-        if let Some(g) = val.get("guacd")
-            && let Ok(guacd) = serde_json::from_value(g.clone()) {
-                defaults.guacd = guacd;
-            }
         if let Some(hosts_v) = val.get("hosts").and_then(|v| v.as_array()) {
             let mut hydrated = Vec::new();
             for hv in hosts_v {
@@ -545,27 +518,6 @@ impl ConfigStore {
         dir
     }
 
-    pub fn get_guacd_config(&self) -> GuacdGlobalConfig {
-        self.inner.read().expect("config rwlock").guacd.clone()
-    }
-
-    pub fn update_guacd_config(&self, host: Option<String>, port: Option<u16>) -> GuacdGlobalConfig {
-        let mut cfg = self.inner.write().expect("config rwlock");
-        if let Some(h) = host {
-            let t = h.trim();
-            if !t.is_empty() {
-                cfg.guacd.host = t.to_string();
-            }
-        }
-        if let Some(p) = port
-            && p > 0 {
-                cfg.guacd.port = p;
-            }
-        let out = cfg.guacd.clone();
-        self.save_locked(&cfg);
-        out
-    }
-
     pub fn list_hosts(&self) -> Vec<HostConfig> {
         self.inner.read().expect("config rwlock").hosts.clone()
     }
@@ -580,7 +532,6 @@ impl ConfigStore {
             name: host.name.clone(),
             description: host.description.clone(),
             protocol: host.protocol,
-            transport: host.effective_transport(),
             hostname: host.hostname.clone(),
             port: host.port,
             username: host.username.clone(),
@@ -597,8 +548,6 @@ impl ConfigStore {
             enable_desktop_composition: host.enable_desktop_composition,
             enable_audio: host.enable_audio,
             color_depth: host.color_depth,
-            guacd_host: host.guacd_host.clone(),
-            guacd_port: host.guacd_port,
             saved_regions: host.saved_regions.clone().unwrap_or_default(),
             guardrails: host.guardrails.clone().unwrap_or_else(default_host_guardrails),
             tags: host.tags.clone(),
@@ -637,7 +586,6 @@ impl ConfigStore {
                 name: input.name,
                 description: input.description.or(existing.description),
                 protocol: input.protocol.unwrap_or(existing.protocol),
-                transport: input.transport.or(existing.transport),
                 hostname: input.hostname,
                 port: input.port.unwrap_or(existing.port),
                 username: input.username.or(existing.username),
@@ -657,8 +605,6 @@ impl ConfigStore {
                     .or(existing.enable_desktop_composition),
                 enable_audio: input.enable_audio.or(existing.enable_audio),
                 color_depth: input.color_depth.or(existing.color_depth),
-                guacd_host: input.guacd_host.or(existing.guacd_host),
-                guacd_port: input.guacd_port.or(existing.guacd_port),
                 saved_regions: existing.saved_regions.or_else(|| Some(vec![])),
                 guardrails: existing.guardrails.or_else(|| Some(default_host_guardrails())),
                 tags: input.tags.or(existing.tags),
@@ -677,7 +623,6 @@ impl ConfigStore {
             name: input.name,
             description: Some(input.description.unwrap_or_default()),
             protocol: proto,
-            transport: Some(input.transport.unwrap_or(HostTransport::Direct)),
             hostname: input.hostname,
             port: input.port.filter(|&p| p > 0).unwrap_or(default_port),
             username: Some(input.username.unwrap_or_default()),
@@ -695,8 +640,6 @@ impl ConfigStore {
             enable_desktop_composition: Some(input.enable_desktop_composition.unwrap_or(true)),
             enable_audio: Some(input.enable_audio.unwrap_or(false)),
             color_depth: Some(input.color_depth.unwrap_or(24)),
-            guacd_host: input.guacd_host,
-            guacd_port: input.guacd_port,
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
             tags: Some(input.tags.unwrap_or_else(|| {
@@ -1018,7 +961,6 @@ impl ConfigStore {
         let codex = detect_codex_cli_auth();
 
         SanitizedConfig {
-            guacd: c.guacd,
             agent: c.agent,
             providers: SanitizedProvidersConfig {
                 anthropic: SanitizedAnthropicConfig {

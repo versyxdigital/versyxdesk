@@ -7,15 +7,14 @@ use agentguac_core::agent::providers::harness::{self, DiscoveredHarness};
 use agentguac_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
 use agentguac_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
 use agentguac_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
-use agentguac_core::guac::bridge::{GuacdProbeResult, probe_guacd};
 use agentguac_core::guac::keysyms::{hotkey_to_key_events, keysym};
 use agentguac_core::guac::session_manager::{GuacSession, SESSION_MANAGER};
 use agentguac_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use agentguac_core::types::{
     ActionSource, AgentRunState, AutonomyMode, DesktopAction, HarnessMode, HarnessPreset,
-    HostProtocol, HostPublicConfig, HostTransport, McpActivityRecord, NewlineMode, OpenAISubMode,
-    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
-    SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
+    HostProtocol, HostPublicConfig, McpActivityRecord, NewlineMode, OpenAISubMode, ProtectedZone,
+    ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion,
+    SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent,
@@ -60,8 +59,6 @@ pub struct HostModalInputs {
     pub width: Entity<InputState>,
     pub height: Entity<InputState>,
     pub dpi: Entity<InputState>,
-    pub guacd_host: Entity<InputState>,
-    pub guacd_port: Entity<InputState>,
 }
 
 pub struct ControlInputs {
@@ -103,9 +100,6 @@ pub struct ProviderInputs {
     pub ollama_num_ctx: Entity<InputState>,
     pub ollama_keep_alive: Entity<InputState>,
     pub ollama_pull_model: Entity<InputState>,
-
-    pub guacd_host: Entity<InputState>,
-    pub guacd_port: Entity<InputState>,
 }
 
 pub struct AgentGuacWorkbench {
@@ -153,7 +147,6 @@ pub struct AgentGuacWorkbench {
     pub host_modal_open: bool,
     pub host_modal_edit_id: Option<String>,
     pub host_modal_protocol: HostProtocol,
-    pub host_modal_transport: HostTransport,
     pub host_modal_security: RdpSecurity,
     pub host_modal_resize_method: ResizeMethod,
     pub host_modal_ignore_cert: bool,
@@ -199,7 +192,6 @@ pub struct AgentGuacWorkbench {
     pub harness_preset_draft: HarnessPreset,
     pub harness_mode_draft: HarnessMode,
     pub harness_timeout_ms_draft: u64,
-    pub guacd_probe: Option<GuacdProbeResult>,
     pub discovered_harnesses: Vec<DiscoveredHarness>,
     pub anthropic_models: Vec<DiscoveredModel>,
     pub openai_models: Vec<DiscoveredModel>,
@@ -270,8 +262,6 @@ impl AgentGuacWorkbench {
             width: single_input("1280", "1280", false, window, cx),
             height: single_input("720", "720", false, window, cx),
             dpi: single_input("96", "96", false, window, cx),
-            guacd_host: single_input("Default global guacd", "", false, window, cx),
-            guacd_port: single_input("4822", "", false, window, cx),
         };
 
         let control_inputs = ControlInputs {
@@ -388,8 +378,6 @@ impl AgentGuacWorkbench {
             ),
             ollama_keep_alive: single_input("15m", &p.ollama.keep_alive, false, window, cx),
             ollama_pull_model: single_input("e.g. qwen2.5vl:7b", "", false, window, cx),
-            guacd_host: single_input("127.0.0.1", &cfg.guacd.host, false, window, cx),
-            guacd_port: single_input("4822", &cfg.guacd.port.to_string(), false, window, cx),
         };
 
         let clipboard_input = multi_input(
@@ -456,7 +444,6 @@ impl AgentGuacWorkbench {
             host_modal_open: false,
             host_modal_edit_id: None,
             host_modal_protocol: HostProtocol::Rdp,
-            host_modal_transport: HostTransport::Direct,
             host_modal_security: RdpSecurity::Any,
             host_modal_resize_method: ResizeMethod::DisplayUpdate,
             host_modal_ignore_cert: true,
@@ -490,7 +477,6 @@ impl AgentGuacWorkbench {
             harness_preset_draft: p.local_harness.harness,
             harness_mode_draft: p.local_harness.mode,
             harness_timeout_ms_draft: p.local_harness.timeout_ms,
-            guacd_probe: None,
             discovered_harnesses: Vec::new(),
             anthropic_models: Vec::new(),
             openai_models: Vec::new(),
@@ -1003,7 +989,6 @@ impl AgentGuacWorkbench {
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_modal_edit_id = None;
         self.host_modal_protocol = HostProtocol::Rdp;
-        self.host_modal_transport = HostTransport::Direct;
         self.host_modal_security = RdpSecurity::Any;
         self.host_modal_resize_method = ResizeMethod::DisplayUpdate;
         self.host_modal_ignore_cert = true;
@@ -1024,8 +1009,6 @@ impl AgentGuacWorkbench {
         set(&self.host_modal_inputs.width, "1280", window, cx);
         set(&self.host_modal_inputs.height, "720", window, cx);
         set(&self.host_modal_inputs.dpi, "96", window, cx);
-        set(&self.host_modal_inputs.guacd_host, "", window, cx);
-        set(&self.host_modal_inputs.guacd_port, "", window, cx);
 
         self.host_switcher_open = false;
         self.host_modal_open = true;
@@ -1043,7 +1026,6 @@ impl AgentGuacWorkbench {
         };
         self.host_modal_edit_id = Some(h.id.clone());
         self.host_modal_protocol = h.protocol;
-        self.host_modal_transport = h.effective_transport();
         self.host_modal_security = h.security.unwrap_or(RdpSecurity::Any);
         self.host_modal_resize_method = h.resize_method.unwrap_or(ResizeMethod::DisplayUpdate);
         self.host_modal_ignore_cert = h.ignore_cert.unwrap_or(true);
@@ -1094,18 +1076,6 @@ impl AgentGuacWorkbench {
             window,
             cx,
         );
-        set(
-            &self.host_modal_inputs.guacd_host,
-            h.guacd_host.unwrap_or_default(),
-            window,
-            cx,
-        );
-        set(
-            &self.host_modal_inputs.guacd_port,
-            h.guacd_port.map(|p| p.to_string()).unwrap_or_default(),
-            window,
-            cx,
-        );
 
         self.host_modal_open = true;
         cx.notify();
@@ -1149,21 +1119,12 @@ impl AgentGuacWorkbench {
         let width = get(&self.host_modal_inputs.width, cx).trim().parse::<u32>().ok();
         let height = get(&self.host_modal_inputs.height, cx).trim().parse::<u32>().ok();
         let dpi = get(&self.host_modal_inputs.dpi, cx).trim().parse::<u32>().ok();
-        let guacd_host = {
-            let gh = get(&self.host_modal_inputs.guacd_host, cx).trim().to_string();
-            if gh.is_empty() { None } else { Some(gh) }
-        };
-        let guacd_port = get(&self.host_modal_inputs.guacd_port, cx)
-            .trim()
-            .parse::<u16>()
-            .ok();
 
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
             description,
             protocol: Some(self.host_modal_protocol),
-            transport: Some(self.host_modal_transport),
             hostname,
             port,
             username,
@@ -1181,8 +1142,6 @@ impl AgentGuacWorkbench {
             enable_desktop_composition: Some(true),
             enable_audio: Some(self.host_modal_audio),
             color_depth: Some(24),
-            guacd_host,
-            guacd_port,
             tags: None,
         });
 
@@ -1457,13 +1416,11 @@ impl AgentGuacWorkbench {
     pub fn trigger_discovery(&mut self, cx: &mut Context<Self>) {
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
-        let g_cfg = CONFIG_STORE.get_guacd_config();
         let ol_url = CONFIG_STORE.get_config().providers.ollama.base_url;
         cx.spawn(async move |_, cx| {
-            let (probe, harnesses, anth, oai, ollama_res) = rt
+            let (harnesses, anth, oai, ollama_res) = rt
                 .spawn(async move {
                     tokio::join!(
-                        probe_guacd(&g_cfg.host, g_cfg.port, 1500),
                         harness::scan_local_harnesses(),
                         anthropic::fetch_anthropic_models(),
                         openai_sub::fetch_openai_sub_models(),
@@ -1473,7 +1430,6 @@ impl AgentGuacWorkbench {
                 .await
                 .unwrap();
             let _ = weak.update(cx, |this, cx| {
-                this.guacd_probe = Some(probe);
                 this.discovered_harnesses = harnesses;
                 this.anthropic_models = anth.0;
                 this.openai_models = oai.0;
@@ -1543,54 +1499,6 @@ impl AgentGuacWorkbench {
                     Err(err) => (false, err),
                 });
                 this.sanitized_config = CONFIG_STORE.get_sanitized_config();
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn save_and_probe_guacd(&mut self, cx: &mut Context<Self>) {
-        let gh = self.provider_inputs.guacd_host.read(cx).value().trim().to_string();
-        let gp = self
-            .provider_inputs
-            .guacd_port
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-            .ok();
-        let updated = CONFIG_STORE.update_guacd_config(if gh.is_empty() { None } else { Some(gh) }, gp);
-        let host = updated.host.clone();
-        let port = updated.port;
-        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
-        self.provider_banner = Some((true, format!("Probing Apache guacd at {host}:{port}…")));
-        cx.notify();
-
-        let rt = self.tokio_rt.clone();
-        let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let probe = rt
-                .spawn(async move { probe_guacd(&host, port, 2500).await })
-                .await
-                .ok();
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(p) = probe {
-                    let msg = if p.reachable {
-                        format!(
-                            "Apache guacd online at {}:{} ({}, {}ms).",
-                            p.host,
-                            p.port,
-                            p.protocol_version.as_deref().unwrap_or("ready"),
-                            p.latency_ms.unwrap_or(0)
-                        )
-                    } else {
-                        p.error
-                            .clone()
-                            .unwrap_or_else(|| format!("guacd unreachable at {}:{}", p.host, p.port))
-                    };
-                    this.provider_banner = Some((p.reachable, msg));
-                    this.guacd_probe = Some(p);
-                }
                 cx.notify();
             });
         })
@@ -1812,10 +1720,6 @@ impl AgentGuacWorkbench {
                 "Local Ollama settings saved & set active."
             }
         };
-
-        let gh = get(&self.provider_inputs.guacd_host, cx).trim().to_string();
-        let gp = get(&self.provider_inputs.guacd_port, cx).trim().parse::<u16>().ok();
-        CONFIG_STORE.update_guacd_config(if gh.is_empty() { None } else { Some(gh) }, gp);
 
         self.provider_banner = Some((true, msg.to_string()));
         self.refresh_all_snapshots(cx);

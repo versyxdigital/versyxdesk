@@ -62,17 +62,6 @@ pub fn render_providers_tab(
     let active_prov = cfg.agent.active_provider;
     let anth = &cfg.providers.anthropic;
     let oai = &cfg.providers.openai_sub;
-    let guacd_ok = wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false);
-    let guacd_ver = wb
-        .guacd_probe
-        .as_ref()
-        .and_then(|p| p.protocol_version.as_deref())
-        .unwrap_or("ready");
-    let guacd_ms = wb
-        .guacd_probe
-        .as_ref()
-        .and_then(|p| p.latency_ms)
-        .unwrap_or(0);
 
     let cards: [(&str, &str, ProvidersSubTab, ProviderId); 4] = [
         (
@@ -236,106 +225,7 @@ pub fn render_providers_tab(
                     ProvidersSubTab::OpenAISub => render_openai_sub_card(wb, oai, cx).into_any_element(),
                     ProvidersSubTab::LocalHarness => render_local_harness_card(wb, cx).into_any_element(),
                     ProvidersSubTab::Ollama => render_ollama_card(wb, cx).into_any_element(),
-                })
-                // ---------------- APACHE GUACD DAEMON CARD (Exact PWA Bottom Card) ----------------
-                .child(
-                    div()
-                        .rounded_xl()
-                        .bg(rgba(0x0e131cff))
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .p(px(14.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            Icon::new(IconName::Globe)
-                                                .size(px(13.))
-                                                .text_color(if guacd_ok {
-                                                    theme::emerald_400()
-                                                } else {
-                                                    theme::text_dim()
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::text_white())
-                                                .child("Apache guacd (Optional Fallback)"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("Consolas")
-                                        .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(if guacd_ok {
-                                            theme::emerald_300()
-                                        } else {
-                                            theme::rose_300()
-                                        })
-                                        .child(if guacd_ok {
-                                            format!("Online ({guacd_ver} · {guacd_ms}ms)")
-                                        } else {
-                                            "Offline".to_string()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_grow()
-                                        .flex_basis(px(0.))
-                                        .child(field("Host", theme::styled_input(&wb.provider_inputs.guacd_host))),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(96.))
-                                        .flex_none()
-                                        .child(field("Port", theme::styled_input(&wb.provider_inputs.guacd_port))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("prov-save-probe-guacd")
-                                .w_full()
-                                .h(px(34.))
-                                .rounded_lg()
-                                .bg(rgba(0x141b26ff))
-                                .border_1()
-                                .border_color(rgba(0xffffff1f))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::text_primary())
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(rgba(0x1b2535ff))
-                                        .border_color(rgba(0xffffff33))
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_and_probe_guacd(cx);
-                                }))
-                                .child("Save & Probe guacd"),
-                        ),
-                ),
+                }),
         )
 }
 

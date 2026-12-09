@@ -1,4 +1,3 @@
-pub mod bridge;
 pub mod canvas;
 pub mod direct_rdp;
 pub mod direct_vnc;

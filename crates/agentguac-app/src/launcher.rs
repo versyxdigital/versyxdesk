@@ -2,7 +2,7 @@ use crate::state::AgentGuacWorkbench;
 use crate::theme::{self, SidebarTab};
 use agentguac_core::guac::session_manager::SESSION_MANAGER;
 use agentguac_core::store::config::CONFIG_STORE;
-use agentguac_core::types::{HostProtocol, HostPublicConfig, HostTransport};
+use agentguac_core::types::{HostProtocol, HostPublicConfig};
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
@@ -16,17 +16,6 @@ pub fn render_launcher(
     _window: &mut Window,
     cx: &mut Context<AgentGuacWorkbench>,
 ) -> impl IntoElement {
-    let guacd_ok = wb.guacd_probe.as_ref().map(|p| p.reachable).unwrap_or(false);
-    let guacd_ms = wb
-        .guacd_probe
-        .as_ref()
-        .and_then(|p| p.latency_ms)
-        .unwrap_or(0);
-    let guacd_addr = format!(
-        "{}:{}",
-        wb.sanitized_config.guacd.host, wb.sanitized_config.guacd.port
-    );
-
     let ollama_ok = wb
         .ollama_discovery
         .as_ref()
@@ -62,9 +51,6 @@ pub fn render_launcher(
         .cloned()
         .collect();
     let real_hosts_count = real_hosts.len();
-    let has_guacd_host = real_hosts
-        .iter()
-        .any(|h| h.transport == HostTransport::Guacd);
     let host_cards: Vec<_> = real_hosts
         .into_iter()
         .enumerate()
@@ -146,7 +132,7 @@ pub fn render_launcher(
                                                                         .rounded_full()
                                                                         .bg(theme::emerald_400()),
                                                                 )
-                                                                .child("Direct Native RDP/VNC + Agent-Native Windows Control"),
+                                                                .child("Pure-Rust Direct RDP/VNC + Agent-Native Windows Control"),
                                                         ),
                                                 )
                                                 .child(
@@ -162,7 +148,7 @@ pub fn render_launcher(
                                                         .text_size(px(13.))
                                                         .text_color(theme::text_muted())
                                                         .child(
-                                                            "Connect directly to Windows desktops via pure-Rust native RDP or VNC (or optional guacd fallback) with live human + AI co-pilot control, DVR replay, and MCP.",
+                                                            "Connect directly to remote Windows desktops via pure-Rust RDP or VNC with live human + AI co-pilot control, DVR replay, and a native Streamable HTTP MCP server.",
                                                         ),
                                                 ),
                                         )
@@ -253,11 +239,7 @@ pub fn render_launcher(
                                                                         .font_family("Consolas")
                                                                         .text_size(px(11.))
                                                                         .text_color(theme::emerald_300())
-                                                                        .child(if guacd_ok {
-                                                                            format!("Direct Ready · guacd {guacd_ms}ms")
-                                                                        } else {
-                                                                            format!("Direct Ready · guacd ({guacd_addr}) optional")
-                                                                        }),
+                                                                        .child("Direct RFB 3.8 + IronRDP · Zero Proxy"),
                                                                 ),
                                                         ),
                                                 )
@@ -274,7 +256,7 @@ pub fn render_launcher(
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.trigger_discovery(cx);
                                                             this.show_toast(
-                                                                "Refreshing guacd, Ollama & CLI harnesses…",
+                                                                "Refreshing Ollama & CLI harnesses…",
                                                                 "info",
                                                                 cx,
                                                             );
@@ -635,7 +617,7 @@ pub fn render_launcher(
                                 .when_some(sandbox_host, |col, sb| {
                                     let sb_id = sb.id.clone();
                                     let features = [
-                                        "Guacamole Protocol",
+                                        "Pure-Rust Simulator",
                                         "Notepad",
                                         "PowerShell",
                                         "Calculator",
@@ -717,7 +699,7 @@ pub fn render_launcher(
                                                                     .text_size(px(12.))
                                                                     .text_color(theme::text_secondary())
                                                                     .child(
-                                                                        "Built-in pure-Rust Windows 11 desktop simulator speaking native Apache Guacamole instructions. Test AI agents, MCP tools, clipboard, and DVR replay instantly without configuring RDP.",
+                                                                        "Built-in pure-Rust Windows 11 desktop simulator — test AI agents, MCP tools, clipboard, and DVR replay instantly with zero external dependencies.",
                                                                     ),
                                                             )
                                                             .child(
@@ -786,48 +768,7 @@ pub fn render_launcher(
                                                         .child(format!(
                                                             "SAVED WINDOWS PCS ({real_hosts_count})"
                                                         )),
-                                                )
-                                                .when(has_guacd_host && !guacd_ok, |hdr| {
-                                                    let copied = wb.is_copied("guacd-cmd");
-                                                    hdr.child(
-                                                        div()
-                                                            .id("mc-copy-guacd-cmd")
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(6.))
-                                                            .px(px(10.))
-                                                            .py(px(4.))
-                                                            .rounded_lg()
-                                                            .bg(theme::amber_bg())
-                                                            .border_1()
-                                                            .border_color(theme::amber_border())
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.copy_to_local(
-                                                                    "guacd-cmd",
-                                                                    "docker compose up -d guacd",
-                                                                    cx,
-                                                                );
-                                                            }))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.))
-                                                                    .text_color(theme::amber_300())
-                                                                    .child("Start guacd for RDP:"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .font_family("Consolas")
-                                                                    .text_size(px(11.))
-                                                                    .text_color(theme::amber_200())
-                                                                    .child(if copied {
-                                                                        "Copied!"
-                                                                    } else {
-                                                                        "docker compose up -d guacd"
-                                                                    }),
-                                                            ),
-                                                    )
-                                                }),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -1056,7 +997,7 @@ fn render_host_card(
                         .items_center()
                         .gap(px(6.))
                         .child(meta_pill(proto_label))
-                        .child(transport_badge(host.transport))
+                        .child(direct_badge())
                         .when(host.protocol == HostProtocol::Rdp, |r| {
                             r.child(meta_pill(&sec_label))
                         })
@@ -1082,32 +1023,19 @@ fn render_host_card(
         )
 }
 
-fn transport_badge(transport: HostTransport) -> impl IntoElement + use<> {
-    let is_direct = transport == HostTransport::Direct;
+fn direct_badge() -> impl IntoElement {
     div()
         .px(px(7.))
         .py(px(2.))
         .rounded_md()
-        .bg(if is_direct {
-            theme::emerald_bg_soft()
-        } else {
-            theme::sky_bg_soft()
-        })
+        .bg(theme::emerald_bg_soft())
         .border_1()
-        .border_color(if is_direct {
-            theme::emerald_border()
-        } else {
-            theme::sky_border()
-        })
+        .border_color(theme::emerald_border())
         .font_family("Consolas")
         .text_size(px(10.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(if is_direct {
-            theme::emerald_300()
-        } else {
-            theme::sky_300()
-        })
-        .child(if is_direct { "DIRECT" } else { "GUACD" })
+        .text_color(theme::emerald_300())
+        .child("DIRECT")
 }
 
 fn meta_pill(text: &str) -> impl IntoElement + use<> {

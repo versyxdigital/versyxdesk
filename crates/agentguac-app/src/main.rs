@@ -10,9 +10,9 @@ mod viewport;
 
 use agentguac_core::server::start_server;
 use gpui::{
-    App, AppContext as _, Application, Bounds, Context, IntoElement, KeyBinding, ParentElement as _,
-    Render, Styled as _, Window, WindowBounds, WindowOptions, actions, div,
-    prelude::FluentBuilder as _, px, size,
+    App, AppContext as _, Application, Bounds, Context, InteractiveElement as _, IntoElement,
+    KeyBinding, KeyDownEvent, ParentElement as _, Render, Styled as _, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::Root;
 use gpui_component::resizable::{h_resizable, resizable_panel};
@@ -52,7 +52,7 @@ impl Render for VersyxDeskWorkbench {
                     resizable_panel()
                         .size(px(420.))
                         .size_range(px(350.)..px(600.))
-                        .child(sidebar::render_sidebar(self, window, cx)),
+                        .child(sidebar::render_sidebar(self, active_info.as_ref(), window, cx)),
                 )
                 .into_any_element()
         } else {
@@ -67,6 +67,13 @@ impl Render for VersyxDeskWorkbench {
             .bg(theme::bg_app())
             .font_family(theme::UI_FONT)
             .text_color(theme::text_primary())
+            .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, cx| {
+                if evt.keystroke.key.eq_ignore_ascii_case("escape")
+                    && this.dismiss_active_overlay(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .child(topbar::render_topbar(
                 self,
                 active_info.as_ref(),
@@ -97,6 +104,57 @@ impl Render for VersyxDeskWorkbench {
                 sidebar::dvr_tab::render_dvr_zoom_modal(self, window, cx),
                 |root, zoom| root.child(zoom),
             )
+            // Global HUD Toast (works across Mission Control, Host Modal, and Active Sessions!)
+            .when_some(self.hud_toast.as_ref(), |root, toast| {
+                let (bg, border, col) = match toast.kind.as_str() {
+                    "warning" => (
+                        theme::amber_bg_dark(),
+                        theme::amber_border(),
+                        theme::amber_200(),
+                    ),
+                    "error" => (
+                        rgba(0x1a0c0ef2).into(),
+                        theme::rose_border(),
+                        theme::rose_200(),
+                    ),
+                    "success" => (
+                        rgba(0x0b160ff2).into(),
+                        theme::signal_live_border(),
+                        theme::signal_live_text(),
+                    ),
+                    _ => (
+                        rgba(0x111111f2).into(),
+                        theme::border_strong(),
+                        theme::text_primary(),
+                    ),
+                };
+                root.child(
+                    div()
+                        .absolute()
+                        .top(px(topbar::TOPBAR_HEIGHT + 10.))
+                        .left_0()
+                        .right_0()
+                        .px_4()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(560.))
+                                .px(px(14.))
+                                .py(px(7.))
+                                .rounded_lg()
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .shadow_md()
+                                .truncate()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(col)
+                                .child(toast.text.clone()),
+                        ),
+                )
+            })
     }
 }
 
@@ -154,6 +212,12 @@ fn main() -> anyhow::Result<()> {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("VersyxDesk — Versyx Digital".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    window_min_size: Some(size(px(1080.), px(620.))),
                     ..Default::default()
                 },
                 move |window, cx| {

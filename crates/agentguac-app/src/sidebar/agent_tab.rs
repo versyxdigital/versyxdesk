@@ -3,6 +3,7 @@ use crate::theme::{self, SidebarTab};
 use agentguac_core::agent::runner::AGENT_RUNNER;
 use agentguac_core::types::{
     AgentRunState, AgentRunStatus, AutonomyMode, McpActivityStatus, McpApprovalMode, ProviderId,
+    SessionInfo,
 };
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -42,6 +43,7 @@ fn stable_hash_id(s: &str) -> usize {
 
 pub fn render_agent_tab(
     wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
@@ -79,10 +81,8 @@ pub fn render_agent_tab(
         ),
     };
 
-    let current_mcp_gate = wb
-        .active_session
-        .as_ref()
-        .map(|s| s.get_info().mcp_approval_mode)
+    let current_mcp_gate = active_info
+        .map(|i| i.mcp_approval_mode)
         .unwrap_or(McpApprovalMode::Auto);
 
     let is_running = wb
@@ -96,17 +96,18 @@ pub fn render_agent_tab(
         })
         .unwrap_or(false);
 
-    let mut all_runs: Vec<AgentRunState> = Vec::new();
+    // Borrow runs directly without deep-cloning step histories on every render
+    let mut all_runs: Vec<&AgentRunState> = Vec::new();
     if let Some(ref ar) = wb.active_run {
-        all_runs.push(ar.clone());
+        all_runs.push(ar);
     }
     for r in &wb.run_history {
         if wb.active_run.as_ref().map(|a| a.run_id.as_str()) != Some(r.run_id.as_str()) {
-            all_runs.push(r.clone());
+            all_runs.push(r);
         }
     }
 
-    let has_session = wb.active_session.is_some();
+    let has_session = active_info.is_some();
 
     div()
         .size_full()
@@ -149,6 +150,7 @@ pub fn render_agent_tab(
                         }))
                         .child(
                             div()
+                                .flex_1()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
@@ -156,10 +158,12 @@ pub fn render_agent_tab(
                                 .child(
                                     Icon::new(IconName::Bot)
                                         .size(px(14.))
+                                        .flex_none()
                                         .text_color(theme::text_primary()),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
                                         .flex()
                                         .flex_col()
                                         .gap(px(3.))
@@ -223,7 +227,11 @@ pub fn render_agent_tab(
                                     .child(
                                         Icon::new(IconName::TriangleAlert)
                                             .size(px(13.))
-                                            .text_color(theme::amber_400()),
+                                            .text_color(if current_mcp_gate == McpApprovalMode::Auto {
+                                                theme::signal_live()
+                                            } else {
+                                                theme::amber_400()
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -362,6 +370,9 @@ pub fn render_agent_tab(
                                                                     .gap_2()
                                                                     .child(
                                                                         div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate()
                                                                             .font_family(theme::MONO_FONT)
                                                                             .text_size(px(theme::TEXT_XS))
                                                                             .font_weight(
@@ -374,6 +385,7 @@ pub fn render_agent_tab(
                                                                     )
                                                                     .child(
                                                                         div()
+                                                                            .flex_none()
                                                                             .font_family(theme::MONO_FONT)
                                                                             .text_size(px(theme::TEXT_2XS))
                                                                             .text_color(
@@ -394,6 +406,8 @@ pub fn render_agent_tab(
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
                                                                     .text_size(px(theme::TEXT_XS))
                                                                     .text_color(theme::text_secondary())
                                                                     .child(rec.label.clone()),
@@ -410,16 +424,19 @@ pub fn render_agent_tab(
                                                                                 .id(("mcp-ok", ix))
                                                                                 .px(px(9.))
                                                                                 .py(px(3.))
-                                                                                .rounded_full()
-                                                                                .bg(theme::accent_solid())
+                                                                                .rounded_md()
+                                                                                .bg(theme::signal_live_bg())
+                                                                                .border_1()
+                                                                                .border_color(theme::signal_live_border())
                                                                                 .text_size(px(theme::TEXT_XS))
                                                                                 .font_weight(
                                                                                     gpui::FontWeight::SEMIBOLD,
                                                                                 )
                                                                                 .text_color(
-                                                                                    theme::accent_fg(),
+                                                                                    theme::signal_live_text(),
                                                                                 )
                                                                                 .cursor_pointer()
+                                                                                .hover(|s| s.bg(rgba(0x22c55e33)))
                                                                                 .on_click(
                                                                                     cx.listener(
                                                                                         move |this,
@@ -444,17 +461,24 @@ pub fn render_agent_tab(
                                                                                 .id(("mcp-no", ix))
                                                                                 .px(px(9.))
                                                                                 .py(px(3.))
-                                                                                .rounded_full()
+                                                                                .rounded_md()
                                                                                 .bg(theme::rose_bg())
                                                                                 .border_1()
                                                                                 .border_color(
                                                                                     theme::rose_border(),
                                                                                 )
                                                                                 .text_size(px(theme::TEXT_XS))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::MEDIUM,
+                                                                                )
                                                                                 .text_color(
                                                                                     theme::rose_300(),
                                                                                 )
                                                                                 .cursor_pointer()
+                                                                                .hover(|s| {
+                                                                                    s.bg(rgba(0xef444438))
+                                                                                        .text_color(theme::rose_200())
+                                                                                })
                                                                                 .on_click(
                                                                                     cx.listener(
                                                                                         move |this,
@@ -630,9 +654,10 @@ pub fn render_agent_tab(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap(px(6.))
                         .child(
                             div()
                                 .flex()
@@ -676,7 +701,7 @@ pub fn render_agent_tab(
                                     div()
                                         .id("ag-grid-vision")
                                         .px(px(7.))
-                                        .py(px(3.))
+                                        .py(px(4.))
                                         .rounded_md()
                                         .bg(if wb.agent_grid_overlay {
                                             theme::bg_tab_active()
@@ -697,6 +722,10 @@ pub fn render_agent_tab(
                                             theme::text_dim()
                                         })
                                         .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_primary())
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.agent_grid_overlay = !this.agent_grid_overlay;
                                             cx.notify();
@@ -710,7 +739,7 @@ pub fn render_agent_tab(
                                 .child(
                                     div()
                                         .id("ag-max-steps")
-                                        .px(px(8.))
+                                        .px(px(7.))
                                         .py(px(4.))
                                         .rounded_md()
                                         .bg(theme::bg_pill())
@@ -720,6 +749,10 @@ pub fn render_agent_tab(
                                         .text_size(px(theme::TEXT_2XS))
                                         .text_color(theme::text_muted())
                                         .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_primary())
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.agent_max_steps = match this.agent_max_steps {
                                                 10 => 20,
@@ -733,7 +766,7 @@ pub fn render_agent_tab(
                                 ),
                         ),
                 )
-                .child(theme::styled_textarea(&wb.agent_goal_input, 68.))
+                .child(theme::styled_textarea(&wb.agent_goal_input, 74., window, cx))
                 .child(
                     div()
                         .flex()
@@ -742,6 +775,8 @@ pub fn render_agent_tab(
                         .gap_2()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_dim())
                                 .child(if has_session {
@@ -753,15 +788,21 @@ pub fn render_agent_tab(
                         .child(if is_running {
                             div()
                                 .id("ag-stop-btn")
-                                .px(px(14.))
-                                .py(px(7.))
-                                .rounded_full()
-                                .bg(theme::rose_500())
-                                .text_size(px(theme::TEXT_SM))
+                                .flex_none()
+                                .h(px(32.))
+                                .px(px(13.))
+                                .rounded_lg()
+                                .bg(theme::rose_bg())
+                                .border_1()
+                                .border_color(theme::rose_border())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text_white())
+                                .text_color(theme::rose_200())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::rose_400()))
+                                .hover(|s| s.bg(rgba(0xef444438)).text_color(theme::text_white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     AGENT_RUNNER.stop_run();
                                     this.refresh_all_snapshots(cx);
@@ -771,24 +812,44 @@ pub fn render_agent_tab(
                         } else {
                             div()
                                 .id("ag-run-btn")
-                                .px(px(14.))
-                                .py(px(7.))
-                                .rounded_full()
+                                .flex_none()
+                                .h(px(32.))
+                                .px(px(13.))
+                                .rounded_lg()
                                 .bg(if has_session {
                                     theme::accent_solid()
                                 } else {
                                     theme::bg_pill()
                                 })
-                                .text_size(px(theme::TEXT_SM))
+                                .border_1()
+                                .border_color(if has_session {
+                                    theme::accent_solid()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if has_session {
                                     theme::accent_fg()
                                 } else {
                                     theme::text_dim()
                                 })
-                                .cursor_pointer()
-                                .when(has_session, |b| b.hover(|s| s.bg(theme::accent_solid_hover())))
+                                .when(has_session, |b| {
+                                    b.cursor_pointer()
+                                        .hover(|s| s.bg(theme::accent_solid_hover()))
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.active_session.is_none() {
+                                        this.show_toast(
+                                            "Connect to a Windows target first",
+                                            "warning",
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     this.start_agent_run(window, cx);
                                 }))
                                 .child("▶  Run Agent")
@@ -800,7 +861,7 @@ pub fn render_agent_tab(
 
 fn render_run_card(
     wb: &VersyxDeskWorkbench,
-    run: AgentRunState,
+    run: &AgentRunState,
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
@@ -832,6 +893,7 @@ fn render_run_card(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_size(px(theme::TEXT_SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
@@ -878,6 +940,9 @@ fn render_run_card(
                         .gap_2()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_primary())
@@ -887,6 +952,7 @@ fn render_run_card(
                             r.child(
                                 div()
                                     .id(("ag-thought", thought_id))
+                                    .flex_none()
                                     .text_size(px(theme::TEXT_2XS))
                                     .text_color(theme::text_dim())
                                     .cursor_pointer()
@@ -908,6 +974,8 @@ fn render_run_card(
                 .when(has_thought && thought_open, |card| {
                     card.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_muted())
                             .child(thought_text),
@@ -916,6 +984,8 @@ fn render_run_card(
                 .when_some(step.assistant_text.clone(), |card, res| {
                     card.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_secondary())
                             .child(res),
@@ -924,6 +994,8 @@ fn render_run_card(
                 .when_some(step.error.clone(), |card, err| {
                     card.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(theme::TEXT_XS))
                             .text_color(theme::rose_300())
                             .child(err),
@@ -933,6 +1005,8 @@ fn render_run_card(
         .when_some(run.final_summary.clone(), |card, msg| {
             card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .pt(px(6.))
                     .border_t_1()
                     .border_color(theme::border_subtle())
@@ -944,6 +1018,8 @@ fn render_run_card(
         .when_some(run.error.clone(), |card, err| {
             card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .rounded_lg()
                     .bg(theme::rose_bg())
                     .border_1()
@@ -964,18 +1040,25 @@ fn mcp_gate_pill(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
-    let is_auto = mode == McpApprovalMode::Auto;
+    let (bg, border, col) = match mode {
+        McpApprovalMode::Auto => (
+            theme::signal_live_bg(),
+            theme::signal_live_border(),
+            theme::signal_live_text(),
+        ),
+        McpApprovalMode::ConfirmSubmit | McpApprovalMode::ConfirmAll => {
+            (theme::amber_bg(), theme::amber_border(), theme::amber_300())
+        }
+    };
     div()
         .id(("mcp-gate", ix))
         .px(px(7.))
         .py(px(2.))
         .rounded(px(4.))
-        .bg(if active {
-            if is_auto {
-                theme::bg_tab_active()
-            } else {
-                theme::amber_bg()
-            }
+        .bg(if active { bg } else { rgba(0x00000000).into() })
+        .border_1()
+        .border_color(if active {
+            border
         } else {
             rgba(0x00000000).into()
         })
@@ -986,16 +1069,15 @@ fn mcp_gate_pill(
         } else {
             gpui::FontWeight::MEDIUM
         })
-        .text_color(if active {
-            if is_auto {
-                theme::text_white()
-            } else {
-                theme::amber_200()
-            }
-        } else {
-            theme::text_muted()
-        })
+        .text_color(if active { col } else { theme::text_muted() })
         .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.bg(theme::bg_white_03()).text_color(theme::text_primary())
+            } else {
+                s
+            }
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(ref s) = this.active_session {
                 s.set_mcp_approval_mode(mode);
@@ -1028,7 +1110,7 @@ fn autonomy_pill(
     };
     div()
         .id(("ag-mode", ix))
-        .px(px(10.))
+        .px(px(9.))
         .py(px(4.))
         .rounded_md()
         .bg(if active { bg } else { rgba(0x00000000).into() })
@@ -1046,6 +1128,13 @@ fn autonomy_pill(
         })
         .text_color(if active { col } else { theme::text_dim() })
         .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.bg(theme::bg_white_03()).text_color(theme::text_primary())
+            } else {
+                s
+            }
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.agent_autonomy_mode = mode;
             cx.notify();

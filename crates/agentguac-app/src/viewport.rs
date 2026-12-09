@@ -6,8 +6,8 @@ use agentguac_core::types::{
     AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, SessionInfo,
 };
 use gpui::{
-    Bounds, Context, Corners, ExternalPaths, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
+    Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
     ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
     point, prelude::FluentBuilder as _, px, rgba, size,
 };
@@ -136,18 +136,15 @@ pub fn render_viewport(
     let awaiting_agent = wb
         .active_run
         .as_ref()
-        .filter(|r| r.status == AgentRunStatus::AwaitingApproval)
-        .cloned();
+        .filter(|r| r.status == AgentRunStatus::AwaitingApproval);
     let running_agent = wb
         .active_run
         .as_ref()
-        .filter(|r| r.status == AgentRunStatus::Running)
-        .cloned();
+        .filter(|r| r.status == AgentRunStatus::Running);
     let pending_mcp = wb
         .mcp_activities
         .iter()
-        .find(|m| m.status == McpActivityStatus::AwaitingApproval)
-        .cloned();
+        .find(|m| m.status == McpActivityStatus::AwaitingApproval);
 
     let border_col = if awaiting_agent.is_some() || pending_mcp.is_some() {
         theme::amber_400()
@@ -349,27 +346,14 @@ pub fn render_viewport(
             }
         }));
 
-    // Live framebuffer GPU RenderImage painted directly via `window.paint_image`!
-    // Bypasses `gpui::Img`'s forced `aspect_ratio` leaf layout so FILL mode never crops
-    // the taskbar or drifts mouse Y calibration.
-    if let Some(render_img) = wb.current_render_image.clone() {
-        frame_box = frame_box.child(
-            canvas(
-                |bounds, _, _| bounds,
-                move |bounds, _, window, _cx| {
-                    let _ = window.paint_image(
-                        bounds,
-                        Corners::default(),
-                        render_img.clone(),
-                        0,
-                        false,
-                    );
-                },
-            )
+    // Isolated 60fps DesktopFrameView entity — swaps & paints GPU RenderImage without
+    // re-rendering TopBar, Sidebar, DVR lists, or Markdown on every video frame!
+    frame_box = frame_box.child(
+        div()
             .absolute()
-            .inset_0(),
-        );
-    }
+            .inset_0()
+            .child(wb.desktop_frame_view.clone()),
+    );
 
     // Coordinate Grid Overlay (batched 1px quads instead of ~25 PathBuilder tessellation passes)
     if wb.show_grid {
@@ -502,42 +486,57 @@ pub fn render_viewport(
             cur.label.clone()
         };
 
-        frame_box = frame_box.child(
+        let flip_left = cx_px > (tf.draw_w - 150.0).max(160.0);
+        let top_clamped = (cy_px - 14.0).clamp(4.0, (tf.draw_h - 32.0).max(4.0));
+        let left_clamped = if flip_left {
+            (cx_px - 144.0).max(4.0)
+        } else {
+            (cx_px - 14.0).clamp(4.0, (tf.draw_w - 32.0).max(4.0))
+        };
+
+        let reticle_dot = div()
+            .size(px(28.))
+            .flex_none()
+            .rounded_full()
+            .bg(reticle_bg)
+            .border_2()
+            .border_color(reticle_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(6.)).rounded_full().bg(theme::text_white()));
+
+        let reticle_lbl = (!label_text.is_empty()).then(|| {
             div()
+                .max_w(px(140.))
+                .truncate()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded_md()
+                .bg(rgba(0x0e0e0eef))
+                .border_1()
+                .border_color(theme::border_strong())
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_2XS))
+                .text_color(theme::text_primary())
+                .child(label_text)
+        });
+
+        let reticle_row = {
+            let base = div()
                 .absolute()
-                .left(px((cx_px - 14.0).max(0.0)))
-                .top(px((cy_px - 14.0).max(0.0)))
+                .left(px(left_clamped))
+                .top(px(top_clamped))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .size(px(28.))
-                        .rounded_full()
-                        .bg(reticle_bg)
-                        .border_2()
-                        .border_color(reticle_border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().size(px(6.)).rounded_full().bg(theme::text_white())),
-                )
-                .when(!label_text.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded_md()
-                            .bg(rgba(0x0e0e0eef))
-                            .border_1()
-                            .border_color(theme::border_strong())
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(theme::TEXT_2XS))
-                            .text_color(theme::text_primary())
-                            .child(label_text),
-                    )
-                }),
-        );
+                .gap(px(6.));
+            if flip_left {
+                base.children(reticle_lbl).child(reticle_dot)
+            } else {
+                base.child(reticle_dot).children(reticle_lbl)
+            }
+        };
+        frame_box = frame_box.child(reticle_row);
     }
 
     // Wrap frame box:
@@ -611,10 +610,10 @@ pub fn render_viewport(
         .on_modifiers_changed(cx.listener(|this, evt, _, cx| {
             this.handle_modifiers_changed(evt, cx);
         }))
-        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+        .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
             this.stage_dropped_files(paths.paths(), cx);
         }))
-        .drag_over::<ExternalPaths>(|style, _, _, _| {
+        .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
             style
                 .border_2()
                 .border_color(theme::text_white())
@@ -648,9 +647,10 @@ pub fn render_viewport(
                     .justify_center()
                     .child(
                         div()
-                            .px(px(18.))
-                            .py(px(12.))
-                            .rounded(px(14.))
+                            .max_w(px(460.))
+                            .px(px(16.))
+                            .py(px(10.))
+                            .rounded(px(12.))
                             .bg(rgba(0x0e0e0ef0))
                             .border_1()
                             .border_color(theme::border_hairline())
@@ -660,10 +660,13 @@ pub fn render_viewport(
                             .child(
                                 Icon::new(IconName::LoaderCircle)
                                     .size(px(16.))
-                                    .text_color(theme::text_primary()),
+                                    .text_color(theme::text_primary())
+                                    .flex_none(),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(theme::TEXT_SM))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
@@ -687,8 +690,9 @@ pub fn render_viewport(
                     .justify_center()
                     .child(
                         div()
-                            .w(px(340.))
-                            .rounded(px(16.))
+                            .w(px(360.))
+                            .max_w_full()
+                            .rounded(px(14.))
                             .bg(theme::bg_topbar())
                             .border_1()
                             .border_color(theme::border_hairline())
@@ -704,6 +708,9 @@ pub fn render_viewport(
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_center()
                                     .text_size(px(theme::TEXT_BASE))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
@@ -742,8 +749,9 @@ pub fn render_viewport(
                     .justify_center()
                     .child(
                         div()
-                            .w(px(400.))
-                            .rounded(px(16.))
+                            .w(px(410.))
+                            .max_w_full()
+                            .rounded(px(14.))
                             .bg(theme::bg_topbar())
                             .border_1()
                             .border_color(theme::rose_border())
@@ -766,6 +774,9 @@ pub fn render_viewport(
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .max_h(px(140.))
+                                    .overflow_hidden()
                                     .text_center()
                                     .text_size(px(theme::TEXT_SM))
                                     .text_color(theme::text_secondary())
@@ -780,10 +791,13 @@ pub fn render_viewport(
                                     .child(
                                         div()
                                             .id("vp-reconnect")
+                                            .h(px(34.))
                                             .px(px(16.))
-                                            .py(px(7.))
-                                            .rounded_full()
+                                            .rounded_lg()
                                             .bg(theme::accent_solid())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_size(px(theme::TEXT_SM))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::accent_fg())
@@ -797,52 +811,29 @@ pub fn render_viewport(
                                     .child(
                                         div()
                                             .id("vp-back-mc")
+                                            .h(px(34.))
                                             .px(px(14.))
-                                            .py(px(7.))
-                                            .rounded_full()
+                                            .rounded_lg()
                                             .bg(theme::bg_pill())
                                             .border_1()
                                             .border_color(theme::border_hairline())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_size(px(theme::TEXT_SM))
                                             .text_color(theme::text_secondary())
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .border_color(theme::border_strong())
+                                                    .text_color(theme::text_primary())
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.detach_session(window, cx);
                                             }))
                                             .child("Mission Control"),
                                     ),
                             ),
-                    ),
-            )
-        })
-        // ---------------- TOP-CENTER HUD TOAST ----------------
-        .when_some(wb.hud_toast.as_ref(), |stage, toast| {
-            let (bg, border, col) = match toast.kind.as_str() {
-                "warning" => (theme::amber_bg_dark(), theme::amber_border(), theme::amber_200()),
-                _ => (rgba(0x0e0e0ef0).into(), theme::border_strong(), theme::text_primary()),
-            };
-            stage.child(
-                div()
-                    .absolute()
-                    .top(px(14.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(6.))
-                            .rounded_full()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .shadow_md()
-                            .text_size(px(theme::TEXT_SM))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(col)
-                            .child(toast.text.clone()),
                     ),
             )
         })
@@ -862,7 +853,7 @@ pub fn render_viewport(
                         .gap(px(6.))
                         .px(px(10.))
                         .py(px(4.))
-                        .rounded_full()
+                        .rounded_md()
                         .bg(rgba(0x0e0e0ee8))
                         .border_1()
                         .border_color(theme::border_hairline())
@@ -880,7 +871,7 @@ pub fn render_viewport(
                         div()
                             .px(px(9.))
                             .py(px(4.))
-                            .rounded_full()
+                            .rounded_md()
                             .bg(rgba(0x0e0e0ee8))
                             .border_1()
                             .border_color(theme::border_hairline())
@@ -891,247 +882,246 @@ pub fn render_viewport(
                     )
                 }),
         )
-        // ---------------- BOTTOM-CENTER AGENT / CO-PILOT / MCP BANNERS ----------------
-        .when_some(awaiting_agent, |stage, run| {
-            let pending_step_id = run.pending_approval_step_id.clone().unwrap_or_default();
-            let pending_step_id_rej = pending_step_id.clone();
-            let pending_desc = run
-                .steps
-                .iter()
-                .find(|s| s.id == pending_step_id)
-                .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
-                .unwrap_or_else(|| "Pending desktop action".to_string());
-            stage.child(
-                div()
-                    .absolute()
-                    .bottom(px(14.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .max_w(px(620.))
-                            .px(px(16.))
-                            .py(px(10.))
-                            .rounded(px(14.))
-                            .bg(theme::amber_bg_dark())
-                            .border_1()
-                            .border_color(theme::amber_border())
-                            .shadow_lg()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size(px(16.))
-                                    .text_color(theme::amber_400()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .font_family(theme::MONO_FONT)
-                                            .text_size(px(theme::TEXT_2XS))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::amber_300())
-                                            .child("CO-PILOT APPROVAL REQUIRED"),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(theme::TEXT_SM))
-                                            .text_color(theme::text_primary())
-                                            .child(pending_desc),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("vp-approve-agent")
-                                    .px(px(13.))
-                                    .py(px(6.))
-                                    .rounded_full()
-                                    .bg(theme::accent_solid())
-                                    .text_size(px(theme::TEXT_XS))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_fg())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::accent_solid_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = AGENT_RUNNER.resolve_approval(&pending_step_id, true);
+        // ---------------- PRIORITY SINGLE BOTTOM-RIGHT/CENTER ACTION BANNER ----------------
+        // Priority order: Co-Pilot Approval > External MCP Approval > AI Active (eliminates stacking
+        // collisions and stays clear of bottom-left focus/coords pills!)
+        .when(
+            awaiting_agent.is_some() || pending_mcp.is_some() || running_agent.is_some(),
+            |stage| {
+                let banner = if let Some(run) = awaiting_agent {
+                    let pending_step_id = run.pending_approval_step_id.clone().unwrap_or_default();
+                    let pending_step_id_rej = pending_step_id.clone();
+                    let pending_desc = run
+                        .steps
+                        .iter()
+                        .find(|s| s.id == pending_step_id)
+                        .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
+                        .unwrap_or_else(|| "Pending desktop action".to_string());
+                    div()
+                        .max_w(px(560.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(12.))
+                        .bg(theme::amber_bg_dark())
+                        .border_1()
+                        .border_color(theme::amber_border())
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(15.))
+                                .text_color(theme::amber_400())
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::amber_300())
+                                        .child("CO-PILOT APPROVAL REQUIRED"),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .text_color(theme::text_primary())
+                                        .child(pending_desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("vp-approve-agent")
+                                .flex_none()
+                                .px(px(12.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::signal_live_bg())
+                                .border_1()
+                                .border_color(theme::signal_live_border())
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::signal_live_text())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x22c55e33)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = AGENT_RUNNER.resolve_approval(&pending_step_id, true);
+                                    this.refresh_all_snapshots(cx);
+                                }))
+                                .child("Approve"),
+                        )
+                        .child(
+                            div()
+                                .id("vp-reject-agent")
+                                .flex_none()
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::rose_bg())
+                                .border_1()
+                                .border_color(theme::rose_border())
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::rose_300())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xef444438)).text_color(theme::rose_200()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ =
+                                        AGENT_RUNNER.resolve_approval(&pending_step_id_rej, false);
+                                    this.refresh_all_snapshots(cx);
+                                }))
+                                .child("Reject"),
+                        )
+                        .into_any_element()
+                } else if let Some(rec) = pending_mcp {
+                    let aid = rec.id.clone();
+                    let aid_deny = rec.id.clone();
+                    let desc = format!("{} — {}", rec.tool, rec.label);
+                    div()
+                        .max_w(px(560.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(12.))
+                        .bg(theme::amber_bg_dark())
+                        .border_1()
+                        .border_color(theme::amber_border())
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::amber_300())
+                                        .child("EXTERNAL MCP ACTION PENDING"),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .text_color(theme::text_primary())
+                                        .child(desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("vp-approve-mcp")
+                                .flex_none()
+                                .px(px(12.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::signal_live_bg())
+                                .border_1()
+                                .border_color(theme::signal_live_border())
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::signal_live_text())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x22c55e33)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref s) = this.active_session {
+                                        let _ = s.resolve_mcp_approval(&aid, true);
                                         this.refresh_all_snapshots(cx);
-                                    }))
-                                    .child("Approve"),
-                            )
-                            .child(
-                                div()
-                                    .id("vp-reject-agent")
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded_full()
-                                    .bg(theme::rose_bg())
-                                    .border_1()
-                                    .border_color(theme::rose_border())
-                                    .text_size(px(theme::TEXT_XS))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::rose_300())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = AGENT_RUNNER.resolve_approval(&pending_step_id_rej, false);
+                                    }
+                                }))
+                                .child("Approve"),
+                        )
+                        .child(
+                            div()
+                                .id("vp-deny-mcp")
+                                .flex_none()
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded_md()
+                                .bg(theme::rose_bg())
+                                .border_1()
+                                .border_color(theme::rose_border())
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::rose_300())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xef444438)).text_color(theme::rose_200()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref s) = this.active_session {
+                                        let _ = s.resolve_mcp_approval(&aid_deny, false);
                                         this.refresh_all_snapshots(cx);
-                                    }))
-                                    .child("Reject"),
-                            ),
-                    ),
-            )
-        })
-        .when_some(pending_mcp, |stage, rec| {
-            let aid = rec.id.clone();
-            let aid_deny = rec.id.clone();
-            let desc = format!("{} — {}", rec.tool, rec.label);
-            stage.child(
-                div()
-                    .absolute()
-                    .bottom(px(14.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .max_w(px(620.))
-                            .px(px(16.))
-                            .py(px(10.))
-                            .rounded(px(14.))
-                            .bg(theme::amber_bg_dark())
-                            .border_1()
-                            .border_color(theme::amber_border())
-                            .shadow_lg()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .font_family(theme::MONO_FONT)
-                                            .text_size(px(theme::TEXT_2XS))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::amber_300())
-                                            .child("EXTERNAL MCP ACTION PENDING"),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(theme::TEXT_SM))
-                                            .text_color(theme::text_primary())
-                                            .child(desc),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("vp-approve-mcp")
-                                    .px(px(13.))
-                                    .py(px(6.))
-                                    .rounded_full()
-                                    .bg(theme::accent_solid())
-                                    .text_size(px(theme::TEXT_XS))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_fg())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::accent_solid_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ref s) = this.active_session {
-                                            let _ = s.resolve_mcp_approval(&aid, true);
-                                            this.refresh_all_snapshots(cx);
-                                        }
-                                    }))
-                                    .child("Approve"),
-                            )
-                            .child(
-                                div()
-                                    .id("vp-deny-mcp")
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded_full()
-                                    .bg(theme::rose_bg())
-                                    .border_1()
-                                    .border_color(theme::rose_border())
-                                    .text_size(px(theme::TEXT_XS))
-                                    .text_color(theme::rose_300())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ref s) = this.active_session {
-                                            let _ = s.resolve_mcp_approval(&aid_deny, false);
-                                            this.refresh_all_snapshots(cx);
-                                        }
-                                    }))
-                                    .child("Deny"),
-                            ),
-                    ),
-            )
-        })
-        .when_some(running_agent, |stage, run| {
-            let step_txt = format!("AI Active · Step {}/{}", run.steps.len(), run.max_steps);
-            stage.child(
-                div()
-                    .absolute()
-                    .bottom(px(14.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(7.))
-                            .rounded_full()
-                            .bg(rgba(0x0e0e0ef2))
-                            .border_1()
-                            .border_color(theme::signal_live_border())
-                            .shadow_lg()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(div().size(px(7.)).rounded_full().bg(theme::signal_live()))
-                            .child(
-                                div()
-                                    .font_family(theme::MONO_FONT)
-                                    .text_size(px(theme::TEXT_XS))
-                                    .text_color(theme::text_primary())
-                                    .child(step_txt),
-                            )
-                            .child(
-                                div()
-                                    .id("vp-takeover")
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded_full()
-                                    .bg(theme::rose_bg())
-                                    .border_1()
-                                    .border_color(theme::rose_border())
-                                    .text_size(px(theme::TEXT_XS))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::rose_200())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        AGENT_RUNNER.stop_run();
-                                        this.show_toast("Agent stopped — human takeover", "warning", cx);
-                                        this.refresh_all_snapshots(cx);
-                                    }))
-                                    .child("Take Over (Esc)"),
-                            ),
-                    ),
-            )
-        })
+                                    }
+                                }))
+                                .child("Deny"),
+                        )
+                        .into_any_element()
+                } else {
+                    let run = running_agent.expect("checked above");
+                    let step_txt = format!("AI Active · Step {}/{}", run.steps.len(), run.max_steps);
+                    div()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded_lg()
+                        .bg(rgba(0x0e0e0ef2))
+                        .border_1()
+                        .border_color(theme::signal_live_border())
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().size(px(7.)).rounded_full().bg(theme::signal_live()))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_primary())
+                                .child(step_txt),
+                        )
+                        .child(
+                            div()
+                                .id("vp-takeover")
+                                .flex_none()
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded_md()
+                                .bg(theme::rose_bg())
+                                .border_1()
+                                .border_color(theme::rose_border())
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::rose_300())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xef444438)).text_color(theme::rose_200()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    AGENT_RUNNER.stop_run();
+                                    this.show_toast("Agent stopped — human takeover", "warning", cx);
+                                    this.refresh_all_snapshots(cx);
+                                }))
+                                .child("Take Over (Esc)"),
+                        )
+                        .into_any_element()
+                };
+
+                stage.child(
+                    div()
+                        .absolute()
+                        .bottom(px(12.))
+                        .right(px(12.))
+                        .child(banner),
+                )
+            },
+        )
 }
 
 #[cfg(test)]

@@ -1,7 +1,6 @@
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use agentguac_core::guac::session_manager::SESSION_MANAGER;
-use agentguac_core::store::config::CONFIG_STORE;
 use agentguac_core::types::{HostProtocol, HostPublicConfig};
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -60,6 +59,10 @@ pub fn render_launcher(
     div()
         .relative()
         .size_full()
+        .flex()
+        .flex_col()
+        .min_h(px(0.))
+        .overflow_hidden()
         .bg(theme::bg_app())
         // Subtle monochrome light sheen at top edge — "Light is the accent."
         .child(
@@ -103,6 +106,8 @@ pub fn render_launcher(
                                         .gap_4()
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(8.))
@@ -127,25 +132,30 @@ pub fn render_launcher(
                                             div()
                                                 .id("mc-add-pc-cta")
                                                 .flex_none()
+                                                .h(px(36.))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
-                                                .px(px(18.))
-                                                .py(px(10.))
-                                                .rounded_full()
-                                                .bg(theme::accent_solid())
+                                                .px(px(14.))
+                                                .rounded_lg()
+                                                .bg(theme::btn_elevated_bg())
+                                                .border_1()
+                                                .border_color(theme::btn_elevated_border())
                                                 .text_size(px(theme::TEXT_SM))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::accent_fg())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_white())
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme::accent_solid_hover()))
+                                                .hover(|s| {
+                                                    s.bg(theme::btn_elevated_hover())
+                                                        .border_color(theme::btn_elevated_border_hover())
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.open_new_host_modal(window, cx);
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::Plus)
-                                                        .size(px(15.))
-                                                        .text_color(theme::accent_fg()),
+                                                        .size(px(14.))
+                                                        .text_color(theme::text_primary()),
                                                 )
                                                 .child("Add Windows PC"),
                                         ),
@@ -173,6 +183,7 @@ pub fn render_launcher(
                                                 .gap_2()
                                                 .child(
                                                     div()
+                                                        .flex_1()
                                                         .flex()
                                                         .items_center()
                                                         .gap_3()
@@ -202,6 +213,7 @@ pub fn render_launcher(
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
@@ -220,13 +232,11 @@ pub fn render_launcher(
                                                 .child(
                                                     div()
                                                         .id("mc-refresh-telemetry")
+                                                        .flex_none()
                                                         .p(px(6.))
                                                         .rounded_md()
-                                                        .bg(theme::bg_pill())
-                                                        .border_1()
-                                                        .border_color(theme::border_subtle())
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                                        .hover(|s| s.bg(theme::bg_white_06()))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.trigger_discovery(cx);
                                                             this.show_toast(
@@ -271,6 +281,7 @@ pub fn render_launcher(
                                                 }))
                                                 .child(
                                                     div()
+                                                        .flex_1()
                                                         .flex()
                                                         .items_center()
                                                         .gap_3()
@@ -300,6 +311,7 @@ pub fn render_launcher(
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
@@ -321,7 +333,7 @@ pub fn render_launcher(
                                                                 ),
                                                         ),
                                                 )
-                                                .child(div().size(px(8.)).rounded_full().bg(
+                                                .child(div().flex_none().size(px(8.)).rounded_full().bg(
                                                     if ollama_ok {
                                                         theme::signal_live()
                                                     } else {
@@ -358,6 +370,7 @@ pub fn render_launcher(
                                                 }))
                                                 .child(
                                                     div()
+                                                        .flex_1()
                                                         .flex()
                                                         .items_center()
                                                         .gap_3()
@@ -387,6 +400,7 @@ pub fn render_launcher(
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
@@ -408,9 +422,10 @@ pub fn render_launcher(
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_none()
                                                         .px(px(8.))
                                                         .py(px(2.))
-                                                        .rounded_full()
+                                                        .rounded_md()
                                                         .bg(theme::bg_pill())
                                                         .border_1()
                                                         .border_color(theme::border_hairline())
@@ -487,6 +502,7 @@ pub fn render_launcher(
                                                             };
                                                             div()
                                                                 .w_full()
+                                                                .min_w_0()
                                                                 .rounded(px(12.))
                                                                 .bg(theme::bg_card())
                                                                 .border_1()
@@ -499,6 +515,7 @@ pub fn render_launcher(
                                                                 .gap_2()
                                                                 .child(
                                                                     div()
+                                                                        .flex_1()
                                                                         .flex()
                                                                         .flex_col()
                                                                         .min_w_0()
@@ -508,6 +525,7 @@ pub fn render_launcher(
                                                                                 .flex()
                                                                                 .items_center()
                                                                                 .gap_2()
+                                                                                .min_w_0()
                                                                                 .child(
                                                                                     div()
                                                                                         .truncate()
@@ -519,9 +537,10 @@ pub fn render_launcher(
                                                                                 .when(is_headless, |row| {
                                                                                     row.child(
                                                                                         div()
+                                                                                            .flex_none()
                                                                                             .px(px(6.))
                                                                                             .py(px(2.))
-                                                                                            .rounded_full()
+                                                                                            .rounded_md()
                                                                                             .bg(theme::signal_live_bg())
                                                                                             .border_1()
                                                                                             .border_color(theme::signal_live_border())
@@ -535,6 +554,7 @@ pub fn render_launcher(
                                                                         )
                                                                         .child(
                                                                             div()
+                                                                                .truncate()
                                                                                 .font_family(theme::MONO_FONT)
                                                                                 .text_size(px(theme::TEXT_XS))
                                                                                 .text_color(theme::text_dim())
@@ -549,6 +569,7 @@ pub fn render_launcher(
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .flex_none()
                                                                         .flex()
                                                                         .items_center()
                                                                         .gap(px(6.))
@@ -557,13 +578,18 @@ pub fn render_launcher(
                                                                                 .id(("attach-sess", ix))
                                                                                 .px(px(12.))
                                                                                 .py(px(6.))
-                                                                                .rounded_full()
-                                                                                .bg(theme::accent_solid())
+                                                                                .rounded_lg()
+                                                                                .bg(theme::btn_elevated_bg())
+                                                                                .border_1()
+                                                                                .border_color(theme::btn_elevated_border())
                                                                                 .text_size(px(theme::TEXT_XS))
-                                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                .text_color(theme::accent_fg())
+                                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                .text_color(theme::text_white())
                                                                                 .cursor_pointer()
-                                                                                .hover(|s| s.bg(theme::accent_solid_hover()))
+                                                                                .hover(|s| {
+                                                                                    s.bg(theme::btn_elevated_hover())
+                                                                                        .border_color(theme::btn_elevated_border_hover())
+                                                                                })
                                                                                 .on_click(cx.listener(
                                                                                     move |this, _, window, cx| {
                                                                                         if let Some(s) =
@@ -579,11 +605,12 @@ pub fn render_launcher(
                                                                             div()
                                                                                 .id(("end-sess", ix))
                                                                                 .p(px(6.))
-                                                                                .rounded_full()
+                                                                                .rounded_md()
                                                                                 .bg(theme::rose_bg())
                                                                                 .border_1()
                                                                                 .border_color(theme::rose_border())
                                                                                 .cursor_pointer()
+                                                                                .hover(|s| s.bg(rgba(0xef444438)))
                                                                                 .on_click(cx.listener(
                                                                                     move |this, _, window, cx| {
                                                                                         this.end_session(&sid_end, window, cx);
@@ -653,6 +680,7 @@ pub fn render_launcher(
                                                             .child(
                                                                 div()
                                                                     .flex()
+                                                                    .flex_wrap()
                                                                     .items_center()
                                                                     .gap_2()
                                                                     .child(
@@ -664,9 +692,10 @@ pub fn render_launcher(
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .px(px(8.))
+                                                                            .flex_none()
+                                                                            .px(px(7.))
                                                                             .py(px(2.))
-                                                                            .rounded_full()
+                                                                            .rounded_md()
                                                                             .bg(theme::bg_pill())
                                                                             .border_1()
                                                                             .border_color(theme::border_hairline())
@@ -713,10 +742,13 @@ pub fn render_launcher(
                                                 div()
                                                     .id("mc-launch-sandbox")
                                                     .flex_none()
-                                                    .px(px(18.))
-                                                    .py(px(11.))
-                                                    .rounded_full()
+                                                    .h(px(38.))
+                                                    .px(px(16.))
+                                                    .rounded_lg()
                                                     .bg(theme::accent_solid())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
                                                     .text_size(px(theme::TEXT_SM))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(theme::accent_fg())
@@ -824,8 +856,10 @@ pub fn render_launcher(
                                         .border_t_1()
                                         .border_color(theme::border_subtle())
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .child(
                                             div()
                                                 .font_family(theme::MONO_FONT)
@@ -847,7 +881,7 @@ pub fn render_launcher(
 }
 
 fn render_host_card(
-    _wb: &VersyxDeskWorkbench,
+    wb: &VersyxDeskWorkbench,
     ix: usize,
     host: HostPublicConfig,
     cx: &mut Context<VersyxDeskWorkbench>,
@@ -855,6 +889,11 @@ fn render_host_card(
     let hid_connect = host.id.clone();
     let hid_edit = host.id.clone();
     let hid_del = host.id.clone();
+    let confirming_del = wb
+        .pending_delete_host
+        .as_ref()
+        .map(|(id, exp)| id == &host.id && std::time::Instant::now() < *exp)
+        .unwrap_or(false);
     let proto_label = match host.protocol {
         HostProtocol::Rdp => "RDP",
         HostProtocol::Vnc => "VNC",
@@ -875,6 +914,7 @@ fn render_host_card(
 
     div()
         .w_full()
+        .min_w_0()
         .rounded(px(16.))
         .bg(theme::bg_card())
         .border_1()
@@ -892,6 +932,7 @@ fn render_host_card(
                 .gap_3()
                 .child(
                     div()
+                        .flex_1()
                         .flex()
                         .items_center()
                         .gap_3()
@@ -939,6 +980,7 @@ fn render_host_card(
                 )
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -946,12 +988,9 @@ fn render_host_card(
                             div()
                                 .id(("host-edit", ix))
                                 .p(px(6.))
-                                .rounded_lg()
-                                .bg(theme::bg_pill())
-                                .border_1()
-                                .border_color(theme::border_subtle())
+                                .rounded_md()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .hover(|s| s.bg(theme::bg_white_06()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_edit_host_modal(&hid_edit, window, cx);
                                 }))
@@ -964,27 +1003,45 @@ fn render_host_card(
                         .child(
                             div()
                                 .id(("host-del", ix))
-                                .p(px(6.))
-                                .rounded_lg()
-                                .bg(theme::rose_bg())
+                                .px(px(if confirming_del { 8. } else { 6. }))
+                                .py(px(6.))
+                                .rounded_md()
+                                .bg(if confirming_del {
+                                    theme::rose_bg()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
                                 .border_1()
-                                .border_color(theme::rose_border())
+                                .border_color(if confirming_del {
+                                    theme::rose_border()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
                                 .cursor_pointer()
+                                .hover(|s| s.bg(theme::rose_bg()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = CONFIG_STORE.delete_host(&hid_del);
-                                    this.refresh_all_snapshots(cx);
+                                    this.request_delete_host(&hid_del, cx);
                                 }))
-                                .child(
+                                .child(if confirming_del {
+                                    div()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::rose_200())
+                                        .child("Confirm?")
+                                        .into_any_element()
+                                } else {
                                     Icon::new(IconName::Close)
                                         .size(px(14.))
-                                        .text_color(theme::rose_300()),
-                                ),
+                                        .text_color(theme::text_dim())
+                                        .into_any_element()
+                                }),
                         ),
                 ),
         )
         .when_some(host.description.clone(), |card, desc| {
             card.child(
                 div()
+                    .min_w_0()
                     .text_size(px(theme::TEXT_SM))
                     .text_color(theme::text_muted())
                     .child(desc),
@@ -1001,9 +1058,12 @@ fn render_host_card(
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(5.))
                         .child(meta_pill(proto_label))
                         .child(direct_badge())
                         .when(host.protocol == HostProtocol::Rdp, |r| {
@@ -1014,11 +1074,15 @@ fn render_host_card(
                 .child(
                     div()
                         .id(("host-connect", ix))
-                        .px(px(14.))
-                        .py(px(7.))
-                        .rounded_full()
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(13.))
+                        .rounded_lg()
                         .bg(theme::accent_solid())
-                        .text_size(px(theme::TEXT_SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::accent_fg())
                         .cursor_pointer()

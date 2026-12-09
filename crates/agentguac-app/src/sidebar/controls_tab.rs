@@ -19,12 +19,28 @@ const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
 
 pub fn render_controls_tab(
     wb: &VersyxDeskWorkbench,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let saved_regions = &wb.active_host_regions;
     let guardrails = &wb.active_host_guardrails;
     let has_session = wb.active_session.is_some();
+    let has_recorded = !wb.recorded_actions.is_empty();
+
+    // Custom blocked hotkeys not covered by the 3 standard presets (now viewable & removable!)
+    let preset_norms: Vec<String> = GUARDRAIL_HOTKEY_PRESETS
+        .iter()
+        .map(|(sig, _)| normalize_hotkey_signature(*sig))
+        .collect();
+    let custom_blocked_hotkeys: Vec<String> = guardrails
+        .blocked_hotkeys
+        .iter()
+        .filter(|k| {
+            let norm = normalize_hotkey_signature(k.as_str());
+            !norm.is_empty() && !preset_norms.contains(&norm)
+        })
+        .cloned()
+        .collect();
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", wb.server_port);
     let rest_cmd = format!(
@@ -58,6 +74,7 @@ pub fn render_controls_tab(
                                 div()
                                     .id(("ctrl-sc", ix))
                                     .w_full()
+                                    .min_w_0()
                                     .px(px(9.))
                                     .py(px(7.))
                                     .rounded_lg()
@@ -73,17 +90,31 @@ pub fn render_controls_tab(
                                             .border_color(theme::border_strong())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.active_session.is_none() {
+                                            this.show_toast(
+                                                "Connect to a Windows target first",
+                                                "warning",
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         this.send_human_hotkey(keys, cx);
                                     }))
                                     .child(
                                         div()
+                                            .w_full()
                                             .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
+                                            .text_color(if has_session {
+                                                theme::text_primary()
+                                            } else {
+                                                theme::text_muted()
+                                            })
                                             .child(sc.label),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .font_family(theme::MONO_FONT)
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_muted())
@@ -101,13 +132,14 @@ pub fn render_controls_tab(
                             .flex()
                             .flex_col()
                             .gap(px(10.))
-                            .child(theme::styled_textarea(&wb.control_inputs.type_text, 66.))
+                            .child(theme::styled_textarea(&wb.control_inputs.type_text, 74., window, cx))
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap(px(8.))
                                     .child(
                                         div()
                                             .flex()
@@ -140,17 +172,28 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id("ctrl-paste-btn")
+                                                    .h(px(28.))
                                                     .px(px(10.))
-                                                    .py(px(5.))
-                                                    .rounded_full()
+                                                    .rounded_md()
                                                     .bg(theme::bg_pill())
                                                     .border_1()
                                                     .border_color(theme::border_hairline())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme::text_primary())
+                                                    .text_color(if has_session {
+                                                        theme::text_secondary()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::bg_pill_hover()))
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .border_color(theme::border_strong())
+                                                            .text_color(theme::text_primary())
+                                                    })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(true, window, cx);
                                                     }))
@@ -159,15 +202,35 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id("ctrl-type-btn")
-                                                    .px(px(12.))
-                                                    .py(px(5.))
-                                                    .rounded_full()
-                                                    .bg(theme::accent_solid())
+                                                    .h(px(28.))
+                                                    .px(px(11.))
+                                                    .rounded_md()
+                                                    .bg(if has_session {
+                                                        theme::btn_elevated_bg()
+                                                    } else {
+                                                        theme::bg_pill()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if has_session {
+                                                        theme::btn_elevated_border()
+                                                    } else {
+                                                        theme::border_subtle()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
                                                     .text_size(px(theme::TEXT_XS))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::accent_fg())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(if has_session {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::accent_solid_hover()))
+                                                    .hover(|s| {
+                                                        s.bg(theme::btn_elevated_hover())
+                                                            .border_color(theme::btn_elevated_border_hover())
+                                                    })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(false, window, cx);
                                                     }))
@@ -184,15 +247,19 @@ pub fn render_controls_tab(
                         Some(
                             div()
                                 .id("ctrl-upload")
-                                .px(px(10.))
+                                .flex_none()
+                                .px(px(8.))
                                 .py(px(4.))
-                                .rounded_full()
-                                .bg(theme::accent_solid())
+                                .rounded_md()
                                 .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_fg())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if has_session {
+                                    theme::text_secondary()
+                                } else {
+                                    theme::text_dim()
+                                })
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::accent_solid_hover()))
+                                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_and_upload_file(cx);
                                 }))
@@ -230,6 +297,7 @@ pub fn render_controls_tab(
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
                                             .flex()
                                             .items_center()
                                             .gap_2()
@@ -237,6 +305,7 @@ pub fn render_controls_tab(
                                             .child(
                                                 Icon::new(IconName::File)
                                                     .size(px(12.))
+                                                    .flex_none()
                                                     .text_color(theme::text_muted()),
                                             )
                                             .child(
@@ -250,6 +319,7 @@ pub fn render_controls_tab(
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .flex()
                                             .items_center()
                                             .gap_2()
@@ -296,27 +366,37 @@ pub fn render_controls_tab(
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_x)))
-                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_y)))
-                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_w)))
-                                    .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.region_h)))
+                                    .items_end()
+                                    .gap(px(5.))
+                                    .child(coord_input("X", &wb.control_inputs.region_x))
+                                    .child(coord_input("Y", &wb.control_inputs.region_y))
+                                    .child(coord_input("W", &wb.control_inputs.region_w))
+                                    .child(coord_input("H", &wb.control_inputs.region_h))
                                     .child(
                                         div()
                                             .id("ctrl-add-region")
-                                            .h(px(34.))
-                                            .px(px(12.))
-                                            .rounded_lg()
-                                            .bg(theme::accent_solid())
+                                            .flex_none()
+                                            .h(px(32.))
+                                            .px(px(11.))
+                                            .rounded_md()
+                                            .bg(theme::btn_elevated_bg())
+                                            .border_1()
+                                            .border_color(theme::btn_elevated_border())
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .text_size(px(theme::TEXT_XS))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::accent_fg())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if has_session {
+                                                theme::text_white()
+                                            } else {
+                                                theme::text_dim()
+                                            })
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(theme::accent_solid_hover()))
+                                            .hover(|s| {
+                                                s.bg(theme::btn_elevated_hover())
+                                                    .border_color(theme::btn_elevated_border_hover())
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_saved_region(window, cx);
                                             }))
@@ -326,6 +406,8 @@ pub fn render_controls_tab(
                             .children(saved_regions.iter().enumerate().map(|(ix, reg)| {
                                 let rname = reg.name.clone();
                                 let rname_del = reg.name.clone();
+                                let copy_tag = format!("reg:{ix}");
+                                let is_copied = wb.is_copied(&copy_tag);
                                 let coords = format!("{}×{} @ ({}, {})", reg.width, reg.height, reg.x, reg.y);
                                 div()
                                     .px(px(8.))
@@ -340,6 +422,7 @@ pub fn render_controls_tab(
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
                                             .flex()
                                             .flex_col()
                                             .min_w_0()
@@ -353,6 +436,7 @@ pub fn render_controls_tab(
                                             )
                                             .child(
                                                 div()
+                                                    .truncate()
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(theme::TEXT_2XS))
                                                     .text_color(theme::text_dim())
@@ -361,6 +445,7 @@ pub fn render_controls_tab(
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
@@ -372,12 +457,20 @@ pub fn render_controls_tab(
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme::bg_white_06()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.copy_to_local("region", &rname, cx);
+                                                        this.copy_to_local(&copy_tag, &rname, cx);
                                                     }))
                                                     .child(
-                                                        Icon::new(IconName::Copy)
-                                                            .size(px(11.))
-                                                            .text_color(theme::text_muted()),
+                                                        Icon::new(if is_copied {
+                                                            IconName::Check
+                                                        } else {
+                                                            IconName::Copy
+                                                        })
+                                                        .size(px(11.))
+                                                        .text_color(if is_copied {
+                                                            theme::signal_live_text()
+                                                        } else {
+                                                            theme::text_muted()
+                                                        }),
                                                     ),
                                             )
                                             .child(
@@ -469,11 +562,19 @@ pub fn render_controls_tab(
                                             .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(if active {
-                                                theme::amber_200()
+                                                theme::amber_300()
                                             } else {
                                                 theme::text_muted()
                                             })
                                             .cursor_pointer()
+                                            .hover(|s| {
+                                                if active {
+                                                    s.bg(gpui::rgba(0xf59e0b33))
+                                                } else {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .border_color(theme::border_strong())
+                                                }
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_blocked_hotkey(sig, cx);
                                             }))
@@ -482,6 +583,38 @@ pub fn render_controls_tab(
                                             } else {
                                                 label.to_string()
                                             })
+                                    },
+                                ))
+                                // Render custom user-added blocked hotkeys so they can be viewed & removed!
+                                .children(custom_blocked_hotkeys.into_iter().enumerate().map(
+                                    |(ix, hk)| {
+                                        let hk_remove = hk.clone();
+                                        div()
+                                            .id(("gr-custom-hk", ix))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded_md()
+                                            .bg(theme::amber_bg())
+                                            .border_1()
+                                            .border_color(theme::amber_border())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::amber_300())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(gpui::rgba(0xf59e0b33)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_blocked_hotkey(&hk_remove, cx);
+                                            }))
+                                            .child(hk)
+                                            .child(
+                                                Icon::new(IconName::Close)
+                                                    .size(px(10.))
+                                                    .text_color(theme::amber_300()),
+                                            )
                                     },
                                 )),
                         )
@@ -494,12 +627,14 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .child(theme::styled_input(&wb.control_inputs.blocked_hotkey)),
                                 )
                                 .child(
                                     div()
                                         .id("gr-add-hk")
-                                        .h(px(36.))
+                                        .flex_none()
+                                        .h(px(34.))
                                         .px(px(12.))
                                         .rounded_lg()
                                         .bg(theme::amber_bg())
@@ -510,8 +645,9 @@ pub fn render_controls_tab(
                                         .justify_center()
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::amber_200())
+                                        .text_color(theme::amber_300())
                                         .cursor_pointer()
+                                        .hover(|s| s.bg(gpui::rgba(0xf59e0b36)))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.add_blocked_hotkey(window, cx);
                                         }))
@@ -539,18 +675,19 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_x)))
-                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_y)))
-                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_w)))
-                                        .child(div().flex_1().child(theme::styled_compact_input(&wb.control_inputs.zone_h)))
+                                        .items_end()
+                                        .gap(px(5.))
+                                        .child(coord_input("X", &wb.control_inputs.zone_x))
+                                        .child(coord_input("Y", &wb.control_inputs.zone_y))
+                                        .child(coord_input("W", &wb.control_inputs.zone_w))
+                                        .child(coord_input("H", &wb.control_inputs.zone_h))
                                         .child(
                                             div()
                                                 .id("gr-add-zone")
-                                                .h(px(34.))
-                                                .px(px(12.))
-                                                .rounded_lg()
+                                                .flex_none()
+                                                .h(px(32.))
+                                                .px(px(11.))
+                                                .rounded_md()
                                                 .bg(theme::amber_bg())
                                                 .border_1()
                                                 .border_color(theme::amber_border())
@@ -559,8 +696,9 @@ pub fn render_controls_tab(
                                                 .justify_center()
                                                 .text_size(px(theme::TEXT_XS))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::amber_200())
+                                                .text_color(theme::amber_300())
                                                 .cursor_pointer()
+                                                .hover(|s| s.bg(gpui::rgba(0xf59e0b36)))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.add_protected_zone(window, cx);
                                                 }))
@@ -571,14 +709,18 @@ pub fn render_controls_tab(
                                     |(ix, z)| {
                                         div()
                                             .px(px(8.))
-                                            .py(px(4.))
+                                            .py(px(5.))
                                             .rounded_md()
                                             .bg(theme::bg_input())
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap_2()
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::amber_200())
@@ -590,8 +732,11 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id(("zone-del", ix))
-                                                    .p(px(2.))
+                                                    .flex_none()
+                                                    .p(px(3.))
+                                                    .rounded_sm()
                                                     .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::rose_bg()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.remove_protected_zone(ix, cx);
                                                     }))
@@ -638,38 +783,55 @@ pub fn render_controls_tab(
                         "Recorded Actions",
                         Some(
                             div()
+                                .flex_none()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(px(2.))
                                 .child(
                                     div()
                                         .id("ctrl-replay")
-                                        .px(px(10.))
+                                        .px(px(8.))
                                         .py(px(4.))
-                                        .rounded_full()
-                                        .bg(theme::accent_solid())
+                                        .rounded_md()
                                         .text_size(px(theme::TEXT_XS))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::accent_fg())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::accent_solid_hover()))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if has_session && has_recorded && !wb.replaying_actions {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(has_session && has_recorded && !wb.replaying_actions, |b| {
+                                            b.cursor_pointer().hover(|s| {
+                                                s.bg(theme::bg_white_06()).text_color(theme::text_white())
+                                            })
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.replay_recorded_actions(cx);
                                         }))
-                                        .child("▶ Replay"),
+                                        .child(if wb.replaying_actions {
+                                            "Replaying…"
+                                        } else {
+                                            "▶ Replay"
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .id("ctrl-rec-clear")
-                                        .px(px(9.))
+                                        .px(px(8.))
                                         .py(px(4.))
-                                        .rounded_full()
-                                        .bg(theme::bg_pill())
-                                        .border_1()
-                                        .border_color(theme::border_subtle())
+                                        .rounded_md()
                                         .text_size(px(theme::TEXT_XS))
-                                        .text_color(theme::text_muted())
-                                        .cursor_pointer()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if has_recorded {
+                                            theme::text_muted()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(has_recorded, |b| {
+                                            b.cursor_pointer().hover(|s| {
+                                                s.bg(theme::bg_white_06()).text_color(theme::text_white())
+                                            })
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ref s) = this.active_session {
                                                 s.clear_recorded_actions();
@@ -694,6 +856,8 @@ pub fn render_controls_tab(
                             })
                             .children(wb.recorded_actions.iter().rev().take(12).map(|rec| {
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .px(px(8.))
                                     .py(px(5.))
                                     .rounded_md()
@@ -708,12 +872,34 @@ pub fn render_controls_tab(
         )
 }
 
+fn coord_input(
+    label: &'static str,
+    state: &gpui::Entity<gpui_component::input::InputState>,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_2XS))
+                .text_color(theme::text_dim())
+                .child(label),
+        )
+        .child(theme::styled_compact_input(state))
+}
+
 fn section_card(
     title: &'static str,
     header_right: Option<gpui::AnyElement>,
     body: impl IntoElement,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .rounded(px(12.))
         .bg(theme::bg_card())
         .border_1()
@@ -730,6 +916,8 @@ fn section_card(
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(theme::TEXT_SM))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
@@ -763,6 +951,7 @@ fn copy_snippet_row(
         .gap_2()
         .child(
             div()
+                .flex_1()
                 .flex()
                 .flex_col()
                 .min_w_0()
@@ -788,16 +977,15 @@ fn copy_snippet_row(
                 .px(px(8.))
                 .py(px(4.))
                 .rounded_md()
-                .bg(theme::bg_pill())
-                .border_1()
-                .border_color(theme::border_hairline())
                 .text_size(px(theme::TEXT_XS))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if copied {
                     theme::signal_live_text()
                 } else {
-                    theme::text_secondary()
+                    theme::text_muted()
                 })
                 .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.copy_to_local(tag, &val_copy, cx);
                 }))

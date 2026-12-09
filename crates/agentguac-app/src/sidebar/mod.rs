@@ -5,6 +5,7 @@ pub mod providers_tab;
 
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
+use agentguac_core::types::SessionInfo;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -14,13 +15,16 @@ use gpui_component::{Icon, IconName};
 
 pub fn render_sidebar(
     wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let dvr_count = wb.timeline_frames.len();
 
     let body = match wb.sidebar_tab {
-        SidebarTab::Agent => agent_tab::render_agent_tab(wb, window, cx).into_any_element(),
+        SidebarTab::Agent => {
+            agent_tab::render_agent_tab(wb, active_info, window, cx).into_any_element()
+        }
         SidebarTab::Dvr => dvr_tab::render_dvr_tab(wb, window, cx).into_any_element(),
         SidebarTab::Controls => {
             controls_tab::render_controls_tab(wb, window, cx).into_any_element()
@@ -114,8 +118,10 @@ fn sidebar_tab_btn(
     div()
         .id(("sb-tab", ix))
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .py(px(6.))
-        .px(px(6.))
+        .px(px(4.))
         .rounded_lg()
         .bg(if active {
             theme::bg_tab_active()
@@ -131,7 +137,7 @@ fn sidebar_tab_btn(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(5.))
+        .gap(px(4.))
         .cursor_pointer()
         .hover(|s| {
             if !active {
@@ -142,15 +148,24 @@ fn sidebar_tab_btn(
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.sidebar_tab = tab;
+            this.anthropic_model_dropdown_open = false;
+            this.openai_model_dropdown_open = false;
             cx.notify();
         }))
-        .child(Icon::new(icon).size(px(13.)).text_color(if active {
-            theme::text_white()
-        } else {
-            theme::text_dim()
-        }))
+        .child(
+            Icon::new(icon)
+                .size(px(13.))
+                .flex_none()
+                .text_color(if active {
+                    theme::text_white()
+                } else {
+                    theme::text_dim()
+                }),
+        )
         .child(
             div()
+                .whitespace_nowrap()
+                .truncate()
                 .text_size(px(theme::TEXT_XS))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
@@ -167,9 +182,10 @@ fn sidebar_tab_btn(
         .when_some(badge, |el, count| {
             el.child(
                 div()
+                    .flex_none()
                     .px(px(5.))
                     .py(px(1.))
-                    .rounded_full()
+                    .rounded_md()
                     .bg(theme::bg_pill_hover())
                     .font_family(theme::MONO_FONT)
                     .text_size(px(theme::TEXT_2XS))

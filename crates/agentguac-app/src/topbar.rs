@@ -3,26 +3,29 @@ use crate::theme::{self, ScaleMode};
 use agentguac_core::types::{ControlMode, HostProtocol, SessionInfo};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    rgba,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, div,
+    prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 
-const TOPBAR_HEIGHT: f32 = 52.0;
-const CTRL_HEIGHT: f32 = 32.0;
+pub const TOPBAR_HEIGHT: f32 = 44.0;
+const CTRL_HEIGHT: f32 = 30.0;
 
 pub fn render_topbar(
     wb: &VersyxDeskWorkbench,
     active_info: Option<&SessionInfo>,
     is_connecting: bool,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let is_connected = active_info.map(|i| i.connected).unwrap_or(false);
     let current_mode = active_info
         .map(|i| i.control_mode)
         .unwrap_or(ControlMode::Copilot);
+    let is_maximized = window.is_maximized();
+    let is_fullscreen = window.is_fullscreen();
+    let compact_bar = window.viewport_size().width < px(1380.);
 
     div()
         .h(px(TOPBAR_HEIGHT))
@@ -31,32 +34,29 @@ pub fn render_topbar(
         .bg(theme::bg_topbar())
         .border_b_1()
         .border_color(theme::border_hairline())
-        .px_3()
+        .pl(px(10.))
         .flex()
         .items_center()
-        .justify_between()
-        .gap_2()
         .overflow_hidden()
-        // ---------------- LEFT CLUSTER ----------------
+        // ---------------- LEFT CLUSTER (Icon-Only Mark + Host Switcher + Meta) ----------------
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(6.))
                 .min_w_0()
-                // Official Versyx Digital Brand Lockup (28x28 cube + 12px gap + VersyxDesk weight 500)
+                // Icon-only Versyx cube mark (returns to Mission Control)
                 .child(
                     div()
                         .id("topbar-brand")
                         .flex_none()
-                        .h(px(CTRL_HEIGHT))
+                        .size(px(CTRL_HEIGHT))
                         .flex()
                         .items_center()
-                        .gap(px(12.))
-                        .px(px(6.))
-                        .rounded_lg()
+                        .justify_center()
+                        .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_white_03()))
+                        .hover(|s| s.bg(theme::bg_white_06()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.active_session.is_some() {
                                 this.detach_session(window, cx);
@@ -67,33 +67,26 @@ pub fn render_topbar(
                                 cx.notify();
                             }
                         }))
-                        .child(theme::render_versyx_mark(28.))
-                        .child(
-                            div()
-                                .text_size(px(theme::TEXT_LG))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::text_primary())
-                                .child("VersyxDesk"),
-                        ),
+                        .child(theme::render_versyx_mark(23.)),
                 )
                 // Hairline divider
                 .child(
                     div()
                         .flex_none()
                         .w(px(1.))
-                        .h(px(18.))
+                        .h(px(16.))
                         .bg(theme::border_hairline()),
                 )
-                // Always-visible Host / Session Picker
+                // Host / Session Picker
                 .child(
                     div()
                         .id("topbar-host-switcher")
                         .h(px(CTRL_HEIGHT))
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(px(7.))
                         .min_w_0()
-                        .px(px(10.))
+                        .px(px(9.))
                         .rounded_lg()
                         .bg(if wb.host_switcher_open {
                             theme::bg_pill_hover()
@@ -107,7 +100,7 @@ pub fn render_topbar(
                             theme::border_hairline()
                         })
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                        .hover(|s| s.bg(theme::bg_pill_hover()).border_color(theme::border_strong()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.host_switcher_open = !this.host_switcher_open;
                             this.clipboard_popover_open = false;
@@ -125,7 +118,8 @@ pub fn render_topbar(
                         ))
                         .child(
                             div()
-                                .max_w(px(190.))
+                                .min_w(px(72.))
+                                .max_w(px(if compact_bar { 148. } else { 184. }))
                                 .truncate()
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -142,55 +136,67 @@ pub fn render_topbar(
                         )
                         .child(
                             Icon::new(IconName::ChevronDown)
-                                .size(px(13.))
-                                .text_color(theme::text_muted()),
+                                .size(px(12.))
+                                .text_color(theme::text_muted())
+                                .flex_none(),
                         ),
                 )
-                // Resolution/protocol pill when connected OR Direct Engine pill on Mission Control
-                .child(if let Some(info) = active_info {
-                    let proto = match info.protocol {
-                        HostProtocol::Sandbox => "SANDBOX",
-                        HostProtocol::Rdp => "RDP",
-                        HostProtocol::Vnc => "VNC",
-                    };
-                    div()
-                        .flex_none()
-                        .h(px(CTRL_HEIGHT))
-                        .px(px(10.))
-                        .rounded_lg()
-                        .bg(theme::bg_input())
-                        .border_1()
-                        .border_color(theme::border_subtle())
-                        .flex()
-                        .items_center()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_XS))
-                        .text_color(theme::text_muted())
-                        .child(format!("{}×{} · {proto}", info.width, info.height))
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("topbar-native-pill")
-                        .flex_none()
-                        .h(px(CTRL_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .px(px(10.))
-                        .rounded_lg()
-                        .bg(theme::bg_pill())
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .child(div().size(px(6.)).rounded_full().bg(theme::signal_live()))
-                        .child(
-                            div()
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(theme::TEXT_XS))
-                                .text_color(theme::text_secondary())
-                                .child("Direct RDP / VNC"),
-                        )
-                        .into_any_element()
+                // Resolution/protocol pill when connected (hidden in compact <1380px mode so host name stays readable!)
+                // OR Direct Engine pill on Mission Control
+                .when(!compact_bar || active_info.is_none(), |left| {
+                    left.child(if let Some(info) = active_info {
+                        let proto = match info.protocol {
+                            HostProtocol::Sandbox => "SBX",
+                            HostProtocol::Rdp => "RDP",
+                            HostProtocol::Vnc => "VNC",
+                        };
+                        div()
+                            .flex_none()
+                            .h(px(CTRL_HEIGHT))
+                            .px(px(8.))
+                            .rounded_lg()
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_muted())
+                            .child(format!("{}×{} · {proto}", info.width, info.height))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("topbar-native-pill")
+                            .flex_none()
+                            .h(px(CTRL_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(9.))
+                            .rounded_lg()
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .child(div().size(px(6.)).rounded_full().bg(theme::signal_live()))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_muted())
+                                    .child("Direct RDP / VNC"),
+                            )
+                            .into_any_element()
+                    })
                 }),
+        )
+        // ---------------- DRAG SPACER #1 (Native Windows Title Bar Drag & Snap) ----------------
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .min_w(px(6.))
+                .window_control_area(WindowControlArea::Drag),
         )
         // ---------------- CENTER CLUSTER (Control Mode Switcher) ----------------
         .when(active_info.is_some(), |bar| {
@@ -250,13 +256,24 @@ pub fn render_topbar(
                     ]),
             )
         })
-        // ---------------- RIGHT CLUSTER (All Uniform 32px Controls) ----------------
+        // ---------------- DRAG SPACER #2 (Native Windows Title Bar Drag & Snap) ----------------
+        .when(active_info.is_some(), |bar| {
+            bar.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(6.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
+        })
+        // ---------------- RIGHT TOOLBAR CLUSTER (All Uniform 30px Controls) ----------------
         .child(
             div()
                 .flex_none()
+                .pr(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
                 .when(active_info.is_some(), |r| {
                     r.child(hotkey_chip(
                         "tb-win",
@@ -285,7 +302,7 @@ pub fn render_topbar(
                         &["ctrl", "alt", "delete"],
                         cx,
                     ))
-                    .child(div().w(px(1.)).h(px(18.)).bg(theme::border_hairline()))
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme::border_hairline()))
                     // Clipboard Sync popover trigger
                     .child(
                         div()
@@ -295,7 +312,7 @@ pub fn render_topbar(
                             .items_center()
                             .justify_center()
                             .gap(px(5.))
-                            .px(px(9.))
+                            .px(px(8.))
                             .rounded_lg()
                             .bg(if wb.clipboard_popover_open {
                                 theme::bg_tab_active()
@@ -316,7 +333,11 @@ pub fn render_topbar(
                                 theme::text_secondary()
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_primary()))
+                            .hover(|s| {
+                                s.bg(theme::bg_pill_hover())
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_primary())
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.clipboard_popover_open = !this.clipboard_popover_open;
                                 this.display_popover_open = false;
@@ -325,8 +346,10 @@ pub fn render_topbar(
                                     && let Some(ref s) = this.active_session
                                 {
                                     let clip = s.clipboard_text();
-                                    this.clipboard_input
-                                        .update(cx, |st, cx| st.set_value(clip, window, cx));
+                                    this.clipboard_input.update(cx, |st, cx| {
+                                        st.set_value(clip, window, cx);
+                                        st.focus(window, cx);
+                                    });
                                 }
                                 cx.notify();
                             }))
@@ -341,7 +364,7 @@ pub fn render_topbar(
                             )
                             .child("Clip"),
                     )
-                    // Coordinate Grid toggle (subtle active monochrome surface)
+                    // Coordinate Grid toggle
                     .child(
                         div()
                             .id("tb-grid")
@@ -350,7 +373,7 @@ pub fn render_topbar(
                             .items_center()
                             .justify_center()
                             .gap(px(5.))
-                            .px(px(9.))
+                            .px(px(8.))
                             .rounded_lg()
                             .bg(if wb.show_grid {
                                 theme::bg_tab_active()
@@ -371,7 +394,11 @@ pub fn render_topbar(
                                 theme::text_secondary()
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_primary()))
+                            .hover(|s| {
+                                s.bg(theme::bg_pill_hover())
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_primary())
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_grid = !this.show_grid;
                                 cx.notify();
@@ -385,7 +412,7 @@ pub fn render_topbar(
                             ))
                             .child("Grid"),
                     )
-                    // Segmented Scale Switch Toggle: FIT | FILL | 1:1 (matches PWA & top Control Mode switch!)
+                    // Segmented Scale Switch Toggle: FIT | FILL | 1:1
                     .child(
                         div()
                             .h(px(CTRL_HEIGHT))
@@ -403,7 +430,7 @@ pub fn render_topbar(
                                 scale_mode_pill(2, "1:1", ScaleMode::Native, wb.scale_mode, cx),
                             ]),
                     )
-                    // Display & Multi-Monitor popover trigger
+                    // Display & Multi-Monitor popover trigger (syncs dimensions on open!)
                     .child(
                         div()
                             .id("tb-display")
@@ -412,7 +439,7 @@ pub fn render_topbar(
                             .items_center()
                             .justify_center()
                             .gap(px(4.))
-                            .px(px(9.))
+                            .px(px(8.))
                             .rounded_lg()
                             .bg(if wb.display_popover_open {
                                 theme::bg_tab_active()
@@ -433,11 +460,26 @@ pub fn render_topbar(
                                 theme::text_secondary()
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_primary()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .hover(|s| {
+                                s.bg(theme::bg_pill_hover())
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_primary())
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.display_popover_open = !this.display_popover_open;
                                 this.clipboard_popover_open = false;
                                 this.host_switcher_open = false;
+                                if this.display_popover_open
+                                    && let Some(ref s) = this.active_session
+                                {
+                                    let (w, h) = s.dimensions();
+                                    this.resize_w_input.update(cx, |st, cx| {
+                                        st.set_value(w.to_string(), window, cx)
+                                    });
+                                    this.resize_h_input.update(cx, |st, cx| {
+                                        st.set_value(h.to_string(), window, cx)
+                                    });
+                                }
                                 cx.notify();
                             }))
                             .child("Display")
@@ -452,7 +494,7 @@ pub fn render_topbar(
                         div()
                             .id("tb-snap")
                             .h(px(CTRL_HEIGHT))
-                            .px(px(9.))
+                            .px(px(8.))
                             .rounded_lg()
                             .bg(theme::bg_pill())
                             .border_1()
@@ -465,13 +507,17 @@ pub fn render_topbar(
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_primary()))
+                            .hover(|s| {
+                                s.bg(theme::bg_pill_hover())
+                                    .border_color(theme::border_strong())
+                                    .text_color(theme::text_primary())
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_png_snapshot(cx);
                             }))
                             .child("PNG"),
                     )
-                    // Fullscreen toggle (exact 32x32 square matching every button beside it)
+                    // Fullscreen toggle
                     .child(
                         div()
                             .id("tb-fullscreen")
@@ -484,19 +530,22 @@ pub fn render_topbar(
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                            .hover(|s| {
+                                s.bg(theme::bg_pill_hover())
+                                    .border_color(theme::border_strong())
+                            })
                             .on_click(cx.listener(|_this, _, window, _cx| {
                                 window.toggle_fullscreen();
                             }))
                             .child(
                                 Icon::new(IconName::Maximize)
-                                    .size(px(14.))
+                                    .size(px(13.))
                                     .text_color(theme::text_secondary()),
                             ),
                     )
-                    .child(div().w(px(1.)).h(px(18.)).bg(theme::border_hairline()))
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme::border_hairline()))
                 })
-                // AI Sidebar Toggle Button — refined dark monochrome active state (not jarring solid white!)
+                // AI Sidebar Toggle Button
                 .child(
                     div()
                         .id("tb-ai-sidebar")
@@ -504,8 +553,8 @@ pub fn render_topbar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(6.))
-                        .px(px(11.))
+                        .gap(px(5.))
+                        .px(px(9.))
                         .rounded_lg()
                         .bg(if wb.show_sidebar {
                             theme::bg_tab_active()
@@ -526,12 +575,16 @@ pub fn render_topbar(
                             theme::text_secondary()
                         })
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                        .hover(|s| {
+                            s.bg(theme::bg_pill_hover())
+                                .border_color(theme::border_strong())
+                                .text_color(theme::text_white())
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = !this.show_sidebar;
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Bot).size(px(14.)).text_color(
+                        .child(Icon::new(IconName::Bot).size(px(13.)).text_color(
                             if wb.show_sidebar {
                                 theme::text_white()
                             } else {
@@ -541,6 +594,73 @@ pub fn render_topbar(
                         .child("AI"),
                 ),
         )
+        // ---------------- NATIVE WINDOWS 11 CAPTION CONTROLS (Min / Max+Snap / Close) ----------------
+        .when(!is_fullscreen, |bar| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(1.)).h(px(18.)).bg(theme::border_subtle()))
+                    .child(window_caption_btn(
+                        "win-minimize",
+                        IconName::WindowMinimize,
+                        WindowControlArea::Min,
+                        false,
+                    ))
+                    .child(window_caption_btn(
+                        "win-maximize",
+                        if is_maximized {
+                            IconName::WindowRestore
+                        } else {
+                            IconName::WindowMaximize
+                        },
+                        WindowControlArea::Max,
+                        false,
+                    ))
+                    .child(window_caption_btn(
+                        "win-close",
+                        IconName::WindowClose,
+                        WindowControlArea::Close,
+                        true,
+                    )),
+            )
+        })
+}
+
+fn window_caption_btn(
+    id: &'static str,
+    icon: IconName,
+    area: WindowControlArea,
+    is_close: bool,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(if is_close { 46. } else { 42. }))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme::text_secondary())
+        .window_control_area(area)
+        .hover(move |s| {
+            if is_close {
+                s.bg(theme::window_close_hover())
+                    .text_color(rgba(0xffffffff))
+            } else {
+                s.bg(theme::bg_white_06()).text_color(theme::text_white())
+            }
+        })
+        .active(move |s| {
+            if is_close {
+                s.bg(rgba(0xa82417ff)).text_color(rgba(0xffffffff))
+            } else {
+                s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+            }
+        })
+        .child(Icon::new(icon).size(px(14.)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,7 +678,7 @@ fn control_mode_pill(
     div()
         .id(("tb-mode", ix))
         .h_full()
-        .px(px(10.))
+        .px(px(9.))
         .rounded_md()
         .flex()
         .items_center()
@@ -613,7 +733,7 @@ fn scale_mode_pill(
     div()
         .id(("tb-scale-opt", ix))
         .h_full()
-        .px(px(8.))
+        .px(px(7.))
         .rounded_md()
         .flex()
         .items_center()
@@ -668,7 +788,7 @@ fn hotkey_chip(
     div()
         .id(id)
         .h(px(CTRL_HEIGHT))
-        .px(px(9.))
+        .px(px(8.))
         .rounded_lg()
         .bg(bg)
         .border_1()
@@ -691,7 +811,7 @@ fn hotkey_chip(
 /// Floating popovers anchored directly under the TopBar with click-away backdrop (Left & Right click).
 pub fn render_topbar_popovers(
     wb: &VersyxDeskWorkbench,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
     if !wb.host_switcher_open && !wb.clipboard_popover_open && !wb.display_popover_open {
@@ -734,9 +854,10 @@ pub fn render_topbar_popovers(
                 .id("popover-host-switcher")
                 .absolute()
                 .top(px(6.))
-                .left(px(154.))
-                .w(px(328.))
-                .rounded(px(14.))
+                .left(px(48.))
+                .w(px(332.))
+                .max_w_full()
+                .rounded(px(12.))
                 .bg(theme::bg_topbar())
                 .border_1()
                 .border_color(theme::border_hairline())
@@ -766,15 +887,14 @@ pub fn render_topbar_popovers(
                         .child(
                             div()
                                 .id("sw-add-pc")
-                                .px(px(10.))
+                                .px(px(8.))
                                 .py(px(4.))
-                                .rounded_full()
-                                .bg(theme::accent_solid())
+                                .rounded_md()
                                 .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_fg())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::accent_solid_hover()))
+                                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_new_host_modal(window, cx);
                                 }))
@@ -785,6 +905,7 @@ pub fn render_topbar_popovers(
                     div()
                         .w_full()
                         .max_h(px(340.))
+                        .min_h(px(0.))
                         .flex()
                         .flex_col()
                         .overflow_hidden()
@@ -842,6 +963,7 @@ pub fn render_topbar_popovers(
                                                 }))
                                                 .child(
                                                     div()
+                                                        .flex_1()
                                                         .flex()
                                                         .items_center()
                                                         .gap_2()
@@ -851,10 +973,8 @@ pub fn render_topbar_popovers(
                                                                 .flex_none()
                                                                 .size(px(7.))
                                                                 .rounded_full()
-                                                                .bg(if is_active {
+                                                                .bg(if is_active || has_session {
                                                                     theme::signal_live()
-                                                                } else if has_session {
-                                                                    theme::text_primary()
                                                                 } else {
                                                                     theme::text_dim()
                                                                 }),
@@ -893,9 +1013,10 @@ pub fn render_topbar_popovers(
                                                 .when(has_session && !is_active, |row| {
                                                     row.child(
                                                         div()
+                                                            .flex_none()
                                                             .px(px(6.))
                                                             .py(px(2.))
-                                                            .rounded_full()
+                                                            .rounded_md()
                                                             .bg(theme::signal_live_bg())
                                                             .border_1()
                                                             .border_color(theme::signal_live_border())
@@ -951,6 +1072,9 @@ pub fn render_topbar_popovers(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::rose_300())
                                     .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(rgba(0xef444438)).text_color(theme::rose_200())
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.end_session(&sid, window, cx);
                                     }))
@@ -968,10 +1092,10 @@ pub fn render_topbar_popovers(
                 .id("popover-clipboard")
                 .absolute()
                 .top(px(6.))
-                .right(px(16.))
-                .w(px(364.))
+                .right(px(14.))
+                .w(px(380.))
                 .max_w_full()
-                .rounded(px(14.))
+                .rounded(px(12.))
                 .bg(theme::bg_topbar())
                 .border_1()
                 .border_color(theme::border_hairline())
@@ -979,7 +1103,8 @@ pub fn render_topbar_popovers(
                 .p_3()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(px(10.))
+                .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -997,7 +1122,7 @@ pub fn render_topbar_popovers(
                         .child(
                             div()
                                 .id("clip-close")
-                                .p(px(3.))
+                                .p(px(4.))
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_white_06()))
@@ -1012,7 +1137,7 @@ pub fn render_topbar_popovers(
                                 ),
                         ),
                 )
-                .child(theme::styled_textarea(&wb.clipboard_input, 84.))
+                .child(theme::styled_textarea(&wb.clipboard_input, 114., window, cx))
                 .child(
                     div()
                         .flex()
@@ -1024,15 +1149,19 @@ pub fn render_topbar_popovers(
                                 .id("clip-local-to-pc")
                                 .px(px(10.))
                                 .py(px(6.))
-                                .rounded_md()
+                                .rounded_lg()
                                 .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(theme::border_hairline())
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::text_primary())
+                                .text_color(theme::text_secondary())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover())
+                                        .border_color(theme::border_strong())
+                                        .text_color(theme::text_primary())
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.paste_from_local_clipboard(window, cx);
                                 }))
@@ -1043,14 +1172,19 @@ pub fn render_topbar_popovers(
                                 .id("clip-copy-local")
                                 .px(px(10.))
                                 .py(px(6.))
-                                .rounded_md()
+                                .rounded_lg()
                                 .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(theme::border_hairline())
                                 .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover())
+                                        .border_color(theme::border_strong())
+                                        .text_color(theme::text_primary())
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.pull_remote_clipboard_to_local(window, cx);
                                 }))
@@ -1061,15 +1195,20 @@ pub fn render_topbar_popovers(
                                 .id("clip-push-pc")
                                 .px(px(12.))
                                 .py(px(6.))
-                                .rounded_md()
-                                .bg(theme::accent_solid())
+                                .rounded_lg()
+                                .bg(theme::btn_elevated_bg())
+                                .border_1()
+                                .border_color(theme::btn_elevated_border())
                                 .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_fg())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::accent_solid_hover()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_clipboard_to_remote(cx);
+                                .hover(|s| {
+                                    s.bg(theme::btn_elevated_hover())
+                                        .border_color(theme::btn_elevated_border_hover())
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sync_clipboard_to_remote(window, cx);
                                 }))
                                 .child("Push to PC"),
                         ),
@@ -1174,6 +1313,12 @@ pub fn render_topbar_popovers(
                                                 this.resize_h_input.update(cx, |st, cx| {
                                                     st.set_value(nh.to_string(), window, cx)
                                                 });
+                                                this.display_popover_open = false;
+                                                this.show_toast(
+                                                    format!("Requested {nw}×{nh} display resize"),
+                                                    "info",
+                                                    cx,
+                                                );
                                                 this.refresh_all_snapshots(cx);
                                             }
                                         }))
@@ -1205,47 +1350,65 @@ pub fn render_topbar_popovers(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().child(theme::styled_input(&wb.resize_w_input)))
+                        .child(div().flex_1().min_w_0().child(theme::styled_input(&wb.resize_w_input)))
                         .child(
                             div()
                                 .text_size(px(theme::TEXT_SM))
                                 .text_color(theme::text_dim())
                                 .child("×"),
                         )
-                        .child(div().flex_1().child(theme::styled_input(&wb.resize_h_input)))
+                        .child(div().flex_1().min_w_0().child(theme::styled_input(&wb.resize_h_input)))
                         .child(
                             div()
                                 .id("disp-apply")
-                                .h(px(36.))
+                                .h(px(34.))
                                 .px(px(14.))
                                 .rounded_lg()
-                                .bg(theme::accent_solid())
+                                .bg(theme::btn_elevated_bg())
+                                .border_1()
+                                .border_color(theme::btn_elevated_border())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(theme::TEXT_SM))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_fg())
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::accent_solid_hover()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .hover(|s| {
+                                    s.bg(theme::btn_elevated_hover())
+                                        .border_color(theme::btn_elevated_border_hover())
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     let w = this
                                         .resize_w_input
                                         .read(cx)
                                         .value()
                                         .trim()
                                         .parse::<u32>()
-                                        .unwrap_or(1280);
+                                        .unwrap_or(1280)
+                                        .clamp(320, 3840);
                                     let h = this
                                         .resize_h_input
                                         .read(cx)
                                         .value()
                                         .trim()
                                         .parse::<u32>()
-                                        .unwrap_or(720);
+                                        .unwrap_or(720)
+                                        .clamp(240, 2160);
                                     if let Some(ref s) = this.active_session {
-                                        s.request_resize(w, h);
+                                        let (nw, nh) = s.request_resize(w, h);
+                                        this.resize_w_input.update(cx, |st, cx| {
+                                            st.set_value(nw.to_string(), window, cx)
+                                        });
+                                        this.resize_h_input.update(cx, |st, cx| {
+                                            st.set_value(nh.to_string(), window, cx)
+                                        });
                                         this.display_popover_open = false;
+                                        this.show_toast(
+                                            format!("Requested {nw}×{nh} display resize"),
+                                            "info",
+                                            cx,
+                                        );
                                         this.refresh_all_snapshots(cx);
                                     }
                                 }))

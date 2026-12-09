@@ -2,8 +2,9 @@ use agentguac_core::guac::keysyms::resolve_keysym;
 use agentguac_core::types::RgbaFrame;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{
-    App, Bounds, Corners, Entity, Hsla, IntoElement, Keystroke, PathBuilder, RenderImage,
-    Styled as _, Window, canvas, fill, point, px, rgba, size,
+    App, Bounds, Corners, Entity, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
+    Keystroke, MouseButton, ParentElement as _, PathBuilder, RenderImage, Styled as _, Window,
+    canvas, div, fill, point, px, rgba, size,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::{Theme, ThemeMode};
@@ -131,18 +132,37 @@ pub fn border_strong() -> Hsla {
     rgba(0x454545ff).into()
 }
 
-// Primary Versyx Light Accent ("Light is the accent.")
+// Primary Versyx Light Accent ("Light is the accent.") — reserved sparingly for primary CTAs
 pub fn accent_solid() -> Hsla {
-    rgba(0xf2f2f2ff).into()
+    rgba(0xe8e8e8ff).into()
 }
 pub fn accent_solid_hover() -> Hsla {
-    rgba(0xffffffff).into()
+    rgba(0xfafafaff).into()
 }
 pub fn accent_fg() -> Hsla {
     rgba(0x060606ff).into()
 }
 pub fn accent_border() -> Hsla {
-    rgba(0xffffff3d).into()
+    rgba(0xffffff44).into()
+}
+
+// Elevated Dark-Chrome Button (sleek inline primary action without glaring solid-white blobs)
+pub fn btn_elevated_bg() -> Hsla {
+    rgba(0x232323ff).into()
+}
+pub fn btn_elevated_hover() -> Hsla {
+    rgba(0x2d2d2dff).into()
+}
+pub fn btn_elevated_border() -> Hsla {
+    rgba(0x474747ff).into()
+}
+pub fn btn_elevated_border_hover() -> Hsla {
+    rgba(0x636363ff).into()
+}
+
+// Native Windows 11 close button hover crimson
+pub fn window_close_hover() -> Hsla {
+    rgba(0xc42b1cff).into()
 }
 
 // Functional Live Green (explicitly for online dots & active badges)
@@ -370,15 +390,16 @@ pub fn render_versyx_mark(size_px: f32) -> impl IntoElement {
     .flex_none()
 }
 
-/// Crisp Versyx single-line input.
+/// Crisp Versyx single-line input (uses `gpui::Styled::h` so height isn't shadowed by multi-line `Input::h`,
+/// preserves gpui-component focus ring, and clips horizontal overflow cleanly).
 pub fn styled_input(state: &Entity<InputState>) -> Input {
-    Input::new(state)
-        .h(px(36.))
-        .px(px(11.))
-        .py(px(6.))
+    <Input as gpui::Styled>::h(Input::new(state), px(34.))
+        .min_w_0()
+        .px(px(10.))
+        .py(px(5.))
         .rounded(px(8.))
         .bg(bg_input())
-        .border_color(border_hairline())
+        .overflow_hidden()
         .text_size(px(TEXT_SM))
 }
 
@@ -389,26 +410,57 @@ pub fn styled_secret_input(state: &Entity<InputState>) -> Input {
 
 /// Compact numeric/coordinate input (x, y, w, h).
 pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
-    Input::new(state)
-        .h(px(34.))
-        .px(px(9.))
-        .py(px(5.))
+    <Input as gpui::Styled>::h(Input::new(state), px(32.))
+        .min_w_0()
+        .px(px(7.))
+        .py(px(4.))
         .rounded(px(7.))
         .bg(bg_input())
-        .border_color(border_hairline())
+        .overflow_hidden()
         .text_size(px(TEXT_XS))
 }
 
-/// Multiline textarea input.
-pub fn styled_textarea(state: &Entity<InputState>, height: f32) -> Input {
-    Input::new(state)
+/// Strictly clipped, scrollable multiline textarea input.
+///
+/// Wraps a borderless `Input` inside a padded container with `overflow_hidden()` on BOTH layers
+/// so wrapped lines and scrolled content can never bleed into outer padding or over sibling buttons
+/// (working around `gpui-component 0.5.1`'s `InputState::render` using `overflow_x_hidden()` only).
+pub fn styled_textarea(
+    state: &Entity<InputState>,
+    height: f32,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let focus_state = state.clone();
+    div()
+        .w_full()
         .h(px(height))
-        .px(px(11.))
-        .py(px(8.))
-        .rounded(px(10.))
+        .py(px(7.))
+        .rounded(px(8.))
         .bg(bg_input())
-        .border_color(border_hairline())
-        .text_size(px(TEXT_SM))
+        .border_1()
+        .border_color(if focused {
+            accent_border()
+        } else {
+            border_hairline()
+        })
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if !focus_state.read(cx).focus_handle(cx).is_focused(window) {
+                focus_state.update(cx, |s, cx| s.focus(window, cx));
+            }
+        })
+        .child(
+            Input::new(state)
+                .appearance(false)
+                .h_full()
+                .px(px(10.))
+                .py(px(0.))
+                .overflow_hidden()
+                .text_size(px(TEXT_SM)),
+        )
 }
 
 /// Single-pass RGBA8888 -> BGRA8888 conversion into a GPUI `RenderImage`

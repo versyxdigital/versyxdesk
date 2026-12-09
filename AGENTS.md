@@ -36,11 +36,16 @@ cargo run -p agentguac-app --bin versyxdesk
 
 1. **GPUI Flex Wrappers (`Display::Flex`, NEVER `Display::Block`) around `h_resizable` & scroll containers:** Always put `.flex().flex_col().overflow_hidden()` on `flex_1().min_h(px(0.))` containers wrapping `h_resizable` or `overflow_y_scrollbar()` — otherwise Taffy 0.9.0's `Block` layout triggers a false-positive `PerformLayout` cache hit in `FILL` mode that vertically squishes the sidebar.
 2. **Direct `window.paint_image(...)` for remote desktop & DVR frames:** Do not use `gpui::Img` for stretched `FILL` or fixed-height `Contain` previews because `gpui::Img::request_layout` forces `aspect_ratio`, causing vertical overflow and mouse Y drift.
-3. **GPUI `RenderImage` GPU texture cleanup & off-thread swizzle:** Swizzle RGBA->BGRA off the UI thread (`spawn_blocking` / `background_executor`) and ALWAYS call `window.drop_image(prev)` whenever replacing or dropping `Arc<RenderImage>`.
-4. **Windows Process Hygiene (`CREATE_NO_WINDOW`) & URL Opening:** Always set `creation_flags(0x0800_0000)` on child processes, and use `cx.open_url(url)` instead of `cmd.exe /c start` so `&` in OAuth query strings is never truncated.
-5. **`watch::Sender::send_replace()`:** Always use `send_replace()` (never `send()`) on frame watch channels so frames are retained when zero receivers are attached.
-6. **Never bind to or modify production deployment paths/ports** (`4580`, `C:\Services\agentguac`, `C:\Shared\agentguac`, `C:\Caddy`). Use `127.0.0.1:4680` for local dev/smoke testing.
-7. **Secrets & Config Hygiene:** Never log or commit `.versyxdesk/`, `.agentguac/`, API keys, OAuth tokens, VNC/RDP passwords, or private hostnames/IPs.
+3. **GPUI `RenderImage` GPU texture cleanup, off-thread swizzle & `DesktopFrameView` isolation:** Swizzle RGBA->BGRA off the UI thread (`spawn_blocking` / `background_executor`), ALWAYS call `window.drop_image(prev)` whenever replacing or dropping `Arc<RenderImage>`, and keep 60 FPS video updates isolated inside the dedicated `DesktopFrameView` entity so TopBar, Sidebar, and `TextView::markdown` do zero work per frame.
+4. **`gpui-component 0.5.1` `Input` & Taffy Grid invariants:**
+   - Use `.multi_line(true).soft_wrap(true)` (never `.auto_grow()` inside a fixed-height box) wrapped via `theme::styled_textarea` (double `overflow_hidden()` with inner `.appearance(false).h_full().py(px(0.))`) because `InputState::render` only clips horizontally (`overflow_x_hidden()`).
+   - For single-line inputs, use `<Input as gpui::Styled>::h(...)` (inherent `Input::h` is multi-line only) and never chain `.border_color(...)` on `Input` (it runs in `refine_style` and clobbers `focused_border(cx)`).
+   - Never put `.overflow_hidden()` on auto-height CSS Grid cards (`grid_cols(...)`), and always pair `.truncate()` with `.w_full()` inside `flex_col()`.
+5. **Windows 11 Custom Integrated Title Bar (`TitlebarOptions { appears_transparent: true }`):** Place `WindowControlArea::Drag` exclusively on empty flexible spacer siblings (never wrapping interactive toolbar buttons) and `WindowControlArea::Min / Max / Close` on flush-right caption buttons so clicking toolbar buttons hits `HTCLIENT` while empty chrome supports native OS drag, Aero Snap, and Windows 11 Snap Layouts.
+6. **Windows Process Hygiene (`CREATE_NO_WINDOW`) & URL Opening:** Always set `creation_flags(0x0800_0000)` on child processes, and use `cx.open_url(url)` instead of `cmd.exe /c start` so `&` in OAuth query strings is never truncated.
+7. **`watch::Sender::send_replace()`:** Always use `send_replace()` (never `send()`) on frame watch channels so frames are retained when zero receivers are attached.
+8. **Never bind to or modify production deployment paths/ports** (`4580`, `C:\Services\agentguac`, `C:\Shared\agentguac`, `C:\Caddy`). Use `127.0.0.1:4680` for local dev/smoke testing.
+9. **Secrets & Config Hygiene:** Never log or commit `.versyxdesk/`, `.agentguac/`, API keys, OAuth tokens, VNC/RDP passwords, or private hostnames/IPs.
 
 ---
 

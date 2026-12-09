@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Append a validated UTF-8 JSONL event for Antigravity development work on AgentGuac Rust.
+ * Append a validated UTF-8 JSONL event for Antigravity development work on VersyxDesk.
  *
  * Writes one complete JSON object per line directly into `<repo>/agent-activity/`
  * (or `AGENT_ACTIVITY_DIR` / `--dir`), using one writer per `.jsonl` file.
@@ -134,9 +134,9 @@ function buildEvent(raw) {
   }
   const recorded_at = new Date(parsedTs).toISOString();
 
-  const project = cleanString(raw.project) ?? 'AgentGuac Rust';
+  const project = cleanString(raw.project) ?? 'VersyxDesk';
   const source = cleanString(raw.source) ?? 'antigravity';
-  const event_id = cleanString(raw.event_id ?? raw.eventId) ?? `agr-${crypto.randomUUID()}`;
+  const event_id = cleanString(raw.event_id ?? raw.eventId) ?? `vd-${crypto.randomUUID()}`;
   const task_id = cleanString(raw.task_id ?? raw.taskId);
   const parent_task_id = cleanString(raw.parent_task_id ?? raw.parentTaskId);
   const check_id = cleanString(raw.check_id ?? raw.checkId);
@@ -257,7 +257,7 @@ Options:
   --from <agent-id>             Required: actual reporting agent ID (used for <from>.jsonl filename)
   --text <message>              Required: brief description or safe verbatim quote
   --text-kind <kind>            Required: summary | verbatim
-  --task-id <id>                Stable task ID (e.g. AGR-101)
+  --task-id <id>                Stable task ID (e.g. VD-101)
   --parent-task-id <id>         Optional parent task ID
   --check-id <id>               Required for check_result / check_retired
   --to <agent-id>               Recipient or assignee (required for task_assigned)

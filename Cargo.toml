@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/agentguac-core",
-    "crates/agentguac-app",
+    "crates/versyxdesk-core",
+    "crates/versyxdesk-app",
 ]
 
 [workspace.package]

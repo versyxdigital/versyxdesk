@@ -1,6 +1,5 @@
 target/
 .versyxdesk/
-.agentguac/
 agent-activity/
 *.log
 .env

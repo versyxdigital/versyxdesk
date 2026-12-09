@@ -1,6 +1,6 @@
 use crate::state::AgentGuacWorkbench;
 use crate::theme;
-use agentguac_core::types::{HostProtocol, RdpSecurity};
+use agentguac_core::types::{HostProtocol, HostTransport, RdpSecurity};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -21,6 +21,7 @@ pub fn render_host_modal(
 
     let is_edit = wb.host_modal_edit_id.is_some();
     let is_rdp = wb.host_modal_protocol == HostProtocol::Rdp;
+    let is_guacd = wb.host_modal_transport == HostTransport::Guacd;
     let res_presets: [(&str, &str, &str); 4] = [
         ("1280×720", "1280", "720"),
         ("1440×900", "1440", "900"),
@@ -109,7 +110,7 @@ pub fn render_host_modal(
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(theme::text_muted())
-                                                    .child("Configure Apache Guacamole RDP or VNC connection"),
+                                                    .child("Pure-Rust Direct RDP/VNC (fastest) or optional Apache guacd fallback"),
                                             ),
                                     ),
                             )
@@ -170,6 +171,29 @@ pub fn render_host_modal(
                                                             HostProtocol::Vnc,
                                                             wb.host_modal_protocol,
                                                             "5900",
+                                                            cx,
+                                                        )),
+                                                ),
+                                            )
+                                            // Transport toggle (Direct Native vs Apache guacd fallback)
+                                            .child(
+                                                field_group(
+                                                    "Connection Transport",
+                                                    div()
+                                                        .flex()
+                                                        .gap_2()
+                                                        .child(transport_pill(
+                                                            0,
+                                                            "Direct Native (Fastest · No Docker)",
+                                                            HostTransport::Direct,
+                                                            wb.host_modal_transport,
+                                                            cx,
+                                                        ))
+                                                        .child(transport_pill(
+                                                            1,
+                                                            "Apache guacd Proxy",
+                                                            HostTransport::Guacd,
+                                                            wb.host_modal_transport,
                                                             cx,
                                                         )),
                                                 ),
@@ -355,24 +379,26 @@ pub fn render_host_modal(
                                                         ),
                                                 )
                                             })
-                                            // Optional per-host guacd override
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap_3()
-                                                    .child(
-                                                        div().flex_1().child(field_group(
-                                                            "guacd Host Override (optional)",
-                                                            theme::styled_input(&wb.host_modal_inputs.guacd_host),
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        div().w(px(120.)).child(field_group(
-                                                            "guacd Port",
-                                                            theme::styled_input(&wb.host_modal_inputs.guacd_port),
-                                                        )),
-                                                    ),
-                                            ),
+                                            // Optional per-host guacd override (only when Apache guacd transport is selected)
+                                            .when(is_guacd, |col| {
+                                                col.child(
+                                                    div()
+                                                        .flex()
+                                                        .gap_3()
+                                                        .child(
+                                                            div().flex_1().child(field_group(
+                                                                "guacd Host Override (optional)",
+                                                                theme::styled_input(&wb.host_modal_inputs.guacd_host),
+                                                            )),
+                                                        )
+                                                        .child(
+                                                            div().w(px(120.)).child(field_group(
+                                                                "guacd Port",
+                                                                theme::styled_input(&wb.host_modal_inputs.guacd_port),
+                                                            )),
+                                                        ),
+                                                )
+                                            }),
                                     ),
                             ),
                     )
@@ -488,6 +514,59 @@ fn protocol_pill(
             this.host_modal_inputs
                 .port
                 .update(cx, |s, cx| s.set_value(default_port.to_string(), window, cx));
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn transport_pill(
+    ix: usize,
+    label: &'static str,
+    transport: HostTransport,
+    current: HostTransport,
+    cx: &mut Context<AgentGuacWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = transport == current;
+    let is_direct = transport == HostTransport::Direct;
+    div()
+        .id(("hm-transport", ix))
+        .flex_1()
+        .py(px(7.))
+        .rounded_lg()
+        .bg(if active {
+            if is_direct {
+                theme::emerald_bg()
+            } else {
+                theme::sky_bg()
+            }
+        } else {
+            theme::bg_pill()
+        })
+        .border_1()
+        .border_color(if active {
+            if is_direct {
+                theme::emerald_border()
+            } else {
+                theme::sky_border()
+            }
+        } else {
+            theme::border_hairline()
+        })
+        .text_center()
+        .text_size(px(11.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active {
+            if is_direct {
+                theme::emerald_300()
+            } else {
+                theme::sky_300()
+            }
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.host_modal_transport = transport;
             cx.notify();
         }))
         .child(label)

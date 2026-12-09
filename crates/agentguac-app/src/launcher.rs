@@ -2,7 +2,7 @@ use crate::state::AgentGuacWorkbench;
 use crate::theme::{self, SidebarTab};
 use agentguac_core::guac::session_manager::SESSION_MANAGER;
 use agentguac_core::store::config::CONFIG_STORE;
-use agentguac_core::types::{HostProtocol, HostPublicConfig};
+use agentguac_core::types::{HostProtocol, HostPublicConfig, HostTransport};
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
@@ -62,6 +62,9 @@ pub fn render_launcher(
         .cloned()
         .collect();
     let real_hosts_count = real_hosts.len();
+    let has_guacd_host = real_hosts
+        .iter()
+        .any(|h| h.transport == HostTransport::Guacd);
     let host_cards: Vec<_> = real_hosts
         .into_iter()
         .enumerate()
@@ -143,7 +146,7 @@ pub fn render_launcher(
                                                                         .rounded_full()
                                                                         .bg(theme::emerald_400()),
                                                                 )
-                                                                .child("Apache Guacamole + Agent-Native Windows Control"),
+                                                                .child("Direct Native RDP/VNC + Agent-Native Windows Control"),
                                                         ),
                                                 )
                                                 .child(
@@ -159,7 +162,7 @@ pub fn render_launcher(
                                                         .text_size(px(13.))
                                                         .text_color(theme::text_muted())
                                                         .child(
-                                                            "Connect to remote Windows desktops via RDP or VNC with live human + AI co-pilot control, DVR timeline replay, and a native Streamable HTTP MCP server.",
+                                                            "Connect directly to Windows desktops via pure-Rust native RDP or VNC (or optional guacd fallback) with live human + AI co-pilot control, DVR replay, and MCP.",
                                                         ),
                                                 ),
                                         )
@@ -196,7 +199,7 @@ pub fn render_launcher(
                                         .grid()
                                         .grid_cols(3)
                                         .gap(px(12.))
-                                        // Card 1: Apache guacd Daemon
+                                        // Card 1: Direct Native Engine (+ optional guacd fallback)
                                         .child(
                                             div()
                                                 .w_full()
@@ -220,28 +223,16 @@ pub fn render_launcher(
                                                             div()
                                                                 .size(px(36.))
                                                                 .rounded_lg()
-                                                                .bg(if guacd_ok {
-                                                                    theme::emerald_bg_soft()
-                                                                } else {
-                                                                    theme::amber_bg()
-                                                                })
+                                                                .bg(theme::emerald_bg_soft())
                                                                 .border_1()
-                                                                .border_color(if guacd_ok {
-                                                                    theme::emerald_border()
-                                                                } else {
-                                                                    theme::amber_border()
-                                                                })
+                                                                .border_color(theme::emerald_border())
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .child(
                                                                     Icon::new(IconName::Globe)
                                                                         .size(px(16.))
-                                                                        .text_color(if guacd_ok {
-                                                                            theme::emerald_400()
-                                                                        } else {
-                                                                            theme::amber_400()
-                                                                        }),
+                                                                        .text_color(theme::emerald_400()),
                                                                 ),
                                                         )
                                                         .child(
@@ -254,22 +245,18 @@ pub fn render_launcher(
                                                                         .text_size(px(12.))
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                         .text_color(theme::text_primary())
-                                                                        .child("Apache guacd Daemon"),
+                                                                        .child("Native RDP & VNC Engine"),
                                                                 )
                                                                 .child(
                                                                     div()
                                                                         .truncate()
                                                                         .font_family("Consolas")
                                                                         .text_size(px(11.))
-                                                                        .text_color(if guacd_ok {
-                                                                            theme::emerald_300()
-                                                                        } else {
-                                                                            theme::amber_300()
-                                                                        })
+                                                                        .text_color(theme::emerald_300())
                                                                         .child(if guacd_ok {
-                                                                            format!("{guacd_addr} · {guacd_ms}ms")
+                                                                            format!("Direct Ready · guacd {guacd_ms}ms")
                                                                         } else {
-                                                                            format!("{guacd_addr} · Offline")
+                                                                            format!("Direct Ready · guacd ({guacd_addr}) optional")
                                                                         }),
                                                                 ),
                                                         ),
@@ -800,7 +787,7 @@ pub fn render_launcher(
                                                             "SAVED WINDOWS PCS ({real_hosts_count})"
                                                         )),
                                                 )
-                                                .when(!guacd_ok, |hdr| {
+                                                .when(has_guacd_host && !guacd_ok, |hdr| {
                                                     let copied = wb.is_copied("guacd-cmd");
                                                     hdr.child(
                                                         div()
@@ -1069,6 +1056,7 @@ fn render_host_card(
                         .items_center()
                         .gap(px(6.))
                         .child(meta_pill(proto_label))
+                        .child(transport_badge(host.transport))
                         .when(host.protocol == HostProtocol::Rdp, |r| {
                             r.child(meta_pill(&sec_label))
                         })
@@ -1092,6 +1080,34 @@ fn render_host_card(
                         .child(format!("▶  Connect {proto_label}")),
                 ),
         )
+}
+
+fn transport_badge(transport: HostTransport) -> impl IntoElement + use<> {
+    let is_direct = transport == HostTransport::Direct;
+    div()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded_md()
+        .bg(if is_direct {
+            theme::emerald_bg_soft()
+        } else {
+            theme::sky_bg_soft()
+        })
+        .border_1()
+        .border_color(if is_direct {
+            theme::emerald_border()
+        } else {
+            theme::sky_border()
+        })
+        .font_family("Consolas")
+        .text_size(px(10.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(if is_direct {
+            theme::emerald_300()
+        } else {
+            theme::sky_300()
+        })
+        .child(if is_direct { "DIRECT" } else { "GUACD" })
 }
 
 fn meta_pill(text: &str) -> impl IntoElement + use<> {

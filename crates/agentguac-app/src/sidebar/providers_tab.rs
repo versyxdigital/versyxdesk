@@ -273,7 +273,7 @@ pub fn render_providers_tab(
                                                 .text_size(px(12.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(theme::text_white())
-                                                .child("Apache guacd Daemon"),
+                                                .child("Apache guacd (Optional Fallback)"),
                                         ),
                                 )
                                 .child(

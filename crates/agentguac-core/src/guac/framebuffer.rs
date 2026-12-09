@@ -370,6 +370,22 @@ impl GuacFramebuffer {
         }
     }
 
+    /// Zero-copy frame ingestion for Direct VNC / Direct RDP engines.
+    pub fn set_direct_frame(&mut self, frame: Arc<RgbaFrame>) {
+        if self.disposed {
+            return;
+        }
+        self.width = frame.width.max(1);
+        self.height = frame.height.max(1);
+        self.has_frame = true;
+        self.frame_count += 1;
+        self.frame_seq = frame.seq.max(self.frame_seq + 1);
+        self.last_sync_at = chrono::Utc::now().timestamp_millis();
+        self.latest_frame = frame.clone();
+        self.frame_tx.send_replace(frame);
+        self.dirty = false;
+    }
+
     pub fn set_layer0_frame(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
         if self.disposed {
             return;

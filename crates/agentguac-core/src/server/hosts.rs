@@ -1,7 +1,9 @@
 use crate::guac::bridge::probe_guacd;
+use crate::guac::direct_vnc::probe_direct_tcp;
 use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
 use crate::types::{
-    HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
+    HostProtocol, HostTransport, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod,
+    SavedRegion,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -41,6 +43,7 @@ struct HostBody {
     name: Option<String>,
     description: Option<String>,
     protocol: Option<HostProtocol>,
+    transport: Option<HostTransport>,
     hostname: Option<String>,
     port: Option<u16>,
     username: Option<String>,
@@ -81,6 +84,7 @@ impl HostBody {
             name,
             description: self.description,
             protocol: self.protocol,
+            transport: self.transport,
             hostname,
             port: self.port,
             username: self.username,
@@ -184,8 +188,33 @@ async fn test_host(Path(id): Path<String>) -> impl IntoResponse {
             Json(json!({
                 "ok": true,
                 "protocol": "sandbox",
+                "transport": "direct",
                 "guacd": { "reachable": true, "host": "in-process", "port": 0 },
                 "target": { "reachable": true, "host": host.hostname, "port": host.port },
+            })),
+        );
+    }
+
+    if host.effective_transport() == HostTransport::Direct {
+        let (reachable, latency_ms, err) = probe_direct_tcp(&host.hostname, host.port, 2500).await;
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": reachable,
+                "transport": "direct",
+                "guacd": {
+                    "reachable": true,
+                    "host": "direct-native",
+                    "port": 0,
+                    "error": serde_json::Value::Null,
+                },
+                "target": {
+                    "reachable": reachable,
+                    "host": host.hostname,
+                    "port": host.port,
+                    "latencyMs": latency_ms,
+                    "error": err,
+                }
             })),
         );
     }
@@ -200,6 +229,7 @@ async fn test_host(Path(id): Path<String>) -> impl IntoResponse {
         StatusCode::OK,
         Json(json!({
             "ok": guacd_probe.reachable && target_res.is_ok(),
+            "transport": "guacd",
             "guacd": {
                 "reachable": guacd_probe.reachable,
                 "host": gh,

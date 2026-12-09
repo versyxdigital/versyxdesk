@@ -826,3 +826,437 @@ fn framebuffer_negative_buffer_auto_grows_on_larger_img() {
     let off = ((30 * 64 + 30) * 4) as usize;
     assert_eq!(&frame.data[off..off + 4], &[220, 40, 30, 255]);
 }
+
+#[test]
+fn direct_vnc_auth_des_and_transport_defaults() {
+    use agentguac_core::guac::direct_vnc::vnc_auth_encrypt_challenge;
+    use agentguac_core::types::{HostConfig, HostProtocol, HostTransport};
+
+    let challenge = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ];
+    let resp_a = vnc_auth_encrypt_challenge("secret12", &challenge);
+    let resp_a_extra = vnc_auth_encrypt_challenge("secret12999", &challenge);
+    let resp_b = vnc_auth_encrypt_challenge("otherpw!", &challenge);
+    // Golden FIPS 46-3 DES-ECB + RFB bit-reversed key vector cross-checked against Windows .NET DES
+    let expected_golden: [u8; 16] = [
+        0xeb, 0x0e, 0x1e, 0xda, 0xcb, 0xc0, 0x33, 0x43,
+        0xf6, 0xfc, 0x62, 0x44, 0x9e, 0x83, 0xf2, 0x14,
+    ];
+    assert_eq!(resp_a, expected_golden);
+    // RFC 6143 truncates VNCAuth password to 8 bytes
+    assert_eq!(resp_a, resp_a_extra);
+    assert_ne!(resp_a, resp_b);
+    assert_ne!(resp_a, challenge);
+
+    let make_host = |hostname: &str, transport: Option<HostTransport>| HostConfig {
+        id: "t".into(),
+        name: "T".into(),
+        description: None,
+        protocol: HostProtocol::Vnc,
+        transport,
+        hostname: hostname.into(),
+        port: 5900,
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        guacd_host: None,
+        guacd_port: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    assert_eq!(make_host("192.168.1.50", None).effective_transport(), HostTransport::Direct);
+    assert_eq!(
+        make_host("host.docker.internal", None).effective_transport(),
+        HostTransport::Guacd
+    );
+    assert_eq!(
+        make_host("host.docker.internal", Some(HostTransport::Direct)).effective_transport(),
+        HostTransport::Direct
+    );
+    assert_eq!(
+        make_host("192.168.1.50", Some(HostTransport::Guacd)).effective_transport(),
+        HostTransport::Guacd
+    );
+}
+
+#[test]
+fn direct_rdp_keysym_to_scancode_mapping() {
+    use agentguac_core::guac::direct_rdp::keysym_to_rdp_scancode;
+
+    assert_eq!(keysym_to_rdp_scancode(keysym::ENTER), Some((false, 0x1C)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::ESCAPE), Some((false, 0x01)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::CTRL), Some((false, 0x1D)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::WIN), Some((true, 0x5B)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::UP), Some((true, 0x48)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::DELETE), Some((true, 0x53)));
+    assert_eq!(keysym_to_rdp_scancode('c' as u32), Some((false, 0x2E)));
+    assert_eq!(keysym_to_rdp_scancode('C' as u32), Some((false, 0x2E)));
+    assert_eq!(keysym_to_rdp_scancode(keysym::F12), Some((false, 0x58)));
+}
+
+#[tokio::test]
+async fn direct_vnc_end_to_end_live_session_without_guacd() {
+    use agentguac_core::guac::direct_vnc::vnc_auth_encrypt_challenge;
+    use agentguac_core::store::config::UpsertHostInput;
+    use agentguac_core::types::{HostProtocol, HostTransport};
+    use flate2::{Compress, Compression, FlushCompress};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let (client_ev_tx, mut client_ev_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // 1. Version
+        sock.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut ver = [0u8; 12];
+        sock.read_exact(&mut ver).await.unwrap();
+        assert_eq!(&ver, b"RFB 003.008\n");
+
+        // 2. Security: offer VNCAuth (2)
+        sock.write_all(&[1u8, 2u8]).await.unwrap();
+        let chosen = sock.read_u8().await.unwrap();
+        assert_eq!(chosen, 2);
+
+        let challenge = [0x42u8; 16];
+        sock.write_all(&challenge).await.unwrap();
+        let mut resp = [0u8; 16];
+        sock.read_exact(&mut resp).await.unwrap();
+        let expected = vnc_auth_encrypt_challenge("testpass", &challenge);
+        assert_eq!(resp, expected, "VNCAuth DES response mismatch");
+        sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // OK
+
+        // 3. ClientInit
+        let _shared = sock.read_u8().await.unwrap();
+
+        // 4. ServerInit (320x200)
+        let mut si = Vec::new();
+        si.extend_from_slice(&320u16.to_be_bytes());
+        si.extend_from_slice(&200u16.to_be_bytes());
+        si.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+        let name = b"MockWin11VNC";
+        si.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        si.extend_from_slice(name);
+        sock.write_all(&si).await.unwrap();
+
+        let mut sent_frame = false;
+        while let Ok(msg_type) = sock.read_u8().await {
+            match msg_type {
+                0 => {
+                    // SetPixelFormat (19 bytes remaining)
+                    let mut buf = [0u8; 19];
+                    sock.read_exact(&mut buf).await.unwrap();
+                }
+                2 => {
+                    // SetEncodings
+                    let _pad = sock.read_u8().await.unwrap();
+                    let cnt = sock.read_u16().await.unwrap() as usize;
+                    let mut buf = vec![0u8; cnt * 4];
+                    sock.read_exact(&mut buf).await.unwrap();
+                }
+                3 => {
+                    // FramebufferUpdateRequest (9 bytes remaining)
+                    let mut buf = [0u8; 9];
+                    sock.read_exact(&mut buf).await.unwrap();
+                    if !sent_frame {
+                        sent_frame = true;
+                        let mut fbu = Vec::new();
+                        // msg_type=0, pad=0, num_rects=0xFFFF (LastRect-terminated)
+                        fbu.push(0u8);
+                        fbu.push(0u8);
+                        fbu.extend_from_slice(&0xFFFFu16.to_be_bytes());
+
+                        // Rect 1: Tight Fill (enc=7, comp_ctl=0x80) 320x200 RGB(18, 24, 38)
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&320u16.to_be_bytes());
+                        fbu.extend_from_slice(&200u16.to_be_bytes());
+                        fbu.extend_from_slice(&7i32.to_be_bytes());
+                        fbu.push(0x80);
+                        fbu.extend_from_slice(&[18u8, 24, 38]);
+
+                        // Rect 2: Raw (enc=0) 40x40 at (20,20) emerald RGB(16,185,129) -> BGRX [129,185,16,0]
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&40u16.to_be_bytes());
+                        fbu.extend_from_slice(&40u16.to_be_bytes());
+                        fbu.extend_from_slice(&0i32.to_be_bytes());
+                        for _ in 0..(40 * 40) {
+                            fbu.extend_from_slice(&[129u8, 185, 16, 0]);
+                        }
+
+                        // Rect 3: CopyRect (enc=1) (20,20) -> (80,20) 40x40
+                        fbu.extend_from_slice(&80u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&40u16.to_be_bytes());
+                        fbu.extend_from_slice(&40u16.to_be_bytes());
+                        fbu.extend_from_slice(&1i32.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+
+                        // Rect 4: Zlib (enc=6) 32x32 at (160,20) sky RGB(56,189,248) -> BGRX [248,189,56,0]
+                        let mut raw_sky = Vec::with_capacity(32 * 32 * 4);
+                        for _ in 0..(32 * 32) {
+                            raw_sky.extend_from_slice(&[248u8, 189, 56, 0]);
+                        }
+                        let mut comp = Compress::new(Compression::fast(), true);
+                        let mut zout = vec![0u8; raw_sky.len() + 128];
+                        comp.compress(&raw_sky, &mut zout, FlushCompress::Sync).unwrap();
+                        zout.truncate(comp.total_out() as usize);
+                        fbu.extend_from_slice(&160u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&32u16.to_be_bytes());
+                        fbu.extend_from_slice(&32u16.to_be_bytes());
+                        fbu.extend_from_slice(&6i32.to_be_bytes());
+                        fbu.extend_from_slice(&(zout.len() as u32).to_be_bytes());
+                        fbu.extend_from_slice(&zout);
+
+                        // Rect 5: Tight JPEG (enc=7, comp_ctl=0x90) 16x16 at (200,20) solid amber RGB(245,158,11)
+                        let mut amber_img = image::RgbImage::new(16, 16);
+                        for p in amber_img.pixels_mut() {
+                            *p = image::Rgb([245, 158, 11]);
+                        }
+                        let mut jpeg_bytes = Vec::new();
+                        let mut jenc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 95);
+                        jenc.encode_image(&amber_img).unwrap();
+                        fbu.extend_from_slice(&200u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&7i32.to_be_bytes());
+                        fbu.push(0x90); // Tight JPEG
+                        // Compact length encoding
+                        let jlen = jpeg_bytes.len();
+                        if jlen < 128 {
+                            fbu.push(jlen as u8);
+                        } else {
+                            fbu.push(((jlen & 0x7F) as u8) | 0x80);
+                            fbu.push(((jlen >> 7) & 0x7F) as u8);
+                        }
+                        fbu.extend_from_slice(&jpeg_bytes);
+
+                        // Rect 6: Tight 2-color Palette (enc=7, comp_ctl=0x40, filter=1) 16x4 at (220,20)
+                        // row_bytes=2, height=4 -> 8 bytes (<12 -> raw uncompressed)
+                        // Palette: 0 = (10,10,10), 1 = (240,60,180), pattern 0xAA = alternating bits
+                        fbu.extend_from_slice(&220u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&4u16.to_be_bytes());
+                        fbu.extend_from_slice(&7i32.to_be_bytes());
+                        fbu.push(0x40); // Basic + filter_flag=1 + stream 0
+                        fbu.push(1); // PaletteFilter
+                        fbu.push(1); // num_colors - 1 = 1 -> 2 colors
+                        fbu.extend_from_slice(&[10, 10, 10, 240, 60, 180]);
+                        fbu.extend_from_slice(&[0xAAu8; 8]);
+
+                        // Rect 7: ZRLE (enc=16) 16x16 solid purple RGB(168,85,247) -> CPIXEL [B=247,G=85,R=168] at (240,20)
+                        let zrle_plain = [1u8, 247, 85, 168]; // subencoding=1 (Solid), CPIXEL [B,G,R]
+                        let mut zcomp = Compress::new(Compression::fast(), true);
+                        let mut zrle_out = vec![0u8; 64];
+                        zcomp.compress(&zrle_plain, &mut zrle_out, FlushCompress::Sync).unwrap();
+                        zrle_out.truncate(zcomp.total_out() as usize);
+                        fbu.extend_from_slice(&240u16.to_be_bytes());
+                        fbu.extend_from_slice(&20u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16u16.to_be_bytes());
+                        fbu.extend_from_slice(&16i32.to_be_bytes());
+                        fbu.extend_from_slice(&(zrle_out.len() as u32).to_be_bytes());
+                        fbu.extend_from_slice(&zrle_out);
+
+                        // Rect 8: LastRect (enc=-224)
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&0u16.to_be_bytes());
+                        fbu.extend_from_slice(&(-224i32).to_be_bytes());
+
+                        sock.write_all(&fbu).await.unwrap();
+
+                        // Also push ServerCutText
+                        let clip = b"HELLO_FROM_VNC";
+                        let mut cut = vec![3u8, 0, 0, 0];
+                        cut.extend_from_slice(&(clip.len() as u32).to_be_bytes());
+                        cut.extend_from_slice(clip);
+                        sock.write_all(&cut).await.unwrap();
+                    }
+                }
+                4 => {
+                    // KeyEvent
+                    let pressed = sock.read_u8().await.unwrap();
+                    let _pad = sock.read_u16().await.unwrap();
+                    let ks = sock.read_u32().await.unwrap();
+                    let _ = client_ev_tx.send(format!("key:{pressed}:{ks}"));
+                }
+                5 => {
+                    // PointerEvent
+                    let mask = sock.read_u8().await.unwrap();
+                    let x = sock.read_u16().await.unwrap();
+                    let y = sock.read_u16().await.unwrap();
+                    let _ = client_ev_tx.send(format!("mouse:{x}:{y}:{mask}"));
+                }
+                6 => {
+                    // ClientCutText
+                    let mut pad = [0u8; 3];
+                    sock.read_exact(&mut pad).await.unwrap();
+                    let len = sock.read_u32().await.unwrap() as usize;
+                    let mut text = vec![0u8; len];
+                    sock.read_exact(&mut text).await.unwrap();
+                    let _ = client_ev_tx.send(format!("clip:{}", String::from_utf8_lossy(&text)));
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let host_id = format!("test-direct-vnc-{}", uuid::Uuid::new_v4().simple());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(host_id.clone()),
+        name: "Test Direct VNC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Vnc),
+        transport: Some(HostTransport::Direct),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        password: Some("testpass".into()),
+        ..Default::default()
+    });
+
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(320), Some(200))
+        .expect("create direct VNC session");
+
+    // Wait for first frame
+    let mut ready = false;
+    for _ in 0..40 {
+        if sess.get_info().headless_ready && sess.get_info().connected {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "Direct VNC session did not reach connected+headless_ready state");
+
+    let info = sess.get_info();
+    assert_eq!(info.transport, HostTransport::Direct);
+    assert_eq!((info.width, info.height), (320, 200));
+    assert_eq!(sess.clipboard_text(), "HELLO_FROM_VNC");
+
+    let frame = sess.latest_rgba_frame();
+    assert_eq!((frame.width, frame.height), (320, 200));
+    let px = |x: u32, y: u32| {
+        let i = ((y * 320 + x) * 4) as usize;
+        [frame.data[i], frame.data[i + 1], frame.data[i + 2], frame.data[i + 3]]
+    };
+    assert_eq!(px(5, 5), [18, 24, 38, 255], "Tight Fill background pixel mismatch");
+    assert_eq!(px(30, 30), [16, 185, 129, 255], "Raw emerald pixel mismatch");
+    assert_eq!(px(90, 30), [16, 185, 129, 255], "CopyRect emerald pixel mismatch");
+    assert_eq!(px(170, 30), [56, 189, 248, 255], "Zlib sky pixel mismatch");
+    // Tight JPEG amber ~(245, 158, 11) allowing small JPEG lossy tolerance
+    let jpg_px = px(208, 28);
+    assert!(
+        (jpg_px[0] as i32 - 245).abs() <= 8
+            && (jpg_px[1] as i32 - 158).abs() <= 8
+            && (jpg_px[2] as i32 - 11).abs() <= 8,
+        "Tight JPEG amber pixel mismatch: {jpg_px:?}"
+    );
+    // Tight 2-color palette 0xAA -> col 0 is bit 1 (240,60,180), col 1 is bit 0 (10,10,10)
+    assert_eq!(px(220, 21), [240, 60, 180, 255], "Tight 1-bit palette bit=1 mismatch");
+    assert_eq!(px(221, 21), [10, 10, 10, 255], "Tight 1-bit palette bit=0 mismatch");
+    // ZRLE solid purple (168, 85, 247) verifying CPIXEL BGR->RGB decoding!
+    assert_eq!(px(248, 28), [168, 85, 247, 255], "ZRLE solid CPIXEL mismatch");
+
+    // Verify screenshot PNG works seamlessly over Direct VNC
+    let shot = sess
+        .capture_screenshot(false, None, None, None, None)
+        .await
+        .expect("capture direct VNC PNG");
+    assert_eq!((shot.image_width, shot.image_height), (320, 200));
+    assert_eq!(&shot.buffer[0..4], &[137, 80, 78, 71]);
+
+    // Verify human input & clipboard reach the VNC server over TCP
+    sess.send_human_mouse(123, 77, 1);
+    sess.send_human_key(true, 'a' as u32);
+    sess.set_clipboard("PUSH_TO_VNC");
+
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), client_ev_rx.recv()).await {
+            received.push(ev);
+        }
+    }
+    assert!(received.contains(&"mouse:123:77:1".to_string()), "got {received:?}");
+    assert!(received.contains(&format!("key:1:{}", 'a' as u32)), "got {received:?}");
+    assert!(received.contains(&"clip:PUSH_TO_VNC".to_string()), "got {received:?}");
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    CONFIG_STORE.delete_host(&host_id);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn direct_rdp_reports_clean_error_on_unreachable_port() {
+    use agentguac_core::store::config::UpsertHostInput;
+    use agentguac_core::types::{HostProtocol, HostTransport};
+
+    // Bind & immediately drop a listener to pick a guaranteed closed local port
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let host_id = format!("test-direct-rdp-{}", uuid::Uuid::new_v4().simple());
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(host_id.clone()),
+        name: "Test Direct RDP".into(),
+        description: None,
+        protocol: Some(HostProtocol::Rdp),
+        transport: Some(HostTransport::Direct),
+        hostname: "127.0.0.1".into(),
+        port: Some(closed_port),
+        username: Some("User".into()),
+        password: Some("Pass".into()),
+        ..Default::default()
+    });
+
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(1280), Some(720))
+        .expect("create direct RDP session");
+
+    let mut err_seen = None;
+    for _ in 0..40 {
+        if let Some(e) = sess.last_error() {
+            err_seen = Some(e);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        err_seen.is_some(),
+        "Expected clean connection error on closed RDP port"
+    );
+    assert!(!sess.get_info().connected);
+    assert_eq!(sess.get_info().transport, HostTransport::Direct);
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    CONFIG_STORE.delete_host(&host_id);
+}

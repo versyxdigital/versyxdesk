@@ -13,9 +13,9 @@ use agentguac_core::guac::session_manager::{GuacSession, SESSION_MANAGER};
 use agentguac_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use agentguac_core::types::{
     ActionSource, AgentRunState, AutonomyMode, DesktopAction, HarnessMode, HarnessPreset,
-    HostProtocol, HostPublicConfig, McpActivityRecord, NewlineMode, OpenAISubMode, ProtectedZone,
-    ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion,
-    SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
+    HostProtocol, HostPublicConfig, HostTransport, McpActivityRecord, NewlineMode, OpenAISubMode,
+    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
+    SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent,
@@ -153,6 +153,7 @@ pub struct AgentGuacWorkbench {
     pub host_modal_open: bool,
     pub host_modal_edit_id: Option<String>,
     pub host_modal_protocol: HostProtocol,
+    pub host_modal_transport: HostTransport,
     pub host_modal_security: RdpSecurity,
     pub host_modal_resize_method: ResizeMethod,
     pub host_modal_ignore_cert: bool,
@@ -455,6 +456,7 @@ impl AgentGuacWorkbench {
             host_modal_open: false,
             host_modal_edit_id: None,
             host_modal_protocol: HostProtocol::Rdp,
+            host_modal_transport: HostTransport::Direct,
             host_modal_security: RdpSecurity::Any,
             host_modal_resize_method: ResizeMethod::DisplayUpdate,
             host_modal_ignore_cert: true,
@@ -1001,6 +1003,7 @@ impl AgentGuacWorkbench {
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_modal_edit_id = None;
         self.host_modal_protocol = HostProtocol::Rdp;
+        self.host_modal_transport = HostTransport::Direct;
         self.host_modal_security = RdpSecurity::Any;
         self.host_modal_resize_method = ResizeMethod::DisplayUpdate;
         self.host_modal_ignore_cert = true;
@@ -1040,6 +1043,7 @@ impl AgentGuacWorkbench {
         };
         self.host_modal_edit_id = Some(h.id.clone());
         self.host_modal_protocol = h.protocol;
+        self.host_modal_transport = h.effective_transport();
         self.host_modal_security = h.security.unwrap_or(RdpSecurity::Any);
         self.host_modal_resize_method = h.resize_method.unwrap_or(ResizeMethod::DisplayUpdate);
         self.host_modal_ignore_cert = h.ignore_cert.unwrap_or(true);
@@ -1159,6 +1163,7 @@ impl AgentGuacWorkbench {
             name,
             description,
             protocol: Some(self.host_modal_protocol),
+            transport: Some(self.host_modal_transport),
             hostname,
             port,
             username,

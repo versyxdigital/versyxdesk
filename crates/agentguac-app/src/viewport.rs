@@ -1,7 +1,9 @@
 use crate::state::AgentGuacWorkbench;
 use crate::theme::{self, ScaleMode};
 use agentguac_core::agent::runner::AGENT_RUNNER;
-use agentguac_core::types::{AgentRunStatus, ControlMode, McpActivityStatus, SessionInfo};
+use agentguac_core::types::{
+    AgentRunStatus, ControlMode, HostProtocol, HostTransport, McpActivityStatus, SessionInfo,
+};
 use gpui::{
     Bounds, Context, ExternalPaths, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, PathBuilder,
@@ -658,16 +660,30 @@ pub fn render_viewport(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme::text_muted())
-                                    .child("Negotiating Apache Guacamole handshake"),
+                                    .child(match (info.transport, info.protocol) {
+                                        (HostTransport::Direct, HostProtocol::Vnc) => {
+                                            "Negotiating direct native RFB/VNC handshake"
+                                        }
+                                        (HostTransport::Direct, HostProtocol::Rdp) => {
+                                            "Negotiating direct native RDP (TLS / CredSSP) handshake"
+                                        }
+                                        _ => "Negotiating Apache Guacamole handshake",
+                                    }),
                             ),
                     ),
             )
         })
         // ---------------- DISCONNECTED / ERROR OVERLAY ----------------
         .when(!is_connecting && !info.connected, |stage| {
-            let err_msg = last_error.unwrap_or_else(|| {
-                "Connection closed or guacd unreachable. Check host credentials and guacd status."
-                    .to_string()
+            let err_msg = last_error.unwrap_or_else(|| match info.transport {
+                HostTransport::Direct => {
+                    "Connection closed or host unreachable. Check hostname, port, and credentials."
+                        .to_string()
+                }
+                HostTransport::Guacd => {
+                    "Connection closed or guacd unreachable. Check host credentials and guacd status."
+                        .to_string()
+                }
             });
             stage.child(
                 div()

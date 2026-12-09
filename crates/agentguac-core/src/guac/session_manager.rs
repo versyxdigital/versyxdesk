@@ -1,4 +1,6 @@
 use crate::guac::bridge::{GuacdEvent, GuacdTcpHandle, connect_guacd};
+use crate::guac::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
+use crate::guac::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::guac::framebuffer::{
     GuacFramebuffer, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png, render_screenshot_from_rgba,
 };
@@ -15,10 +17,10 @@ use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
     ActionSource, CapturedScreenshot, ControlMode, DesktopAction, HostConfig, HostProtocol,
-    McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorPreset, MouseButton,
-    NewlineMode, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
-    SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod, VisualWaitMode,
-    VisualWaitOptions, VisualWaitResult,
+    HostTransport, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorPreset,
+    MouseButton, NewlineMode, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus,
+    SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
+    VisualWaitMode, VisualWaitOptions, VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -42,6 +44,106 @@ fn random_hex(bytes_len: usize) -> String {
 
 type PendingScreenshotMap = Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>, String>>>>;
 
+#[derive(Clone)]
+enum TransportHandle {
+    Guacd(GuacdTcpHandle),
+    DirectVnc(DirectVncHandle),
+    DirectRdp(DirectRdpHandle),
+}
+
+impl TransportHandle {
+    fn send_mouse(&self, x: i32, y: i32, mask: u32) {
+        match self {
+            TransportHandle::Guacd(h) => {
+                h.send_raw_instruction(encode_instruction_owned(
+                    "mouse",
+                    [x.to_string(), y.to_string(), mask.to_string()],
+                ));
+            }
+            TransportHandle::DirectVnc(h) => h.send_mouse(x, y, mask),
+            TransportHandle::DirectRdp(h) => h.send_mouse(x, y, mask),
+        }
+    }
+
+    fn send_key(&self, keysym_val: u32, pressed: bool) {
+        match self {
+            TransportHandle::Guacd(h) => {
+                h.send_raw_instruction(encode_instruction_owned(
+                    "key",
+                    [
+                        keysym_val.to_string(),
+                        (if pressed { "1" } else { "0" }).to_string(),
+                    ],
+                ));
+            }
+            TransportHandle::DirectVnc(h) => h.send_key(keysym_val, pressed),
+            TransportHandle::DirectRdp(h) => h.send_key(keysym_val, pressed),
+        }
+    }
+
+    fn send_clipboard(&self, text: &str) {
+        match self {
+            TransportHandle::Guacd(h) => h.send_clipboard(text),
+            TransportHandle::DirectVnc(h) => h.send_clipboard(text),
+            TransportHandle::DirectRdp(h) => h.send_clipboard(text),
+        }
+    }
+
+    fn send_resize(&self, width: u32, height: u32) {
+        match self {
+            TransportHandle::Guacd(h) => h.send_size(width, height),
+            TransportHandle::DirectVnc(h) => h.send_resize(width, height),
+            TransportHandle::DirectRdp(h) => h.send_resize(width, height),
+        }
+    }
+
+    fn send_raw_guac_instruction(&self, raw: &str) {
+        match self {
+            TransportHandle::Guacd(h) => h.send_raw_instruction(raw.to_string()),
+            TransportHandle::DirectVnc(_) | TransportHandle::DirectRdp(_) => {
+                let mut parser = GuacParser::new();
+                for instr in parser.receive(raw) {
+                    match instr.opcode.as_str() {
+                        "mouse" => {
+                            let x = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                            let y = instr.args.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                            let m = instr.args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                            self.send_mouse(x, y, m);
+                        }
+                        "key" => {
+                            let ks = instr.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                            let p = instr.args.get(1).map(|s| s == "1").unwrap_or(false);
+                            self.send_key(ks, p);
+                        }
+                        "size" => {
+                            let w = instr.args.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                            let h = instr.args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                            if w >= 320 && h >= 240 {
+                                self.send_resize(w, h);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_keepalive(&self) {
+        if let TransportHandle::Guacd(h) = self {
+            h.send_raw_instruction(encode_instruction_owned("nop", [""; 0]));
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            TransportHandle::Guacd(h) => h.close(),
+            TransportHandle::DirectVnc(h) => h.close(),
+            TransportHandle::DirectRdp(h) => h.close(),
+        }
+    }
+}
+
 pub struct GuacSession {
     pub id: String,
     pub host: HostConfig,
@@ -50,7 +152,7 @@ pub struct GuacSession {
     state: Mutex<SessionMutableState>,
     sandbox: Option<Arc<Mutex<SandboxGuacdSession>>>,
     framebuffer: Arc<Mutex<GuacFramebuffer>>,
-    guacd_handle: Mutex<Option<GuacdTcpHandle>>,
+    transport_handle: Mutex<Option<TransportHandle>>,
 
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -154,7 +256,7 @@ impl GuacSession {
             }),
             sandbox,
             framebuffer,
-            guacd_handle: Mutex::new(None),
+            transport_handle: Mutex::new(None),
             pending_screenshots: Mutex::new(HashMap::new()),
             pending_mcp_approvals: Mutex::new(HashMap::new()),
             browser_guac_tx: Mutex::new(None),
@@ -174,7 +276,7 @@ impl GuacSession {
         if is_sandbox {
             session.wire_sandbox_events();
         } else {
-            session.ensure_guacd_connection();
+            session.ensure_remote_connection();
         }
 
         session
@@ -205,6 +307,7 @@ impl GuacSession {
             host_id: self.host.id.clone(),
             host_name: self.host.name.clone(),
             protocol: self.host.protocol,
+            transport: self.host.effective_transport(),
             width: st.width,
             height: st.height,
             connected: st.connected,
@@ -251,7 +354,7 @@ impl GuacSession {
             });
             return;
         }
-        if let Some(prev) = self.guacd_handle.lock().unwrap().take() {
+        if let Some(prev) = self.transport_handle.lock().unwrap().take() {
             prev.close();
         }
         {
@@ -263,7 +366,7 @@ impl GuacSession {
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
         });
-        self.ensure_guacd_connection();
+        self.ensure_remote_connection();
     }
 
     pub fn clipboard_text(&self) -> String {
@@ -325,10 +428,14 @@ impl GuacSession {
             st.width = next_w;
             st.height = next_h;
         }
-        self.forward_raw_to_target(&encode_instruction_owned(
-            "size",
-            [next_w.to_string(), next_h.to_string()],
-        ));
+        if let Some(ref sb) = self.sandbox {
+            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
+                "size",
+                [next_w.to_string(), next_h.to_string()],
+            ));
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            handle.send_resize(next_w, next_h);
+        }
         self.broadcast_event(SessionStreamEvent::AgentHud {
             text: format!("Display resize requested: {next_w}×{next_h}"),
             kind: "info".into(),
@@ -366,8 +473,8 @@ impl GuacSession {
                 if let Some(ref tx) = *sess.browser_guac_tx.lock().unwrap() {
                     let _ = tx.send(encode_instruction_owned("nop", [""; 0]));
                 }
-                if let Some(ref handle) = *sess.guacd_handle.lock().unwrap() {
-                    handle.send_raw_instruction(encode_instruction_owned("nop", [""; 0]));
+                if let Some(ref handle) = *sess.transport_handle.lock().unwrap() {
+                    handle.send_keepalive();
                 }
             }
         });
@@ -422,13 +529,241 @@ impl GuacSession {
         });
     }
 
-    fn ensure_guacd_connection(self: &Arc<Self>) {
+    fn ensure_remote_connection(self: &Arc<Self>) {
         if self.disposed.load(Ordering::Relaxed) {
             return;
         }
-        if self.guacd_handle.lock().unwrap().is_some() {
+        if self.transport_handle.lock().unwrap().is_some() {
             return;
         }
+        match self.host.effective_transport() {
+            HostTransport::Direct => match self.host.protocol {
+                HostProtocol::Vnc => self.connect_direct_vnc_transport(),
+                HostProtocol::Rdp => self.connect_direct_rdp_transport(),
+                HostProtocol::Sandbox => {}
+            },
+            HostTransport::Guacd => self.connect_guacd_transport(),
+        }
+    }
+
+    fn push_direct_frame_to_browser(&self) {
+        if self.browser_attached_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let fb_res = {
+            let mut fb = self.framebuffer.lock().unwrap();
+            if fb.has_frame {
+                Some(fb.emit_initial_sync_instructions(None))
+            } else {
+                None
+            }
+        };
+        if let Some(Ok(instrs)) = fb_res
+            && let Some(ref tx) = *self.browser_guac_tx.lock().unwrap()
+        {
+            for raw in instrs {
+                let _ = tx.send(raw);
+            }
+        }
+    }
+
+    fn connect_direct_vnc_transport(self: &Arc<Self>) {
+        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (handle, mut ev_rx) = connect_direct_vnc(self.host.clone());
+        *self.transport_handle.lock().unwrap() = Some(TransportHandle::DirectVnc(handle));
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last_browser_push = Instant::now() - Duration::from_secs(1);
+            while let Some(ev) = ev_rx.recv().await {
+                let Some(sess) = weak.upgrade() else { break };
+                if sess.disposed.load(Ordering::Relaxed)
+                    || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                {
+                    break;
+                }
+                match ev {
+                    DirectVncEvent::Ready { width, height, .. } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.width = width;
+                            st.height = height;
+                            st.connected = true;
+                            st.connecting = false;
+                            st.last_error = None;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectVncEvent::Frame(frame) => {
+                        let first = !sess.has_frame.swap(true, Ordering::Relaxed);
+                        sess.width_atomic.store(frame.width, Ordering::Relaxed);
+                        sess.height_atomic.store(frame.height, Ordering::Relaxed);
+                        {
+                            let mut fb = sess.framebuffer.lock().unwrap();
+                            fb.set_direct_frame(frame.clone());
+                        }
+                        sess.frame_tx.send_replace(frame);
+                        if first {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: sess.get_info(),
+                            });
+                        }
+                        if last_browser_push.elapsed() >= Duration::from_millis(66) {
+                            last_browser_push = Instant::now();
+                            sess.push_direct_frame_to_browser();
+                        }
+                    }
+                    DirectVncEvent::Resize { width, height } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.width = width;
+                            st.height = height;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectVncEvent::Clipboard(text) => {
+                        sess.state.lock().unwrap().clipboard_text = text.clone();
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                    }
+                    DirectVncEvent::Error(err) => {
+                        tracing::warn!("Direct VNC session {} error: {err}", sess.id);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                            st.last_error = Some(err);
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectVncEvent::Closed => {
+                        *sess.transport_handle.lock().unwrap() = None;
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                        }
+                        *sess.browser_guac_tx.lock().unwrap() = None;
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn connect_direct_rdp_transport(self: &Arc<Self>) {
+        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut rdp_host = self.host.clone();
+        let (w, h) = self.dimensions();
+        rdp_host.width = Some(w);
+        rdp_host.height = Some(h);
+        let (handle, mut ev_rx) = connect_direct_rdp(rdp_host);
+        *self.transport_handle.lock().unwrap() = Some(TransportHandle::DirectRdp(handle));
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last_browser_push = Instant::now() - Duration::from_secs(1);
+            while let Some(ev) = ev_rx.recv().await {
+                let Some(sess) = weak.upgrade() else { break };
+                if sess.disposed.load(Ordering::Relaxed)
+                    || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                {
+                    break;
+                }
+                match ev {
+                    DirectRdpEvent::Ready { width, height, .. } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.width = width;
+                            st.height = height;
+                            st.connected = true;
+                            st.connecting = false;
+                            st.last_error = None;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectRdpEvent::Frame(frame) => {
+                        let first = !sess.has_frame.swap(true, Ordering::Relaxed);
+                        sess.width_atomic.store(frame.width, Ordering::Relaxed);
+                        sess.height_atomic.store(frame.height, Ordering::Relaxed);
+                        {
+                            let mut fb = sess.framebuffer.lock().unwrap();
+                            fb.set_direct_frame(frame.clone());
+                        }
+                        sess.frame_tx.send_replace(frame);
+                        if first {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: sess.get_info(),
+                            });
+                        }
+                        if last_browser_push.elapsed() >= Duration::from_millis(66) {
+                            last_browser_push = Instant::now();
+                            sess.push_direct_frame_to_browser();
+                        }
+                    }
+                    DirectRdpEvent::Resize { width, height } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.width = width;
+                            st.height = height;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectRdpEvent::Clipboard(text) => {
+                        sess.state.lock().unwrap().clipboard_text = text.clone();
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                    }
+                    DirectRdpEvent::Error(err) => {
+                        tracing::warn!("Direct RDP session {} error: {err}", sess.id);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                            st.last_error = Some(err);
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectRdpEvent::Closed => {
+                        *sess.transport_handle.lock().unwrap() = None;
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                        }
+                        *sess.browser_guac_tx.lock().unwrap() = None;
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn connect_guacd_transport(self: &Arc<Self>) {
         let global = CONFIG_STORE.get_guacd_config();
         let guacd_host = self.host.guacd_host.clone().unwrap_or(global.host);
         let guacd_port = self.host.guacd_port.unwrap_or(global.port);
@@ -449,7 +784,7 @@ impl GuacSession {
             dpi,
             drive_path,
         );
-        *self.guacd_handle.lock().unwrap() = Some(handle.clone());
+        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Guacd(handle.clone()));
 
         let weak2 = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -548,7 +883,7 @@ impl GuacSession {
                         });
                     }
                     GuacdEvent::Closed => {
-                        *sess.guacd_handle.lock().unwrap() = None;
+                        *sess.transport_handle.lock().unwrap() = None;
                         {
                             let mut st = sess.state.lock().unwrap();
                             st.connected = false;
@@ -568,8 +903,8 @@ impl GuacSession {
     pub fn forward_raw_to_target(&self, raw: &str) {
         if let Some(ref sb) = self.sandbox {
             sb.lock().unwrap().receive_from_client(raw);
-        } else if let Some(ref handle) = *self.guacd_handle.lock().unwrap() {
-            handle.send_raw_instruction(raw.to_string());
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            handle.send_raw_guac_instruction(raw);
         }
     }
 
@@ -584,10 +919,14 @@ impl GuacSession {
         let (w, h) = self.dimensions();
         let cx = x.clamp(0, w as i32 - 1);
         let cy = y.clamp(0, h as i32 - 1);
-        self.forward_raw_to_target(&encode_instruction_owned(
-            "mouse",
-            [cx.to_string(), cy.to_string(), mask.to_string()],
-        ));
+        if let Some(ref sb) = self.sandbox {
+            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
+                "mouse",
+                [cx.to_string(), cy.to_string(), mask.to_string()],
+            ));
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            handle.send_mouse(cx, cy, mask.max(0) as u32);
+        }
     }
 
     /// Lock-free (on `self.state`) human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
@@ -598,10 +937,14 @@ impl GuacSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
-        self.forward_raw_to_target(&encode_instruction_owned(
-            "key",
-            [keysym_val.to_string(), (if pressed { "1" } else { "0" }).to_string()],
-        ));
+        if let Some(ref sb) = self.sandbox {
+            sb.lock().unwrap().receive_from_client(&encode_instruction_owned(
+                "key",
+                [keysym_val.to_string(), (if pressed { "1" } else { "0" }).to_string()],
+            ));
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            handle.send_key(keysym_val, pressed);
+        }
     }
 
     pub fn attach_guac_tunnel(
@@ -622,8 +965,8 @@ impl GuacSession {
             });
             sb.lock().unwrap().start();
         } else {
-            let already_connected = self.guacd_handle.lock().unwrap().is_some();
-            self.ensure_guacd_connection();
+            let already_connected = self.transport_handle.lock().unwrap().is_some();
+            self.ensure_remote_connection();
             if already_connected {
                 let fb_res = {
                     let mut fb = self.framebuffer.lock().unwrap();
@@ -770,7 +1113,7 @@ impl GuacSession {
                 return Ok(fb.latest_rgba_frame());
             }
         }
-        if self.guacd_handle.lock().unwrap().is_some() {
+        if self.transport_handle.lock().unwrap().is_some() {
             let deadline = Instant::now() + Duration::from_millis(3500);
             while Instant::now() < deadline && !self.disposed.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1905,7 +2248,7 @@ impl GuacSession {
                 ["900", &STANDARD.encode(text.as_bytes())],
             ));
             guard.receive_from_client(&encode_instruction_owned("end", ["900"]));
-        } else if let Some(ref handle) = *self.guacd_handle.lock().unwrap() {
+        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
             handle.send_clipboard(text);
         }
         self.broadcast_event(SessionStreamEvent::ClipboardUpdate {
@@ -1937,7 +2280,7 @@ impl GuacSession {
         if let Some(ref sb) = self.sandbox {
             sb.lock().unwrap().close();
         }
-        if let Some(handle) = self.guacd_handle.lock().unwrap().take() {
+        if let Some(handle) = self.transport_handle.lock().unwrap().take() {
             handle.close();
         }
         *self.browser_guac_tx.lock().unwrap() = None;

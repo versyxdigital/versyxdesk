@@ -1,17 +1,17 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme;
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    AnyElement, Context, Corners, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
     prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 
 pub fn render_dvr_tab(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     _window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let total = wb.timeline_frames.len();
     let sel_idx = wb
@@ -50,12 +50,12 @@ pub fn render_dvr_tab(
                                 .child(
                                     Icon::new(IconName::GalleryVerticalEnd)
                                         .size(px(14.))
-                                        .text_color(theme::emerald_400()),
+                                        .text_color(theme::text_primary()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
                                         .child("Session DVR Timeline"),
                                 ),
@@ -65,7 +65,7 @@ pub fn render_dvr_tab(
                                 .text_size(px(10.))
                                 .text_color(theme::text_muted())
                                 .child(format!(
-                                    "Visual action checkpoints captured automatically during runs ({total}/120)"
+                                    "Visual action checkpoints captured automatically ({total}/120)"
                                 )),
                         ),
                 )
@@ -96,12 +96,15 @@ pub fn render_dvr_tab(
                     )
                 }),
         )
-        // Body
+        // Body (explicit Flex wrapper prevents Display::Block Taffy cache bugs)
         .child(
             div()
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
                 .child(
                     div()
                         .id("dvr-scroll")
@@ -117,7 +120,7 @@ pub fn render_dvr_tab(
                                 .when(total == 0, |col| {
                                     col.child(
                                         div()
-                                            .rounded_xl()
+                                            .rounded(px(14.))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -151,41 +154,54 @@ pub fn render_dvr_tab(
                                 .when_some(active_frame, |col, frame| {
                                     let idx = sel_idx.unwrap_or(0);
                                     let src_label = format!("{:?}", frame.source).to_uppercase();
+                                    let preview_opt = wb.dvr_preview_image.clone();
                                     col.child(
                                         div()
-                                            .rounded_xl()
+                                            .rounded(px(14.))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(theme::border_hairline())
                                             .overflow_hidden()
                                             .flex()
                                             .flex_col()
-                                            // Preview viewport (click to zoom)
+                                            // Preview viewport: strictly clipped + manual aspect-preserving contain paint
+                                            // (eliminates gpui::Img aspect_ratio overflow over buttons at >=400px sidebar width!)
                                             .child(
                                                 div()
                                                     .id("dvr-preview-box")
+                                                    .relative()
                                                     .w_full()
                                                     .h(px(196.))
+                                                    .overflow_hidden()
                                                     .bg(rgba(0x000000ff))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.dvr_zoom_open = !this.dvr_zoom_open;
                                                         cx.notify();
                                                     }))
-                                                    .when_some(
-                                                        wb.dvr_preview_image.as_ref(),
-                                                        |box_el, preview| {
-                                                            box_el.child(
-                                                                img(preview.clone())
-                                                                    .w_full()
-                                                                    .h_full()
-                                                                    .object_fit(ObjectFit::Contain),
+                                                    .when_some(preview_opt, |box_el, preview| {
+                                                        box_el.child(
+                                                            canvas(
+                                                                |bounds, _, _| bounds,
+                                                                move |bounds, _, window, _cx| {
+                                                                    let sz = preview.size(0);
+                                                                    let dst = theme::contain_rect(
+                                                                        bounds,
+                                                                        sz.width.0 as f32,
+                                                                        sz.height.0 as f32,
+                                                                    );
+                                                                    let _ = window.paint_image(
+                                                                        dst,
+                                                                        Corners::default(),
+                                                                        preview.clone(),
+                                                                        0,
+                                                                        false,
+                                                                    );
+                                                                },
                                                             )
-                                                        },
-                                                    ),
+                                                            .size_full(),
+                                                        )
+                                                    }),
                                             )
                                             // Frame metadata + transport controls
                                             .child(
@@ -214,10 +230,12 @@ pub fn render_dvr_tab(
                                                                     .px(px(6.))
                                                                     .py(px(1.))
                                                                     .rounded_md()
-                                                                    .bg(theme::emerald_bg())
-                                                                    .font_family("Consolas")
+                                                                    .bg(theme::bg_pill())
+                                                                    .border_1()
+                                                                    .border_color(theme::border_hairline())
+                                                                    .font_family(theme::MONO_FONT)
                                                                     .text_size(px(9.))
-                                                                    .text_color(theme::emerald_300())
+                                                                    .text_color(theme::text_secondary())
                                                                     .child(src_label),
                                                             ),
                                                     )
@@ -226,13 +244,12 @@ pub fn render_dvr_tab(
                                                             .flex()
                                                             .items_center()
                                                             .justify_between()
-                                                            .font_family("Consolas")
+                                                            .font_family(theme::MONO_FONT)
                                                             .text_size(px(10.))
                                                             .text_color(theme::text_dim())
                                                             .child(frame.timestamp.clone())
                                                             .child(format!("{} / {}", idx + 1, total)),
                                                     )
-                                                    // Transport controls: Prev / Play Replay / Next
                                                     .child(
                                                         div()
                                                             .flex()
@@ -268,13 +285,13 @@ pub fn render_dvr_tab(
                                                                     .bg(if wb.dvr_playing {
                                                                         theme::amber_bg()
                                                                     } else {
-                                                                        theme::emerald_500()
+                                                                        theme::accent_solid()
                                                                     })
                                                                     .border_1()
                                                                     .border_color(if wb.dvr_playing {
                                                                         theme::amber_border()
                                                                     } else {
-                                                                        theme::emerald_500()
+                                                                        theme::accent_solid()
                                                                     })
                                                                     .text_center()
                                                                     .text_size(px(11.))
@@ -282,7 +299,7 @@ pub fn render_dvr_tab(
                                                                     .text_color(if wb.dvr_playing {
                                                                         theme::amber_200()
                                                                     } else {
-                                                                        theme::text_dark()
+                                                                        theme::accent_fg()
                                                                     })
                                                                     .cursor_pointer()
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -335,9 +352,10 @@ pub fn render_dvr_tab(
                                             .gap(px(4.))
                                             .child(
                                                 div()
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(10.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::text_dim())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_muted())
                                                     .child("CAPTURED FRAMES"),
                                             )
                                             .children(wb.timeline_frames.iter().enumerate().rev().map(
@@ -349,13 +367,13 @@ pub fn render_dvr_tab(
                                                         .py(px(7.))
                                                         .rounded_lg()
                                                         .bg(if selected {
-                                                            theme::emerald_bg_soft()
+                                                            theme::bg_tab_active()
                                                         } else {
                                                             theme::bg_card()
                                                         })
                                                         .border_1()
                                                         .border_color(if selected {
-                                                            theme::emerald_border()
+                                                            theme::border_strong()
                                                         } else {
                                                             theme::border_subtle()
                                                         })
@@ -378,10 +396,10 @@ pub fn render_dvr_tab(
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
-                                                                        .font_family("Consolas")
+                                                                        .font_family(theme::MONO_FONT)
                                                                         .text_size(px(10.))
                                                                         .text_color(if selected {
-                                                                            theme::emerald_300()
+                                                                            theme::text_white()
                                                                         } else {
                                                                             theme::text_dim()
                                                                         })
@@ -398,7 +416,7 @@ pub fn render_dvr_tab(
                                                         .child(
                                                             div()
                                                                 .flex_none()
-                                                                .font_family("Consolas")
+                                                                .font_family(theme::MONO_FONT)
                                                                 .text_size(px(9.))
                                                                 .text_color(theme::text_dim())
                                                                 .child(format!("{:?}", frame.source)),
@@ -410,41 +428,87 @@ pub fn render_dvr_tab(
                         ),
                 ),
         )
-        // Zoomed preview overlay when user clicks preview image
-        .when(wb.dvr_zoom_open, |root| {
-            root.child(
-                div()
-                    .id("dvr-zoom-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x000000d8))
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.dvr_zoom_open = false;
-                            cx.notify();
-                        }),
-                    )
-                    .when_some(wb.dvr_preview_image.as_ref(), |el, preview| {
-                        el.child(
-                            img(preview.clone())
-                                .w_full()
-                                .max_h(px(460.))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(theme::text_muted())
-                            .child("Click anywhere to close zoom"),
-                    ),
+}
+
+/// Full-window DVR Zoom lightbox rendered at the root workbench level (fixes cramped sidebar zoom!).
+pub fn render_dvr_zoom_modal(
+    wb: &VersyxDeskWorkbench,
+    _window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> Option<AnyElement> {
+    if !wb.dvr_zoom_open {
+        return None;
+    }
+    let preview_opt = wb.dvr_preview_image.clone();
+
+    Some(
+        div()
+            .id("dvr-zoom-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000dc))
+            .p_8()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.dvr_zoom_open = false;
+                    cx.notify();
+                }),
             )
-        })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.dvr_zoom_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .max_w(px(1200.))
+                    .rounded(px(14.))
+                    .bg(rgba(0x060606ff))
+                    .border_1()
+                    .border_color(theme::border_hairline())
+                    .overflow_hidden()
+                    .when_some(preview_opt, |el, preview| {
+                        el.child(
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _cx| {
+                                    let sz = preview.size(0);
+                                    let dst = theme::contain_rect(
+                                        bounds,
+                                        sz.width.0 as f32,
+                                        sz.height.0 as f32,
+                                    );
+                                    let _ = window.paint_image(
+                                        dst,
+                                        Corners::default(),
+                                        preview.clone(),
+                                        0,
+                                        false,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(11.))
+                    .text_color(theme::text_muted())
+                    .child("Click anywhere to close DVR preview"),
+            )
+            .into_any_element(),
+    )
 }

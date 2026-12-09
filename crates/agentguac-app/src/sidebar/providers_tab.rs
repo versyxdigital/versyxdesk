@@ -1,4 +1,4 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, ProvidersSubTab};
 use agentguac_core::agent::providers::anthropic::DiscoveredModel;
 use agentguac_core::agent::providers::harness::HARNESS_TIMEOUT_PRESETS;
@@ -49,14 +49,17 @@ fn format_bytes_gb(bytes: u64) -> String {
 fn harness_supports_mcp(id: HarnessPreset) -> bool {
     matches!(
         id,
-        HarnessPreset::Claude | HarnessPreset::Codex | HarnessPreset::Opencode | HarnessPreset::Gemini
+        HarnessPreset::Claude
+            | HarnessPreset::Codex
+            | HarnessPreset::Opencode
+            | HarnessPreset::Gemini
     )
 }
 
 pub fn render_providers_tab(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     _window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let cfg = &wb.sanitized_config;
     let active_prov = cfg.agent.active_provider;
@@ -101,7 +104,7 @@ pub fn render_providers_tab(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                // ---------------- 2x2 PROVIDER SELECTOR CARDS (Matches ProvidersTab.tsx) ----------------
+                // ---------------- 2x2 PROVIDER SELECTOR CARDS ----------------
                 .child(
                     div()
                         .w_full()
@@ -117,15 +120,15 @@ pub fn render_providers_tab(
                                     .w_full()
                                     .px(px(10.))
                                     .py(px(9.))
-                                    .rounded_xl()
+                                    .rounded(px(12.))
                                     .bg(if selected || is_active_engine {
-                                        rgba(0x10b9811a)
+                                        theme::bg_tab_active()
                                     } else {
-                                        rgba(0x10151fff)
+                                        theme::bg_card()
                                     })
                                     .border_1()
                                     .border_color(if selected || is_active_engine {
-                                        theme::emerald_border()
+                                        theme::border_strong()
                                     } else {
                                         theme::border_hairline()
                                     })
@@ -146,7 +149,7 @@ pub fn render_providers_tab(
                                             .child(
                                                 div()
                                                     .text_size(px(12.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(if selected || is_active_engine {
                                                         theme::text_white()
                                                     } else {
@@ -157,9 +160,9 @@ pub fn render_providers_tab(
                                             .when(is_active_engine, |r| {
                                                 r.child(
                                                     div()
-                                                        .size(px(8.))
+                                                        .size(px(7.))
                                                         .rounded_full()
-                                                        .bg(theme::emerald_400()),
+                                                        .bg(theme::signal_live()),
                                                 )
                                             }),
                                     )
@@ -180,13 +183,13 @@ pub fn render_providers_tab(
                             .py(px(8.))
                             .rounded_lg()
                             .bg(if *ok {
-                                theme::emerald_bg_soft()
+                                theme::signal_live_bg()
                             } else {
                                 theme::rose_bg()
                             })
                             .border_1()
                             .border_color(if *ok {
-                                theme::emerald_border()
+                                theme::signal_live_border()
                             } else {
                                 theme::rose_border()
                             })
@@ -201,7 +204,7 @@ pub fn render_providers_tab(
                                 })
                                 .size(px(13.))
                                 .text_color(if *ok {
-                                    theme::emerald_400()
+                                    theme::signal_live()
                                 } else {
                                     theme::rose_400()
                                 }),
@@ -211,7 +214,7 @@ pub fn render_providers_tab(
                                     .flex_1()
                                     .text_size(px(11.))
                                     .text_color(if *ok {
-                                        theme::emerald_200()
+                                        theme::signal_live_text()
                                     } else {
                                         theme::rose_200()
                                     })
@@ -221,18 +224,24 @@ pub fn render_providers_tab(
                 })
                 // ---------------- DEDICATED ACTIVE PROVIDER CARD ----------------
                 .child(match wb.providers_subtab {
-                    ProvidersSubTab::Anthropic => render_anthropic_card(wb, anth, cx).into_any_element(),
-                    ProvidersSubTab::OpenAISub => render_openai_sub_card(wb, oai, cx).into_any_element(),
-                    ProvidersSubTab::LocalHarness => render_local_harness_card(wb, cx).into_any_element(),
+                    ProvidersSubTab::Anthropic => {
+                        render_anthropic_card(wb, anth, cx).into_any_element()
+                    }
+                    ProvidersSubTab::OpenAISub => {
+                        render_openai_sub_card(wb, oai, cx).into_any_element()
+                    }
+                    ProvidersSubTab::LocalHarness => {
+                        render_local_harness_card(wb, cx).into_any_element()
+                    }
                     ProvidersSubTab::Ollama => render_ollama_card(wb, cx).into_any_element(),
                 }),
         )
 }
 
 fn render_anthropic_card(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     anth: &agentguac_core::types::SanitizedAnthropicConfig,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let cur_model = wb.provider_inputs.anthropic_model.read(cx).value().to_string();
     let display_model = wb
@@ -249,8 +258,8 @@ fn render_anthropic_card(
         });
 
     div()
-        .rounded_xl()
-        .bg(rgba(0x10151fff))
+        .rounded(px(12.))
+        .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
         .p(px(14.))
@@ -265,8 +274,8 @@ fn render_anthropic_card(
                 .child(
                     div()
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::amber_300())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
                         .child("Anthropic API"),
                 )
                 .child(
@@ -275,20 +284,20 @@ fn render_anthropic_card(
                         .py(px(2.))
                         .rounded_md()
                         .bg(if anth.has_api_key {
-                            theme::emerald_bg_soft()
+                            theme::signal_live_bg()
                         } else {
                             theme::amber_bg()
                         })
                         .border_1()
                         .border_color(if anth.has_api_key {
-                            theme::emerald_border()
+                            theme::signal_live_border()
                         } else {
                             theme::amber_border()
                         })
-                        .font_family("Consolas")
+                        .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
                         .text_color(if anth.has_api_key {
-                            theme::emerald_300()
+                            theme::signal_live_text()
                         } else {
                             theme::amber_300()
                         })
@@ -303,7 +312,6 @@ fn render_anthropic_card(
             "Anthropic API Key",
             theme::styled_secret_input(&wb.provider_inputs.anthropic_key),
         ))
-        // Model dropdown matching PWA
         .child(render_model_dropdown(
             "anth-model",
             "Model",
@@ -334,7 +342,6 @@ fn render_anthropic_card(
                     cx.notify();
                 }))
             },
-            None,
             cx,
         ))
         .child(field(
@@ -354,13 +361,17 @@ fn render_anthropic_card(
                     theme::styled_input(&wb.provider_inputs.anthropic_thinking),
                 ))),
         )
-        .child(provider_card_footer(wb.provider_testing, ProviderId::Anthropic, cx))
+        .child(provider_card_footer(
+            wb.provider_testing,
+            ProviderId::Anthropic,
+            cx,
+        ))
 }
 
 fn render_openai_sub_card(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     oai: &agentguac_core::types::SanitizedOpenAISubConfig,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let is_sub = wb.openai_mode_draft == OpenAISubMode::Subscription;
     let cur_model = wb.provider_inputs.openai_model.read(cx).value().to_string();
@@ -377,22 +388,21 @@ fn render_openai_sub_card(
             }
         });
 
-    let source_pill: Option<(&'static str, bool)> = match wb.openai_models_source.as_str() {
-        "codex-live" => Some(("LIVE CODEX", true)),
-        "api" => Some(("LIVE API", true)),
+    let source_pill: Option<&'static str> = match wb.openai_models_source.as_str() {
+        "codex-live" => Some("LIVE CODEX"),
+        "api" => Some("LIVE API"),
         _ => None,
     };
 
     div()
-        .rounded_xl()
-        .bg(rgba(0x10151fff))
+        .rounded(px(12.))
+        .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
         .p(px(14.))
         .flex()
         .flex_col()
         .gap(px(12.))
-        // Header
         .child(
             div()
                 .flex()
@@ -401,23 +411,23 @@ fn render_openai_sub_card(
                 .child(
                     div()
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::emerald_300())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
                         .child("OpenAI Sub"),
                 )
-                .when_some(source_pill, |hdr, (lbl, _)| {
+                .when_some(source_pill, |hdr, lbl| {
                     hdr.child(
                         div()
                             .px(px(6.))
                             .py(px(2.))
                             .rounded_md()
-                            .bg(theme::emerald_bg_soft())
+                            .bg(theme::signal_live_bg())
                             .border_1()
-                            .border_color(theme::emerald_border())
-                            .font_family("Consolas")
+                            .border_color(theme::signal_live_border())
+                            .font_family(theme::MONO_FONT)
                             .text_size(px(9.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::emerald_300())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::signal_live_text())
                             .child(lbl),
                     )
                 }),
@@ -428,7 +438,7 @@ fn render_openai_sub_card(
                 .w_full()
                 .p(px(3.))
                 .rounded_lg()
-                .bg(rgba(0x090c12ff))
+                .bg(theme::bg_input())
                 .border_1()
                 .border_color(theme::border_subtle())
                 .grid()
@@ -438,9 +448,6 @@ fn render_openai_sub_card(
                     ("oai-mode", 0),
                     "ChatGPT Sub (OAuth)",
                     is_sub,
-                    theme::emerald_bg(),
-                    theme::emerald_border(),
-                    theme::emerald_200(),
                     cx.listener(|this, _, _, cx| {
                         this.openai_mode_draft = OpenAISubMode::Subscription;
                         this.openai_model_dropdown_open = false;
@@ -452,9 +459,6 @@ fn render_openai_sub_card(
                     ("oai-mode", 1),
                     "OpenAI API Key",
                     !is_sub,
-                    theme::emerald_bg(),
-                    theme::emerald_border(),
-                    theme::emerald_200(),
                     cx.listener(|this, _, _, cx| {
                         this.openai_mode_draft = OpenAISubMode::ApiKey;
                         this.openai_model_dropdown_open = false;
@@ -470,16 +474,15 @@ fn render_openai_sub_card(
                     .flex()
                     .flex_col()
                     .gap(px(9.))
-                    // #0a0e16 Auth Status Card
                     .child(
                         div()
                             .px(px(11.))
                             .py(px(9.))
                             .rounded_lg()
-                            .bg(rgba(0x0a0e16ff))
+                            .bg(theme::bg_input())
                             .border_1()
                             .border_color(if oai.oauth_connected {
-                                theme::emerald_border()
+                                theme::signal_live_border()
                             } else {
                                 theme::border_subtle()
                             })
@@ -503,7 +506,7 @@ fn render_openai_sub_card(
                                                     .size(px(7.))
                                                     .rounded_full()
                                                     .bg(if oai.oauth_connected {
-                                                        theme::emerald_400()
+                                                        theme::signal_live()
                                                     } else {
                                                         theme::text_dim()
                                                     }),
@@ -511,9 +514,9 @@ fn render_openai_sub_card(
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(if oai.oauth_connected {
-                                                        theme::emerald_300()
+                                                        theme::signal_live_text()
                                                     } else {
                                                         theme::text_secondary()
                                                     })
@@ -533,11 +536,13 @@ fn render_openai_sub_card(
                                                             .px(px(5.))
                                                             .py(px(1.))
                                                             .rounded(px(4.))
-                                                            .bg(theme::emerald_bg())
-                                                            .font_family("Consolas")
+                                                            .bg(theme::bg_pill())
+                                                            .border_1()
+                                                            .border_color(theme::border_hairline())
+                                                            .font_family(theme::MONO_FONT)
                                                             .text_size(px(9.))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(theme::emerald_200())
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::text_primary())
                                                             .child(plan.to_uppercase()),
                                                     )
                                                 },
@@ -549,9 +554,9 @@ fn render_openai_sub_card(
                                             .text_size(px(10.))
                                             .text_color(theme::text_muted())
                                             .child(if oai.oauth_connected {
-                                                oai.oauth_email
-                                                    .clone()
-                                                    .unwrap_or_else(|| "ChatGPT OAuth Connected".into())
+                                                oai.oauth_email.clone().unwrap_or_else(|| {
+                                                    "ChatGPT OAuth Connected".into()
+                                                })
                                             } else if oai.codex_cli_auth_found {
                                                 "Detected ~/.codex/auth.json — click Import ~/.codex."
                                                     .into()
@@ -596,17 +601,17 @@ fn render_openai_sub_card(
                             .id("oai-browser-login")
                             .w_full()
                             .h(px(34.))
-                            .rounded_lg()
-                            .bg(rgba(0xffffffff))
+                            .rounded_full()
+                            .bg(theme::accent_solid())
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(6.))
                             .text_size(px(12.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_dark())
+                            .text_color(theme::accent_fg())
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xe2e8f0ff)))
+                            .hover(|s| s.bg(theme::accent_solid_hover()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let rt = this.tokio_rt.clone();
                                 let weak = cx.entity().downgrade();
@@ -618,7 +623,7 @@ fn render_openai_sub_card(
                                     let _ = weak.update(cx, |this, cx| match res {
                                         Ok(st) => {
                                             if let Some(ref url) = st.authorize_url {
-                                                this.open_system_url(url);
+                                                this.open_system_url(url, cx);
                                             }
                                             this.oauth_status = st;
                                             this.provider_banner = Some((
@@ -641,7 +646,7 @@ fn render_openai_sub_card(
                                 "Sign in with ChatGPT (OAuth)"
                             }),
                     )
-                    // 2-col row: Device Code Login | Import ~/.codex ✓
+                    // 2-col row: Device Code Login | Import ~/.codex
                     .child(
                         div()
                             .w_full()
@@ -653,7 +658,7 @@ fn render_openai_sub_card(
                                     .id("oai-device-start")
                                     .h(px(32.))
                                     .rounded_lg()
-                                    .bg(rgba(0x141b26ff))
+                                    .bg(theme::bg_pill())
                                     .border_1()
                                     .border_color(theme::border_hairline())
                                     .flex()
@@ -674,7 +679,10 @@ fn render_openai_sub_card(
                                                 .unwrap_or_else(|e| Err(e.to_string()));
                                             let _ = weak.update(cx, |this, cx| match res {
                                                 Ok(dc) => {
-                                                    this.open_system_url(&dc.verification_uri);
+                                                    this.open_system_url(
+                                                        &dc.verification_uri,
+                                                        cx,
+                                                    );
                                                     this.device_code = Some(dc);
                                                     cx.notify();
                                                 }
@@ -694,13 +702,13 @@ fn render_openai_sub_card(
                                     .h(px(32.))
                                     .rounded_lg()
                                     .bg(if oai.codex_cli_auth_found {
-                                        theme::emerald_bg_soft()
+                                        theme::signal_live_bg()
                                     } else {
-                                        rgba(0x141b26ff).into()
+                                        theme::bg_pill()
                                     })
                                     .border_1()
                                     .border_color(if oai.codex_cli_auth_found {
-                                        theme::emerald_border()
+                                        theme::signal_live_border()
                                     } else {
                                         theme::border_hairline()
                                     })
@@ -710,33 +718,45 @@ fn render_openai_sub_card(
                                     .text_size(px(11.))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if oai.codex_cli_auth_found {
-                                        theme::emerald_200()
+                                        theme::signal_live_text()
                                     } else {
                                         theme::text_secondary()
                                     })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_pill_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match openai_sub::import_codex_cli_auth() {
-                                            Ok(t) => {
-                                                this.provider_banner = Some((
-                                                    true,
-                                                    format!(
-                                                        "Imported ~/.codex auth ({}). Fetching live models…",
-                                                        t.email.as_deref().unwrap_or("ChatGPT")
-                                                    ),
-                                                ));
-                                                this.refresh_all_snapshots(cx);
-                                                this.refresh_openai_models_for_mode(
-                                                    OpenAISubMode::Subscription,
-                                                    cx,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                this.provider_banner = Some((false, e));
-                                                cx.notify();
-                                            }
-                                        }
+                                    .on_click(cx.listener(|_this, _, _, cx| {
+                                        let weak = cx.entity().downgrade();
+                                        cx.spawn(async move |_, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    openai_sub::import_codex_cli_auth()
+                                                })
+                                                .await;
+                                            let _ = weak.update(cx, |this, cx| match res {
+                                                Ok(t) => {
+                                                    this.provider_banner = Some((
+                                                        true,
+                                                        format!(
+                                                            "Imported ~/.codex auth ({}). Fetching live models…",
+                                                            t.email
+                                                                .as_deref()
+                                                                .unwrap_or("ChatGPT")
+                                                        ),
+                                                    ));
+                                                    this.refresh_all_snapshots(cx);
+                                                    this.refresh_openai_models_for_mode(
+                                                        OpenAISubMode::Subscription,
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    this.provider_banner = Some((false, e));
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
                                     }))
                                     .child(if oai.codex_cli_auth_found {
                                         "Import ~/.codex ✓"
@@ -753,18 +773,18 @@ fn render_openai_sub_card(
                             div()
                                 .p(px(10.))
                                 .rounded_lg()
-                                .bg(theme::sky_bg_soft())
+                                .bg(theme::bg_input())
                                 .border_1()
-                                .border_color(theme::sky_border())
+                                .border_color(theme::border_strong())
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(13.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::sky_200())
+                                        .text_color(theme::text_white())
                                         .child(format!("Code: {}", dc.user_code)),
                                 )
                                 .child(
@@ -772,11 +792,11 @@ fn render_openai_sub_card(
                                         .id("oai-device-poll")
                                         .px(px(10.))
                                         .py(px(5.))
-                                        .rounded_md()
-                                        .bg(theme::emerald_500())
+                                        .rounded_full()
+                                        .bg(theme::accent_solid())
                                         .text_size(px(11.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::text_dark())
+                                        .text_color(theme::accent_fg())
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let rt = this.tokio_rt.clone();
@@ -786,7 +806,10 @@ fn render_openai_sub_card(
                                             cx.spawn(async move |_, cx| {
                                                 let res = rt
                                                     .spawn(async move {
-                                                        openai_sub::poll_openai_device_auth(&da, &uc).await
+                                                        openai_sub::poll_openai_device_auth(
+                                                            &da, &uc,
+                                                        )
+                                                        .await
                                                     })
                                                     .await
                                                     .unwrap_or_else(|e| Err(e.to_string()));
@@ -795,7 +818,7 @@ fn render_openai_sub_card(
                                                         this.device_code = None;
                                                         this.provider_banner = Some((
                                                             true,
-                                                            "Device sign-in complete! Loading live models…".into(),
+                                                            "Device sign-in complete. Loading live models…".into(),
                                                         ));
                                                         this.refresh_all_snapshots(cx);
                                                         this.refresh_openai_models_for_mode(
@@ -824,7 +847,6 @@ fn render_openai_sub_card(
                                 ),
                         )
                     })
-                    // Optional pasted OAuth token
                     .child(field(
                         "Or Paste OAuth Access Token (optional)",
                         theme::styled_secret_input(&wb.provider_inputs.openai_oauth_token),
@@ -848,7 +870,6 @@ fn render_openai_sub_card(
                     )),
             )
         })
-        // Model Dropdown (Live ChatGPT Codex / OpenAI Models + Custom entry)
         .child(render_model_dropdown(
             "oai-model",
             "Model",
@@ -858,10 +879,10 @@ fn render_openai_sub_card(
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(4.))
-                    .bg(theme::bg_white_03())
+                    .bg(theme::bg_pill())
                     .border_1()
                     .border_color(theme::border_subtle())
-                    .font_family("Consolas")
+                    .font_family(theme::MONO_FONT)
                     .text_size(px(9.))
                     .text_color(theme::text_muted())
                     .cursor_pointer()
@@ -899,30 +920,32 @@ fn render_openai_sub_card(
                     cx.notify();
                 }))
             },
-            None,
             cx,
         ))
-        .child(provider_card_footer(wb.provider_testing, ProviderId::OpenAISub, cx))
+        .child(provider_card_footer(
+            wb.provider_testing,
+            ProviderId::OpenAISub,
+            cx,
+        ))
 }
 
 fn render_local_harness_card(
-    wb: &AgentGuacWorkbench,
-    cx: &mut Context<AgentGuacWorkbench>,
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let is_mcp = wb.harness_mode_draft == HarnessMode::Mcp;
     let is_custom = wb.harness_preset_draft == HarnessPreset::Custom;
     let timeout_summary = format_timeout_summary(wb.harness_timeout_ms_draft);
 
     div()
-        .rounded_xl()
-        .bg(rgba(0x10151fff))
+        .rounded(px(12.))
+        .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
         .p(px(14.))
         .flex()
         .flex_col()
         .gap(px(12.))
-        // Header
         .child(
             div()
                 .flex()
@@ -931,8 +954,8 @@ fn render_local_harness_card(
                 .child(
                     div()
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::violet_300())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
                         .child("Local CLI Harness"),
                 )
                 .child(
@@ -955,7 +978,6 @@ fn render_local_harness_card(
                         .child("Rescan"),
                 ),
         )
-        // Vertical Clickable Detected Harnesses List (Matches ProvidersTab.tsx!)
         .child(
             div()
                 .flex()
@@ -980,13 +1002,13 @@ fn render_local_harness_card(
                         .py(px(8.))
                         .rounded_lg()
                         .bg(if active {
-                            rgba(0x8b5cf624)
+                            theme::bg_tab_active()
                         } else {
-                            rgba(0x0b0f17ff)
+                            theme::bg_input()
                         })
                         .border_1()
                         .border_color(if active {
-                            rgba(0xa78bfa80).into()
+                            theme::border_strong()
                         } else {
                             theme::border_subtle()
                         })
@@ -995,7 +1017,7 @@ fn render_local_harness_card(
                         .justify_between()
                         .gap(px(8.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(rgba(0xa78bfa66)))
+                        .hover(|s| s.border_color(theme::border_strong()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.harness_preset_draft = preset;
                             cx.notify();
@@ -1029,11 +1051,13 @@ fn render_local_harness_card(
                                                     .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(4.))
-                                                    .bg(theme::emerald_bg())
-                                                    .font_family("Consolas")
+                                                    .bg(theme::bg_pill())
+                                                    .border_1()
+                                                    .border_color(theme::border_hairline())
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(9.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::emerald_300())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_secondary())
                                                     .child("MCP"),
                                             )
                                         }),
@@ -1041,7 +1065,7 @@ fn render_local_harness_card(
                                 .child(
                                     div()
                                         .truncate()
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(theme::text_dim())
                                         .child(subtitle),
@@ -1054,28 +1078,27 @@ fn render_local_harness_card(
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .bg(if h.found {
-                                    theme::emerald_bg_soft()
+                                    theme::signal_live_bg()
                                 } else {
                                     theme::bg_white_03()
                                 })
                                 .border_1()
                                 .border_color(if h.found {
-                                    theme::emerald_border()
+                                    theme::signal_live_border()
                                 } else {
                                     theme::border_subtle()
                                 })
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(9.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if h.found {
-                                    theme::emerald_300()
+                                    theme::signal_live_text()
                                 } else {
                                     theme::text_dim()
                                 })
                                 .child(if h.found { "INSTALLED" } else { "MISSING" }),
                         )
                 }))
-                // Custom CLI Harness card
                 .child(
                     div()
                         .id("harness-row-custom")
@@ -1084,13 +1107,13 @@ fn render_local_harness_card(
                         .py(px(8.))
                         .rounded_lg()
                         .bg(if is_custom {
-                            rgba(0x8b5cf624)
+                            theme::bg_tab_active()
                         } else {
-                            rgba(0x0b0f17ff)
+                            theme::bg_input()
                         })
                         .border_1()
                         .border_color(if is_custom {
-                            rgba(0xa78bfa80).into()
+                            theme::border_strong()
                         } else {
                             theme::border_subtle()
                         })
@@ -1098,7 +1121,7 @@ fn render_local_harness_card(
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
-                        .hover(|s| s.border_color(rgba(0xa78bfa66)))
+                        .hover(|s| s.border_color(theme::border_strong()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.harness_preset_draft = HarnessPreset::Custom;
                             cx.notify();
@@ -1121,7 +1144,7 @@ fn render_local_harness_card(
                                 )
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(theme::text_dim())
                                         .child("Custom command template with {{prompt}}"),
@@ -1132,23 +1155,22 @@ fn render_local_harness_card(
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(4.))
-                                .bg(theme::violet_bg())
+                                .bg(theme::bg_pill())
                                 .border_1()
-                                .border_color(theme::violet_border())
-                                .font_family("Consolas")
+                                .border_color(theme::border_hairline())
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(9.))
-                                .text_color(theme::violet_300())
+                                .text_color(theme::text_secondary())
                                 .child("CUSTOM"),
                         ),
                 ),
         )
-        // 2-col Violet Segmented Switcher: MCP Native Tools | Vision-Loop JSON
         .child(
             div()
                 .w_full()
                 .p(px(3.))
                 .rounded_lg()
-                .bg(rgba(0x090c12ff))
+                .bg(theme::bg_input())
                 .border_1()
                 .border_color(theme::border_subtle())
                 .grid()
@@ -1158,9 +1180,6 @@ fn render_local_harness_card(
                     ("hmode", 0),
                     "MCP Native Tools",
                     is_mcp,
-                    rgba(0x8b5cf62e).into(),
-                    rgba(0xa78bfa77).into(),
-                    theme::violet_300(),
                     cx.listener(|this, _, _, cx| {
                         this.harness_mode_draft = HarnessMode::Mcp;
                         cx.notify();
@@ -1170,16 +1189,12 @@ fn render_local_harness_card(
                     ("hmode", 1),
                     "Vision-Loop JSON",
                     !is_mcp,
-                    rgba(0x8b5cf62e).into(),
-                    rgba(0xa78bfa77).into(),
-                    theme::violet_300(),
                     cx.listener(|this, _, _, cx| {
                         this.harness_mode_draft = HarnessMode::VisionLoop;
                         cx.notify();
                     }),
                 )),
         )
-        // 2-col row: Model Override | Extra CLI Args
         .child(
             div()
                 .flex()
@@ -1199,11 +1214,10 @@ fn render_local_harness_card(
                 theme::styled_input(&wb.provider_inputs.harness_custom_cmd),
             ))
         })
-        // #0b0f17 Run Timeout sub-card (Matches ProvidersTab.tsx — no clunky Set Mins button!)
         .child(
             div()
                 .rounded_lg()
-                .bg(rgba(0x0b0f17ff))
+                .bg(theme::bg_input())
                 .border_1()
                 .border_color(theme::border_subtle())
                 .p(px(10.))
@@ -1224,10 +1238,10 @@ fn render_local_harness_card(
                         )
                         .child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(11.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::violet_300())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
                                 .child(timeout_summary),
                         ),
                 )
@@ -1245,31 +1259,39 @@ fn render_local_harness_card(
                                 .py(px(4.))
                                 .rounded_md()
                                 .bg(if active {
-                                    rgba(0x8b5cf62e).into()
+                                    theme::accent_solid()
                                 } else {
                                     theme::bg_pill()
                                 })
                                 .border_1()
                                 .border_color(if active {
-                                    rgba(0xa78bfa80).into()
+                                    theme::accent_solid()
                                 } else {
                                     theme::border_subtle()
                                 })
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if active {
-                                    theme::violet_300()
+                                    theme::accent_fg()
                                 } else {
                                     theme::text_muted()
                                 })
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .hover(|s| {
+                                    if active {
+                                        s.bg(theme::accent_solid_hover())
+                                    } else {
+                                        s.bg(theme::bg_pill_hover())
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.harness_timeout_ms_draft = ms;
-                                    this.provider_inputs.harness_custom_mins.update(cx, |st, cx| {
-                                        st.set_value((ms / 60_000).to_string(), window, cx)
-                                    });
+                                    this.provider_inputs
+                                        .harness_custom_mins
+                                        .update(cx, |st, cx| {
+                                            st.set_value((ms / 60_000).to_string(), window, cx)
+                                        });
                                     cx.notify();
                                 }))
                                 .child(tp.label)
@@ -1304,8 +1326,8 @@ fn render_local_harness_card(
 }
 
 fn render_ollama_card(
-    wb: &AgentGuacWorkbench,
-    cx: &mut Context<AgentGuacWorkbench>,
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let ol_online = wb
         .ollama_discovery
@@ -1320,15 +1342,14 @@ fn render_ollama_card(
     let cur_model = wb.provider_inputs.ollama_model.read(cx).value().to_string();
 
     div()
-        .rounded_xl()
-        .bg(rgba(0x10151fff))
+        .rounded(px(12.))
+        .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
         .p(px(14.))
         .flex()
         .flex_col()
         .gap(px(12.))
-        // Header
         .child(
             div()
                 .flex()
@@ -1337,8 +1358,8 @@ fn render_ollama_card(
                 .child(
                     div()
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::sky_300())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
                         .child("Local Ollama"),
                 )
                 .child(
@@ -1352,21 +1373,21 @@ fn render_ollama_card(
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .bg(if ol_online {
-                                    theme::emerald_bg_soft()
+                                    theme::signal_live_bg()
                                 } else {
                                     theme::rose_bg()
                                 })
                                 .border_1()
                                 .border_color(if ol_online {
-                                    theme::emerald_border()
+                                    theme::signal_live_border()
                                 } else {
                                     theme::rose_border()
                                 })
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(9.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if ol_online {
-                                    theme::emerald_300()
+                                    theme::signal_live_text()
                                 } else {
                                     theme::rose_300()
                                 })
@@ -1392,7 +1413,6 @@ fn render_ollama_card(
                         ),
                 ),
         )
-        // 3-col row: Ollama Base URL + num_ctx
         .child(
             div()
                 .flex()
@@ -1416,7 +1436,6 @@ fn render_ollama_card(
                         )),
                 ),
         )
-        // Installed Models clickable cards (Matches ProvidersTab.tsx!)
         .child(
             div()
                 .flex()
@@ -1424,10 +1443,10 @@ fn render_ollama_card(
                 .gap(px(6.))
                 .child(
                     div()
-                        .font_family("Consolas")
+                        .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_dim())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_muted())
                         .child(format!("INSTALLED MODELS ({})", ol_models.len())),
                 )
                 .when(ol_models.is_empty(), |col| {
@@ -1436,7 +1455,7 @@ fn render_ollama_card(
                             .px(px(10.))
                             .py(px(10.))
                             .rounded_lg()
-                            .bg(rgba(0x0b0f17ff))
+                            .bg(theme::bg_input())
                             .border_1()
                             .border_color(theme::border_subtle())
                             .text_size(px(11.))
@@ -1459,13 +1478,13 @@ fn render_ollama_card(
                         .py(px(8.))
                         .rounded_lg()
                         .bg(if active {
-                            theme::sky_bg_soft()
+                            theme::bg_tab_active()
                         } else {
-                            rgba(0x0b0f17ff).into()
+                            theme::bg_input()
                         })
                         .border_1()
                         .border_color(if active {
-                            theme::sky_border()
+                            theme::border_strong()
                         } else {
                             theme::border_subtle()
                         })
@@ -1474,7 +1493,7 @@ fn render_ollama_card(
                         .justify_between()
                         .gap(px(8.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(theme::sky_border()))
+                        .hover(|s| s.border_color(theme::border_strong()))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.provider_inputs
                                 .ollama_model
@@ -1499,11 +1518,11 @@ fn render_ollama_card(
                                 .child(
                                     div()
                                         .truncate()
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(11.))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if active {
-                                            theme::sky_200()
+                                            theme::text_white()
                                         } else {
                                             theme::text_primary()
                                         })
@@ -1517,22 +1536,22 @@ fn render_ollama_card(
                                         .when(m.capabilities.vision, |r| {
                                             r.child(cap_badge(
                                                 "VISION",
-                                                theme::emerald_bg(),
-                                                theme::emerald_300(),
+                                                theme::signal_live_bg(),
+                                                theme::signal_live_text(),
                                             ))
                                         })
                                         .when(m.capabilities.tools, |r| {
                                             r.child(cap_badge(
                                                 "TOOLS",
-                                                theme::sky_bg(),
-                                                theme::sky_300(),
+                                                theme::bg_pill(),
+                                                theme::text_secondary(),
                                             ))
                                         })
                                         .when(m.capabilities.thinking, |r| {
                                             r.child(cap_badge(
                                                 "THINK",
-                                                theme::violet_bg(),
-                                                theme::violet_300(),
+                                                theme::bg_pill(),
+                                                theme::text_secondary(),
                                             ))
                                         }),
                                 ),
@@ -1541,7 +1560,7 @@ fn render_ollama_card(
                             card.child(
                                 div()
                                     .flex_none()
-                                    .font_family("Consolas")
+                                    .font_family(theme::MONO_FONT)
                                     .text_size(px(10.))
                                     .text_color(theme::text_dim())
                                     .child(sz),
@@ -1549,7 +1568,6 @@ fn render_ollama_card(
                         })
                 })),
         )
-        // Pull model row
         .child(
             div()
                 .flex()
@@ -1566,17 +1584,17 @@ fn render_ollama_card(
                         .h(px(34.))
                         .px(px(14.))
                         .rounded_lg()
-                        .bg(theme::sky_bg())
+                        .bg(theme::bg_pill())
                         .border_1()
-                        .border_color(theme::sky_border())
+                        .border_color(theme::border_hairline())
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::sky_200())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_primary())
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::sky_bg_soft()))
+                        .hover(|s| s.bg(theme::bg_pill_hover()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let model = this
                                 .provider_inputs
@@ -1624,7 +1642,11 @@ fn render_ollama_card(
                         .child("Pull"),
                 ),
         )
-        .child(provider_card_footer(wb.provider_testing, ProviderId::Ollama, cx))
+        .child(provider_card_footer(
+            wb.provider_testing,
+            ProviderId::Ollama,
+            cx,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1642,10 +1664,9 @@ fn render_model_dropdown(
     on_toggle_custom: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     mut make_pick_handler: impl FnMut(
         String,
-        &mut Context<AgentGuacWorkbench>,
+        &mut Context<VersyxDeskWorkbench>,
     ) -> Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>,
-    _unused: Option<()>,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let mut col = div()
         .flex()
@@ -1675,10 +1696,10 @@ fn render_model_dropdown(
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(4.))
-                                .bg(theme::bg_white_03())
+                                .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(theme::border_subtle())
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(9.))
                                 .text_color(theme::text_muted())
                                 .cursor_pointer()
@@ -1694,7 +1715,6 @@ fn render_model_dropdown(
         return col;
     }
 
-    // Crisp dark dropdown trigger matching the PWA select control
     col = col.child(
         div()
             .id((id_prefix, 901usize))
@@ -1705,21 +1725,21 @@ fn render_model_dropdown(
             .bg(theme::bg_input())
             .border_1()
             .border_color(if is_open {
-                theme::emerald_border()
+                theme::border_strong()
             } else {
-                rgba(0xffffff24).into()
+                theme::border_hairline()
             })
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.))
             .cursor_pointer()
-            .hover(|s| s.border_color(rgba(0xffffff38)))
+            .hover(|s| s.border_color(theme::border_strong()))
             .on_click(on_toggle_open)
             .child(
                 div()
                     .truncate()
-                    .font_family("Consolas")
+                    .font_family(theme::MONO_FONT)
                     .text_size(px(12.))
                     .text_color(theme::text_primary())
                     .child(display_label.to_string()),
@@ -1732,28 +1752,19 @@ fn render_model_dropdown(
     );
 
     if is_open {
-        let mut menu = div()
-            .w_full()
-            .rounded(px(8.))
-            .bg(rgba(0x0a0d14ff))
-            .border_1()
-            .border_color(rgba(0xffffff28))
-            .shadow_md()
-            .overflow_hidden()
-            .flex()
-            .flex_col();
+        let mut inner = div().w_full().flex().flex_col();
 
         for (ix, m) in models.iter().enumerate() {
             let selected = m.id == current_id;
             let handler = make_pick_handler(m.id.clone(), cx);
-            menu = menu.child(
+            inner = inner.child(
                 div()
                     .id((id_prefix, ix))
                     .w_full()
                     .px(px(11.))
                     .py(px(7.))
                     .bg(if selected {
-                        theme::blue_600()
+                        theme::accent_solid()
                     } else {
                         rgba(0x00000000).into()
                     })
@@ -1764,33 +1775,37 @@ fn render_model_dropdown(
                     .cursor_pointer()
                     .hover(|s| {
                         if selected {
-                            s.bg(theme::blue_600())
+                            s.bg(theme::accent_solid_hover())
                         } else {
-                            s.bg(rgba(0x1b2436ff))
+                            s.bg(theme::bg_pill_hover())
                         }
                     })
                     .on_click(move |ev, win, app| handler(ev, win, app))
                     .child(
                         div()
                             .truncate()
-                            .font_family("Consolas")
+                            .font_family(theme::MONO_FONT)
                             .text_size(px(12.))
                             .font_weight(if selected {
                                 gpui::FontWeight::SEMIBOLD
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
-                            .text_color(theme::text_white())
+                            .text_color(if selected {
+                                theme::accent_fg()
+                            } else {
+                                theme::text_primary()
+                            })
                             .child(m.display_name.clone()),
                     )
                     .when(m.display_name != m.id, |row| {
                         row.child(
                             div()
                                 .flex_none()
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(10.))
                                 .text_color(if selected {
-                                    rgba(0xffffffcc).into()
+                                    rgba(0x060606b0).into()
                                 } else {
                                     theme::text_dim()
                                 })
@@ -1801,7 +1816,7 @@ fn render_model_dropdown(
         }
 
         if models.is_empty() {
-            menu = menu.child(
+            inner = inner.child(
                 div()
                     .px(px(11.))
                     .py(px(8.))
@@ -1811,7 +1826,27 @@ fn render_model_dropdown(
             );
         }
 
-        col = col.child(menu);
+        // Scrollable height cap prevents long model lists from pushing Save/Test off-screen
+        col = col.child(
+            div()
+                .w_full()
+                .max_h(px(220.))
+                .rounded(px(8.))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id((id_prefix, 902usize))
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .child(inner),
+                ),
+        );
     }
 
     col
@@ -1820,7 +1855,7 @@ fn render_model_dropdown(
 fn provider_card_footer(
     testing: bool,
     provider: ProviderId,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     div()
         .pt(px(2.))
@@ -1832,17 +1867,17 @@ fn provider_card_footer(
                 .id("prov-save-use")
                 .flex_1()
                 .h(px(34.))
-                .rounded_lg()
-                .bg(theme::emerald_500())
+                .rounded_full()
+                .bg(theme::accent_solid())
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text_dark())
+                .text_color(theme::accent_fg())
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::emerald_400()))
+                .hover(|s| s.bg(theme::accent_solid_hover()))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.save_provider_settings(window, cx);
                 }))
@@ -1853,10 +1888,10 @@ fn provider_card_footer(
                 .id("prov-test-btn")
                 .h(px(34.))
                 .px(px(14.))
-                .rounded_lg()
-                .bg(rgba(0x141b26ff))
+                .rounded_full()
+                .bg(theme::bg_pill())
                 .border_1()
-                .border_color(rgba(0xffffff1f))
+                .border_color(theme::border_hairline())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1864,7 +1899,7 @@ fn provider_card_footer(
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme::text_primary())
                 .cursor_pointer()
-                .hover(|s| s.bg(rgba(0x1c2536ff)))
+                .hover(|s| s.bg(theme::bg_pill_hover()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.test_provider_connection(provider, cx);
                 }))
@@ -1876,9 +1911,6 @@ fn seg_btn(
     id: (&'static str, usize),
     label: &'static str,
     active: bool,
-    active_bg: gpui::Hsla,
-    active_border: gpui::Hsla,
-    active_text: gpui::Hsla,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -1886,13 +1918,13 @@ fn seg_btn(
         .h(px(28.))
         .rounded_md()
         .bg(if active {
-            active_bg
+            theme::bg_tab_active()
         } else {
             rgba(0x00000000).into()
         })
         .border_1()
         .border_color(if active {
-            active_border
+            theme::border_strong()
         } else {
             rgba(0x00000000).into()
         })
@@ -1906,7 +1938,7 @@ fn seg_btn(
             gpui::FontWeight::MEDIUM
         })
         .text_color(if active {
-            active_text
+            theme::text_white()
         } else {
             theme::text_muted()
         })
@@ -1928,9 +1960,9 @@ fn cap_badge(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoEl
         .py(px(1.))
         .rounded(px(4.))
         .bg(bg)
-        .font_family("Consolas")
+        .font_family(theme::MONO_FONT)
         .text_size(px(9.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(label)
 }

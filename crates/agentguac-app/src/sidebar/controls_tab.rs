@@ -1,5 +1,6 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme;
+use agentguac_core::guac::guardrails::normalize_hotkey_signature;
 use agentguac_core::guac::keysyms::WINDOWS_SHORTCUTS;
 use agentguac_core::store::config::CONFIG_STORE;
 use gpui::{
@@ -17,22 +18,12 @@ const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
 ];
 
 pub fn render_controls_tab(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     _window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
-    let active_host = wb
-        .active_session
-        .as_ref()
-        .and_then(|s| CONFIG_STORE.get_host(&s.host.id));
-    let saved_regions = active_host
-        .as_ref()
-        .and_then(|h| h.saved_regions.clone())
-        .unwrap_or_default();
-    let guardrails = active_host
-        .as_ref()
-        .and_then(|h| h.guardrails.clone())
-        .unwrap_or_default();
+    let saved_regions = &wb.active_host_regions;
+    let guardrails = &wb.active_host_guardrails;
     let has_session = wb.active_session.is_some();
 
     let mcp_url = format!("http://127.0.0.1:{}/mcp", wb.server_port);
@@ -70,7 +61,7 @@ pub fn render_controls_tab(
                                     .px(px(9.))
                                     .py(px(7.))
                                     .rounded_lg()
-                                    .bg(theme::bg_white_03())
+                                    .bg(theme::bg_input())
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .flex()
@@ -78,8 +69,8 @@ pub fn render_controls_tab(
                                     .gap(px(2.))
                                     .cursor_pointer()
                                     .hover(|s| {
-                                        s.bg(theme::bg_white_06())
-                                            .border_color(theme::sky_border())
+                                        s.bg(theme::bg_card_hover())
+                                            .border_color(theme::border_strong())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.send_human_hotkey(keys, cx);
@@ -93,9 +84,9 @@ pub fn render_controls_tab(
                                     )
                                     .child(
                                         div()
-                                            .font_family("Consolas")
+                                            .font_family(theme::MONO_FONT)
                                             .text_size(px(10.))
-                                            .text_color(theme::sky_300())
+                                            .text_color(theme::text_muted())
                                             .child(sc.combo),
                                     )
                             })),
@@ -151,15 +142,15 @@ pub fn render_controls_tab(
                                                     .id("ctrl-paste-btn")
                                                     .px(px(10.))
                                                     .py(px(5.))
-                                                    .rounded_lg()
-                                                    .bg(theme::sky_bg_soft())
+                                                    .rounded_full()
+                                                    .bg(theme::bg_pill())
                                                     .border_1()
-                                                    .border_color(theme::sky_border())
+                                                    .border_color(theme::border_hairline())
                                                     .text_size(px(11.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::sky_300())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_primary())
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::sky_bg()))
+                                                    .hover(|s| s.bg(theme::bg_pill_hover()))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(true, window, cx);
                                                     }))
@@ -168,15 +159,15 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id("ctrl-type-btn")
-                                                    .px(px(10.))
+                                                    .px(px(11.))
                                                     .py(px(5.))
-                                                    .rounded_lg()
-                                                    .bg(theme::emerald_500())
+                                                    .rounded_full()
+                                                    .bg(theme::accent_solid())
                                                     .text_size(px(11.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::text_dark())
+                                                    .text_color(theme::accent_fg())
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::emerald_400()))
+                                                    .hover(|s| s.bg(theme::accent_solid_hover()))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(false, window, cx);
                                                     }))
@@ -186,23 +177,22 @@ pub fn render_controls_tab(
                             ),
                     ),
                 )
-                // ---------------- 3. FILE TRANSFER (AGENTGUAC RDP DRIVE) ----------------
+                // ---------------- 3. FILE TRANSFER (VERSYXDESK DRIVE) ----------------
                 .child(
                     section_card(
-                        "File Transfer (AgentGuac Drive)",
+                        "File Transfer (VersyxDesk Drive)",
                         Some(
                             div()
                                 .id("ctrl-upload")
                                 .px(px(9.))
                                 .py(px(4.))
-                                .rounded_md()
-                                .bg(theme::emerald_bg())
-                                .border_1()
-                                .border_color(theme::emerald_border())
+                                .rounded_full()
+                                .bg(theme::accent_solid())
                                 .text_size(px(10.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::emerald_300())
+                                .text_color(theme::accent_fg())
                                 .cursor_pointer()
+                                .hover(|s| s.bg(theme::accent_solid_hover()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_and_upload_file(cx);
                                 }))
@@ -231,7 +221,7 @@ pub fn render_controls_tab(
                                     .px(px(8.))
                                     .py(px(5.))
                                     .rounded_md()
-                                    .bg(theme::bg_white_03())
+                                    .bg(theme::bg_input())
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .flex()
@@ -247,12 +237,12 @@ pub fn render_controls_tab(
                                             .child(
                                                 Icon::new(IconName::File)
                                                     .size(px(12.))
-                                                    .text_color(theme::sky_400()),
+                                                    .text_color(theme::text_muted()),
                                             )
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .font_family("Consolas")
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(11.))
                                                     .text_color(theme::text_primary())
                                                     .child(f.name.clone()),
@@ -265,7 +255,7 @@ pub fn render_controls_tab(
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(10.))
                                                     .text_color(theme::text_dim())
                                                     .child(format!("{} KB", f.size.div_ceil(1024))),
@@ -278,12 +268,10 @@ pub fn render_controls_tab(
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme::rose_bg()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(ref s) = this.active_session
-                                                            && let Some(path) = s.get_transferred_file_path(&fname)
-                                                        {
-                                                            let _ = std::fs::remove_file(path);
-                                                            this.refresh_all_snapshots(cx);
-                                                        }
+                                                        this.delete_transferred_file(
+                                                            fname.clone(),
+                                                            cx,
+                                                        );
                                                     }))
                                                     .child(
                                                         Icon::new(IconName::Close)
@@ -320,24 +308,22 @@ pub fn render_controls_tab(
                                             .h(px(32.))
                                             .px(px(12.))
                                             .rounded_lg()
-                                            .bg(theme::sky_bg_soft())
-                                            .border_1()
-                                            .border_color(theme::sky_border())
+                                            .bg(theme::accent_solid())
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .text_size(px(11.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::sky_300())
+                                            .text_color(theme::accent_fg())
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(theme::sky_bg()))
+                                            .hover(|s| s.bg(theme::accent_solid_hover()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_saved_region(window, cx);
                                             }))
                                             .child("Save"),
                                     ),
                             )
-                            .children(saved_regions.into_iter().enumerate().map(|(ix, reg)| {
+                            .children(saved_regions.iter().enumerate().map(|(ix, reg)| {
                                 let rname = reg.name.clone();
                                 let rname_del = reg.name.clone();
                                 let coords = format!("{}×{} @ ({}, {})", reg.width, reg.height, reg.x, reg.y);
@@ -345,7 +331,7 @@ pub fn render_controls_tab(
                                     .px(px(8.))
                                     .py(px(5.))
                                     .rounded_md()
-                                    .bg(theme::bg_white_03())
+                                    .bg(theme::bg_input())
                                     .border_1()
                                     .border_color(theme::border_subtle())
                                     .flex()
@@ -360,14 +346,14 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .font_family("Consolas")
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(11.))
-                                                    .text_color(theme::sky_300())
-                                                    .child(reg.name),
+                                                    .text_color(theme::text_primary())
+                                                    .child(reg.name.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(10.))
                                                     .text_color(theme::text_dim())
                                                     .child(coords),
@@ -420,10 +406,10 @@ pub fn render_controls_tab(
                             })),
                     ),
                 )
-                // ---------------- 5. AGENT GUARDRAILS (#141310 Amber Card) ----------------
+                // ---------------- 5. AGENT GUARDRAILS ----------------
                 .child(
                     div()
-                        .rounded_xl()
+                        .rounded(px(12.))
                         .bg(theme::bg_guardrail_card())
                         .border_1()
                         .border_color(theme::amber_border())
@@ -444,12 +430,12 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .text_size(px(11.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::amber_200())
                                         .child("Agent Guardrails (Blocked for AI / MCP)"),
                                 ),
                         )
-                        // Quick Toggle Blocked Hotkey Presets
+                        // Quick Toggle Blocked Hotkey Presets (normalized comparison!)
                         .child(
                             div()
                                 .flex()
@@ -457,8 +443,13 @@ pub fn render_controls_tab(
                                 .gap(px(6.))
                                 .children(GUARDRAIL_HOTKEY_PRESETS.into_iter().enumerate().map(
                                     |(ix, (sig, label))| {
-                                        let active =
-                                            guardrails.blocked_hotkeys.iter().any(|k| k == sig);
+                                        let norm_sig = normalize_hotkey_signature(sig);
+                                        let active = guardrails
+                                            .blocked_hotkeys
+                                            .iter()
+                                            .any(|k| {
+                                                normalize_hotkey_signature(k.as_str()) == norm_sig
+                                            });
                                         div()
                                             .id(("gr-preset", ix))
                                             .px(px(8.))
@@ -467,7 +458,7 @@ pub fn render_controls_tab(
                                             .bg(if active {
                                                 theme::amber_bg()
                                             } else {
-                                                theme::bg_white_03()
+                                                theme::bg_input()
                                             })
                                             .border_1()
                                             .border_color(if active {
@@ -527,7 +518,7 @@ pub fn render_controls_tab(
                                         .child("Block"),
                                 ),
                         )
-                        // Protected No-Click Zones
+                        // Protected No-Click Zones (deleted by exact index!)
                         .child(
                             div()
                                 .pt(px(8.))
@@ -538,8 +529,9 @@ pub fn render_controls_tab(
                                 .gap(px(8.))
                                 .child(
                                     div()
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::amber_300())
                                         .child("PROTECTED NO-CLICK ZONES"),
                                 )
@@ -575,20 +567,19 @@ pub fn render_controls_tab(
                                                 .child("Add"),
                                         ),
                                 )
-                                .children(guardrails.protected_zones.into_iter().enumerate().map(
+                                .children(guardrails.protected_zones.iter().enumerate().map(
                                     |(ix, z)| {
-                                        let zname = z.name.clone();
                                         div()
                                             .px(px(8.))
                                             .py(px(4.))
                                             .rounded_md()
-                                            .bg(theme::bg_white_03())
+                                            .bg(theme::bg_input())
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
+                                                    .font_family(theme::MONO_FONT)
                                                     .text_size(px(10.))
                                                     .text_color(theme::amber_200())
                                                     .child(format!(
@@ -602,19 +593,7 @@ pub fn render_controls_tab(
                                                     .p(px(2.))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(ref s) = this.active_session {
-                                                            let mut cur = CONFIG_STORE
-                                                                .get_host(&s.host.id)
-                                                                .and_then(|h| h.guardrails)
-                                                                .unwrap_or_default();
-                                                            cur.protected_zones.retain(|p| p.name != zname);
-                                                            let _ = CONFIG_STORE.update_host_guardrails(
-                                                                &s.host.id,
-                                                                None,
-                                                                Some(cur.protected_zones),
-                                                            );
-                                                            this.refresh_all_snapshots(cx);
-                                                        }
+                                                        this.remove_protected_zone(ix, cx);
                                                     }))
                                                     .child(
                                                         Icon::new(IconName::Close)
@@ -665,16 +644,15 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-replay")
-                                        .px(px(8.))
+                                        .px(px(9.))
                                         .py(px(3.))
-                                        .rounded_md()
-                                        .bg(theme::emerald_bg())
-                                        .border_1()
-                                        .border_color(theme::emerald_border())
+                                        .rounded_full()
+                                        .bg(theme::accent_solid())
                                         .text_size(px(10.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::emerald_300())
+                                        .text_color(theme::accent_fg())
                                         .cursor_pointer()
+                                        .hover(|s| s.bg(theme::accent_solid_hover()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.replay_recorded_actions(cx);
                                         }))
@@ -683,10 +661,10 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-rec-clear")
-                                        .px(px(7.))
+                                        .px(px(8.))
                                         .py(px(3.))
-                                        .rounded_md()
-                                        .bg(theme::bg_white_03())
+                                        .rounded_full()
+                                        .bg(theme::bg_pill())
                                         .border_1()
                                         .border_color(theme::border_subtle())
                                         .text_size(px(10.))
@@ -719,8 +697,8 @@ pub fn render_controls_tab(
                                     .px(px(8.))
                                     .py(px(4.))
                                     .rounded_md()
-                                    .bg(theme::bg_white_03())
-                                    .font_family("Consolas")
+                                    .bg(theme::bg_input())
+                                    .font_family(theme::MONO_FONT)
                                     .text_size(px(10.))
                                     .text_color(theme::text_secondary())
                                     .child(rec.label.clone())
@@ -736,7 +714,7 @@ fn section_card(
     body: impl IntoElement,
 ) -> impl IntoElement {
     div()
-        .rounded_xl()
+        .rounded(px(12.))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -753,7 +731,7 @@ fn section_card(
                 .child(
                     div()
                         .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_primary())
                         .child(title),
                 )
@@ -763,12 +741,12 @@ fn section_card(
 }
 
 fn copy_snippet_row(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     ix: usize,
     tag: &'static str,
     label: &'static str,
     value: String,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let copied = wb.is_copied(tag);
     let val_copy = value.clone();
@@ -797,9 +775,9 @@ fn copy_snippet_row(
                 .child(
                     div()
                         .truncate()
-                        .font_family("Consolas")
+                        .font_family(theme::MONO_FONT)
                         .text_size(px(10.))
-                        .text_color(theme::emerald_300())
+                        .text_color(theme::text_primary())
                         .child(value),
                 ),
         )
@@ -810,10 +788,12 @@ fn copy_snippet_row(
                 .px(px(7.))
                 .py(px(3.))
                 .rounded_md()
-                .bg(theme::bg_white_06())
+                .bg(theme::bg_pill())
+                .border_1()
+                .border_color(theme::border_hairline())
                 .text_size(px(10.))
                 .text_color(if copied {
-                    theme::emerald_300()
+                    theme::signal_live_text()
                 } else {
                     theme::text_secondary()
                 })

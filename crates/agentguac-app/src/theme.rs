@@ -1,12 +1,19 @@
 use agentguac_core::guac::keysyms::resolve_keysym;
 use agentguac_core::types::RgbaFrame;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui::{App, Entity, Hsla, Keystroke, RenderImage, Styled as _, Window, px, rgba};
+use gpui::{
+    App, Bounds, Corners, Entity, Hsla, IntoElement, Keystroke, PathBuilder, RenderImage,
+    Styled as _, Window, canvas, fill, point, px, rgba, size,
+};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{Theme, ThemeMode};
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::sync::Arc;
+
+pub const UI_FONT: &str = "Geist";
+pub const MONO_FONT: &str = "Geist Mono";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
@@ -31,141 +38,128 @@ pub enum ProvidersSubTab {
     Ollama,
 }
 
-// ==================== Exact AgentGuac Studio Dark Palette ====================
+// ==================== Official Versyx Digital Monochrome Palette ====================
+// Reference: https://versyx.digital/branding.html — "Light is the accent."
+// Canvas #060606 · Surface #0e0e0e · Raised #171717 · Line #2f2f2f / #1b1b1b
+// Text #ececec · Secondary #bdbdbd · Supporting #9a9a9a · Signal #f2f2f2
 
 pub fn bg_app() -> Hsla {
-    rgba(0x090b0fff).into()
+    rgba(0x060606ff).into()
 }
 
 pub fn bg_stage() -> Hsla {
-    rgba(0x07090dff).into()
+    rgba(0x060606ff).into()
 }
 
 pub fn bg_topbar() -> Hsla {
-    rgba(0x0d1118ff).into()
+    rgba(0x0e0e0eff).into()
 }
 
 pub fn bg_tabbar() -> Hsla {
-    rgba(0x0b0e15ff).into()
+    rgba(0x0a0a0aff).into()
 }
 
 pub fn bg_composer() -> Hsla {
-    rgba(0x0c1018ff).into()
+    rgba(0x0c0c0cff).into()
 }
 
 pub fn bg_card() -> Hsla {
-    rgba(0x10151fff).into()
+    rgba(0x111111ff).into()
 }
 
 pub fn bg_card_hover() -> Hsla {
-    rgba(0x131a26ff).into()
+    rgba(0x171717ff).into()
 }
 
 pub fn bg_elevated() -> Hsla {
-    rgba(0x121722ff).into()
+    rgba(0x141414ff).into()
 }
 
 pub fn bg_pill() -> Hsla {
-    rgba(0x141a24ff).into()
+    rgba(0x171717ff).into()
 }
 
 pub fn bg_pill_hover() -> Hsla {
-    rgba(0x19202dff).into()
+    rgba(0x212121ff).into()
 }
 
 pub fn bg_tab_active() -> Hsla {
-    rgba(0x171f2eff).into()
+    rgba(0x1e1e1eff).into()
 }
 
 pub fn bg_input() -> Hsla {
-    rgba(0x0a0d14ff).into()
+    rgba(0x0a0a0aff).into()
 }
 
 pub fn bg_sandbox_card() -> Hsla {
-    rgba(0x101c22ff).into()
+    rgba(0x121212ff).into()
 }
 
 pub fn bg_guardrail_card() -> Hsla {
-    rgba(0x141310ff).into()
+    rgba(0x14120eff).into()
 }
 
 pub fn bg_modal() -> Hsla {
-    rgba(0x111620ff).into()
+    rgba(0x0e0e0eff).into()
 }
 
 pub fn bg_white_03() -> Hsla {
-    rgba(0xffffff08).into()
+    rgba(0xffffff09).into()
 }
 
 pub fn bg_white_06() -> Hsla {
-    rgba(0xffffff10).into()
-}
-
-pub fn border_hairline() -> Hsla {
     rgba(0xffffff14).into()
 }
 
+pub fn border_hairline() -> Hsla {
+    rgba(0x2f2f2fff).into()
+}
+
 pub fn border_subtle() -> Hsla {
-    rgba(0xffffff0f).into()
+    rgba(0x1f1f1fff).into()
 }
 
 pub fn border_strong() -> Hsla {
-    rgba(0xffffff22).into()
+    rgba(0x454545ff).into()
 }
 
-// Emerald (Primary AgentGuac Accent)
-pub fn emerald_500() -> Hsla {
-    rgba(0x10b981ff).into()
+// Primary Versyx Light Accent ("Light is the accent.")
+pub fn accent_solid() -> Hsla {
+    rgba(0xf2f2f2ff).into()
 }
-pub fn emerald_400() -> Hsla {
-    rgba(0x34d399ff).into()
+pub fn accent_solid_hover() -> Hsla {
+    rgba(0xffffffff).into()
 }
-pub fn emerald_300() -> Hsla {
-    rgba(0x6ee7b7ff).into()
+pub fn accent_fg() -> Hsla {
+    rgba(0x060606ff).into()
 }
-pub fn emerald_200() -> Hsla {
-    rgba(0xa7f3d0ff).into()
-}
-pub fn emerald_bg() -> Hsla {
-    rgba(0x10b98124).into()
-}
-pub fn emerald_bg_soft() -> Hsla {
-    rgba(0x10b98114).into()
-}
-pub fn emerald_border() -> Hsla {
-    rgba(0x10b98155).into()
-}
-pub fn teal_600() -> Hsla {
-    rgba(0x0d9488ff).into()
+pub fn accent_border() -> Hsla {
+    rgba(0xffffff3d).into()
 }
 
-// Sky (Human / Sessions / Ollama / Grid / Regions)
-pub fn sky_500() -> Hsla {
-    rgba(0x0ea5e9ff).into()
+// Functional Live Green (explicitly for online dots & active badges)
+pub fn signal_live() -> Hsla {
+    rgba(0x4ade80ff).into()
 }
-pub fn sky_400() -> Hsla {
-    rgba(0x38bdf8ff).into()
+pub fn signal_live_bg() -> Hsla {
+    rgba(0x22c55e1c).into()
 }
-pub fn sky_300() -> Hsla {
-    rgba(0x7dd3fcff).into()
+pub fn signal_live_border() -> Hsla {
+    rgba(0x4ade8048).into()
 }
-pub fn sky_200() -> Hsla {
-    rgba(0xbae6fdff).into()
-}
-pub fn sky_bg() -> Hsla {
-    rgba(0x0ea5e926).into()
-}
-pub fn sky_bg_soft() -> Hsla {
-    rgba(0x0ea5e912).into()
-}
-pub fn sky_border() -> Hsla {
-    rgba(0x38bdf85a).into()
-}
-pub fn blue_600() -> Hsla {
-    rgba(0x2563ebff).into()
+pub fn signal_live_text() -> Hsla {
+    rgba(0x86efacff).into()
 }
 
-// Amber (Co-Pilot / Warnings / Guardrails)
+// Grid Overlay (high-contrast monochrome over remote wallpapers)
+pub fn grid_major() -> Hsla {
+    rgba(0xececec78).into()
+}
+pub fn grid_minor() -> Hsla {
+    rgba(0xececec30).into()
+}
+
+// Amber (Co-Pilot Approval / Warnings / Guardrails)
 pub fn amber_400() -> Hsla {
     rgba(0xfbbf24ff).into()
 }
@@ -176,89 +170,91 @@ pub fn amber_200() -> Hsla {
     rgba(0xfde68aff).into()
 }
 pub fn amber_bg() -> Hsla {
-    rgba(0xf59e0b26).into()
+    rgba(0xf59e0b22).into()
 }
 pub fn amber_bg_dark() -> Hsla {
-    rgba(0x1b160cf2).into()
+    rgba(0x16130cf2).into()
 }
 pub fn amber_border() -> Hsla {
-    rgba(0xf59e0b66).into()
+    rgba(0xf59e0b5c).into()
 }
 
 // Rose (Danger / Stop / Error)
 pub fn rose_500() -> Hsla {
-    rgba(0xf43f5eff).into()
+    rgba(0xe11d48ff).into()
 }
 pub fn rose_400() -> Hsla {
-    rgba(0xfb7185ff).into()
+    rgba(0xf87171ff).into()
 }
 pub fn rose_300() -> Hsla {
-    rgba(0xfda4afff).into()
+    rgba(0xfca5a5ff).into()
 }
 pub fn rose_200() -> Hsla {
-    rgba(0xfecdd3ff).into()
+    rgba(0xfecacaff).into()
 }
 pub fn rose_bg() -> Hsla {
-    rgba(0xf43f5e24).into()
+    rgba(0xef44441f).into()
 }
 pub fn rose_border() -> Hsla {
-    rgba(0xf43f5e55).into()
+    rgba(0xef444455).into()
 }
 
-// Violet (MCP Stream / Local Harness)
-pub fn violet_300() -> Hsla {
-    rgba(0xc4b5fdff).into()
-}
-pub fn violet_bg() -> Hsla {
-    rgba(0x8b5cf616).into()
-}
-pub fn violet_border() -> Hsla {
-    rgba(0x8b5cf644).into()
-}
-
-// Slate Typography
+// Official Versyx Digital Typography Tokens
 pub fn text_white() -> Hsla {
-    rgba(0xffffffff).into()
+    rgba(0xf2f2f2ff).into()
 }
 pub fn text_primary() -> Hsla {
-    rgba(0xf1f5f9ff).into()
+    rgba(0xecececff).into()
 }
 pub fn text_secondary() -> Hsla {
-    rgba(0xcbd5e1ff).into()
+    rgba(0xbdbdbdff).into()
 }
 pub fn text_muted() -> Hsla {
-    rgba(0x94a3b8ff).into()
+    rgba(0x9a9a9aff).into()
 }
 pub fn text_dim() -> Hsla {
-    rgba(0x64748bff).into()
-}
-pub fn text_dark() -> Hsla {
-    rgba(0x020617ff).into()
+    rgba(0x737373ff).into()
 }
 
-/// Applies true Dark Mode + AgentGuac Studio Dark tokens to `gpui-component`'s global `Theme`.
-pub fn apply_agentguac_theme(window: &mut Window, cx: &mut App) {
+/// Embeds official Geist & Geist Mono TTF font families directly into GPUI's DirectWrite text system.
+pub fn register_versyx_fonts(cx: &mut App) {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Bold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-SemiBold.ttf")),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!("Could not register bundled Geist fonts (falling back to system): {err}");
+    }
+}
+
+/// Applies the official Versyx Digital dark greyscale theme to `gpui-component`'s global `Theme`.
+pub fn apply_versyx_theme(window: &mut Window, cx: &mut App) {
     Theme::change(ThemeMode::Dark, Some(window), cx);
     let theme = Theme::global_mut(cx);
-    theme.font_family = "Segoe UI".into();
+    theme.font_family = UI_FONT.into();
     theme.font_size = px(13.);
-    theme.mono_font_family = "Consolas".into();
+    theme.mono_font_family = MONO_FONT.into();
     theme.mono_font_size = px(12.);
     theme.radius = px(8.);
-    theme.radius_lg = px(12.);
+    theme.radius_lg = px(14.);
 
     let c = &mut theme.colors;
     c.background = bg_input();
     c.foreground = text_primary();
     c.border = border_hairline();
-    c.input = rgba(0xffffff24).into();
-    c.ring = emerald_border();
-    c.caret = emerald_400();
+    c.input = border_hairline();
+    c.ring = accent_border();
+    c.caret = text_white();
 
-    c.primary = emerald_500();
-    c.primary_hover = emerald_400();
-    c.primary_active = teal_600();
-    c.primary_foreground = text_dark();
+    c.primary = accent_solid();
+    c.primary_hover = accent_solid_hover();
+    c.primary_active = text_secondary();
+    c.primary_foreground = accent_fg();
 
     c.secondary = bg_pill();
     c.secondary_hover = bg_pill_hover();
@@ -266,7 +262,7 @@ pub fn apply_agentguac_theme(window: &mut Window, cx: &mut App) {
     c.secondary_foreground = text_primary();
 
     c.muted = bg_card();
-    c.muted_foreground = rgba(0x7c8ea8ff).into();
+    c.muted_foreground = text_muted();
 
     c.accent = bg_white_06();
     c.accent_foreground = text_primary();
@@ -279,19 +275,94 @@ pub fn apply_agentguac_theme(window: &mut Window, cx: &mut App) {
     c.danger_active = rose_500();
     c.danger_foreground = text_white();
 
-    c.info = sky_500();
-    c.info_hover = sky_400();
-    c.info_active = sky_500();
-    c.info_foreground = text_dark();
+    c.info = accent_solid();
+    c.info_hover = accent_solid_hover();
+    c.info_active = text_secondary();
+    c.info_foreground = accent_fg();
 
     c.scrollbar = rgba(0x00000000).into();
-    c.scrollbar_thumb = rgba(0x94a3b838).into();
-    c.scrollbar_thumb_hover = rgba(0x94a3b868).into();
+    c.scrollbar_thumb = rgba(0xffffff26).into();
+    c.scrollbar_thumb_hover = rgba(0xffffff48).into();
 
     window.refresh();
 }
 
-/// Spacious, crisp Studio Dark single-line input matching AgentGuac's Tailwind `px-3 py-2 rounded-lg` inputs.
+/// Renders the exact official Versyx Digital isometric cube mark (`versyx-mark.svg`, 28×28 viewBox)
+/// with crisp vector strokes, `#0e0e0e` top facet, vertical edge, and central junction node.
+pub fn render_versyx_mark(size_px: f32) -> impl IntoElement {
+    canvas(
+        |bounds, _window, _cx| bounds,
+        move |bounds, _, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let dim = w.min(h).max(1.0);
+            let s = dim / 28.0;
+            let dx = ox + (w - dim) * 0.5;
+            let dy = oy + (h - dim) * 0.5;
+            let pt = |vx: f32, vy: f32| point(px(dx + vx * s), px(dy + vy * s));
+
+            // 1. Outer hexagon: M14 3.5 23 8.6v10.3L14 24 5 18.9V8.6z (#ececec @ 45%)
+            let mut hex = PathBuilder::stroke(px((1.0 * s).max(1.0)));
+            hex.move_to(pt(14.0, 3.5));
+            hex.line_to(pt(23.0, 8.6));
+            hex.line_to(pt(23.0, 18.9));
+            hex.line_to(pt(14.0, 24.0));
+            hex.line_to(pt(5.0, 18.9));
+            hex.line_to(pt(5.0, 8.6));
+            hex.close();
+            if let Ok(path) = hex.build() {
+                window.paint_path(path, rgba(0xececec73));
+            }
+
+            // 2. Top diamond fill (#0e0e0e) + stroke (#ececec, 1.1)
+            let mut top_fill = PathBuilder::fill();
+            top_fill.move_to(pt(14.0, 3.5));
+            top_fill.line_to(pt(23.0, 8.6));
+            top_fill.line_to(pt(14.0, 13.7));
+            top_fill.line_to(pt(5.0, 8.6));
+            top_fill.close();
+            if let Ok(path) = top_fill.build() {
+                window.paint_path(path, rgba(0x0e0e0eff));
+            }
+
+            let mut top_stroke = PathBuilder::stroke(px((1.1 * s).max(1.1)));
+            top_stroke.move_to(pt(14.0, 3.5));
+            top_stroke.line_to(pt(23.0, 8.6));
+            top_stroke.line_to(pt(14.0, 13.7));
+            top_stroke.line_to(pt(5.0, 8.6));
+            top_stroke.close();
+            if let Ok(path) = top_stroke.build() {
+                window.paint_path(path, rgba(0xecececff));
+            }
+
+            // 3. Center vertical seam: M14 13.7V24 (#ececec)
+            let mut seam = PathBuilder::stroke(px((1.0 * s).max(1.0)));
+            seam.move_to(pt(14.0, 13.7));
+            seam.line_to(pt(14.0, 24.0));
+            if let Ok(path) = seam.build() {
+                window.paint_path(path, rgba(0xecececff));
+            }
+
+            // 4. Central junction node: cx=14 cy=13.7 r=1.4 (#ececec)
+            let r = (1.45 * s).max(1.3);
+            let cx_p = dx + 14.0 * s;
+            let cy_p = dy + 13.7 * s;
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(cx_p - r), px(cy_p - r)), size(px(r * 2.0), px(r * 2.0))),
+                    rgba(0xecececff),
+                )
+                .corner_radii(Corners::all(px(r))),
+            );
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
+/// Crisp Versyx single-line input.
 pub fn styled_input(state: &Entity<InputState>) -> Input {
     Input::new(state)
         .h(px(34.))
@@ -299,16 +370,16 @@ pub fn styled_input(state: &Entity<InputState>) -> Input {
         .py(px(6.))
         .rounded(px(8.))
         .bg(bg_input())
-        .border_color(rgba(0xffffff24))
+        .border_color(border_hairline())
         .text_size(px(13.))
 }
 
-/// Spacious masked input (passwords & API keys) with inline show/hide toggle eye icon.
+/// Masked secret input (passwords & API keys) with inline show/hide toggle.
 pub fn styled_secret_input(state: &Entity<InputState>) -> Input {
     styled_input(state).mask_toggle()
 }
 
-/// Compact numeric/coordinate input (x, y, w, h) with generous vertical breathing room.
+/// Compact numeric/coordinate input (x, y, w, h).
 pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
     Input::new(state)
         .h(px(32.))
@@ -316,24 +387,24 @@ pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
         .py(px(5.))
         .rounded(px(7.))
         .bg(bg_input())
-        .border_color(rgba(0xffffff24))
+        .border_color(border_hairline())
         .text_size(px(12.))
 }
 
-/// Spacious multiline textarea input with clean padding & height.
+/// Multiline textarea input.
 pub fn styled_textarea(state: &Entity<InputState>, height: f32) -> Input {
     Input::new(state)
         .h(px(height))
         .px(px(11.))
         .py(px(8.))
-        .rounded(px(9.))
+        .rounded(px(10.))
         .bg(bg_input())
-        .border_color(rgba(0xffffff24))
+        .border_color(border_hairline())
         .text_size(px(13.))
 }
 
 /// Single-pass RGBA8888 -> BGRA8888 conversion into a GPUI `RenderImage`
-/// (eliminates redundant full-frame clone + second write pass on 1080p/4K sessions).
+/// (designed to run off the UI thread so `render()` never stalls on 1080p/4K frames).
 pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)?
@@ -342,14 +413,10 @@ pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
         return None;
     }
     let src = &frame.data[..expected];
-    let mut bgra = vec![0u8; expected];
-    for (s, d) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
-    {
-        *d = [s[2], s[1], s[0], s[3]];
+    let mut bgra = Vec::with_capacity(expected);
+    // Single-pass copy + R/B channel swap without pre-zeroing 8–33 MB.
+    for px4 in src.as_chunks::<4>().0 {
+        bgra.extend_from_slice(&[px4[2], px4[1], px4[0], px4[3]]);
     }
     let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_raw(frame.width, frame.height, bgra)?;
@@ -358,25 +425,45 @@ pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(frames)))
 }
 
-/// Decodes an encoded PNG/JPEG data-URL into a GPUI `RenderImage`.
+/// Decodes an encoded PNG/JPEG data-URL into a GPUI `RenderImage` with in-place RGBA->BGRA swizzle.
 pub fn data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
     let b64 = data_url.split_once(',')?.1;
     let bytes = STANDARD.decode(b64).ok()?;
     let dyn_img = image::load_from_memory(&bytes).ok()?;
-    let rgba_img = dyn_img.to_rgba8();
+    let mut rgba_img = dyn_img.to_rgba8();
     let (w, h) = rgba_img.dimensions();
-    let frame = RgbaFrame {
-        width: w,
-        height: h,
-        data: Arc::new(rgba_img.into_raw()),
-        seq: 0,
-    };
-    rgba_to_render_image(&frame)
+    if w == 0 || h == 0 {
+        return None;
+    }
+    for px4 in rgba_img.pixels_mut() {
+        px4.0.swap(0, 2);
+    }
+    let mut frames: SmallVec<[Frame; 1]> = SmallVec::new();
+    frames.push(Frame::new(rgba_img));
+    Some(Arc::new(RenderImage::new(frames)))
 }
 
-/// Maps a GPUI `Keystroke` into an Apache Guacamole / X11 keysym,
-/// honoring Shift-produced uppercase/symbols via `key_char` while keeping Ctrl/Alt/Win combos accurate.
-pub fn keystroke_to_x11_keysym(ks: &Keystroke) -> Option<u32> {
+/// Computes an aspect-preserving `Contain` destination rectangle inside `container`.
+pub fn contain_rect(container: Bounds<gpui::Pixels>, img_w: f32, img_h: f32) -> Bounds<gpui::Pixels> {
+    let ox: f32 = container.origin.x.into();
+    let oy: f32 = container.origin.y.into();
+    let cw: f32 = container.size.width.into();
+    let ch: f32 = container.size.height.into();
+    if cw <= 0.5 || ch <= 0.5 || img_w <= 0.5 || img_h <= 0.5 {
+        return container;
+    }
+    let scale = (cw / img_w).min(ch / img_h);
+    let dw = img_w * scale;
+    let dh = img_h * scale;
+    Bounds::new(
+        point(px(ox + (cw - dw) * 0.5), px(oy + (ch - dh) * 0.5)),
+        size(px(dw), px(dh)),
+    )
+}
+
+/// Maps a GPUI `Keystroke` into an X11 keysym, honoring Shift/CapsLock-produced characters
+/// while keeping Ctrl/Alt/Win combos mapped to their base keysyms.
+pub fn keystroke_to_x11_keysym(ks: &Keystroke, capslock_on: bool) -> Option<u32> {
     let lower = ks.key.to_lowercase();
 
     // 1. Named non-printable / control / navigation / function keys always resolve by key name
@@ -402,6 +489,7 @@ pub fn keystroke_to_x11_keysym(ks: &Keystroke) -> Option<u32> {
             | "numlock"
             | "printscreen"
             | "pause"
+            | "menu"
             | "f1"
             | "f2"
             | "f3"
@@ -416,16 +504,26 @@ pub fn keystroke_to_x11_keysym(ks: &Keystroke) -> Option<u32> {
             | "f12"
     );
     if is_named {
+        if lower == "menu" {
+            return Some(0xFF67); // XK_Menu (Context Menu / VK_APPS)
+        }
         return resolve_keysym(&lower);
     }
 
-    // 2. When typing normal text (no Ctrl/Alt/Win held), prefer `key_char` so Shift+a -> 'A' and Shift+1 -> '!'
+    // 2. Normal text typing (no Ctrl/Alt/Win held): prefer `key_char` and apply CapsLock for ASCII letters
     let has_cmd_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
     if !has_cmd_mod
         && let Some(ref ch_str) = ks.key_char
-        && let Some(ch) = ch_str.chars().next()
+        && let Some(mut ch) = ch_str.chars().next()
         && !ch.is_control()
     {
+        if capslock_on && ch.is_ascii_alphabetic() {
+            ch = if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+        }
         let cp = ch as u32;
         if (0x20..=0x7e).contains(&cp) {
             return Some(cp);

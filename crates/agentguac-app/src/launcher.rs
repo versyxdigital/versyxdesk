@@ -1,4 +1,4 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use agentguac_core::guac::session_manager::SESSION_MANAGER;
 use agentguac_core::store::config::CONFIG_STORE;
@@ -12,9 +12,9 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 
 pub fn render_launcher(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     _window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let ollama_ok = wb
         .ollama_discovery
@@ -57,24 +57,22 @@ pub fn render_launcher(
         .map(|(ix, host)| render_host_card(wb, ix, host, cx))
         .collect();
 
-    // IMPORTANT: `overflow_y_scrollbar()` moves styling from the outer container to the scroll wrapper,
-    // so ALWAYS put the layout/padding/max-width inside a child div!
     div()
         .relative()
         .size_full()
         .bg(theme::bg_app())
-        // Subtle ambient emerald top glow matching `radial-gradient` in HostLauncher.tsx
+        // Subtle monochrome light sheen at top edge — "Light is the accent."
         .child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(px(260.))
+                .h(px(220.))
                 .bg(linear_gradient(
                     180.,
-                    linear_color_stop(rgba(0x10b98114), 0.),
-                    linear_color_stop(rgba(0x090b0f00), 1.),
+                    linear_color_stop(rgba(0xffffff0b), 0.),
+                    linear_color_stop(rgba(0x06060600), 1.),
                 )),
         )
         .child(
@@ -112,70 +110,64 @@ pub fn render_launcher(
                                                     div()
                                                         .flex()
                                                         .items_center()
+                                                        .gap(px(8.))
                                                         .child(
                                                             div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(6.))
-                                                                .px(px(10.))
-                                                                .py(px(4.))
+                                                                .size(px(6.))
                                                                 .rounded_full()
-                                                                .bg(theme::emerald_bg_soft())
-                                                                .border_1()
-                                                                .border_color(theme::emerald_border())
+                                                                .bg(theme::signal_live()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(theme::MONO_FONT)
                                                                 .text_size(px(11.))
                                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                                .text_color(theme::emerald_300())
-                                                                .child(
-                                                                    div()
-                                                                        .size(px(6.))
-                                                                        .rounded_full()
-                                                                        .bg(theme::emerald_400()),
-                                                                )
-                                                                .child("Pure-Rust Direct RDP/VNC + Agent-Native Windows Control"),
+                                                                .text_color(theme::text_muted())
+                                                                .child("VERSYX DIGITAL · DIRECT RDP & VNC"),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(28.))
-                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_size(px(30.))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(theme::text_white())
-                                                        .child("Mission Control"),
+                                                        .child("VersyxDesk"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .max_w(px(640.))
+                                                        .max_w(px(620.))
                                                         .text_size(px(13.))
-                                                        .text_color(theme::text_muted())
+                                                        .text_color(theme::text_secondary())
                                                         .child(
-                                                            "Connect directly to remote Windows desktops via pure-Rust RDP or VNC with live human + AI co-pilot control, DVR replay, and a native Streamable HTTP MCP server.",
+                                                            "Native remote desktop workbench for direct RDP and VNC with live AI co-pilot, DVR replay, and a built-in Streamable HTTP MCP server.",
                                                         ),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .id("mc-add-pc-cta")
+                                                .flex_none()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
-                                                .px(px(16.))
+                                                .px(px(18.))
                                                 .py(px(10.))
-                                                .rounded_xl()
-                                                .bg(theme::emerald_500())
+                                                .rounded_full()
+                                                .bg(theme::accent_solid())
                                                 .text_size(px(13.))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(theme::text_dark())
+                                                .text_color(theme::accent_fg())
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme::emerald_400()))
+                                                .hover(|s| s.bg(theme::accent_solid_hover()))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.open_new_host_modal(window, cx);
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::Plus)
-                                                        .size(px(15.))
-                                                        .text_color(theme::text_dark()),
+                                                        .size(px(14.))
+                                                        .text_color(theme::accent_fg()),
                                                 )
-                                                .child("Add Windows PC (RDP)"),
+                                                .child("Add Windows PC"),
                                         ),
                                 )
                                 // ---------------- 2. LIVE TELEMETRY STRIP (3 EQUAL CARDS) ----------------
@@ -185,16 +177,16 @@ pub fn render_launcher(
                                         .grid()
                                         .grid_cols(3)
                                         .gap(px(12.))
-                                        // Card 1: Direct Native Engine (+ optional guacd fallback)
+                                        // Card 1: Direct Native Engine
                                         .child(
                                             div()
                                                 .w_full()
                                                 .min_w_0()
-                                                .rounded_xl()
+                                                .rounded(px(16.))
                                                 .bg(theme::bg_card())
                                                 .border_1()
                                                 .border_color(theme::border_hairline())
-                                                .p(px(14.))
+                                                .p(px(16.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -208,38 +200,40 @@ pub fn render_launcher(
                                                         .child(
                                                             div()
                                                                 .size(px(36.))
-                                                                .rounded_lg()
-                                                                .bg(theme::emerald_bg_soft())
+                                                                .flex_none()
+                                                                .rounded(px(10.))
+                                                                .bg(theme::bg_pill())
                                                                 .border_1()
-                                                                .border_color(theme::emerald_border())
+                                                                .border_color(theme::border_hairline())
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .child(
                                                                     Icon::new(IconName::Globe)
                                                                         .size(px(16.))
-                                                                        .text_color(theme::emerald_400()),
+                                                                        .text_color(theme::text_primary()),
                                                                 ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .flex_col()
+                                                                .gap(px(2.))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(12.))
-                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
-                                                                        .child("Native RDP & VNC Engine"),
+                                                                        .child("Native Engine"),
                                                                 )
                                                                 .child(
                                                                     div()
                                                                         .truncate()
-                                                                        .font_family("Consolas")
-                                                                        .text_size(px(11.))
-                                                                        .text_color(theme::emerald_300())
-                                                                        .child("Direct RFB 3.8 + IronRDP · Zero Proxy"),
+                                                                        .font_family(theme::MONO_FONT)
+                                                                        .text_size(px(10.))
+                                                                        .text_color(theme::text_muted())
+                                                                        .child("Direct RFB 3.8 + IronRDP"),
                                                                 ),
                                                         ),
                                                 )
@@ -248,15 +242,15 @@ pub fn render_launcher(
                                                         .id("mc-refresh-telemetry")
                                                         .p(px(6.))
                                                         .rounded_md()
-                                                        .bg(theme::bg_white_03())
+                                                        .bg(theme::bg_pill())
                                                         .border_1()
                                                         .border_color(theme::border_subtle())
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(theme::bg_white_06()))
+                                                        .hover(|s| s.bg(theme::bg_pill_hover()))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.trigger_discovery(cx);
                                                             this.show_toast(
-                                                                "Refreshing Ollama & CLI harnesses…",
+                                                                "Refreshing Ollama and CLI harnesses…",
                                                                 "info",
                                                                 cx,
                                                             );
@@ -274,17 +268,20 @@ pub fn render_launcher(
                                                 .id("mc-card-ollama")
                                                 .w_full()
                                                 .min_w_0()
-                                                .rounded_xl()
+                                                .rounded(px(16.))
                                                 .bg(theme::bg_card())
                                                 .border_1()
                                                 .border_color(theme::border_hairline())
-                                                .p(px(14.))
+                                                .p(px(16.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_2()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .border_color(theme::border_strong())
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.show_sidebar = true;
                                                     this.sidebar_tab = SidebarTab::Providers;
@@ -301,35 +298,38 @@ pub fn render_launcher(
                                                         .child(
                                                             div()
                                                                 .size(px(36.))
-                                                                .rounded_lg()
-                                                                .bg(theme::sky_bg_soft())
+                                                                .flex_none()
+                                                                .rounded(px(10.))
+                                                                .bg(theme::bg_pill())
                                                                 .border_1()
-                                                                .border_color(theme::sky_border())
+                                                                .border_color(theme::border_hairline())
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .child(
                                                                     Icon::new(IconName::Bot)
                                                                         .size(px(16.))
-                                                                        .text_color(theme::sky_400()),
+                                                                        .text_color(theme::text_primary()),
                                                                 ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .flex_col()
+                                                                .gap(px(2.))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(12.))
-                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
                                                                         .child("Local Ollama"),
                                                                 )
                                                                 .child(
                                                                     div()
                                                                         .truncate()
-                                                                        .text_size(px(11.))
+                                                                        .font_family(theme::MONO_FONT)
+                                                                        .text_size(px(10.))
                                                                         .text_color(theme::text_muted())
                                                                         .child(if ollama_ok {
                                                                             format!(
@@ -341,9 +341,9 @@ pub fn render_launcher(
                                                                 ),
                                                         ),
                                                 )
-                                                .child(div().size(px(8.)).rounded_full().bg(
+                                                .child(div().size(px(7.)).rounded_full().bg(
                                                     if ollama_ok {
-                                                        theme::emerald_400()
+                                                        theme::signal_live()
                                                     } else {
                                                         theme::text_dim()
                                                     },
@@ -355,17 +355,20 @@ pub fn render_launcher(
                                                 .id("mc-card-harnesses")
                                                 .w_full()
                                                 .min_w_0()
-                                                .rounded_xl()
+                                                .rounded(px(16.))
                                                 .bg(theme::bg_card())
                                                 .border_1()
                                                 .border_color(theme::border_hairline())
-                                                .p(px(14.))
+                                                .p(px(16.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_2()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .border_color(theme::border_strong())
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.show_sidebar = true;
                                                     this.sidebar_tab = SidebarTab::Providers;
@@ -382,35 +385,38 @@ pub fn render_launcher(
                                                         .child(
                                                             div()
                                                                 .size(px(36.))
-                                                                .rounded_lg()
-                                                                .bg(theme::emerald_bg_soft())
+                                                                .flex_none()
+                                                                .rounded(px(10.))
+                                                                .bg(theme::bg_pill())
                                                                 .border_1()
-                                                                .border_color(theme::emerald_border())
+                                                                .border_color(theme::border_hairline())
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .child(
                                                                     Icon::new(IconName::SquareTerminal)
                                                                         .size(px(16.))
-                                                                        .text_color(theme::emerald_400()),
+                                                                        .text_color(theme::text_primary()),
                                                                 ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .flex_col()
+                                                                .gap(px(2.))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(12.))
-                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                                         .text_color(theme::text_primary())
-                                                                        .child("Local CLI Harnesses"),
+                                                                        .child("CLI Harnesses"),
                                                                 )
                                                                 .child(
                                                                     div()
                                                                         .truncate()
-                                                                        .text_size(px(11.))
+                                                                        .font_family(theme::MONO_FONT)
+                                                                        .text_size(px(10.))
                                                                         .text_color(theme::text_muted())
                                                                         .child(if installed_harnesses.is_empty() {
                                                                             "Scanning PATH…".to_string()
@@ -425,13 +431,13 @@ pub fn render_launcher(
                                                         .px(px(7.))
                                                         .py(px(2.))
                                                         .rounded_full()
-                                                        .bg(theme::emerald_bg())
+                                                        .bg(theme::bg_pill())
                                                         .border_1()
-                                                        .border_color(theme::emerald_border())
-                                                        .font_family("Consolas")
+                                                        .border_color(theme::border_hairline())
+                                                        .font_family(theme::MONO_FONT)
                                                         .text_size(px(10.))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme::emerald_300())
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_primary())
                                                         .child(installed_harnesses.len().to_string()),
                                                 ),
                                         ),
@@ -441,10 +447,10 @@ pub fn render_launcher(
                                     col.child(
                                         div()
                                             .w_full()
-                                            .rounded_2xl()
-                                            .bg(theme::sky_bg_soft())
+                                            .rounded(px(16.))
+                                            .bg(theme::bg_topbar())
                                             .border_1()
-                                            .border_color(theme::sky_border())
+                                            .border_color(theme::border_strong())
                                             .p(px(18.))
                                             .flex()
                                             .flex_col()
@@ -461,22 +467,23 @@ pub fn render_launcher(
                                                             .gap_2()
                                                             .child(
                                                                 div()
-                                                                    .size(px(8.))
+                                                                    .size(px(7.))
                                                                     .rounded_full()
-                                                                    .bg(theme::emerald_400()),
+                                                                    .bg(theme::signal_live()),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_size(px(13.))
-                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                                     .text_color(theme::text_white())
                                                                     .child("Active Persistent Sessions"),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.))
-                                                                    .text_color(theme::sky_300())
-                                                                    .child("Survives detach · Ready for MCP & AI"),
+                                                                    .font_family(theme::MONO_FONT)
+                                                                    .text_size(px(10.))
+                                                                    .text_color(theme::text_muted())
+                                                                    .child("Survives detach · Ready for MCP"),
                                                             ),
                                                     ),
                                             )
@@ -500,8 +507,8 @@ pub fn render_launcher(
                                                             };
                                                             div()
                                                                 .w_full()
-                                                                .rounded_xl()
-                                                                .bg(rgba(0x0d121cff))
+                                                                .rounded(px(12.))
+                                                                .bg(theme::bg_card())
                                                                 .border_1()
                                                                 .border_color(theme::border_hairline())
                                                                 .px(px(14.))
@@ -525,7 +532,7 @@ pub fn render_launcher(
                                                                                     div()
                                                                                         .truncate()
                                                                                         .text_size(px(13.))
-                                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                                                         .text_color(theme::text_primary())
                                                                                         .child(sess.host_name.clone()),
                                                                                 )
@@ -535,20 +542,21 @@ pub fn render_launcher(
                                                                                             .px(px(6.))
                                                                                             .py(px(1.))
                                                                                             .rounded_full()
-                                                                                            .bg(theme::emerald_bg())
+                                                                                            .bg(theme::signal_live_bg())
                                                                                             .border_1()
-                                                                                            .border_color(theme::emerald_border())
+                                                                                            .border_color(theme::signal_live_border())
+                                                                                            .font_family(theme::MONO_FONT)
                                                                                             .text_size(px(9.))
-                                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                            .text_color(theme::emerald_300())
+                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                            .text_color(theme::signal_live_text())
                                                                                             .child("HEADLESS"),
                                                                                     )
                                                                                 }),
                                                                         )
                                                                         .child(
                                                                             div()
-                                                                                .font_family("Consolas")
-                                                                                .text_size(px(11.))
+                                                                                .font_family(theme::MONO_FONT)
+                                                                                .text_size(px(10.))
                                                                                 .text_color(theme::text_dim())
                                                                                 .child(format!(
                                                                                     "{}×{} · {} · {} {frame_word}",
@@ -569,13 +577,13 @@ pub fn render_launcher(
                                                                                 .id(("attach-sess", ix))
                                                                                 .px(px(12.))
                                                                                 .py(px(6.))
-                                                                                .rounded_lg()
-                                                                                .bg(theme::sky_500())
-                                                                                .text_size(px(12.))
+                                                                                .rounded_full()
+                                                                                .bg(theme::accent_solid())
+                                                                                .text_size(px(11.))
                                                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                .text_color(theme::text_dark())
+                                                                                .text_color(theme::accent_fg())
                                                                                 .cursor_pointer()
-                                                                                .hover(|s| s.bg(theme::sky_400()))
+                                                                                .hover(|s| s.bg(theme::accent_solid_hover()))
                                                                                 .on_click(cx.listener(
                                                                                     move |this, _, window, cx| {
                                                                                         if let Some(s) =
@@ -591,7 +599,7 @@ pub fn render_launcher(
                                                                             div()
                                                                                 .id(("end-sess", ix))
                                                                                 .p(px(6.))
-                                                                                .rounded_lg()
+                                                                                .rounded_full()
                                                                                 .bg(theme::rose_bg())
                                                                                 .border_1()
                                                                                 .border_color(theme::rose_border())
@@ -627,10 +635,10 @@ pub fn render_launcher(
                                     col.child(
                                         div()
                                             .w_full()
-                                            .rounded_2xl()
+                                            .rounded(px(16.))
                                             .bg(theme::bg_sandbox_card())
                                             .border_1()
-                                            .border_color(theme::emerald_border())
+                                            .border_color(theme::border_hairline())
                                             .p(px(22.))
                                             .flex()
                                             .items_center()
@@ -647,20 +655,14 @@ pub fn render_launcher(
                                                         div()
                                                             .size(px(48.))
                                                             .flex_none()
-                                                            .rounded_xl()
-                                                            .bg(linear_gradient(
-                                                                135.,
-                                                                linear_color_stop(theme::sky_500(), 0.),
-                                                                linear_color_stop(theme::blue_600(), 1.),
-                                                            ))
+                                                            .rounded(px(12.))
+                                                            .bg(theme::bg_app())
+                                                            .border_1()
+                                                            .border_color(theme::border_hairline())
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .child(
-                                                                Icon::new(IconName::LayoutDashboard)
-                                                                    .size(px(24.))
-                                                                    .text_color(theme::text_white()),
-                                                            ),
+                                                            .child(theme::render_versyx_mark(30.)),
                                                     )
                                                     .child(
                                                         div()
@@ -676,7 +678,7 @@ pub fn render_launcher(
                                                                     .child(
                                                                         div()
                                                                             .text_size(px(16.))
-                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                            .font_weight(gpui::FontWeight::MEDIUM)
                                                                             .text_color(theme::text_white())
                                                                             .child(sb.name.clone()),
                                                                     )
@@ -685,12 +687,13 @@ pub fn render_launcher(
                                                                             .px(px(7.))
                                                                             .py(px(2.))
                                                                             .rounded_full()
-                                                                            .bg(theme::sky_bg())
+                                                                            .bg(theme::bg_pill())
                                                                             .border_1()
-                                                                            .border_color(theme::sky_border())
+                                                                            .border_color(theme::border_hairline())
+                                                                            .font_family(theme::MONO_FONT)
                                                                             .text_size(px(9.))
-                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                            .text_color(theme::sky_300())
+                                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                                            .text_color(theme::text_secondary())
                                                                             .child("ZERO SETUP"),
                                                                     ),
                                                             )
@@ -699,7 +702,7 @@ pub fn render_launcher(
                                                                     .text_size(px(12.))
                                                                     .text_color(theme::text_secondary())
                                                                     .child(
-                                                                        "Built-in pure-Rust Windows 11 desktop simulator — test AI agents, MCP tools, clipboard, and DVR replay instantly with zero external dependencies.",
+                                                                        "Built-in Windows 11 simulator for validating AI agents, MCP tools, clipboard sync, and DVR replay with zero external dependencies.",
                                                                     ),
                                                             )
                                                             .child(
@@ -714,32 +717,31 @@ pub fn render_launcher(
                                                                                 .px(px(8.))
                                                                                 .py(px(3.))
                                                                                 .rounded_md()
-                                                                                .bg(theme::bg_white_06())
+                                                                                .bg(theme::bg_input())
                                                                                 .border_1()
                                                                                 .border_color(theme::border_subtle())
-                                                                                .font_family("Consolas")
+                                                                                .font_family(theme::MONO_FONT)
                                                                                 .text_size(px(10.))
-                                                                                .text_color(theme::text_secondary())
+                                                                                .text_color(theme::text_muted())
                                                                                 .child(feat)
                                                                         },
                                                                     )),
                                                             ),
                                                     ),
                                             )
-                                            // Crisp WHITE Launch Sandbox CTA button (exact match to HostLauncher.tsx!)
                                             .child(
                                                 div()
                                                     .id("mc-launch-sandbox")
                                                     .flex_none()
                                                     .px(px(18.))
                                                     .py(px(11.))
-                                                    .rounded_xl()
-                                                    .bg(theme::text_white())
+                                                    .rounded_full()
+                                                    .bg(theme::accent_solid())
                                                     .text_size(px(13.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::text_dark())
+                                                    .text_color(theme::accent_fg())
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::text_primary()))
+                                                    .hover(|s| s.bg(theme::accent_solid_hover()))
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.launch_host(&sb_id, window, cx);
                                                     }))
@@ -762,11 +764,12 @@ pub fn render_launcher(
                                                 .gap_2()
                                                 .child(
                                                     div()
+                                                        .font_family(theme::MONO_FONT)
                                                         .text_size(px(11.))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(theme::text_dim())
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::text_muted())
                                                         .child(format!(
-                                                            "SAVED WINDOWS PCS ({real_hosts_count})"
+                                                            "SAVED WINDOWS TARGETS ({real_hosts_count})"
                                                         )),
                                                 ),
                                         )
@@ -777,17 +780,17 @@ pub fn render_launcher(
                                                 .grid_cols(2)
                                                 .gap(px(14.))
                                                 .children(host_cards)
-                                                // Dashed "+ Add New Windows RDP Target" card
+                                                // Dashed "+ Add New Windows Target" card
                                                 .child(
                                                     div()
                                                         .id("mc-add-host-card")
                                                         .w_full()
                                                         .min_h(px(156.))
-                                                        .rounded_2xl()
-                                                        .bg(theme::bg_white_03())
+                                                        .rounded(px(16.))
+                                                        .bg(theme::bg_topbar())
                                                         .border_1()
                                                         .border_dashed()
-                                                        .border_color(theme::border_strong())
+                                                        .border_color(theme::border_hairline())
                                                         .flex()
                                                         .flex_col()
                                                         .items_center()
@@ -795,8 +798,8 @@ pub fn render_launcher(
                                                         .gap_2()
                                                         .cursor_pointer()
                                                         .hover(|s| {
-                                                            s.bg(theme::bg_white_06())
-                                                                .border_color(theme::emerald_border())
+                                                            s.bg(theme::bg_card())
+                                                                .border_color(theme::border_strong())
                                                         })
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.open_new_host_modal(window, cx);
@@ -805,32 +808,57 @@ pub fn render_launcher(
                                                             div()
                                                                 .size(px(36.))
                                                                 .rounded_full()
-                                                                .bg(theme::emerald_bg_soft())
+                                                                .bg(theme::bg_pill())
                                                                 .border_1()
-                                                                .border_color(theme::emerald_border())
+                                                                .border_color(theme::border_hairline())
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .child(
                                                                     Icon::new(IconName::Plus)
-                                                                        .size(px(16.))
-                                                                        .text_color(theme::emerald_400()),
+                                                                        .size(px(15.))
+                                                                        .text_color(theme::text_primary()),
                                                                 ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_size(px(13.))
                                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                                .text_color(theme::text_secondary())
-                                                                .child("Add New Windows RDP Target"),
+                                                                .text_color(theme::text_primary())
+                                                                .child("Add Windows Target"),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(10.))
                                                                 .text_color(theme::text_dim())
-                                                                .child("Connect via RDP (3389) or VNC (5900)"),
+                                                                .child("Direct RDP (3389) or VNC (5900)"),
                                                         ),
                                                 ),
+                                        ),
+                                )
+                                // ---------------- 6. VERSYX FOOTER TRACE ----------------
+                                .child(
+                                    div()
+                                        .pt(px(12.))
+                                        .border_t_1()
+                                        .border_color(theme::border_subtle())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_dim())
+                                                .child("VersyxDesk · Versyx Digital · versyx.digital"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_dim())
+                                                .child(format!("MCP http://127.0.0.1:{}/mcp", wb.server_port)),
                                         ),
                                 ),
                         ),
@@ -839,10 +867,10 @@ pub fn render_launcher(
 }
 
 fn render_host_card(
-    _wb: &AgentGuacWorkbench,
+    _wb: &VersyxDeskWorkbench,
     ix: usize,
     host: HostPublicConfig,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let hid_connect = host.id.clone();
     let hid_edit = host.id.clone();
@@ -867,7 +895,7 @@ fn render_host_card(
 
     div()
         .w_full()
-        .rounded_2xl()
+        .rounded(px(16.))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -892,17 +920,17 @@ fn render_host_card(
                             div()
                                 .size(px(40.))
                                 .flex_none()
-                                .rounded_xl()
-                                .bg(theme::emerald_bg_soft())
+                                .rounded(px(10.))
+                                .bg(theme::bg_pill())
                                 .border_1()
-                                .border_color(theme::emerald_border())
+                                .border_color(theme::border_hairline())
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(
                                     Icon::new(IconName::LayoutDashboard)
-                                        .size(px(18.))
-                                        .text_color(theme::emerald_400()),
+                                        .size(px(17.))
+                                        .text_color(theme::text_primary()),
                                 ),
                         )
                         .child(
@@ -915,14 +943,14 @@ fn render_host_card(
                                     div()
                                         .truncate()
                                         .text_size(px(14.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
                                         .child(host.name.clone()),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(11.))
                                         .text_color(theme::text_muted())
                                         .child(addr),
@@ -939,11 +967,11 @@ fn render_host_card(
                                 .id(("host-edit", ix))
                                 .p(px(6.))
                                 .rounded_lg()
-                                .bg(theme::bg_white_03())
+                                .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(theme::border_subtle())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_white_06()))
+                                .hover(|s| s.bg(theme::bg_pill_hover()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_edit_host_modal(&hid_edit, window, cx);
                                 }))
@@ -1008,13 +1036,13 @@ fn render_host_card(
                         .id(("host-connect", ix))
                         .px(px(14.))
                         .py(px(7.))
-                        .rounded_lg()
-                        .bg(theme::emerald_500())
+                        .rounded_full()
+                        .bg(theme::accent_solid())
                         .text_size(px(12.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_dark())
+                        .text_color(theme::accent_fg())
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::emerald_400()))
+                        .hover(|s| s.bg(theme::accent_solid_hover()))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch_host(&hid_connect, window, cx);
                         }))
@@ -1028,13 +1056,13 @@ fn direct_badge() -> impl IntoElement {
         .px(px(7.))
         .py(px(2.))
         .rounded_md()
-        .bg(theme::emerald_bg_soft())
+        .bg(theme::signal_live_bg())
         .border_1()
-        .border_color(theme::emerald_border())
-        .font_family("Consolas")
+        .border_color(theme::signal_live_border())
+        .font_family(theme::MONO_FONT)
         .text_size(px(10.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme::emerald_300())
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::signal_live_text())
         .child("DIRECT")
 }
 
@@ -1043,10 +1071,10 @@ fn meta_pill(text: &str) -> impl IntoElement + use<> {
         .px(px(7.))
         .py(px(2.))
         .rounded_md()
-        .bg(theme::bg_white_03())
+        .bg(theme::bg_input())
         .border_1()
         .border_color(theme::border_subtle())
-        .font_family("Consolas")
+        .font_family(theme::MONO_FONT)
         .text_size(px(10.))
         .text_color(theme::text_muted())
         .child(text.to_string())

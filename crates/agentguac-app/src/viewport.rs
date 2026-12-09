@@ -1,14 +1,15 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, ScaleMode};
+use crate::{ViewportShiftTab, ViewportTab};
 use agentguac_core::agent::runner::AGENT_RUNNER;
 use agentguac_core::types::{
     AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, SessionInfo,
 };
 use gpui::{
-    Bounds, Context, ExternalPaths, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, PathBuilder,
-    Pixels, Point, ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window, canvas, div, img, point, prelude::FluentBuilder as _, px, rgba,
+    Bounds, Context, Corners, ExternalPaths, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
+    ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
+    point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
@@ -40,7 +41,7 @@ pub fn compute_viewport_transform(
 
     match mode {
         ScaleMode::Fit => {
-            let pad = 20.0; // matches p-2.5 (10px each side) in GuacViewport.tsx
+            let pad = 20.0;
             let avail_w = (vw - pad).max(64.0);
             let avail_h = (vh - pad).max(64.0);
             let scale = (avail_w / rw).min(avail_h / rh).max(0.05);
@@ -108,10 +109,12 @@ pub fn map_canvas_point_to_remote(
 }
 
 pub fn render_viewport(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     info: &SessionInfo,
+    is_connecting: bool,
+    last_error: Option<String>,
     window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let remote_w = info.width.max(1);
     let remote_h = info.height.max(1);
@@ -129,15 +132,6 @@ pub fn render_viewport(
     let tf = compute_viewport_transform(stage_w, stage_h, remote_w, remote_h, wb.scale_mode);
 
     let is_focused = wb.viewport_focus.is_focused(window);
-    let is_connecting = wb
-        .active_session
-        .as_ref()
-        .map(|s| s.is_connecting())
-        .unwrap_or(false);
-    let last_error = wb
-        .active_session
-        .as_ref()
-        .and_then(|s| s.last_error());
 
     let awaiting_agent = wb
         .active_run
@@ -158,9 +152,9 @@ pub fn render_viewport(
     let border_col = if awaiting_agent.is_some() || pending_mcp.is_some() {
         theme::amber_400()
     } else if running_agent.is_some() {
-        theme::emerald_400()
+        theme::signal_live()
     } else if is_focused {
-        theme::sky_border()
+        theme::border_strong()
     } else {
         theme::border_hairline()
     };
@@ -177,17 +171,21 @@ pub fn render_viewport(
     let cb_up_r = canvas_bounds_cell.clone();
     let cb_scroll = canvas_bounds_cell.clone();
 
+    // In FILL mode, size `frame_box` with `size_full()` instead of echoing measured `stage_w`/`stage_h`
+    // back into layout — eliminates Taffy feedback loops and sidebar height desync!
     let mut frame_box = div()
         .id("remote-desktop-canvas")
         .relative()
-        .flex_none()
-        .w(px(tf.draw_w))
-        .h(px(tf.draw_h))
         .bg(rgba(0x000000ff))
         .overflow_hidden()
-        .when(wb.scale_mode != ScaleMode::Fill, |d| d.rounded_lg())
+        .when(wb.scale_mode == ScaleMode::Fill, |d| d.size_full())
+        .when(wb.scale_mode != ScaleMode::Fill, |d| {
+            d.flex_none().w(px(tf.draw_w)).h(px(tf.draw_h)).rounded_lg()
+        })
         .when(border_thick, |d| d.border_2().border_color(border_col))
-        .when(!border_thick, |d| d.border_1().border_color(border_col))
+        .when(!border_thick && wb.scale_mode != ScaleMode::Fill, |d| {
+            d.border_1().border_color(border_col)
+        })
         // Track exact rendered bounds of the canvas box for 100% pixel-accurate mouse mapping
         .child(
             canvas(
@@ -213,7 +211,7 @@ pub fn render_viewport(
             MouseButton::Left,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
                 this.focus_viewport(window, cx);
-                this.pressed_mouse_mask |= AgentGuacWorkbench::mouse_button_bit(MouseButton::Left);
+                this.pressed_mouse_mask |= VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                 if let (Some(cb), Some(s)) = (cb_down_l.get(), &this.active_session)
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
@@ -227,7 +225,7 @@ pub fn render_viewport(
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |=
-                    AgentGuacWorkbench::mouse_button_bit(MouseButton::Middle);
+                    VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                 if let (Some(cb), Some(s)) = (cb_down_m.get(), &this.active_session)
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
@@ -240,7 +238,8 @@ pub fn render_viewport(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
                 this.focus_viewport(window, cx);
-                this.pressed_mouse_mask |= AgentGuacWorkbench::mouse_button_bit(MouseButton::Right);
+                this.pressed_mouse_mask |=
+                    VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                 if let (Some(cb), Some(s)) = (cb_down_r.get(), &this.active_session)
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
@@ -253,7 +252,7 @@ pub fn render_viewport(
             MouseButton::Left,
             cx.listener(move |this, evt: &MouseUpEvent, _, _cx| {
                 this.pressed_mouse_mask &=
-                    !AgentGuacWorkbench::mouse_button_bit(MouseButton::Left);
+                    !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                 if let (Some(cb), Some(s)) = (cb_up_l.get(), &this.active_session)
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
@@ -266,7 +265,7 @@ pub fn render_viewport(
             MouseButton::Middle,
             cx.listener(move |this, evt: &MouseUpEvent, _, _cx| {
                 this.pressed_mouse_mask &=
-                    !AgentGuacWorkbench::mouse_button_bit(MouseButton::Middle);
+                    !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                 if let (Some(cb), Some(s)) = (cb_up_m.get(), &this.active_session)
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
@@ -279,7 +278,7 @@ pub fn render_viewport(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseUpEvent, _, _cx| {
                 this.pressed_mouse_mask &=
-                    !AgentGuacWorkbench::mouse_button_bit(MouseButton::Right);
+                    !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                 if let (Some(cb), Some(s)) = (cb_up_r.get(), &this.active_session)
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
@@ -291,16 +290,40 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|this, _, _, _cx| {
-                if this.pressed_mouse_mask != 0 {
-                    this.pressed_mouse_mask = 0;
-                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session)
-                    {
-                        s.send_human_mouse(rx, ry, 0);
+                let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
+                if this.pressed_mouse_mask & bit != 0 {
+                    this.pressed_mouse_mask &= !bit;
+                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session) {
+                        s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
                 }
             }),
         )
-        .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, _cx| {
+        .on_mouse_up_out(
+            MouseButton::Middle,
+            cx.listener(|this, _, _, _cx| {
+                let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
+                if this.pressed_mouse_mask & bit != 0 {
+                    this.pressed_mouse_mask &= !bit;
+                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session) {
+                        s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    }
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Right,
+            cx.listener(|this, _, _, _cx| {
+                let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
+                if this.pressed_mouse_mask & bit != 0 {
+                    this.pressed_mouse_mask &= !bit;
+                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session) {
+                        s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    }
+                }
+            }),
+        )
+        .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
             let Some(cb) = cb_scroll.get() else {
                 return;
             };
@@ -315,23 +338,40 @@ pub fn render_viewport(
             let dy: f32 = delta.y.into();
             if dy.abs() > 0.5 {
                 let bit = if dy > 0.0 { 8i32 } else { 16i32 };
+                let ticks = (dy.abs() / 24.0).round().clamp(1.0, 5.0) as u32;
                 let base = i32::from(this.pressed_mouse_mask);
-                s.send_human_mouse(rx, ry, base | bit);
-                s.send_human_mouse(rx, ry, base);
+                for _ in 0..ticks {
+                    s.send_human_mouse(rx, ry, base | bit);
+                    s.send_human_mouse(rx, ry, base);
+                }
+                // Stop propagation so scrolling the remote PC does not double-scroll 1:1 viewport!
+                cx.stop_propagation();
             }
         }));
 
-    // Live framebuffer GPU RenderImage
-    if let Some(ref render_img) = wb.current_render_image {
+    // Live framebuffer GPU RenderImage painted directly via `window.paint_image`!
+    // Bypasses `gpui::Img`'s forced `aspect_ratio` leaf layout so FILL mode never crops
+    // the taskbar or drifts mouse Y calibration.
+    if let Some(render_img) = wb.current_render_image.clone() {
         frame_box = frame_box.child(
-            img(render_img.clone())
-                .w_full()
-                .h_full()
-                .object_fit(ObjectFit::Fill),
+            canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _cx| {
+                    let _ = window.paint_image(
+                        bounds,
+                        Corners::default(),
+                        render_img.clone(),
+                        0,
+                        false,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0(),
         );
     }
 
-    // Coordinate Grid Overlay (lines + dark coordinate pills along top & left edges!)
+    // Coordinate Grid Overlay (batched 1px quads instead of ~25 PathBuilder tessellation passes)
     if wb.show_grid {
         let sx = tf.scale_x;
         let sy = tf.scale_y;
@@ -343,40 +383,36 @@ pub fn render_viewport(
                     let oy: f32 = bounds.origin.y.into();
                     let w: f32 = bounds.size.width.into();
                     let h: f32 = bounds.size.height.into();
+                    let actual_sx = if w > 1.0 { w / remote_w as f32 } else { sx };
+                    let actual_sy = if h > 1.0 { h / remote_h as f32 } else { sy };
 
                     let mut x = 100u32;
                     while x < remote_w {
-                        let px_x = ox + x as f32 * sx;
-                        let major = x.is_multiple_of(200);
-                        let col = if major {
-                            rgba(0x38bdf878)
+                        let px_x = (ox + x as f32 * actual_sx).round();
+                        let col = if x.is_multiple_of(200) {
+                            theme::grid_major()
                         } else {
-                            rgba(0x38bdf833)
+                            theme::grid_minor()
                         };
-                        let mut pb = PathBuilder::stroke(px(1.));
-                        pb.move_to(point(px(px_x), px(oy)));
-                        pb.line_to(point(px(px_x), px(oy + h)));
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, col);
-                        }
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(px_x), px(oy)), size(px(1.), px(h))),
+                            col,
+                        ));
                         x += 100;
                     }
 
                     let mut y = 100u32;
                     while y < remote_h {
-                        let px_y = oy + y as f32 * sy;
-                        let major = y.is_multiple_of(200);
-                        let col = if major {
-                            rgba(0x38bdf878)
+                        let px_y = (oy + y as f32 * actual_sy).round();
+                        let col = if y.is_multiple_of(200) {
+                            theme::grid_major()
                         } else {
-                            rgba(0x38bdf833)
+                            theme::grid_minor()
                         };
-                        let mut pb = PathBuilder::stroke(px(1.));
-                        pb.move_to(point(px(ox), px(px_y)));
-                        pb.line_to(point(px(ox + w), px(px_y)));
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, col);
-                        }
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(ox), px(px_y)), size(px(w), px(1.))),
+                            col,
+                        ));
                         y += 100;
                     }
                 },
@@ -385,7 +421,6 @@ pub fn render_viewport(
             .inset_0(),
         );
 
-        // Top numeric coordinate badges (every 200px or 100px if wide enough)
         let step = if tf.scale_x >= 0.55 { 100u32 } else { 200u32 };
         let mut x_lbl = step;
         while x_lbl < remote_w {
@@ -398,10 +433,10 @@ pub fn render_viewport(
                     .px(px(4.))
                     .py(px(1.))
                     .rounded(px(3.))
-                    .bg(rgba(0x090b0fd8))
-                    .font_family("Consolas")
+                    .bg(rgba(0x060606e0))
+                    .font_family(theme::MONO_FONT)
                     .text_size(px(9.))
-                    .text_color(theme::sky_300())
+                    .text_color(theme::text_primary())
                     .child(x_lbl.to_string()),
             );
             x_lbl += step;
@@ -417,10 +452,10 @@ pub fn render_viewport(
                     .px(px(4.))
                     .py(px(1.))
                     .rounded(px(3.))
-                    .bg(rgba(0x090b0fd8))
-                    .font_family("Consolas")
+                    .bg(rgba(0x060606e0))
+                    .font_family(theme::MONO_FONT)
                     .text_size(px(9.))
-                    .text_color(theme::sky_300())
+                    .text_color(theme::text_primary())
                     .child(y_lbl.to_string()),
             );
             y_lbl += step;
@@ -447,7 +482,7 @@ pub fn render_viewport(
                         pb.move_to(point(px(ox + fx_px), px(oy + fy_px)));
                         pb.line_to(point(px(ox + cx_px), px(oy + cy_px)));
                         if let Ok(path) = pb.build() {
-                            window.paint_path(path, rgba(0x34d399cc));
+                            window.paint_path(path, rgba(0xecececcc));
                         }
                     },
                 )
@@ -458,10 +493,8 @@ pub fn render_viewport(
 
         let (reticle_bg, reticle_border) = if cur.action == "right_click" {
             (theme::amber_bg(), theme::amber_400())
-        } else if cur.action == "drag" {
-            (theme::sky_bg(), theme::sky_400())
         } else {
-            (theme::emerald_bg(), theme::emerald_400())
+            (theme::signal_live_bg(), theme::signal_live())
         };
         let label_text = if cur.label.is_empty() {
             cur.action.clone()
@@ -495,51 +528,60 @@ pub fn render_viewport(
                             .px(px(7.))
                             .py(px(2.))
                             .rounded_md()
-                            .bg(rgba(0x0d1118e8))
+                            .bg(rgba(0x0e0e0eef))
                             .border_1()
-                            .border_color(theme::emerald_border())
-                            .font_family("Consolas")
+                            .border_color(theme::border_strong())
+                            .font_family(theme::MONO_FONT)
                             .text_size(px(10.))
-                            .text_color(theme::emerald_200())
+                            .text_color(theme::text_primary())
                             .child(label_text),
                     )
                 }),
         );
     }
 
-    // Wrap frame box inside either centered FIT/FILL stage or scrollable 1:1 container
-    let desktop_content = if wb.scale_mode == ScaleMode::Native {
-        div()
-            .id("viewport-native-scroll")
-            .size_full()
-            .overflow_scrollbar()
-            .child(
-                div()
-                    .min_w_full()
-                    .min_h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(frame_box),
-            )
-            .into_any_element()
-    } else {
-        div()
+    // Wrap frame box:
+    // - `Native` (1:1): safe centering ONLY when remote fits inside stage (prevents Taffy negative scroll clipping!)
+    // - `Fill`: direct full-size container
+    // - `Fit`: centered stage
+    let desktop_content = match wb.scale_mode {
+        ScaleMode::Native => {
+            let center_x = (remote_w as f32) <= stage_w;
+            let center_y = (remote_h as f32) <= stage_h;
+            div()
+                .id("viewport-native-scroll")
+                .size_full()
+                .overflow_scrollbar()
+                .child(
+                    div()
+                        .min_w_full()
+                        .min_h_full()
+                        .flex()
+                        .when(center_x, |d| d.justify_center())
+                        .when(!center_x, |d| d.justify_start())
+                        .when(center_y, |d| d.items_center())
+                        .when(!center_y, |d| d.items_start())
+                        .child(frame_box),
+                )
+                .into_any_element()
+        }
+        ScaleMode::Fill => div().size_full().child(frame_box).into_any_element(),
+        ScaleMode::Fit => div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
             .child(frame_box)
-            .into_any_element()
+            .into_any_element(),
     };
 
     // Focus status telemetry label
     let (focus_dot, focus_text, focus_col) = if info.control_mode == ControlMode::Watch {
-        (theme::amber_400(), "Watch Only (Locked)", theme::amber_300())
+        (theme::amber_400(), "Watch Only", theme::amber_300())
     } else if running_agent.is_some() {
-        (theme::emerald_400(), "AI Driving", theme::emerald_300())
+        (theme::signal_live(), "AI Driving", theme::signal_live_text())
     } else if is_focused {
-        (theme::sky_400(), "Remote Focus", theme::sky_300())
+        (theme::text_white(), "Remote Focus", theme::text_primary())
     } else {
         (theme::text_dim(), "Click Canvas to Type", theme::text_muted())
     };
@@ -548,11 +590,18 @@ pub fn render_viewport(
 
     div()
         .id("viewport-stage")
+        .key_context("RemoteViewport")
         .relative()
         .size_full()
         .bg(theme::bg_stage())
         .overflow_hidden()
         .track_focus(&wb.viewport_focus)
+        .on_action(cx.listener(|this, _: &ViewportTab, _, cx| {
+            this.handle_viewport_tab(false, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ViewportShiftTab, _, cx| {
+            this.handle_viewport_tab(true, cx);
+        }))
         .on_key_down(cx.listener(|this, evt, _, cx| {
             this.handle_viewport_key_down(evt, cx);
         }))
@@ -568,14 +617,18 @@ pub fn render_viewport(
         .drag_over::<ExternalPaths>(|style, _, _, _| {
             style
                 .border_2()
-                .border_color(theme::emerald_400())
-                .bg(rgba(0x10b98114))
+                .border_color(theme::text_white())
+                .bg(rgba(0xffffff12))
         })
-        // Measure outer stage bounds for Fit / Fill / Match Window
+        // Measure outer stage bounds & trigger immediate refresh when window/sidebar size changes
         .child(
             canvas(
-                move |bounds, _window, _cx| {
+                move |bounds, window, _cx| {
+                    let prev_size = sb_measure.get().map(|b| b.size);
                     sb_measure.set(Some(bounds));
+                    if prev_size != Some(bounds.size) {
+                        window.refresh();
+                    }
                 },
                 |_, _, _, _| {},
             )
@@ -597,17 +650,17 @@ pub fn render_viewport(
                         div()
                             .px(px(18.))
                             .py(px(12.))
-                            .rounded_xl()
-                            .bg(rgba(0x0f1520eb))
+                            .rounded(px(14.))
+                            .bg(rgba(0x0e0e0ef0))
                             .border_1()
-                            .border_color(theme::border_strong())
+                            .border_color(theme::border_hairline())
                             .flex()
                             .items_center()
                             .gap(px(10.))
                             .child(
                                 Icon::new(IconName::LoaderCircle)
                                     .size(px(16.))
-                                    .text_color(theme::emerald_400()),
+                                    .text_color(theme::text_primary()),
                             )
                             .child(
                                 div()
@@ -615,7 +668,7 @@ pub fn render_viewport(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
                                     .child(format!(
-                                        "Connected to {} — waiting for first desktop frame…",
+                                        "Connected to {} — awaiting first frame…",
                                         info.host_name
                                     )),
                             ),
@@ -628,17 +681,17 @@ pub fn render_viewport(
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x07090dd8))
+                    .bg(rgba(0x060606dc))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
                             .w(px(340.))
-                            .rounded_2xl()
-                            .bg(theme::bg_elevated())
+                            .rounded(px(16.))
+                            .bg(theme::bg_topbar())
                             .border_1()
-                            .border_color(theme::border_strong())
+                            .border_color(theme::border_hairline())
                             .p_6()
                             .flex()
                             .flex_col()
@@ -646,13 +699,13 @@ pub fn render_viewport(
                             .gap_3()
                             .child(
                                 Icon::new(IconName::LoaderCircle)
-                                    .size(px(28.))
-                                    .text_color(theme::emerald_400()),
+                                    .size(px(26.))
+                                    .text_color(theme::text_primary()),
                             )
                             .child(
                                 div()
                                     .text_size(px(14.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
                                     .child(format!("Connecting to {}…", info.host_name)),
                             )
@@ -661,13 +714,13 @@ pub fn render_viewport(
                                     .text_size(px(11.))
                                     .text_color(theme::text_muted())
                                     .child(match info.protocol {
-                                        HostProtocol::Vnc => {
-                                            "Negotiating direct native RFB/VNC handshake"
-                                        }
+                                        HostProtocol::Vnc => "Negotiating direct RFB/VNC handshake",
                                         HostProtocol::Rdp => {
-                                            "Negotiating direct native RDP (TLS / CredSSP) handshake"
+                                            "Negotiating direct RDP (TLS / CredSSP) handshake"
                                         }
-                                        HostProtocol::Sandbox => "Starting built-in Windows 11 Sandbox",
+                                        HostProtocol::Sandbox => {
+                                            "Initialising built-in Windows 11 Sandbox"
+                                        }
                                     }),
                             ),
                     ),
@@ -683,15 +736,15 @@ pub fn render_viewport(
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x07090de0))
+                    .bg(rgba(0x060606e2))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
                             .w(px(400.))
-                            .rounded_2xl()
-                            .bg(theme::bg_elevated())
+                            .rounded(px(16.))
+                            .bg(theme::bg_topbar())
                             .border_1()
                             .border_color(theme::rose_border())
                             .p_6()
@@ -701,13 +754,13 @@ pub fn render_viewport(
                             .gap_3()
                             .child(
                                 Icon::new(IconName::TriangleAlert)
-                                    .size(px(28.))
+                                    .size(px(26.))
                                     .text_color(theme::rose_400()),
                             )
                             .child(
                                 div()
                                     .text_size(px(15.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
                                     .child("Session Disconnected"),
                             )
@@ -729,13 +782,13 @@ pub fn render_viewport(
                                             .id("vp-reconnect")
                                             .px(px(16.))
                                             .py(px(7.))
-                                            .rounded_lg()
-                                            .bg(theme::emerald_500())
+                                            .rounded_full()
+                                            .bg(theme::accent_solid())
                                             .text_size(px(12.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_dark())
+                                            .text_color(theme::accent_fg())
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(theme::emerald_400()))
+                                            .hover(|s| s.bg(theme::accent_solid_hover()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.reconnect_active_session(cx);
                                             }))
@@ -746,13 +799,14 @@ pub fn render_viewport(
                                             .id("vp-back-mc")
                                             .px(px(14.))
                                             .py(px(7.))
-                                            .rounded_lg()
+                                            .rounded_full()
                                             .bg(theme::bg_pill())
                                             .border_1()
                                             .border_color(theme::border_hairline())
                                             .text_size(px(12.))
                                             .text_color(theme::text_secondary())
                                             .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_pill_hover()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.detach_session(window, cx);
                                             }))
@@ -766,8 +820,7 @@ pub fn render_viewport(
         .when_some(wb.hud_toast.as_ref(), |stage, toast| {
             let (bg, border, col) = match toast.kind.as_str() {
                 "warning" => (theme::amber_bg_dark(), theme::amber_border(), theme::amber_200()),
-                "key" | "type" => (rgba(0x0c1929ec).into(), theme::sky_border(), theme::sky_200()),
-                _ => (rgba(0x091c16ec).into(), theme::emerald_border(), theme::emerald_200()),
+                _ => (rgba(0x0e0e0ef0).into(), theme::border_strong(), theme::text_primary()),
             };
             stage.child(
                 div()
@@ -810,7 +863,7 @@ pub fn render_viewport(
                         .px(px(10.))
                         .py(px(4.))
                         .rounded_full()
-                        .bg(rgba(0x0d1118de))
+                        .bg(rgba(0x0e0e0ee8))
                         .border_1()
                         .border_color(theme::border_hairline())
                         .child(div().size(px(6.)).rounded_full().bg(focus_dot))
@@ -828,10 +881,10 @@ pub fn render_viewport(
                             .px(px(8.))
                             .py(px(4.))
                             .rounded_full()
-                            .bg(rgba(0x0d1118de))
+                            .bg(rgba(0x0e0e0ee8))
                             .border_1()
                             .border_color(theme::border_hairline())
-                            .font_family("Consolas")
+                            .font_family(theme::MONO_FONT)
                             .text_size(px(10.))
                             .text_color(theme::text_muted())
                             .child(format!("({hx}, {hy})")),
@@ -861,7 +914,7 @@ pub fn render_viewport(
                             .max_w(px(620.))
                             .px(px(16.))
                             .py(px(10.))
-                            .rounded_xl()
+                            .rounded(px(14.))
                             .bg(theme::amber_bg_dark())
                             .border_1()
                             .border_color(theme::amber_border())
@@ -882,7 +935,8 @@ pub fn render_viewport(
                                     .flex_col()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::amber_300())
                                             .child("CO-PILOT APPROVAL REQUIRED"),
@@ -900,12 +954,13 @@ pub fn render_viewport(
                                     .id("vp-approve-agent")
                                     .px(px(12.))
                                     .py(px(6.))
-                                    .rounded_lg()
-                                    .bg(theme::emerald_500())
+                                    .rounded_full()
+                                    .bg(theme::accent_solid())
                                     .text_size(px(11.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_dark())
+                                    .text_color(theme::accent_fg())
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(theme::accent_solid_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = AGENT_RUNNER.resolve_approval(&pending_step_id, true);
                                         this.refresh_all_snapshots(cx);
@@ -917,7 +972,7 @@ pub fn render_viewport(
                                     .id("vp-reject-agent")
                                     .px(px(10.))
                                     .py(px(6.))
-                                    .rounded_lg()
+                                    .rounded_full()
                                     .bg(theme::rose_bg())
                                     .border_1()
                                     .border_color(theme::rose_border())
@@ -951,7 +1006,7 @@ pub fn render_viewport(
                             .max_w(px(620.))
                             .px(px(16.))
                             .py(px(10.))
-                            .rounded_xl()
+                            .rounded(px(14.))
                             .bg(theme::amber_bg_dark())
                             .border_1()
                             .border_color(theme::amber_border())
@@ -967,7 +1022,8 @@ pub fn render_viewport(
                                     .flex_col()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(10.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(theme::amber_300())
                                             .child("EXTERNAL MCP ACTION PENDING"),
@@ -985,12 +1041,13 @@ pub fn render_viewport(
                                     .id("vp-approve-mcp")
                                     .px(px(12.))
                                     .py(px(6.))
-                                    .rounded_lg()
-                                    .bg(theme::emerald_500())
+                                    .rounded_full()
+                                    .bg(theme::accent_solid())
                                     .text_size(px(11.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_dark())
+                                    .text_color(theme::accent_fg())
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(theme::accent_solid_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ref s) = this.active_session {
                                             let _ = s.resolve_mcp_approval(&aid, true);
@@ -1004,7 +1061,7 @@ pub fn render_viewport(
                                     .id("vp-deny-mcp")
                                     .px(px(10.))
                                     .py(px(6.))
-                                    .rounded_lg()
+                                    .rounded_full()
                                     .bg(theme::rose_bg())
                                     .border_1()
                                     .border_color(theme::rose_border())
@@ -1037,19 +1094,19 @@ pub fn render_viewport(
                             .px(px(14.))
                             .py(px(7.))
                             .rounded_full()
-                            .bg(rgba(0x091c16ec))
+                            .bg(rgba(0x0e0e0ef2))
                             .border_1()
-                            .border_color(theme::emerald_border())
+                            .border_color(theme::signal_live_border())
                             .shadow_lg()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().size(px(7.)).rounded_full().bg(theme::emerald_400()))
+                            .child(div().size(px(7.)).rounded_full().bg(theme::signal_live()))
                             .child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(theme::MONO_FONT)
                                     .text_size(px(11.))
-                                    .text_color(theme::emerald_200())
+                                    .text_color(theme::text_primary())
                                     .child(step_txt),
                             )
                             .child(
@@ -1080,7 +1137,7 @@ pub fn render_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::keystroke_to_x11_keysym;
+    use crate::theme::{contain_rect, keystroke_to_x11_keysym};
     use gpui::{Keystroke, Modifiers, size};
 
     #[test]
@@ -1116,7 +1173,18 @@ mod tests {
     }
 
     #[test]
-    fn test_shifted_keysym_prefers_key_char() {
+    fn test_contain_rect_preserves_aspect_without_overflow() {
+        let container = Bounds::new(point(px(10.0), px(20.0)), size(px(400.0), px(196.0)));
+        let r = contain_rect(container, 1280.0, 720.0);
+        let rw: f32 = r.size.width.into();
+        let rh: f32 = r.size.height.into();
+        assert!(rw <= 400.1);
+        assert!(rh <= 196.1);
+        assert!(((rw / rh) - (1280.0 / 720.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn test_shifted_and_capslock_keysyms() {
         let shift_a = Keystroke {
             modifiers: Modifiers {
                 shift: true,
@@ -1125,7 +1193,15 @@ mod tests {
             key: "a".to_string(),
             key_char: Some("A".to_string()),
         };
-        assert_eq!(keystroke_to_x11_keysym(&shift_a), Some('A' as u32));
+        assert_eq!(keystroke_to_x11_keysym(&shift_a, false), Some('A' as u32));
+        assert_eq!(keystroke_to_x11_keysym(&shift_a, true), Some('a' as u32));
+
+        let plain_a = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "a".to_string(),
+            key_char: Some("a".to_string()),
+        };
+        assert_eq!(keystroke_to_x11_keysym(&plain_a, true), Some('A' as u32));
 
         let shift_1 = Keystroke {
             modifiers: Modifiers {
@@ -1135,7 +1211,7 @@ mod tests {
             key: "1".to_string(),
             key_char: Some("!".to_string()),
         };
-        assert_eq!(keystroke_to_x11_keysym(&shift_1), Some('!' as u32));
+        assert_eq!(keystroke_to_x11_keysym(&shift_1, false), Some('!' as u32));
 
         let ctrl_c = Keystroke {
             modifiers: Modifiers {
@@ -1145,6 +1221,13 @@ mod tests {
             key: "c".to_string(),
             key_char: Some("\x03".to_string()),
         };
-        assert_eq!(keystroke_to_x11_keysym(&ctrl_c), Some('c' as u32));
+        assert_eq!(keystroke_to_x11_keysym(&ctrl_c, false), Some('c' as u32));
+
+        let menu = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "menu".to_string(),
+            key_char: None,
+        };
+        assert_eq!(keystroke_to_x11_keysym(&menu, false), Some(0xFF67));
     }
 }

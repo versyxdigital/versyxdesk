@@ -1,26 +1,27 @@
 fn main() {
-    println!("cargo:rerun-if-changed=assets/agentguac.ico");
+    println!("cargo:rerun-if-changed=assets/versyxdesk.ico");
+    println!("cargo:rerun-if-changed=assets/versyx-mark.svg");
 
     #[cfg(target_os = "windows")]
     {
         let mut res = winresource::WindowsResource::new();
         // GPUI loads numeric icon resource ID 1 (`PCWSTR(1 as _)`) for the window/taskbar icon!
-        res.set_icon_with_id("assets/agentguac.ico", "1");
+        res.set_icon_with_id("assets/versyxdesk.ico", "1");
         res.set("CompanyName", "Versyx Digital");
         res.set(
             "LegalCopyright",
             "Copyright © 2026 Versyx Digital. All rights reserved.",
         );
-        res.set("ProductName", "AgentGuac");
+        res.set("ProductName", "VersyxDesk");
         res.set(
             "FileDescription",
-            "AgentGuac — Agent-Native Remote Desktop Workbench",
+            "VersyxDesk — Native Remote Desktop & AI Workbench",
         );
-        res.set("OriginalFilename", "agentguac-app.exe");
-        res.set("InternalName", "agentguac-app");
+        res.set("OriginalFilename", "VersyxDesk.exe");
+        res.set("InternalName", "versyxdesk");
         res.set(
             "Comments",
-            "Native Windows GPUI workbench for Apache Guacamole (RDP/VNC) with AI co-pilot and MCP server by Versyx Digital.",
+            "Native Windows GPUI remote desktop workbench (Direct VNC & Direct RDP) with AI co-pilot and MCP server by Versyx Digital.",
         );
         if let Err(err) = res.compile() {
             panic!("Failed compiling Windows EXE icon & version resources: {err}");

@@ -10,21 +10,36 @@ mod viewport;
 
 use agentguac_core::server::start_server;
 use gpui::{
-    App, AppContext as _, Application, Bounds, Context, IntoElement, ParentElement as _, Render,
-    Styled as _, Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    App, AppContext as _, Application, Bounds, Context, IntoElement, KeyBinding, ParentElement as _,
+    Render, Styled as _, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::Root;
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use state::AgentGuacWorkbench;
+use state::VersyxDeskWorkbench;
 use std::sync::Arc;
 
-impl Render for AgentGuacWorkbench {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_gpu_images(window);
+actions!(versyxdesk_viewport, [ViewportTab, ViewportShiftTab]);
 
-        let main_area = if let Some(ref sess) = self.active_session {
-            let info = sess.get_info();
-            viewport::render_viewport(self, &info, window, cx).into_any_element()
+impl Render for VersyxDeskWorkbench {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_gpu_images(window, cx);
+
+        // Compute session snapshot ONCE per render (avoids 5 redundant Mutex locks across TopBar + Viewport)
+        let active_info = self.active_session.as_ref().map(|s| s.get_info());
+        let is_connecting = self
+            .active_session
+            .as_ref()
+            .map(|s| s.is_connecting())
+            .unwrap_or(false);
+        let last_error = self
+            .active_session
+            .as_ref()
+            .and_then(|s| s.last_error());
+
+        let main_area = if let Some(ref info) = active_info {
+            viewport::render_viewport(self, info, is_connecting, last_error, window, cx)
+                .into_any_element()
         } else {
             launcher::render_launcher(self, window, cx).into_any_element()
         };
@@ -50,15 +65,38 @@ impl Render for AgentGuacWorkbench {
             .flex()
             .flex_col()
             .bg(theme::bg_app())
+            .font_family(theme::UI_FONT)
             .text_color(theme::text_primary())
-            .child(topbar::render_topbar(self, window, cx))
-            .child(div().flex_1().min_h(px(0.)).w_full().child(body))
+            .child(topbar::render_topbar(
+                self,
+                active_info.as_ref(),
+                is_connecting,
+                window,
+                cx,
+            ))
+            // CRITICAL: `.flex().flex_col().overflow_hidden()` prevents Display::Block from
+            // running PerformLayout on h_resizable with height=None during Taffy ComputeSize,
+            // permanently fixing the FILL-mode sidebar vertical squish bug!
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(body),
+            )
             .when_some(topbar::render_topbar_popovers(self, window, cx), |root, pop| {
                 root.child(pop)
             })
             .when_some(host_modal::render_host_modal(self, window, cx), |root, modal| {
                 root.child(modal)
             })
+            .when_some(
+                sidebar::dvr_tab::render_dvr_zoom_modal(self, window, cx),
+                |root, zoom| root.child(zoom),
+            )
     }
 }
 
@@ -76,10 +114,12 @@ fn main() -> anyhow::Result<()> {
             .build()?,
     );
 
-    let host = std::env::var("AGENTGUAC_HOST")
+    let host = std::env::var("VERSYXDESK_HOST")
+        .or_else(|_| std::env::var("AGENTGUAC_HOST"))
         .or_else(|_| std::env::var("HOST"))
         .unwrap_or_else(|_| "127.0.0.1".to_string());
-    let port: u16 = std::env::var("AGENTGUAC_PORT")
+    let port: u16 = std::env::var("VERSYXDESK_PORT")
+        .or_else(|_| std::env::var("AGENTGUAC_PORT"))
         .or_else(|_| std::env::var("PORT"))
         .ok()
         .and_then(|s| s.parse().ok())
@@ -88,19 +128,26 @@ fn main() -> anyhow::Result<()> {
     let server_handle = tokio_rt.block_on(start_server(&host, port, None))?;
     let bound_port = server_handle.local_addr.port();
     tracing::info!(
-        "AgentGuac Native Workbench embedded HTTP/MCP listening on http://{}",
+        "VersyxDesk embedded HTTP/MCP server listening on http://{}",
         server_handle.local_addr
     );
 
-    // CRITICAL: Keep the Tokio runtime entered on the GPUI main thread so any
-    // in-process session/agent call (`SESSION_MANAGER.create_session`, `AGENT_RUNNER.start_run`,
-    // `reconnect`, etc.) always has a live Tokio reactor!
+    // Keep the Tokio runtime entered on the GPUI main thread so any in-process
+    // session/agent call always has a live Tokio reactor.
     let _tokio_guard = tokio_rt.enter();
 
     Application::new()
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            theme::register_versyx_fonts(cx);
+
+            // Intercept Tab / Shift+Tab when the remote desktop viewport is focused so
+            // gpui_component::Root does not steal focus away from the remote Windows desktop.
+            cx.bind_keys([
+                KeyBinding::new("tab", ViewportTab, Some("RemoteViewport")),
+                KeyBinding::new("shift-tab", ViewportShiftTab, Some("RemoteViewport")),
+            ]);
 
             let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
             let rt_clone = tokio_rt.clone();
@@ -110,13 +157,14 @@ fn main() -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    theme::apply_agentguac_theme(window, cx);
-                    window.set_window_title("AgentGuac — Native Windows Control Workbench");
-                    let wb = cx.new(|cx| AgentGuacWorkbench::new(rt_clone, bound_port, window, cx));
+                    theme::apply_versyx_theme(window, cx);
+                    window.set_window_title("VersyxDesk — Versyx Digital");
+                    let wb =
+                        cx.new(|cx| VersyxDeskWorkbench::new(rt_clone, bound_port, window, cx));
                     cx.new(|cx| Root::new(wb, window, cx))
                 },
             )
-            .expect("open main AgentGuac window");
+            .expect("open main VersyxDesk window");
             cx.activate(true);
         });
 

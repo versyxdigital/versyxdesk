@@ -7,24 +7,26 @@ use agentguac_core::agent::providers::harness::{self, DiscoveredHarness};
 use agentguac_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
 use agentguac_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
 use agentguac_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+use agentguac_core::guac::guardrails::normalize_hotkey_signature;
 use agentguac_core::guac::keysyms::{hotkey_to_key_events, keysym};
 use agentguac_core::guac::session_manager::{GuacSession, SESSION_MANAGER};
 use agentguac_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use agentguac_core::types::{
-    ActionSource, AgentRunState, AutonomyMode, DesktopAction, HarnessMode, HarnessPreset,
-    HostProtocol, HostPublicConfig, McpActivityRecord, NewlineMode, OpenAISubMode, ProtectedZone,
-    ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion,
-    SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
+    ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, DesktopAction, HarnessMode,
+    HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig, McpActivityRecord, NewlineMode,
+    OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
+    SanitizedConfig, SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
+    TransferredFileInfo, TypeMethod,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent,
-    Modifiers, ModifiersChangedEvent, MouseButton, Pixels, RenderImage, Window,
+    Modifiers, ModifiersChangedEvent, MouseButton, Pixels, RenderImage, Task, Window,
 };
 use gpui_component::input::InputState;
 use gpui_component::resizable::ResizableState;
 use serde_json::json;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,16 +104,18 @@ pub struct ProviderInputs {
     pub ollama_pull_model: Entity<InputState>,
 }
 
-pub struct AgentGuacWorkbench {
+pub struct VersyxDeskWorkbench {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
     pub server_port: u16,
 
-    // Cached snapshots
+    // Cached snapshots (avoids locking CONFIG_STORE / fs::read_dir inside render())
     pub hosts: Vec<HostPublicConfig>,
     pub sessions: Vec<SessionInfo>,
     pub sanitized_config: SanitizedConfig,
     pub active_session_id: Option<String>,
     pub active_session: Option<Arc<GuacSession>>,
+    pub active_host_regions: Vec<SavedRegion>,
+    pub active_host_guardrails: HostGuardrails,
     pub active_run: Option<AgentRunState>,
     pub run_history: Vec<AgentRunState>,
     pub mcp_activities: Vec<McpActivityRecord>,
@@ -119,14 +123,20 @@ pub struct AgentGuacWorkbench {
     pub transferred_files: Vec<TransferredFileInfo>,
     pub recorded_actions: Vec<RecordedAction>,
 
-    // Live framebuffer GPU image
+    // Live framebuffer GPU image (swizzled off-thread, swapped cleanly via window.drop_image)
     pub current_render_image: Option<Arc<RenderImage>>,
+    pub pending_render_image: Option<(u64, Arc<RenderImage>)>,
     pub current_frame_seq: u64,
+    frame_watcher_task: Option<Task<()>>,
+
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub viewport_focus: FocusHandle,
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
+    /// Tracks exact X11 keysym sent on KeyDown per physical key so Shift-release ordering never leaves stuck keys.
+    pub pressed_keys: HashMap<String, u32>,
     pub prev_mods: Modifiers,
+    pub prev_capslock: bool,
     pub hover_coords: Option<(i32, i32)>,
     pub last_hover_notify: Instant,
     pub last_hover_send: Instant,
@@ -172,12 +182,14 @@ pub struct AgentGuacWorkbench {
     pub agent_grid_overlay: bool,
     pub expanded_thoughts: HashSet<String>,
 
-    // DVR state
+    // DVR state (lazy off-thread decode when DVR tab is visible)
     pub dvr_selected_index: Option<usize>,
     pub dvr_playing: bool,
     pub dvr_last_tick: Instant,
     pub dvr_preview_id: Option<String>,
+    pub dvr_preview_loading_id: Option<String>,
     pub dvr_preview_image: Option<Arc<RenderImage>>,
+    pub pending_dvr_preview: Option<(String, Arc<RenderImage>)>,
     pub dvr_zoom_open: bool,
 
     // Controls tab state
@@ -239,7 +251,7 @@ fn multi_input(
     })
 }
 
-impl AgentGuacWorkbench {
+impl VersyxDeskWorkbench {
     pub fn new(
         tokio_rt: Arc<tokio::runtime::Runtime>,
         server_port: u16,
@@ -311,7 +323,13 @@ impl AgentGuacWorkbench {
             ),
             openai_model: single_input("Model ID", &p.openai_sub.model, false, window, cx),
             openai_api_key: single_input("sk-… (API Key mode)", "", true, window, cx),
-            openai_oauth_token: single_input("Paste ChatGPT OAuth access token (optional)", "", true, window, cx),
+            openai_oauth_token: single_input(
+                "Paste ChatGPT OAuth access token (optional)",
+                "",
+                true,
+                window,
+                cx,
+            ),
             openai_base_url: single_input(
                 "https://api.openai.com/v1",
                 &p.openai_sub.base_url,
@@ -389,7 +407,7 @@ impl AgentGuacWorkbench {
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input(
-            "Tell the agent what to do on this Windows PC…",
+            "Describe the task for the agent on this Windows machine…",
             2,
             window,
             cx,
@@ -397,6 +415,9 @@ impl AgentGuacWorkbench {
 
         let viewport_focus = cx.focus_handle();
         let sidebar_resizable = cx.new(|_| ResizableState::default());
+
+        // Re-render promptly when the user drags the sidebar divider
+        cx.observe(&sidebar_resizable, |_, _, cx| cx.notify()).detach();
 
         let initial_subtab = match cfg.agent.active_provider {
             ProviderId::Anthropic => ProvidersSubTab::Anthropic,
@@ -415,6 +436,8 @@ impl AgentGuacWorkbench {
             sanitized_config: sanitized,
             active_session_id: None,
             active_session: None,
+            active_host_regions: Vec::new(),
+            active_host_guardrails: HostGuardrails::default(),
             active_run: AGENT_RUNNER.get_active_run(),
             run_history: AGENT_RUNNER.get_run_history(),
             mcp_activities: Vec::new(),
@@ -422,12 +445,16 @@ impl AgentGuacWorkbench {
             transferred_files: Vec::new(),
             recorded_actions: Vec::new(),
             current_render_image: None,
+            pending_render_image: None,
             current_frame_seq: 0,
+            frame_watcher_task: None,
             viewport_bounds: Rc::new(Cell::new(None)),
             viewport_focus,
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
+            pressed_keys: HashMap::new(),
             prev_mods: Modifiers::default(),
+            prev_capslock: false,
             hover_coords: None,
             last_hover_notify: Instant::now(),
             last_hover_send: Instant::now(),
@@ -466,7 +493,9 @@ impl AgentGuacWorkbench {
             dvr_playing: false,
             dvr_last_tick: Instant::now(),
             dvr_preview_id: None,
+            dvr_preview_loading_id: None,
             dvr_preview_image: None,
+            pending_dvr_preview: None,
             dvr_zoom_open: false,
             control_submit_enter: true,
             control_restore_clipboard: true,
@@ -503,28 +532,107 @@ impl AgentGuacWorkbench {
         wb
     }
 
+    /// Adaptive maintenance loop: sleeps 250ms when idle (near-0% CPU on Mission Control)
+    /// and 50ms when an active session / overlay / playback is running.
+    /// Live video frames wake the UI immediately with sub-ms latency via `start_frame_watcher`.
     fn start_background_loops(cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             loop {
-                // 60 Hz frame/event check for responsive VNC/RDP streaming with minimal idle work
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                let res = weak.update(cx, |this, cx| {
-                    this.background_tick(cx);
-                });
-                if res.is_err() {
+                let sleep_ms = weak
+                    .update(cx, |this, cx| this.background_tick(cx))
+                    .unwrap_or(0);
+                if sleep_ms == 0 {
                     break;
                 }
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
             }
         })
         .detach();
     }
 
-    fn background_tick(&mut self, cx: &mut Context<Self>) {
+    /// Starts an event-driven off-thread frame watcher for the attached session:
+    /// awaits `frame_rx.changed()`, performs RGBA->BGRA swizzle on `tokio::task::spawn_blocking`,
+    /// coalesces via a 1-slot `watch` channel, and wakes GPUI immediately with ready `RenderImage`s.
+    fn start_frame_watcher(&mut self, sess: Arc<GuacSession>, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let mut frame_rx = sess.subscribe_frames();
+        let (img_tx, mut img_rx) =
+            tokio::sync::watch::channel::<Option<(u64, Arc<RenderImage>)>>(None);
+
+        let rt_handle = rt.spawn(async move {
+            let mut last_seq = u64::MAX;
+            loop {
+                if img_tx.is_closed() {
+                    break;
+                }
+                let frame = frame_rx.borrow_and_update().clone();
+                if frame.seq != last_seq && frame.width > 0 && frame.height > 0 {
+                    let seq = frame.seq;
+                    last_seq = seq;
+                    let converted =
+                        tokio::task::spawn_blocking(move || rgba_to_render_image(&frame))
+                            .await
+                            .ok()
+                            .flatten();
+                    if let Some(img) = converted {
+                        img_tx.send_replace(Some((seq, img)));
+                    }
+                }
+                tokio::select! {
+                    changed = frame_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = img_tx.closed() => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let expected_sid = sess.id.clone();
+        self.frame_watcher_task = Some(cx.spawn(async move |weak, cx| {
+            while img_rx.changed().await.is_ok() {
+                let next = img_rx.borrow_and_update().clone();
+                let Some((seq, img)) = next else {
+                    continue;
+                };
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                            return false;
+                        }
+                        this.pending_render_image = Some((seq, img));
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+            drop(img_rx);
+            rt_handle.abort();
+        }));
+    }
+
+    fn background_tick(&mut self, cx: &mut Context<Self>) -> u64 {
         let mut changed = false;
         self.tick_counter = self.tick_counter.wrapping_add(1);
 
-        // Poll global session list at ~4 Hz instead of every frame to avoid unnecessary clones
-        if self.tick_counter.is_multiple_of(15) {
+        let has_active_work = self.active_session.is_some()
+            || self.agent_cursor.is_some()
+            || self.hud_toast.is_some()
+            || self.copied_badge.is_some()
+            || self.dvr_playing
+            || self.oauth_status.state == "pending";
+
+        // Poll global session list at ~4 Hz
+        let poll_sessions_every = if has_active_work { 5 } else { 1 };
+        if self.tick_counter.is_multiple_of(poll_sessions_every) {
             let next_sessions = SESSION_MANAGER.list_sessions();
             if next_sessions.len() != self.sessions.len()
                 || next_sessions
@@ -537,6 +645,7 @@ impl AgentGuacWorkbench {
                             || a.width != b.width
                             || a.height != b.height
                             || a.connected != b.connected
+                            || a.headless_ready != b.headless_ready
                             || a.timeline_count != b.timeline_count
                     })
             {
@@ -545,12 +654,27 @@ impl AgentGuacWorkbench {
             }
         }
 
+        // Properly drain broadcast channel even on Lagged(_) without aborting!
         let mut collected = Vec::new();
+        let mut rx_closed = false;
         if let Some(ref mut rx) = self.event_rx {
-            while let Ok(evt) = rx.try_recv() {
-                collected.push(evt);
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => collected.push(evt),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        rx_closed = true;
+                        break;
+                    }
+                }
             }
         }
+        if rx_closed {
+            self.event_rx = None;
+        }
+
+        let mut need_files_refresh = false;
         for evt in collected {
             changed = true;
             match evt {
@@ -594,7 +718,15 @@ impl AgentGuacWorkbench {
                 }
                 SessionStreamEvent::TimelineFrame { .. } => {
                     if let Some(ref s) = self.active_session {
+                        let prev_selected_id = self
+                            .dvr_selected_index
+                            .and_then(|ix| self.timeline_frames.get(ix))
+                            .map(|f| f.id.clone());
                         self.timeline_frames = s.timeline_frames();
+                        if let Some(sel_id) = prev_selected_id {
+                            self.dvr_selected_index =
+                                self.timeline_frames.iter().position(|f| f.id == sel_id);
+                        }
                     }
                 }
                 SessionStreamEvent::RecordedAction { .. } => {
@@ -603,9 +735,7 @@ impl AgentGuacWorkbench {
                     }
                 }
                 SessionStreamEvent::FileTransferred { .. } => {
-                    if let Some(ref s) = self.active_session {
-                        self.transferred_files = s.list_transferred_files();
-                    }
+                    need_files_refresh = true;
                 }
                 SessionStreamEvent::SessionUpdate { .. }
                 | SessionStreamEvent::ClipboardUpdate { .. } => {
@@ -616,12 +746,8 @@ impl AgentGuacWorkbench {
                 }
             }
         }
-
-        if let Some(ref s) = self.active_session {
-            let latest_seq = s.latest_rgba_frame().seq;
-            if latest_seq != self.current_frame_seq {
-                changed = true;
-            }
+        if need_files_refresh {
+            self.refresh_transferred_files_async(cx);
         }
 
         let now = Instant::now();
@@ -644,7 +770,8 @@ impl AgentGuacWorkbench {
             changed = true;
         }
 
-        if self.dvr_playing && now.duration_since(self.dvr_last_tick) >= Duration::from_millis(850) {
+        if self.dvr_playing && now.duration_since(self.dvr_last_tick) >= Duration::from_millis(850)
+        {
             self.dvr_last_tick = now;
             if !self.timeline_frames.is_empty() {
                 let next = match self.dvr_selected_index {
@@ -669,7 +796,7 @@ impl AgentGuacWorkbench {
                 self.sanitized_config = CONFIG_STORE.get_sanitized_config();
                 if succeeded {
                     self.provider_banner =
-                        Some((true, "Signed in with ChatGPT Subscription!".into()));
+                        Some((true, "Signed in with ChatGPT Subscription.".into()));
                     self.refresh_openai_models_for_mode(OpenAISubMode::Subscription, cx);
                 }
                 changed = true;
@@ -679,48 +806,96 @@ impl AgentGuacWorkbench {
         if changed {
             cx.notify();
         }
+
+        if has_active_work { 50 } else { 250 }
     }
 
-    /// Swaps GPU `RenderImage` frames before painting and explicitly calls `window.drop_image(...)`
-    /// to prevent GPU sprite atlas VRAM leaks on long sessions!
-    pub fn sync_gpu_images(&mut self, window: &mut Window) {
-        if let Some(ref s) = self.active_session {
-            let frame = s.latest_rgba_frame();
-            if (frame.seq != self.current_frame_seq || self.current_render_image.is_none())
-                && let Some(next_img) = rgba_to_render_image(&frame)
-            {
+    /// Swaps pre-swizzled GPU `RenderImage` frames before painting and explicitly calls
+    /// `window.drop_image(...)` to prevent GPU sprite atlas VRAM leaks on long sessions.
+    /// Zero pixel conversion runs on the GPUI UI thread!
+    pub fn sync_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_session.is_some() {
+            if let Some((seq, next_img)) = self.pending_render_image.take() {
                 if let Some(prev) = self.current_render_image.replace(next_img) {
                     let _ = window.drop_image(prev);
                 }
-                self.current_frame_seq = frame.seq;
+                self.current_frame_seq = seq;
             }
-        } else if let Some(prev) = self.current_render_image.take() {
-            let _ = window.drop_image(prev);
-            self.current_frame_seq = 0;
+        } else {
+            self.pending_render_image = None;
+            if let Some(prev) = self.current_render_image.take() {
+                let _ = window.drop_image(prev);
+                self.current_frame_seq = 0;
+            }
         }
 
-        let target_frame = self
-            .dvr_selected_index
-            .and_then(|ix| self.timeline_frames.get(ix))
-            .or_else(|| self.timeline_frames.last());
-        let desired_id = target_frame.map(|f| f.id.clone());
-        if desired_id != self.dvr_preview_id {
-            if let Some(prev) = self.dvr_preview_image.take() {
+        // Apply any finished off-thread DVR preview decode
+        if let Some((id, next_img)) = self.pending_dvr_preview.take() {
+            if let Some(prev) = self.dvr_preview_image.replace(next_img) {
                 let _ = window.drop_image(prev);
             }
-            if let Some(tf) = target_frame {
-                self.dvr_preview_image = data_url_to_render_image(&tf.thumbnail_data_url);
-                self.dvr_preview_id = Some(tf.id.clone());
-            } else {
-                self.dvr_preview_id = None;
+            self.dvr_preview_id = Some(id);
+            self.dvr_preview_loading_id = None;
+        }
+
+        // Lazily decode DVR thumbnails off-thread ONLY when DVR tab or zoom lightbox is visible
+        let dvr_visible = (self.show_sidebar && self.sidebar_tab == SidebarTab::Dvr)
+            || self.dvr_zoom_open;
+        if dvr_visible {
+            let target_frame = self
+                .dvr_selected_index
+                .and_then(|ix| self.timeline_frames.get(ix))
+                .or_else(|| self.timeline_frames.last());
+            match target_frame {
+                Some(tf) => {
+                    let desired_id = tf.id.clone();
+                    if self.dvr_preview_id.as_deref() != Some(desired_id.as_str())
+                        && self.dvr_preview_loading_id.as_deref() != Some(desired_id.as_str())
+                    {
+                        self.dvr_preview_loading_id = Some(desired_id.clone());
+                        let url = tf.thumbnail_data_url.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let decoded = cx
+                                .background_executor()
+                                .spawn(async move { data_url_to_render_image(&url) })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.dvr_preview_loading_id.as_deref()
+                                    == Some(desired_id.as_str())
+                                {
+                                    if let Some(img) = decoded {
+                                        this.pending_dvr_preview = Some((desired_id, img));
+                                    } else {
+                                        this.dvr_preview_loading_id = None;
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                None => {
+                    self.dvr_preview_id = None;
+                    self.dvr_preview_loading_id = None;
+                    if let Some(prev) = self.dvr_preview_image.take() {
+                        let _ = window.drop_image(prev);
+                    }
+                }
             }
         }
     }
 
     pub fn copy_to_local(&mut self, tag: &str, text: &str, cx: &mut Context<Self>) {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(text.to_string());
-        }
+        let owned = text.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(owned);
+                }
+            })
+            .detach();
         self.copied_badge = Some((tag.to_string(), Instant::now() + Duration::from_millis(1800)));
         cx.notify();
     }
@@ -741,17 +916,73 @@ impl AgentGuacWorkbench {
         cx.notify();
     }
 
+    fn refresh_active_host_cache(&mut self) {
+        if let Some(ref s) = self.active_session
+            && let Some(host) = CONFIG_STORE.get_host(&s.host.id)
+        {
+            self.active_host_regions = host.saved_regions.unwrap_or_default();
+            self.active_host_guardrails = host.guardrails.unwrap_or_default();
+        } else {
+            self.active_host_regions.clear();
+            self.active_host_guardrails = HostGuardrails::default();
+        }
+    }
+
+    pub fn refresh_transferred_files_async(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.transferred_files.clear();
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { sess.list_transferred_files() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.active_session_id.as_deref() == Some(expected_sid.as_str()) {
+                    this.transferred_files = files;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn delete_transferred_file(&mut self, filename: String, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(path) = sess.get_transferred_file_path(&filename) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.refresh_transferred_files_async(cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn refresh_all_snapshots(&mut self, cx: &mut Context<Self>) {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sessions = SESSION_MANAGER.list_sessions();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
         self.active_run = AGENT_RUNNER.get_active_run();
         self.run_history = AGENT_RUNNER.get_run_history();
+        self.refresh_active_host_cache();
         if let Some(ref s) = self.active_session {
             self.mcp_activities = s.mcp_activities();
             self.timeline_frames = s.timeline_frames();
-            self.transferred_files = s.list_transferred_files();
             self.recorded_actions = s.recorded_actions();
+            self.refresh_transferred_files_async(cx);
         }
         cx.notify();
     }
@@ -782,11 +1013,33 @@ impl AgentGuacWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Release any held keys/mouse on previous session & flush stale GPU textures cleanly
+        self.release_held_modifiers(cx);
+        self.frame_watcher_task = None;
+        self.pending_render_image = None;
+        if let Some(prev) = self.current_render_image.take() {
+            let _ = window.drop_image(prev);
+        }
+        self.pending_dvr_preview = None;
+        self.dvr_preview_id = None;
+        self.dvr_preview_loading_id = None;
+        if let Some(prev) = self.dvr_preview_image.take() {
+            let _ = window.drop_image(prev);
+        }
+        self.current_frame_seq = 0;
+        self.hover_coords = None;
+        self.agent_cursor = None;
+        self.dvr_selected_index = None;
+        self.dvr_playing = false;
+        self.dvr_zoom_open = false;
+        self.clipboard_popover_open = false;
+        self.display_popover_open = false;
+        self.host_switcher_open = false;
+
         self.active_session_id = Some(sess.id.clone());
         self.event_rx = Some(sess.subscribe_events());
         self.mcp_activities = sess.mcp_activities();
         self.timeline_frames = sess.timeline_frames();
-        self.transferred_files = sess.list_transferred_files();
         self.recorded_actions = sess.recorded_actions();
         let (w, h) = sess.dimensions();
         self.resize_w_input
@@ -796,9 +1049,8 @@ impl AgentGuacWorkbench {
         let clip = sess.clipboard_text();
         self.clipboard_input
             .update(cx, |s, cx| s.set_value(clip, window, cx));
-        self.active_session = Some(sess);
-        self.current_frame_seq = 0;
-        self.host_switcher_open = false;
+        self.active_session = Some(sess.clone());
+        self.start_frame_watcher(sess, cx);
         self.refresh_all_snapshots(cx);
         window.focus(&self.viewport_focus);
     }
@@ -829,11 +1081,16 @@ impl AgentGuacWorkbench {
 
     pub fn detach_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_held_modifiers(cx);
+        self.frame_watcher_task = None;
         self.active_session_id = None;
         self.active_session = None;
+        self.active_host_regions.clear();
+        self.active_host_guardrails = HostGuardrails::default();
         self.event_rx = None;
         self.current_frame_seq = 0;
+        self.pending_render_image = None;
         self.hover_coords = None;
+        self.agent_cursor = None;
         self.timeline_frames.clear();
         self.mcp_activities.clear();
         self.transferred_files.clear();
@@ -844,6 +1101,8 @@ impl AgentGuacWorkbench {
         if let Some(prev) = self.current_render_image.take() {
             let _ = window.drop_image(prev);
         }
+        self.pending_dvr_preview = None;
+        self.dvr_preview_loading_id = None;
         if let Some(prev) = self.dvr_preview_image.take() {
             let _ = window.drop_image(prev);
         }
@@ -855,6 +1114,16 @@ impl AgentGuacWorkbench {
     }
 
     pub fn end_session(&mut self, session_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Stop any active agent run targeting this session before disposing it
+        if let Some(run) = AGENT_RUNNER.get_active_run()
+            && run.session_id == session_id
+            && matches!(
+                run.status,
+                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+            )
+        {
+            AGENT_RUNNER.stop_run();
+        }
         let is_active = self.active_session_id.as_deref() == Some(session_id);
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
@@ -903,45 +1172,81 @@ impl AgentGuacWorkbench {
         self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
     }
 
+    pub fn handle_viewport_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        if shift {
+            let need_shift = !self.held_modifier_syms.contains(&keysym::SHIFT);
+            if need_shift {
+                s.send_human_key(true, keysym::SHIFT);
+            }
+            s.send_human_key(true, keysym::TAB);
+            s.send_human_key(false, keysym::TAB);
+            if need_shift {
+                s.send_human_key(false, keysym::SHIFT);
+            }
+        } else {
+            s.send_human_key(true, keysym::TAB);
+            s.send_human_key(false, keysym::TAB);
+        }
+        cx.stop_propagation();
+    }
+
     pub fn handle_viewport_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         // Esc stops an active autonomous agent run immediately (human takeover)
         if event.keystroke.key.eq_ignore_ascii_case("escape")
             && let Some(ref run) = self.active_run
             && matches!(
                 run.status,
-                agentguac_core::types::AgentRunStatus::Running
-                    | agentguac_core::types::AgentRunStatus::AwaitingApproval
+                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
             )
         {
             AGENT_RUNNER.stop_run();
             self.show_toast("Agent stopped — human takeover", "warning", cx);
             self.refresh_all_snapshots(cx);
+            cx.stop_propagation();
             return;
         }
 
         let Some(ref s) = self.active_session else {
             return;
         };
-        if let Some(sym) = keystroke_to_x11_keysym(&event.keystroke) {
+        if let Some(sym) = keystroke_to_x11_keysym(&event.keystroke, self.prev_capslock) {
+            let phys = event.keystroke.key.to_lowercase();
+            if let Some(prev_sym) = self.pressed_keys.insert(phys, sym)
+                && prev_sym != sym
+            {
+                s.send_human_key(false, prev_sym);
+            }
             s.send_human_key(true, sym);
         }
+        // Prevent Windows DefWindowProcW from intercepting Alt+F4 / Alt+Space locally!
+        cx.stop_propagation();
     }
 
-    pub fn handle_viewport_key_up(&mut self, event: &KeyUpEvent, _cx: &mut Context<Self>) {
+    pub fn handle_viewport_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
             return;
         };
-        if let Some(sym) = keystroke_to_x11_keysym(&event.keystroke) {
+        let phys = event.keystroke.key.to_lowercase();
+        let sym = self
+            .pressed_keys
+            .remove(&phys)
+            .or_else(|| keystroke_to_x11_keysym(&event.keystroke, self.prev_capslock));
+        if let Some(sym) = sym {
             s.send_human_key(false, sym);
         }
+        cx.stop_propagation();
     }
 
     pub fn handle_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let next = event.modifiers;
+        let next_caps = event.capslock.on;
         let checks = [
             (self.prev_mods.control, next.control, keysym::CTRL),
             (self.prev_mods.alt, next.alt, keysym::ALT),
@@ -959,18 +1264,32 @@ impl AgentGuacWorkbench {
                     }
                 }
             }
+            if next_caps != self.prev_capslock {
+                s.send_human_key(true, keysym::CAPS_LOCK);
+                s.send_human_key(false, keysym::CAPS_LOCK);
+            }
+            cx.stop_propagation();
         }
         self.prev_mods = next;
+        self.prev_capslock = next_caps;
     }
 
     pub fn release_held_modifiers(&mut self, cx: &mut Context<Self>) {
         if let Some(ref s) = self.active_session {
+            for (_, sym) in self.pressed_keys.drain() {
+                s.send_human_key(false, sym);
+            }
             for &sym in &self.held_modifier_syms {
                 s.send_human_key(false, sym);
             }
             if self.pressed_mouse_mask != 0 {
+                let (rx, ry) = self.hover_coords.unwrap_or((0, 0));
+                s.send_human_mouse(rx, ry, 0);
                 self.pressed_mouse_mask = 0;
             }
+        } else {
+            self.pressed_keys.clear();
+            self.pressed_mouse_mask = 0;
         }
         self.held_modifier_syms.clear();
         self.prev_mods = Modifiers::default();
@@ -1011,6 +1330,8 @@ impl AgentGuacWorkbench {
         set(&self.host_modal_inputs.dpi, "96", window, cx);
 
         self.host_switcher_open = false;
+        self.clipboard_popover_open = false;
+        self.display_popover_open = false;
         self.host_modal_open = true;
         cx.notify();
     }
@@ -1077,6 +1398,9 @@ impl AgentGuacWorkbench {
             cx,
         );
 
+        self.host_switcher_open = false;
+        self.clipboard_popover_open = false;
+        self.display_popover_open = false;
         self.host_modal_open = true;
         cx.notify();
     }
@@ -1147,7 +1471,7 @@ impl AgentGuacWorkbench {
 
         self.host_modal_open = false;
         self.refresh_all_snapshots(cx);
-        self.show_toast(format!("Saved host \"{}\"", saved.name), "info", cx);
+        self.show_toast(format!("Saved target \"{}\"", saved.name), "info", cx);
     }
 
     pub fn start_agent_run_with_goal(
@@ -1251,7 +1575,11 @@ impl AgentGuacWorkbench {
         }
         let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
-        self.show_toast(format!("Replaying {} recorded actions…", actions.len()), "info", cx);
+        self.show_toast(
+            format!("Replaying {} recorded actions…", actions.len()),
+            "info",
+            cx,
+        );
         cx.spawn(async move |_, cx| {
             let count = actions.len();
             let _ = rt
@@ -1275,7 +1603,7 @@ impl AgentGuacWorkbench {
         if let Some(ref s) = self.active_session {
             s.set_clipboard(&text);
             self.clipboard_popover_open = false;
-            self.show_toast("Clipboard pushed to Windows PC", "info", cx);
+            self.show_toast("Clipboard pushed to remote machine", "info", cx);
         }
     }
 
@@ -1286,25 +1614,44 @@ impl AgentGuacWorkbench {
         let clip = s.clipboard_text();
         self.clipboard_input
             .update(cx, |st, cx| st.set_value(clip.clone(), window, cx));
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_text(clip);
-        }
+        cx.background_executor()
+            .spawn(async move {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(clip);
+                }
+            })
+            .detach();
         self.show_toast("Copied remote clipboard to local PC", "info", cx);
     }
 
     pub fn paste_from_local_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(mut cb) = arboard::Clipboard::new()
-            && let Ok(txt) = cb.get_text()
-        {
-            self.clipboard_input
-                .update(cx, |st, cx| st.set_value(txt.clone(), window, cx));
-            if let Some(ref s) = self.active_session {
-                s.set_clipboard(&txt);
-            }
-            self.show_toast("Local → PC clipboard synced!", "info", cx);
-            return;
-        }
-        self.show_toast("Local clipboard is empty or unavailable", "warning", cx);
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let clip_txt = cx
+                .background_executor()
+                .spawn(async move {
+                    arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_text().ok())
+                })
+                .await;
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(txt) = clip_txt {
+                        this.clipboard_input
+                            .update(cx, |st, cx| st.set_value(txt.clone(), window, cx));
+                        if let Some(ref s) = this.active_session {
+                            s.set_clipboard(&txt);
+                        }
+                        this.show_toast("Local → remote clipboard synced", "info", cx);
+                    } else {
+                        this.show_toast("Local clipboard is empty or unavailable", "warning", cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub fn save_png_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -1340,11 +1687,18 @@ impl AgentGuacWorkbench {
                 })
                 .await;
             if let Some(path) = picked {
-                let res = std::fs::write(&path, &shot.buffer);
+                let write_path = path.clone();
+                let buf = shot.buffer;
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&write_path, &buf) })
+                    .await;
                 let _ = weak.update(cx, |this, cx| match res {
-                    Ok(()) => {
-                        this.show_toast(format!("Saved PNG snapshot to {}", path.display()), "info", cx)
-                    }
+                    Ok(()) => this.show_toast(
+                        format!("Saved PNG snapshot to {}", path.display()),
+                        "info",
+                        cx,
+                    ),
                     Err(e) => this.show_toast(format!("Save failed: {e}"), "warning", cx),
                 });
             }
@@ -1358,30 +1712,32 @@ impl AgentGuacWorkbench {
         };
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let picked = cx
+            let uploaded = cx
                 .background_executor()
-                .spawn(async move { rfd::FileDialog::new().pick_files() })
+                .spawn(async move {
+                    let Some(paths) = rfd::FileDialog::new().pick_files() else {
+                        return 0usize;
+                    };
+                    let mut count = 0usize;
+                    for path in paths {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("upload.bin")
+                            .to_string();
+                        if let Ok(bytes) = std::fs::read(&path)
+                            && sess.save_transferred_file(&fname, &bytes).is_ok()
+                        {
+                            count += 1;
+                        }
+                    }
+                    count
+                })
                 .await;
-            let Some(paths) = picked else {
-                return;
-            };
-            let mut uploaded = 0usize;
-            for path in paths {
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("upload.bin")
-                    .to_string();
-                if let Ok(bytes) = std::fs::read(&path)
-                    && sess.save_transferred_file(&fname, &bytes).is_ok()
-                {
-                    uploaded += 1;
-                }
-            }
             let _ = weak.update(cx, |this, cx| {
                 if uploaded > 0 {
                     this.show_toast(format!("Uploaded {uploaded} file(s)"), "info", cx);
-                    this.refresh_all_snapshots(cx);
+                    this.refresh_transferred_files_async(cx);
                 }
             });
         })
@@ -1389,28 +1745,49 @@ impl AgentGuacWorkbench {
     }
 
     pub fn stage_dropped_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        let Some(ref sess) = self.active_session else {
+        let Some(sess) = self.active_session.clone() else {
             return;
         };
-        let mut count = 0usize;
-        for p in paths {
-            if !p.is_file() {
-                continue;
-            }
-            let fname = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("dropped.bin");
-            if let Ok(bytes) = std::fs::read(p)
-                && sess.save_transferred_file(fname, &bytes).is_ok()
-            {
-                count += 1;
-            }
+        let owned_paths: Vec<std::path::PathBuf> = paths.to_vec();
+        if owned_paths.is_empty() {
+            return;
         }
-        if count > 0 {
-            self.refresh_all_snapshots(cx);
-            self.show_toast(format!("Transferred {count} file(s) to AgentGuac drive"), "info", cx);
-        }
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let count = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut n = 0usize;
+                    for p in owned_paths {
+                        if !p.is_file() {
+                            continue;
+                        }
+                        let fname = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("dropped.bin")
+                            .to_string();
+                        if let Ok(bytes) = std::fs::read(&p)
+                            && sess.save_transferred_file(&fname, &bytes).is_ok()
+                        {
+                            n += 1;
+                        }
+                    }
+                    n
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if count > 0 {
+                    this.refresh_transferred_files_async(cx);
+                    this.show_toast(
+                        format!("Transferred {count} file(s) to VersyxDesk Drive"),
+                        "info",
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn trigger_discovery(&mut self, cx: &mut Context<Self>) {
@@ -1418,7 +1795,7 @@ impl AgentGuacWorkbench {
         let weak = cx.entity().downgrade();
         let ol_url = CONFIG_STORE.get_config().providers.ollama.base_url;
         cx.spawn(async move |_, cx| {
-            let (harnesses, anth, oai, ollama_res) = rt
+            let Ok((harnesses, anth, oai, ollama_res)) = rt
                 .spawn(async move {
                     tokio::join!(
                         harness::scan_local_harnesses(),
@@ -1428,7 +1805,9 @@ impl AgentGuacWorkbench {
                     )
                 })
                 .await
-                .unwrap();
+            else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
                 this.discovered_harnesses = harnesses;
                 this.anthropic_models = anth.0;
@@ -1552,14 +1931,24 @@ impl AgentGuacWorkbench {
         let Some(ref s) = self.active_session else {
             return;
         };
+        let normalized = normalize_hotkey_signature(sig);
+        if normalized.is_empty() {
+            return;
+        }
         let mut current = CONFIG_STORE
             .get_host(&s.host.id)
             .and_then(|h| h.guardrails)
             .unwrap_or_default();
-        if current.blocked_hotkeys.iter().any(|k| k == sig) {
-            current.blocked_hotkeys.retain(|k| k != sig);
+        if current
+            .blocked_hotkeys
+            .iter()
+            .any(|k| normalize_hotkey_signature(k.as_str()) == normalized)
+        {
+            current
+                .blocked_hotkeys
+                .retain(|k| normalize_hotkey_signature(k.as_str()) != normalized);
         } else {
-            current.blocked_hotkeys.push(sig.to_string());
+            current.blocked_hotkeys.push(normalized);
         }
         let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, Some(current.blocked_hotkeys), None);
         self.refresh_all_snapshots(cx);
@@ -1605,6 +1994,21 @@ impl AgentGuacWorkbench {
         self.show_toast(format!("Protected zone \"{name}\" saved"), "info", cx);
     }
 
+    pub fn remove_protected_zone(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let mut cur = CONFIG_STORE
+            .get_host(&s.host.id)
+            .and_then(|h| h.guardrails)
+            .unwrap_or_default();
+        if index < cur.protected_zones.len() {
+            cur.protected_zones.remove(index);
+            let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, None, Some(cur.protected_zones));
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
     pub fn add_blocked_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
             return;
@@ -1616,20 +2020,27 @@ impl AgentGuacWorkbench {
             .value()
             .trim()
             .to_string();
-        if hk.is_empty() {
+        let norm = normalize_hotkey_signature(hk.as_str());
+        if norm.is_empty() {
             return;
         }
         let mut current = CONFIG_STORE
             .get_host(&s.host.id)
             .and_then(|h| h.guardrails)
             .unwrap_or_default();
-        current.blocked_hotkeys.push(hk.clone());
+        if !current
+            .blocked_hotkeys
+            .iter()
+            .any(|k| normalize_hotkey_signature(k.as_str()) == norm)
+        {
+            current.blocked_hotkeys.push(norm.clone());
+        }
         let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, Some(current.blocked_hotkeys), None);
         self.control_inputs
             .blocked_hotkey
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
         self.refresh_all_snapshots(cx);
-        self.show_toast(format!("Blocked hotkey \"{hk}\""), "info", cx);
+        self.show_toast(format!("Blocked hotkey \"{norm}\""), "info", cx);
     }
 
     pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1653,11 +2064,13 @@ impl AgentGuacWorkbench {
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch);
                 let _ = CONFIG_STORE
                     .update_agent_defaults(json!({ "activeProvider": ProviderId::Anthropic }));
-                "Anthropic settings saved & set active."
+                "Anthropic settings saved and set active."
             }
             ProvidersSubTab::OpenAISub => {
                 let key = get(&self.provider_inputs.openai_api_key, cx).trim().to_string();
-                let oauth_tok = get(&self.provider_inputs.openai_oauth_token, cx).trim().to_string();
+                let oauth_tok = get(&self.provider_inputs.openai_oauth_token, cx)
+                    .trim()
+                    .to_string();
                 let mut patch = json!({
                     "mode": self.openai_mode_draft,
                     "model": get(&self.provider_inputs.openai_model, cx).trim(),
@@ -1679,10 +2092,9 @@ impl AgentGuacWorkbench {
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);
                 let _ = CONFIG_STORE
                     .update_agent_defaults(json!({ "activeProvider": ProviderId::OpenAISub }));
-                "OpenAI Sub settings saved & set active."
+                "OpenAI Sub settings saved and set active."
             }
             ProvidersSubTab::LocalHarness => {
-                // Honor typed custom minutes even if the user clicked Save directly without pressing Set Mins
                 let raw_mins = get(&self.provider_inputs.harness_custom_mins, cx);
                 if let Ok(mins) = raw_mins.trim().parse::<u64>() {
                     self.harness_timeout_ms_draft = if mins == 0 {
@@ -1703,7 +2115,7 @@ impl AgentGuacWorkbench {
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch);
                 let _ = CONFIG_STORE
                     .update_agent_defaults(json!({ "activeProvider": ProviderId::LocalHarness }));
-                "Local Harness settings saved & set active."
+                "Local Harness settings saved and set active."
             }
             ProvidersSubTab::Ollama => {
                 let raw_url = get(&self.provider_inputs.ollama_base_url, cx);
@@ -1717,7 +2129,7 @@ impl AgentGuacWorkbench {
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch);
                 let _ = CONFIG_STORE
                     .update_agent_defaults(json!({ "activeProvider": ProviderId::Ollama }));
-                "Local Ollama settings saved & set active."
+                "Local Ollama settings saved and set active."
             }
         };
 
@@ -1726,19 +2138,9 @@ impl AgentGuacWorkbench {
         self.trigger_discovery(cx);
     }
 
-    pub fn open_system_url(&self, url: &str) {
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("cmd.exe")
-                .args(["/c", "start", "", url])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-        }
+    /// Safely opens a URL in the default browser via GPUI's native ShellExecuteW / OS opener
+    /// (avoids `cmd.exe /c start` truncating OAuth query parameters at `&`).
+    pub fn open_system_url(&self, url: &str, cx: &mut App) {
+        cx.open_url(url);
     }
 }

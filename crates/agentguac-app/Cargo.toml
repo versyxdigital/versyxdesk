@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 description.workspace = true
 
+[[bin]]
+name = "versyxdesk"
+path = "src/main.rs"
+
 [dependencies]
 agentguac-core = { path = "../agentguac-core" }
 anyhow.workspace = true

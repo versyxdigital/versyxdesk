@@ -3,7 +3,7 @@ pub mod controls_tab;
 pub mod dvr_tab;
 pub mod providers_tab;
 
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -13,16 +13,18 @@ use gpui::{
 use gpui_component::{Icon, IconName};
 
 pub fn render_sidebar(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let dvr_count = wb.timeline_frames.len();
 
     let body = match wb.sidebar_tab {
         SidebarTab::Agent => agent_tab::render_agent_tab(wb, window, cx).into_any_element(),
         SidebarTab::Dvr => dvr_tab::render_dvr_tab(wb, window, cx).into_any_element(),
-        SidebarTab::Controls => controls_tab::render_controls_tab(wb, window, cx).into_any_element(),
+        SidebarTab::Controls => {
+            controls_tab::render_controls_tab(wb, window, cx).into_any_element()
+        }
         SidebarTab::Providers => {
             providers_tab::render_providers_tab(wb, window, cx).into_any_element()
         }
@@ -36,7 +38,7 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Top 4-tab segmented bar (#0b0e15, exact match to AISidebar.tsx)
+        // Top 4-tab segmented bar
         .child(
             div()
                 .w_full()
@@ -86,8 +88,17 @@ pub fn render_sidebar(
                     cx,
                 )),
         )
-        // Tab body
-        .child(div().flex_1().min_h(px(0.)).w_full().child(body))
+        // Tab body — explicit Flex wrapper prevents Display::Block Taffy cache-hit layout bugs!
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(body),
+        )
 }
 
 fn sidebar_tab_btn(
@@ -97,7 +108,7 @@ fn sidebar_tab_btn(
     tab: SidebarTab,
     current: SidebarTab,
     badge: Option<usize>,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = tab == current;
     div()
@@ -134,7 +145,7 @@ fn sidebar_tab_btn(
             cx.notify();
         }))
         .child(Icon::new(icon).size(px(12.)).text_color(if active {
-            theme::emerald_400()
+            theme::text_white()
         } else {
             theme::text_dim()
         }))
@@ -159,11 +170,11 @@ fn sidebar_tab_btn(
                     .px(px(5.))
                     .py(px(1.))
                     .rounded_full()
-                    .bg(theme::emerald_bg())
-                    .font_family("Consolas")
+                    .bg(theme::bg_pill_hover())
+                    .font_family(theme::MONO_FONT)
                     .text_size(px(9.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::emerald_300())
+                    .text_color(theme::text_primary())
                     .child(count.to_string()),
             )
         })

@@ -1,4 +1,4 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use agentguac_core::agent::runner::AGENT_RUNNER;
 use agentguac_core::types::{
@@ -12,6 +12,8 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::text::TextView;
 use gpui_component::{Icon, IconName};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
 
 const QUICK_RECIPES: [(&str, &str); 4] = [
     (
@@ -20,7 +22,7 @@ const QUICK_RECIPES: [(&str, &str); 4] = [
     ),
     (
         "Check system info in PowerShell",
-        "Open PowerShell, inspect the current environment and system info, and summarize what you see.",
+        "Open PowerShell, inspect the current environment and system info, and summarise what you see.",
     ),
     (
         "Launch Calculator & compute",
@@ -32,26 +34,26 @@ const QUICK_RECIPES: [(&str, &str); 4] = [
     ),
 ];
 
+fn stable_hash_id(s: &str) -> usize {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish() as usize
+}
+
 pub fn render_agent_tab(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let active_provider = wb.sanitized_config.agent.active_provider;
-    let (prov_label, prov_model, prov_bg, prov_border, prov_col) = match active_provider {
+    let (prov_label, prov_model) = match active_provider {
         ProviderId::Anthropic => (
             "Anthropic API",
             wb.sanitized_config.providers.anthropic.model.clone(),
-            theme::amber_bg(),
-            theme::amber_border(),
-            theme::amber_300(),
         ),
         ProviderId::OpenAISub => (
             "OpenAI Sub",
             wb.sanitized_config.providers.openai_sub.model.clone(),
-            theme::emerald_bg(),
-            theme::emerald_border(),
-            theme::emerald_300(),
         ),
         ProviderId::LocalHarness => {
             let h = &wb.sanitized_config.providers.local_harness;
@@ -69,17 +71,11 @@ pub fn render_agent_tab(
             (
                 "Local Harness",
                 format!("{} ({mode_str} · {t_lbl})", h.harness.command_name()),
-                theme::violet_bg(),
-                theme::violet_border(),
-                theme::violet_300(),
             )
         }
         ProviderId::Ollama => (
             "Local Ollama",
             wb.sanitized_config.providers.ollama.model.clone(),
-            theme::sky_bg(),
-            theme::sky_border(),
-            theme::sky_300(),
         ),
     };
 
@@ -100,7 +96,6 @@ pub fn render_agent_tab(
         })
         .unwrap_or(false);
 
-    // Combine active run + history (avoid duplicating active run id)
     let mut all_runs: Vec<AgentRunState> = Vec::new();
     if let Some(ref ar) = wb.active_run {
         all_runs.push(ar.clone());
@@ -129,13 +124,12 @@ pub fn render_agent_tab(
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                // Provider Quick Card (full-card click matching AgentChatTab.tsx)
                 .child(
                     div()
                         .id("ag-switch-provider")
                         .w_full()
-                        .rounded_lg()
-                        .bg(rgba(0x131924ff))
+                        .rounded(px(10.))
+                        .bg(theme::bg_card())
                         .border_1()
                         .border_color(theme::border_hairline())
                         .px(px(10.))
@@ -145,7 +139,10 @@ pub fn render_agent_tab(
                         .justify_between()
                         .gap_2()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0x171f2dff)).border_color(theme::border_strong()))
+                        .hover(|s| {
+                            s.bg(theme::bg_card_hover())
+                                .border_color(theme::border_strong())
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sidebar_tab = SidebarTab::Providers;
                             cx.notify();
@@ -159,7 +156,7 @@ pub fn render_agent_tab(
                                 .child(
                                     Icon::new(IconName::Bot)
                                         .size(px(14.))
-                                        .text_color(theme::emerald_400()),
+                                        .text_color(theme::text_primary()),
                                 )
                                 .child(
                                     div()
@@ -176,20 +173,20 @@ pub fn render_agent_tab(
                                                         .px(px(6.))
                                                         .py(px(1.))
                                                         .rounded(px(4.))
-                                                        .bg(prov_bg)
+                                                        .bg(theme::bg_pill())
                                                         .border_1()
-                                                        .border_color(prov_border)
-                                                        .font_family("Consolas")
+                                                        .border_color(theme::border_hairline())
+                                                        .font_family(theme::MONO_FONT)
                                                         .text_size(px(10.))
                                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(prov_col)
+                                                        .text_color(theme::text_primary())
                                                         .child(prov_label),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
-                                                .font_family("Consolas")
+                                                .font_family(theme::MONO_FONT)
                                                 .text_size(px(11.))
                                                 .text_color(theme::text_secondary())
                                                 .child(prov_model),
@@ -205,12 +202,11 @@ pub fn render_agent_tab(
                                 .child("Switch ›"),
                         ),
                 )
-                // MCP Gate selector card (matching AgentChatTab.tsx)
                 .when(has_session, |col| {
                     col.child(
                         div()
                             .rounded_lg()
-                            .bg(rgba(0x0e131cff))
+                            .bg(theme::bg_card())
                             .border_1()
                             .border_color(theme::border_subtle())
                             .px(px(8.))
@@ -244,11 +240,17 @@ pub fn render_agent_tab(
                                     .gap(px(2.))
                                     .p(px(2.))
                                     .rounded_md()
-                                    .bg(rgba(0x080b11ff))
+                                    .bg(theme::bg_input())
                                     .border_1()
                                     .border_color(theme::border_hairline())
                                     .children([
-                                        mcp_gate_pill(0, "Auto", McpApprovalMode::Auto, current_mcp_gate, cx),
+                                        mcp_gate_pill(
+                                            0,
+                                            "Auto",
+                                            McpApprovalMode::Auto,
+                                            current_mcp_gate,
+                                            cx,
+                                        ),
                                         mcp_gate_pill(
                                             1,
                                             "Submits",
@@ -268,12 +270,15 @@ pub fn render_agent_tab(
                     )
                 }),
         )
-        // ---------------- MIDDLE SCROLLABLE FEED ----------------
+        // ---------------- MIDDLE SCROLLABLE FEED (explicit Flex wrapper!) ----------------
         .child(
             div()
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
                 .child(
                     div()
                         .id("agent-feed-scroll")
@@ -286,14 +291,14 @@ pub fn render_agent_tab(
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.))
-                                // Live MCP Activity Stream (when non-empty)
+                                // Live MCP Activity Stream
                                 .when(!wb.mcp_activities.is_empty(), |col| {
                                     col.child(
                                         div()
-                                            .rounded_xl()
-                                            .bg(theme::violet_bg())
+                                            .rounded(px(12.))
+                                            .bg(theme::bg_card())
                                             .border_1()
-                                            .border_color(theme::violet_border())
+                                            .border_color(theme::border_hairline())
                                             .p(px(10.))
                                             .flex()
                                             .flex_col()
@@ -305,136 +310,181 @@ pub fn render_agent_tab(
                                                     .justify_between()
                                                     .child(
                                                         div()
+                                                            .font_family(theme::MONO_FONT)
                                                             .text_size(px(10.))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(theme::violet_300())
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme::text_muted())
                                                             .child(format!(
                                                                 "LIVE MCP STREAM ({})",
                                                                 wb.mcp_activities.len()
                                                             )),
                                                     ),
                                             )
-                                            .children(wb.mcp_activities.iter().rev().take(8).enumerate().map(
-                                                |(ix, rec)| {
-                                                    let is_wait = rec.status == McpActivityStatus::AwaitingApproval;
-                                                    let status_str = match rec.status {
-                                                        McpActivityStatus::AwaitingApproval => "awaiting",
-                                                        McpActivityStatus::Running => "running",
-                                                        McpActivityStatus::Completed => "ok",
-                                                        McpActivityStatus::Denied => "denied",
-                                                        McpActivityStatus::Error => "error",
-                                                    };
-                                                    let aid_ok = rec.id.clone();
-                                                    let aid_no = rec.id.clone();
-                                                    div()
-                                                        .rounded_lg()
-                                                        .bg(rgba(0x0d1118d0))
-                                                        .border_1()
-                                                        .border_color(if is_wait {
-                                                            theme::amber_border()
-                                                        } else {
-                                                            theme::border_subtle()
-                                                        })
-                                                        .px(px(8.))
-                                                        .py(px(6.))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(4.))
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap_2()
-                                                                .child(
-                                                                    div()
-                                                                        .font_family("Consolas")
-                                                                        .text_size(px(10.))
-                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .text_color(theme::violet_300())
-                                                                        .child(rec.tool.clone()),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .font_family("Consolas")
-                                                                        .text_size(px(9.))
-                                                                        .text_color(if matches!(rec.status, McpActivityStatus::Error | McpActivityStatus::Denied) {
-                                                                            theme::rose_300()
-                                                                        } else if is_wait {
-                                                                            theme::amber_300()
-                                                                        } else {
-                                                                            theme::emerald_300()
-                                                                        })
-                                                                        .child(status_str),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .text_color(theme::text_secondary())
-                                                                .child(rec.label.clone()),
-                                                        )
-                                                        .when(is_wait, |card| {
-                                                            card.child(
+                                            .children(
+                                                wb.mcp_activities
+                                                    .iter()
+                                                    .rev()
+                                                    .take(8)
+                                                    .enumerate()
+                                                    .map(|(ix, rec)| {
+                                                        let is_wait = rec.status
+                                                            == McpActivityStatus::AwaitingApproval;
+                                                        let status_str = match rec.status {
+                                                            McpActivityStatus::AwaitingApproval => {
+                                                                "awaiting"
+                                                            }
+                                                            McpActivityStatus::Running => "running",
+                                                            McpActivityStatus::Completed => "ok",
+                                                            McpActivityStatus::Denied => "denied",
+                                                            McpActivityStatus::Error => "error",
+                                                        };
+                                                        let aid_ok = rec.id.clone();
+                                                        let aid_no = rec.id.clone();
+                                                        div()
+                                                            .rounded_lg()
+                                                            .bg(theme::bg_input())
+                                                            .border_1()
+                                                            .border_color(if is_wait {
+                                                                theme::amber_border()
+                                                            } else {
+                                                                theme::border_subtle()
+                                                            })
+                                                            .px(px(8.))
+                                                            .py(px(6.))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(4.))
+                                                            .child(
                                                                 div()
-                                                                    .pt(px(2.))
                                                                     .flex()
                                                                     .items_center()
-                                                                    .gap(px(6.))
+                                                                    .justify_between()
+                                                                    .gap_2()
                                                                     .child(
                                                                         div()
-                                                                            .id(("mcp-ok", ix))
-                                                                            .px(px(9.))
-                                                                            .py(px(3.))
-                                                                            .rounded_md()
-                                                                            .bg(theme::emerald_500())
+                                                                            .font_family(theme::MONO_FONT)
                                                                             .text_size(px(10.))
-                                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                            .text_color(theme::text_dark())
-                                                                            .cursor_pointer()
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    if let Some(ref s) = this.active_session {
-                                                                                        let _ = s.resolve_mcp_approval(&aid_ok, true);
-                                                                                        this.refresh_all_snapshots(cx);
-                                                                                    }
-                                                                                },
-                                                                            ))
-                                                                            .child("Approve"),
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme::text_primary(),
+                                                                            )
+                                                                            .child(rec.tool.clone()),
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .id(("mcp-no", ix))
-                                                                            .px(px(9.))
-                                                                            .py(px(3.))
-                                                                            .rounded_md()
-                                                                            .bg(theme::rose_bg())
-                                                                            .border_1()
-                                                                            .border_color(theme::rose_border())
-                                                                            .text_size(px(10.))
-                                                                            .text_color(theme::rose_300())
-                                                                            .cursor_pointer()
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    if let Some(ref s) = this.active_session {
-                                                                                        let _ = s.resolve_mcp_approval(&aid_no, false);
-                                                                                        this.refresh_all_snapshots(cx);
-                                                                                    }
+                                                                            .font_family(theme::MONO_FONT)
+                                                                            .text_size(px(9.))
+                                                                            .text_color(
+                                                                                if matches!(
+                                                                                    rec.status,
+                                                                                    McpActivityStatus::Error
+                                                                                        | McpActivityStatus::Denied
+                                                                                ) {
+                                                                                    theme::rose_300()
+                                                                                } else if is_wait {
+                                                                                    theme::amber_300()
+                                                                                } else {
+                                                                                    theme::signal_live_text()
                                                                                 },
-                                                                            ))
-                                                                            .child("Deny"),
+                                                                            )
+                                                                            .child(status_str),
                                                                     ),
                                                             )
-                                                        })
-                                                },
-                                            )),
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(theme::text_secondary())
+                                                                    .child(rec.label.clone()),
+                                                            )
+                                                            .when(is_wait, |card| {
+                                                                card.child(
+                                                                    div()
+                                                                        .pt(px(2.))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(6.))
+                                                                        .child(
+                                                                            div()
+                                                                                .id(("mcp-ok", ix))
+                                                                                .px(px(9.))
+                                                                                .py(px(3.))
+                                                                                .rounded_full()
+                                                                                .bg(theme::accent_solid())
+                                                                                .text_size(px(10.))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme::accent_fg(),
+                                                                                )
+                                                                                .cursor_pointer()
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              _,
+                                                                                              cx| {
+                                                                                            if let Some(
+                                                                                                ref s,
+                                                                                            ) = this
+                                                                                                .active_session
+                                                                                            {
+                                                                                                let _ = s.resolve_mcp_approval(&aid_ok, true);
+                                                                                                this.refresh_all_snapshots(cx);
+                                                                                            }
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child("Approve"),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .id(("mcp-no", ix))
+                                                                                .px(px(9.))
+                                                                                .py(px(3.))
+                                                                                .rounded_full()
+                                                                                .bg(theme::rose_bg())
+                                                                                .border_1()
+                                                                                .border_color(
+                                                                                    theme::rose_border(),
+                                                                                )
+                                                                                .text_size(px(10.))
+                                                                                .text_color(
+                                                                                    theme::rose_300(),
+                                                                                )
+                                                                                .cursor_pointer()
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |this,
+                                                                                              _,
+                                                                                              _,
+                                                                                              cx| {
+                                                                                            if let Some(
+                                                                                                ref s,
+                                                                                            ) = this
+                                                                                                .active_session
+                                                                                            {
+                                                                                                let _ = s.resolve_mcp_approval(&aid_no, false);
+                                                                                                this.refresh_all_snapshots(cx);
+                                                                                            }
+                                                                                        },
+                                                                                    ),
+                                                                                )
+                                                                                .child("Deny"),
+                                                                        ),
+                                                                )
+                                                            })
+                                                    }),
+                                            ),
                                     )
                                 })
                                 // Empty State: Agent Ready + 4 Quick Windows Recipes
                                 .when(all_runs.is_empty(), |col| {
                                     col.child(
                                         div()
-                                            .rounded_xl()
+                                            .rounded(px(14.))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -451,16 +501,16 @@ pub fn render_agent_tab(
                                                         div()
                                                             .size(px(30.))
                                                             .rounded_lg()
-                                                            .bg(theme::emerald_bg_soft())
+                                                            .bg(theme::bg_pill())
                                                             .border_1()
-                                                            .border_color(theme::emerald_border())
+                                                            .border_color(theme::border_hairline())
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .child(
                                                                 Icon::new(IconName::Bot)
                                                                     .size(px(15.))
-                                                                    .text_color(theme::emerald_400()),
+                                                                    .text_color(theme::text_primary()),
                                                             ),
                                                     )
                                                     .child(
@@ -470,7 +520,7 @@ pub fn render_agent_tab(
                                                             .child(
                                                                 div()
                                                                     .text_size(px(13.))
-                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                                     .text_color(theme::text_white())
                                                                     .child("Agent Ready"),
                                                             )
@@ -479,9 +529,9 @@ pub fn render_agent_tab(
                                                                     .text_size(px(11.))
                                                                     .text_color(theme::text_muted())
                                                                     .child(if has_session {
-                                                                        "Click a quick recipe or describe a task below."
+                                                                        "Select a recipe or describe a task below."
                                                                     } else {
-                                                                        "Connect to Sandbox or a Windows PC first."
+                                                                        "Connect to Sandbox or a Windows target first."
                                                                     }),
                                                             ),
                                                     ),
@@ -491,68 +541,81 @@ pub fn render_agent_tab(
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(6.))
-                                                    .children(QUICK_RECIPES.into_iter().enumerate().map(
-                                                        |(ix, (title, prompt))| {
-                                                            div()
-                                                                .id(("ag-recipe", ix))
-                                                                .px(px(10.))
-                                                                .py(px(8.))
-                                                                .rounded_lg()
-                                                                .bg(theme::bg_white_03())
-                                                                .border_1()
-                                                                .border_color(theme::border_subtle())
-                                                                .cursor_pointer()
-                                                                .hover(|s| {
-                                                                    s.bg(theme::bg_white_06())
-                                                                        .border_color(theme::emerald_border())
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        if this.active_session.is_some() {
-                                                                            this.start_agent_run_with_goal(
-                                                                                prompt.to_string(),
-                                                                                this.agent_autonomy_mode,
-                                                                                None,
-                                                                                cx,
-                                                                            );
-                                                                        } else {
-                                                                            this.agent_goal_input.update(cx, |st, cx| {
-                                                                                st.set_value(prompt.to_string(), window, cx)
-                                                                            });
-                                                                            this.show_toast(
-                                                                                "Launch Sandbox or connect a PC first",
-                                                                                "warning",
-                                                                                cx,
-                                                                            );
-                                                                        }
-                                                                    },
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(12.))
-                                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                                        .text_color(theme::text_primary())
-                                                                        .child(title),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(10.))
-                                                                        .text_color(theme::text_dim())
-                                                                        .child(prompt),
-                                                                )
-                                                        },
-                                                    )),
+                                                    .children(
+                                                        QUICK_RECIPES.into_iter().enumerate().map(
+                                                            |(ix, (title, prompt))| {
+                                                                div()
+                                                                    .id(("ag-recipe", ix))
+                                                                    .px(px(10.))
+                                                                    .py(px(8.))
+                                                                    .rounded_lg()
+                                                                    .bg(theme::bg_input())
+                                                                    .border_1()
+                                                                    .border_color(theme::border_subtle())
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_card_hover())
+                                                                            .border_color(theme::border_strong())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            if this.active_session.is_some() {
+                                                                                this.start_agent_run_with_goal(
+                                                                                    prompt.to_string(),
+                                                                                    this.agent_autonomy_mode,
+                                                                                    None,
+                                                                                    cx,
+                                                                                );
+                                                                            } else {
+                                                                                this.agent_goal_input.update(
+                                                                                    cx,
+                                                                                    |st, cx| {
+                                                                                        st.set_value(
+                                                                                            prompt.to_string(),
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                                this.show_toast(
+                                                                                    "Launch Sandbox or connect a PC first",
+                                                                                    "warning",
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.))
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(
+                                                                                theme::text_primary(),
+                                                                            )
+                                                                            .child(title),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.))
+                                                                            .text_color(theme::text_dim())
+                                                                            .child(prompt),
+                                                                    )
+                                                            },
+                                                        ),
+                                                    ),
                                             ),
                                     )
                                 })
-                                // Run History Cards
-                                .children(all_runs.into_iter().enumerate().map(|(rix, run)| {
-                                    render_run_card(wb, rix, run, window, cx)
+                                // Run History Cards (keyed by stable run_id hash, not shifting list index!)
+                                .children(all_runs.into_iter().map(|run| {
+                                    render_run_card(wb, run, window, cx)
                                 })),
                         ),
                 ),
         )
-        // ---------------- BOTTOM FIXED COMPOSER (#0c1018) ----------------
+        // ---------------- BOTTOM FIXED COMPOSER ----------------
         .child(
             div()
                 .w_full()
@@ -564,7 +627,6 @@ pub fn render_agent_tab(
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                // Mode pills + Grid toggle + Max Steps
                 .child(
                     div()
                         .flex()
@@ -582,9 +644,27 @@ pub fn render_agent_tab(
                                 .border_1()
                                 .border_color(theme::border_subtle())
                                 .children([
-                                    autonomy_pill(0, "Auto", AutonomyMode::Autonomous, wb.agent_autonomy_mode, cx),
-                                    autonomy_pill(1, "Confirm", AutonomyMode::Confirm, wb.agent_autonomy_mode, cx),
-                                    autonomy_pill(2, "Ask", AutonomyMode::Ask, wb.agent_autonomy_mode, cx),
+                                    autonomy_pill(
+                                        0,
+                                        "Auto",
+                                        AutonomyMode::Autonomous,
+                                        wb.agent_autonomy_mode,
+                                        cx,
+                                    ),
+                                    autonomy_pill(
+                                        1,
+                                        "Confirm",
+                                        AutonomyMode::Confirm,
+                                        wb.agent_autonomy_mode,
+                                        cx,
+                                    ),
+                                    autonomy_pill(
+                                        2,
+                                        "Ask",
+                                        AutonomyMode::Ask,
+                                        wb.agent_autonomy_mode,
+                                        cx,
+                                    ),
                                 ]),
                         )
                         .child(
@@ -599,20 +679,20 @@ pub fn render_agent_tab(
                                         .py(px(3.))
                                         .rounded_md()
                                         .bg(if wb.agent_grid_overlay {
-                                            theme::sky_bg()
+                                            theme::bg_tab_active()
                                         } else {
                                             theme::bg_pill()
                                         })
                                         .border_1()
                                         .border_color(if wb.agent_grid_overlay {
-                                            theme::sky_border()
+                                            theme::border_strong()
                                         } else {
                                             theme::border_subtle()
                                         })
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(if wb.agent_grid_overlay {
-                                            theme::sky_300()
+                                            theme::text_white()
                                         } else {
                                             theme::text_dim()
                                         })
@@ -636,7 +716,7 @@ pub fn render_agent_tab(
                                         .bg(theme::bg_pill())
                                         .border_1()
                                         .border_color(theme::border_subtle())
-                                        .font_family("Consolas")
+                                        .font_family(theme::MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(theme::text_muted())
                                         .cursor_pointer()
@@ -653,9 +733,7 @@ pub fn render_agent_tab(
                                 ),
                         ),
                 )
-                // Multiline Goal Input
                 .child(theme::styled_textarea(&wb.agent_goal_input, 68.))
-                // Run / Stop CTA Row
                 .child(
                     div()
                         .flex()
@@ -677,7 +755,7 @@ pub fn render_agent_tab(
                                 .id("ag-stop-btn")
                                 .px(px(14.))
                                 .py(px(7.))
-                                .rounded_lg()
+                                .rounded_full()
                                 .bg(theme::rose_500())
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -695,21 +773,21 @@ pub fn render_agent_tab(
                                 .id("ag-run-btn")
                                 .px(px(14.))
                                 .py(px(7.))
-                                .rounded_lg()
+                                .rounded_full()
                                 .bg(if has_session {
-                                    theme::emerald_500()
+                                    theme::accent_solid()
                                 } else {
                                     theme::bg_pill()
                                 })
                                 .text_size(px(12.))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(if has_session {
-                                    theme::text_dark()
+                                    theme::accent_fg()
                                 } else {
                                     theme::text_dim()
                                 })
                                 .cursor_pointer()
-                                .when(has_session, |b| b.hover(|s| s.bg(theme::emerald_400())))
+                                .when(has_session, |b| b.hover(|s| s.bg(theme::accent_solid_hover())))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_agent_run(window, cx);
                                 }))
@@ -721,23 +799,23 @@ pub fn render_agent_tab(
 }
 
 fn render_run_card(
-    wb: &AgentGuacWorkbench,
-    rix: usize,
+    wb: &VersyxDeskWorkbench,
     run: AgentRunState,
     window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
+    let run_key = stable_hash_id(&run.run_id);
     let (status_txt, status_bg, status_col) = match run.status {
-        AgentRunStatus::Running => ("RUNNING", theme::emerald_bg(), theme::emerald_300()),
+        AgentRunStatus::Running => ("RUNNING", theme::signal_live_bg(), theme::signal_live_text()),
         AgentRunStatus::Paused => ("PAUSED", theme::amber_bg(), theme::amber_300()),
         AgentRunStatus::AwaitingApproval => ("APPROVAL", theme::amber_bg(), theme::amber_300()),
-        AgentRunStatus::Completed => ("DONE", theme::emerald_bg_soft(), theme::emerald_300()),
+        AgentRunStatus::Completed => ("DONE", theme::signal_live_bg(), theme::signal_live_text()),
         AgentRunStatus::Stopped => ("STOPPED", theme::bg_white_06(), theme::text_muted()),
         AgentRunStatus::Error => ("ERROR", theme::rose_bg(), theme::rose_300()),
     };
 
     div()
-        .rounded_xl()
+        .rounded(px(12.))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -745,7 +823,6 @@ fn render_run_card(
         .flex()
         .flex_col()
         .gap(px(8.))
-        // Header: Goal + Status badge
         .child(
             div()
                 .flex()
@@ -756,7 +833,7 @@ fn render_run_card(
                     div()
                         .flex_1()
                         .text_size(px(12.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_white())
                         .child(run.goal.clone()),
                 )
@@ -767,28 +844,25 @@ fn render_run_card(
                         .py(px(2.))
                         .rounded_md()
                         .bg(status_bg)
-                        .font_family("Consolas")
+                        .font_family(theme::MONO_FONT)
                         .text_size(px(9.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(status_col)
                         .child(status_txt),
                 ),
         )
-        // Steps list
         .children(run.steps.iter().enumerate().map(|(six, step)| {
             let thought_key = format!("{}:{six}", run.run_id);
+            let thought_id = stable_hash_id(&thought_key);
             let thought_open = wb.expanded_thoughts.contains(&thought_key);
             let tk_toggle = thought_key.clone();
             let thought_text = step.thought.as_deref().unwrap_or("").trim().to_string();
             let has_thought = !thought_text.is_empty();
-            let step_action = step
-                .action_summary
-                .as_deref()
-                .unwrap_or("thinking");
+            let step_action = step.action_summary.as_deref().unwrap_or("thinking");
 
             div()
                 .rounded_lg()
-                .bg(theme::bg_white_03())
+                .bg(theme::bg_input())
                 .border_1()
                 .border_color(theme::border_subtle())
                 .px(px(9.))
@@ -804,15 +878,15 @@ fn render_run_card(
                         .gap_2()
                         .child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(theme::MONO_FONT)
                                 .text_size(px(10.))
-                                .text_color(theme::emerald_300())
+                                .text_color(theme::text_primary())
                                 .child(format!("Step {} · {step_action}", step.step_number)),
                         )
                         .when(has_thought, |r| {
                             r.child(
                                 div()
-                                    .id(("ag-thought", rix * 100 + six))
+                                    .id(("ag-thought", thought_id))
                                     .text_size(px(10.))
                                     .text_color(theme::text_dim())
                                     .cursor_pointer()
@@ -856,7 +930,6 @@ fn render_run_card(
                     )
                 })
         }))
-        // Final GFM Markdown Summary
         .when_some(run.final_summary.clone(), |card, msg| {
             card.child(
                 div()
@@ -865,10 +938,9 @@ fn render_run_card(
                     .border_color(theme::border_subtle())
                     .text_size(px(12.))
                     .text_color(theme::text_primary())
-                    .child(TextView::markdown(("run-md", rix), msg, window, cx).selectable(true)),
+                    .child(TextView::markdown(("run-md", run_key), msg, window, cx).selectable(true)),
             )
         })
-        // Error banner
         .when_some(run.error.clone(), |card, err| {
             card.child(
                 div()
@@ -889,7 +961,7 @@ fn mcp_gate_pill(
     label: &'static str,
     mode: McpApprovalMode,
     current: McpApprovalMode,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
     let is_auto = mode == McpApprovalMode::Auto;
@@ -900,14 +972,14 @@ fn mcp_gate_pill(
         .rounded(px(4.))
         .bg(if active {
             if is_auto {
-                theme::emerald_bg()
+                theme::bg_tab_active()
             } else {
                 theme::amber_bg()
             }
         } else {
             rgba(0x00000000).into()
         })
-        .font_family("Consolas")
+        .font_family(theme::MONO_FONT)
         .text_size(px(9.))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
@@ -916,7 +988,7 @@ fn mcp_gate_pill(
         })
         .text_color(if active {
             if is_auto {
-                theme::emerald_300()
+                theme::text_white()
             } else {
                 theme::amber_200()
             }
@@ -938,13 +1010,21 @@ fn autonomy_pill(
     label: &'static str,
     mode: AutonomyMode,
     current: AutonomyMode,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
     let (bg, border, col) = match mode {
-        AutonomyMode::Autonomous => (theme::emerald_bg(), theme::emerald_border(), theme::emerald_300()),
+        AutonomyMode::Autonomous => (
+            theme::bg_tab_active(),
+            theme::border_strong(),
+            theme::text_white(),
+        ),
         AutonomyMode::Confirm => (theme::amber_bg(), theme::amber_border(), theme::amber_300()),
-        AutonomyMode::Ask => (theme::sky_bg(), theme::sky_border(), theme::sky_300()),
+        AutonomyMode::Ask => (
+            theme::bg_tab_active(),
+            theme::border_strong(),
+            theme::text_primary(),
+        ),
     };
     div()
         .id(("ag-mode", ix))
@@ -953,7 +1033,11 @@ fn autonomy_pill(
         .rounded_md()
         .bg(if active { bg } else { rgba(0x00000000).into() })
         .border_1()
-        .border_color(if active { border } else { rgba(0x00000000).into() })
+        .border_color(if active {
+            border
+        } else {
+            rgba(0x00000000).into()
+        })
         .text_size(px(10.))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD

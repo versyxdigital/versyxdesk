@@ -1,4 +1,4 @@
-use crate::state::AgentGuacWorkbench;
+use crate::state::VersyxDeskWorkbench;
 use crate::theme;
 use agentguac_core::types::{HostProtocol, RdpSecurity};
 use gpui::{
@@ -11,9 +11,9 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
 
 pub fn render_host_modal(
-    wb: &AgentGuacWorkbench,
+    wb: &VersyxDeskWorkbench,
     _window: &mut Window,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
     if !wb.host_modal_open {
         return None;
@@ -33,7 +33,7 @@ pub fn render_host_modal(
             .id("host-modal-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x000000b8))
+            .bg(rgba(0x000000cc))
             .flex()
             .items_center()
             .justify_center()
@@ -45,23 +45,33 @@ pub fn render_host_modal(
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.host_modal_open = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .id("host-modal-card")
                     .w(px(580.))
-                    .max_h(px(760.))
-                    .rounded_2xl()
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded(px(16.))
                     .bg(theme::bg_modal())
                     .border_1()
-                    .border_color(theme::border_strong())
+                    .border_color(theme::border_hairline())
                     .shadow_lg()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         div()
+                            .flex_none()
                             .px(px(20.))
                             .py(px(16.))
                             .border_b_1()
@@ -77,18 +87,14 @@ pub fn render_host_modal(
                                     .child(
                                         div()
                                             .size(px(34.))
-                                            .rounded_lg()
-                                            .bg(theme::emerald_bg_soft())
+                                            .rounded(px(10.))
+                                            .bg(theme::bg_app())
                                             .border_1()
-                                            .border_color(theme::emerald_border())
+                                            .border_color(theme::border_hairline())
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(
-                                                Icon::new(IconName::LayoutDashboard)
-                                                    .size(px(16.))
-                                                    .text_color(theme::emerald_400()),
-                                            ),
+                                            .child(theme::render_versyx_mark(22.)),
                                     )
                                     .child(
                                         div()
@@ -97,19 +103,19 @@ pub fn render_host_modal(
                                             .child(
                                                 div()
                                                     .text_size(px(15.))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(theme::text_white())
                                                     .child(if is_edit {
-                                                        "Edit Windows PC Target"
+                                                        "Edit Windows Target"
                                                     } else {
-                                                        "Add Windows PC Target"
+                                                        "Add Windows Target"
                                                     }),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(theme::text_muted())
-                                                    .child("Connect directly via pure-Rust native RDP or VNC"),
+                                                    .child("Direct native RDP or VNC connection"),
                                             ),
                                     ),
                             )
@@ -131,12 +137,15 @@ pub fn render_host_modal(
                                     ),
                             ),
                     )
-                    // Scrollable Body (wrapped child div so overflow_y_scrollbar preserves layout!)
+                    // Scrollable Body (`.flex().flex_col().overflow_hidden()` avoids Taffy Block cache bug!)
                     .child(
                         div()
                             .flex_1()
                             .min_h(px(0.))
                             .w_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .id("hm-scroll")
@@ -149,68 +158,58 @@ pub fn render_host_modal(
                                             .flex()
                                             .flex_col()
                                             .gap(px(14.))
-                                            // Protocol toggle
-                                            .child(
-                                                field_group(
-                                                    "Protocol",
-                                                    div()
-                                                        .flex()
-                                                        .gap_2()
-                                                        .child(protocol_pill(
-                                                            0,
-                                                            "RDP (Windows Native)",
-                                                            HostProtocol::Rdp,
-                                                            wb.host_modal_protocol,
-                                                            "3389",
-                                                            cx,
-                                                        ))
-                                                        .child(protocol_pill(
-                                                            1,
-                                                            "VNC",
-                                                            HostProtocol::Vnc,
-                                                            wb.host_modal_protocol,
-                                                            "5900",
-                                                            cx,
-                                                        )),
-                                                ),
-                                            )
-                                            // Display Name + Description
+                                            .child(field_group(
+                                                "Protocol",
+                                                div()
+                                                    .flex()
+                                                    .gap_2()
+                                                    .child(protocol_pill(
+                                                        0,
+                                                        "RDP (Windows Native)",
+                                                        HostProtocol::Rdp,
+                                                        wb.host_modal_protocol,
+                                                        "3389",
+                                                        cx,
+                                                    ))
+                                                    .child(protocol_pill(
+                                                        1,
+                                                        "VNC (Direct RFB)",
+                                                        HostProtocol::Vnc,
+                                                        wb.host_modal_protocol,
+                                                        "5900",
+                                                        cx,
+                                                    )),
+                                            ))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .gap_3()
-                                                    .child(
-                                                        div().flex_1().child(field_group(
-                                                            "Display Name *",
-                                                            theme::styled_input(&wb.host_modal_inputs.name),
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        div().flex_1().child(field_group(
-                                                            "Description",
-                                                            theme::styled_input(&wb.host_modal_inputs.description),
-                                                        )),
-                                                    ),
+                                                    .child(div().flex_1().child(field_group(
+                                                        "Display Name *",
+                                                        theme::styled_input(&wb.host_modal_inputs.name),
+                                                    )))
+                                                    .child(div().flex_1().child(field_group(
+                                                        "Description",
+                                                        theme::styled_input(
+                                                            &wb.host_modal_inputs.description,
+                                                        ),
+                                                    ))),
                                             )
-                                            // Hostname + Port
                                             .child(
                                                 div()
                                                     .flex()
                                                     .gap_3()
-                                                    .child(
-                                                        div().flex_1().child(field_group(
-                                                            "Hostname / IP *",
-                                                            theme::styled_input(&wb.host_modal_inputs.hostname),
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        div().w(px(120.)).child(field_group(
-                                                            "Port",
-                                                            theme::styled_input(&wb.host_modal_inputs.port),
-                                                        )),
-                                                    ),
+                                                    .child(div().flex_1().child(field_group(
+                                                        "Hostname / IP *",
+                                                        theme::styled_input(
+                                                            &wb.host_modal_inputs.hostname,
+                                                        ),
+                                                    )))
+                                                    .child(div().w(px(120.)).child(field_group(
+                                                        "Port",
+                                                        theme::styled_input(&wb.host_modal_inputs.port),
+                                                    ))),
                                             )
-                                            // Credentials
                                             .child(
                                                 div()
                                                     .flex()
@@ -218,48 +217,76 @@ pub fn render_host_modal(
                                                     .when(is_rdp, |r| {
                                                         r.child(div().flex_1().child(field_group(
                                                             "Windows Username",
-                                                            theme::styled_input(&wb.host_modal_inputs.username),
+                                                            theme::styled_input(
+                                                                &wb.host_modal_inputs.username,
+                                                            ),
                                                         )))
                                                     })
-                                                    .child(
-                                                        div().flex_1().child(field_group(
-                                                            "Password",
-                                                            theme::styled_secret_input(&wb.host_modal_inputs.password),
-                                                        )),
-                                                    )
+                                                    .child(div().flex_1().child(field_group(
+                                                        "Password",
+                                                        theme::styled_secret_input(
+                                                            &wb.host_modal_inputs.password,
+                                                        ),
+                                                    )))
                                                     .when(is_rdp, |r| {
-                                                        r.child(div().w(px(140.)).child(field_group(
-                                                            "Domain",
-                                                            theme::styled_input(&wb.host_modal_inputs.domain),
-                                                        )))
+                                                        r.child(div().w(px(140.)).child(
+                                                            field_group(
+                                                                "Domain",
+                                                                theme::styled_input(
+                                                                    &wb.host_modal_inputs.domain,
+                                                                ),
+                                                            ),
+                                                        ))
                                                     }),
                                             )
-                                            // RDP Security Mode
                                             .when(is_rdp, |col| {
                                                 col.child(field_group(
                                                     "RDP Security Mode",
                                                     div().flex().flex_wrap().gap(px(6.)).children([
-                                                        security_pill(0, "Any", RdpSecurity::Any, wb.host_modal_security, cx),
-                                                        security_pill(1, "NLA", RdpSecurity::Nla, wb.host_modal_security, cx),
-                                                        security_pill(2, "TLS", RdpSecurity::Tls, wb.host_modal_security, cx),
-                                                        security_pill(3, "RDP", RdpSecurity::Rdp, wb.host_modal_security, cx),
+                                                        security_pill(
+                                                            0,
+                                                            "Any",
+                                                            RdpSecurity::Any,
+                                                            wb.host_modal_security,
+                                                            cx,
+                                                        ),
+                                                        security_pill(
+                                                            1,
+                                                            "NLA",
+                                                            RdpSecurity::Nla,
+                                                            wb.host_modal_security,
+                                                            cx,
+                                                        ),
+                                                        security_pill(
+                                                            2,
+                                                            "TLS",
+                                                            RdpSecurity::Tls,
+                                                            wb.host_modal_security,
+                                                            cx,
+                                                        ),
+                                                        security_pill(
+                                                            3,
+                                                            "RDP",
+                                                            RdpSecurity::Rdp,
+                                                            wb.host_modal_security,
+                                                            cx,
+                                                        ),
                                                     ]),
                                                 ))
                                             })
-                                            // Resolution presets + W / H / DPI
-                                            .child(
-                                                field_group(
-                                                    "Display Resolution",
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_wrap()
-                                                                .gap(px(6.))
-                                                                .children(res_presets.into_iter().enumerate().map(
+                                            .child(field_group(
+                                                "Display Resolution",
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap(px(6.))
+                                                            .children(
+                                                                res_presets.into_iter().enumerate().map(
                                                                     |(ix, (lbl, w, h))| {
                                                                         div()
                                                                             .id(("hm-res", ix))
@@ -269,7 +296,7 @@ pub fn render_host_modal(
                                                                             .bg(theme::bg_pill())
                                                                             .border_1()
                                                                             .border_color(theme::border_hairline())
-                                                                            .font_family("Consolas")
+                                                                            .font_family(theme::MONO_FONT)
                                                                             .text_size(px(11.))
                                                                             .text_color(theme::text_secondary())
                                                                             .cursor_pointer()
@@ -298,19 +325,36 @@ pub fn render_host_modal(
                                                                             ))
                                                                             .child(lbl)
                                                                     },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .gap_2()
-                                                                .child(div().flex_1().child(theme::styled_input(&wb.host_modal_inputs.width)))
-                                                                .child(div().flex_1().child(theme::styled_input(&wb.host_modal_inputs.height)))
-                                                                .child(div().w(px(100.)).child(theme::styled_input(&wb.host_modal_inputs.dpi))),
-                                                        ),
-                                                ),
-                                            )
-                                            // RDP Feature Checkboxes
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .gap_2()
+                                                            .child(
+                                                                div().flex_1().child(
+                                                                    theme::styled_input(
+                                                                        &wb.host_modal_inputs.width,
+                                                                    ),
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div().flex_1().child(
+                                                                    theme::styled_input(
+                                                                        &wb.host_modal_inputs.height,
+                                                                    ),
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div().w(px(100.)).child(
+                                                                    theme::styled_input(
+                                                                        &wb.host_modal_inputs.dpi,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                    ),
+                                            ))
                                             .when(is_rdp, |col| {
                                                 col.child(
                                                     div()
@@ -321,37 +365,49 @@ pub fn render_host_modal(
                                                             Checkbox::new("hm-ignore-cert")
                                                                 .checked(wb.host_modal_ignore_cert)
                                                                 .label("Ignore Self-Signed Cert")
-                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                                    this.host_modal_ignore_cert = *v;
-                                                                    cx.notify();
-                                                                })),
+                                                                .on_click(cx.listener(
+                                                                    |this, v: &bool, _, cx| {
+                                                                        this.host_modal_ignore_cert =
+                                                                            *v;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
                                                         )
                                                         .child(
                                                             Checkbox::new("hm-wallpaper")
                                                                 .checked(wb.host_modal_wallpaper)
                                                                 .label("Wallpaper")
-                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                                    this.host_modal_wallpaper = *v;
-                                                                    cx.notify();
-                                                                })),
+                                                                .on_click(cx.listener(
+                                                                    |this, v: &bool, _, cx| {
+                                                                        this.host_modal_wallpaper =
+                                                                            *v;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
                                                         )
                                                         .child(
                                                             Checkbox::new("hm-fonts")
-                                                                .checked(wb.host_modal_font_smoothing)
+                                                                .checked(
+                                                                    wb.host_modal_font_smoothing,
+                                                                )
                                                                 .label("ClearType")
-                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                                    this.host_modal_font_smoothing = *v;
-                                                                    cx.notify();
-                                                                })),
+                                                                .on_click(cx.listener(
+                                                                    |this, v: &bool, _, cx| {
+                                                                        this.host_modal_font_smoothing = *v;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
                                                         )
                                                         .child(
                                                             Checkbox::new("hm-audio")
                                                                 .checked(wb.host_modal_audio)
                                                                 .label("Audio")
-                                                                .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                                                    this.host_modal_audio = *v;
-                                                                    cx.notify();
-                                                                })),
+                                                                .on_click(cx.listener(
+                                                                    |this, v: &bool, _, cx| {
+                                                                        this.host_modal_audio = *v;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
                                                         ),
                                                 )
                                             }),
@@ -361,6 +417,7 @@ pub fn render_host_modal(
                     // Footer
                     .child(
                         div()
+                            .flex_none()
                             .px(px(20.))
                             .py(px(14.))
                             .border_t_1()
@@ -375,7 +432,7 @@ pub fn render_host_modal(
                                     .id("hm-cancel")
                                     .px(px(14.))
                                     .py(px(7.))
-                                    .rounded_lg()
+                                    .rounded_full()
                                     .bg(theme::bg_pill())
                                     .border_1()
                                     .border_color(theme::border_hairline())
@@ -394,13 +451,13 @@ pub fn render_host_modal(
                                     .id("hm-save")
                                     .px(px(16.))
                                     .py(px(7.))
-                                    .rounded_lg()
-                                    .bg(theme::emerald_500())
+                                    .rounded_full()
+                                    .bg(theme::accent_solid())
                                     .text_size(px(12.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_dark())
+                                    .text_color(theme::accent_fg())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::emerald_400()))
+                                    .hover(|s| s.bg(theme::accent_solid_hover()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_host_modal(cx);
                                     }))
@@ -437,7 +494,7 @@ fn protocol_pill(
     proto: HostProtocol,
     current: HostProtocol,
     default_port: &'static str,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = proto == current;
     div()
@@ -446,13 +503,13 @@ fn protocol_pill(
         .py(px(7.))
         .rounded_lg()
         .bg(if active {
-            theme::emerald_bg()
+            theme::accent_solid()
         } else {
             theme::bg_pill()
         })
         .border_1()
         .border_color(if active {
-            theme::emerald_border()
+            theme::accent_solid()
         } else {
             theme::border_hairline()
         })
@@ -460,7 +517,7 @@ fn protocol_pill(
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
-            theme::emerald_300()
+            theme::accent_fg()
         } else {
             theme::text_muted()
         })
@@ -480,7 +537,7 @@ fn security_pill(
     label: &'static str,
     sec: RdpSecurity,
     current: RdpSecurity,
-    cx: &mut Context<AgentGuacWorkbench>,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = sec == current;
     div()
@@ -489,20 +546,20 @@ fn security_pill(
         .py(px(5.))
         .rounded_md()
         .bg(if active {
-            theme::sky_bg()
+            theme::accent_solid()
         } else {
             theme::bg_pill()
         })
         .border_1()
         .border_color(if active {
-            theme::sky_border()
+            theme::accent_solid()
         } else {
             theme::border_hairline()
         })
-        .font_family("Consolas")
+        .font_family(theme::MONO_FONT)
         .text_size(px(11.))
         .text_color(if active {
-            theme::sky_300()
+            theme::accent_fg()
         } else {
             theme::text_muted()
         })

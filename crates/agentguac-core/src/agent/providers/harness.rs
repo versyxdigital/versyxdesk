@@ -17,6 +17,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 const MAX_CAPTURE_BYTES: usize = 128 * 1024;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,14 +109,49 @@ pub fn resolve_binary_path(command_or_path: &str) -> Option<PathBuf> {
         return None;
     }
 
+    // Fast, windowless PATH scan on Windows so startup CLI discovery never spawns `where.exe`
+    #[cfg(target_os = "windows")]
+    if let Some(path_os) = std::env::var_os("PATH") {
+        let mut found: Vec<PathBuf> = Vec::new();
+        let has_ext = Path::new(trimmed).extension().is_some();
+        for dir in std::env::split_paths(&path_os) {
+            if has_ext {
+                let candidate = dir.join(trimmed);
+                if candidate.is_file() {
+                    found.push(candidate);
+                }
+            } else {
+                for ext in ["exe", "cmd", "bat"] {
+                    let candidate = dir.join(format!("{trimmed}.{ext}"));
+                    if candidate.is_file() {
+                        found.push(candidate);
+                    }
+                }
+                let bare = dir.join(trimmed);
+                if bare.is_file() {
+                    found.push(bare);
+                }
+            }
+        }
+        if !found.is_empty() {
+            found.sort_by_key(|p| windows_candidate_rank(p));
+            return found.into_iter().next();
+        }
+    }
+
     let locator = if cfg!(windows) { "where.exe" } else { "which" };
-    let output = std::process::Command::new(locator)
+    let mut locate_cmd = std::process::Command::new(locator);
+    locate_cmd
         .arg(trimmed)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        locate_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = locate_cmd.output().ok()?;
 
     if !output.status.success() {
         return None;
@@ -208,16 +245,21 @@ fn build_platform_command(binary_path: &Path, args: &[String]) -> Command {
             .map(|e| matches!(e.to_ascii_lowercase().as_str(), "cmd" | "bat"))
             .unwrap_or(false);
 
-    if is_win_batch {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/d").arg("/s").arg("/c").arg(binary_path);
-        cmd.args(args);
-        cmd
+    let mut cmd = if is_win_batch {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/d").arg("/s").arg("/c").arg(binary_path);
+        c.args(args);
+        c
     } else {
-        let mut cmd = Command::new(binary_path);
-        cmd.args(args);
-        cmd
+        let mut c = Command::new(binary_path);
+        c.args(args);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd
 }
 
 struct TempPathGuard(Option<PathBuf>);
@@ -232,16 +274,16 @@ impl Drop for TempPathGuard {
 async fn kill_process_tree(child: &mut Child) {
     if cfg!(windows)
         && let Some(pid) = child.id() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(4),
-                Command::new("taskkill.exe")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status(),
-            )
-            .await;
+            let mut tk = Command::new("taskkill.exe");
+            tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                tk.creation_flags(CREATE_NO_WINDOW);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(4), tk.status()).await;
         }
     let _ = child.kill().await;
 }

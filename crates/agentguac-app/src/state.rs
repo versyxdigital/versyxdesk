@@ -1634,8 +1634,11 @@ impl AgentGuacWorkbench {
     pub fn open_system_url(&self, url: &str) {
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let _ = std::process::Command::new("cmd.exe")
                 .args(["/c", "start", "", url])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
         #[cfg(not(target_os = "windows"))]

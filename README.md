@@ -154,6 +154,15 @@ Release executables are written to `target\release\`:
 - `versyxdesk-host.exe` — Lightweight Windows DXGI streaming host (`0.0.0.0:4685`)
 - `versyxdesk-server.exe` — Optional headless REST/MCP server binary
 
+#### Developer & AI Agent Documentation
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor setup, isolated local testing, and CI/release workflow
+- [AGENTS.md](AGENTS.md) & [CLAUDE.md](CLAUDE.md) — Canonical engineering invariants and instructions for AI coding agents
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 3-crate workspace architecture, threading, storage, and environment variables
+- [docs/AGENT-API.md](docs/AGENT-API.md) — Streamable HTTP MCP server (16 tools), REST API, WebSockets, and AI providers
+- [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) — Versyx Native v2 TLS 1.3 + HMAC protocol, hybrid tile codec, and host agent
+- [docs/UI-GUIDE.md](docs/UI-GUIDE.md) — Versyx Digital monochrome design system and GPUI/Taffy layout cookbook
+
 </details>
 
 ---

@@ -1,0 +1,153 @@
+# Versyx Native Protocol (v2) & Windows Host Agent
+
+This specification documents the **Versyx Native v2** streaming protocol (`crates/versyxdesk-core/src/desktop/native_proto.rs`) and the standalone Windows streaming host (`crates/versyxdesk-host`).
+
+---
+
+## 1. Design Goals
+
+- **Zero external server dependencies:** Works on Windows 10/11 Home and Pro without installing TightVNC/UltraVNC or requiring Windows Pro RDP.
+- **Zero-config MITM resistance:** No manual certificate copying or CA setup, yet an active man-in-the-middle proxy cannot intercept traffic or spoof a host.
+- **0.0% idle host CPU:** The host sleeps cleanly in the Windows system tray and activates DXGI screen capture only while at least one client is authenticated.
+- **Razor-sharp text + smooth 60 FPS motion:** GPU `MoveRect` scrolling hints plus hybrid lossless LZ4 (small text/UI tiles) and fast JPEG (large motion regions).
+
+---
+
+## 2. Transport, Framing & Resource Limits
+
+| Parameter | Value | Constant (`native_proto.rs`) |
+| :--- | :--- | :--- |
+| Default TCP port | `4685` | `NATIVE_DEFAULT_PORT` |
+| Protocol version | `2` | `NATIVE_PROTOCOL_VERSION` |
+| TLS version | **TLS 1.3 only** (strict; no TLS 1.2 or plaintext fallback) | `build_server_tls_config` / `build_client_tls_config` |
+| Wire frame header | 4-byte big-endian `u32` payload length + 1-byte message tag + payload | `write_native_message` / `read_native_message_with_limit` |
+| Max pre-auth packet | `8 KiB` | `MAX_PREAUTH_PACKET_BYTES` |
+| Max post-auth packet | `32 MiB` | `MAX_NATIVE_PACKET_BYTES` |
+| Max file upload | `25 MiB` | `MAX_NATIVE_FILE_BYTES` |
+| Max clipboard payload | `1 MiB` | `MAX_NATIVE_CLIPBOARD_BYTES` |
+| Max framebuffer size | `7680 × 4320` (8K) | `MAX_NATIVE_FB_WIDTH` / `MAX_NATIVE_FB_HEIGHT` |
+| Max frame moves / tiles | `256` moves, `1024` tiles, `128 MiB` decoded bytes/frame | `MAX_NATIVE_*_PER_FRAME` |
+
+### Host Concurrency & Anti-Abuse Limits (`versyxdesk-host/src/main.rs`)
+
+- **Pre-auth concurrency cap:** `16` simultaneous unauthenticated TCP/TLS handshakes (`MAX_PREAUTH_CONCURRENT`).
+- **Authenticated clients cap:** `4` concurrent desktop clients (`MAX_AUTHENTICATED_CLIENTS`).
+- **Brute-force rate limiting:** `5` failed auth attempts from an IP within `5 minutes` locks that IP out for `60 seconds`.
+- **Dead-peer timeout:** `30 seconds` read idle timeout (`CLIENT_READ_IDLE_TIMEOUT`); clients send periodic `Ping` (`0x26`) keepalives and expect `Pong` (`0x14`).
+
+---
+
+## 3. Channel-Bound Mutual Authentication Handshake
+
+On first run, `versyxdesk-host` generates a self-signed Ed25519/ECDSA X.509 certificate (`host-cert.der` / `host-key.der`) and an 80-bit high-entropy readable access token using a 31-character unambiguous alphabet (omitting `0/O/1/I/L`) formatted as `VXD-XXXX-XXXX-XXXX-XXXX`.
+
+```mermaid
+sequenceDiagram
+    participant C as VersyxDesk Client
+    participant H as VersyxDesk-Host (:4685)
+
+    C->>H: TCP connect + TLS 1.3 handshake
+    Note over C,H: Client extracts live peer cert_sha256 = SHA256(peer_cert_der)<br/>and verifies/pins via TOFU in config.json
+    H->>C: 0x01 ServerHello { version: 2, nonce: server_nonce[32] }
+    Note over H: Pre-auth zero disclosure: hostName, monitors,<br/>and resolutions are left empty until auth succeeds
+    C->>C: Generate random client_nonce[32]<br/>client_hmac = HMAC-SHA256(token, "VDXP-AUTH-V2" || cert_sha256 || server_nonce || client_nonce)
+    C->>H: 0x02 ClientAuth { hmacSha256: client_hmac, clientNonce, clientName, preferredQuality }
+    H->>H: Constant-time verify client_hmac against host cert_sha256
+    alt Auth succeeds
+        H->>H: server_hmac = HMAC-SHA256(token, "VDXP-SERVER-V2" || cert_sha256 || server_nonce || client_nonce)
+        H->>C: 0x03 AuthResult { ok: true, serverHmac, hostName, monitors, activeMonitor, width, height }
+        C->>C: Constant-time verify server_hmac against peer cert_sha256
+        Note over C,H: Authenticated! Host wakes DXGI capture loop and streams frames.
+    else Auth fails
+        H->>H: Record IP failure (rate limiter / lockout)
+        H->>C: 0x03 AuthResult { ok: false, message }
+        H--xC: Close TLS stream
+    end
+```
+
+### Why This Defeats Active MITM Relays Without Manual Cert Setup
+
+Even before Trust-On-First-Use (TOFU) certificate pinning is saved on the client, both HMAC proofs bind the shared access token directly to the **exact DER SHA-256 digest of the TLS 1.3 server certificate** observed on the wire (`cert_sha256`):
+- If an active proxy terminates TLS with its own certificate, the client computes `client_hmac` using the proxy's `cert_sha256`, which fails constant-time verification on the real host.
+- Because the host returns a domain-separated `server_hmac` (`"VDXP-SERVER-V2"`) bound to both nonces and `cert_sha256`, a rogue server cannot impersonate the host without knowing the access token.
+- On first successful mutual auth, the client pins `cert_sha256` on the saved host record and alerts the user if a host's certificate ever changes unexpectedly.
+
+---
+
+## 4. Wire Message Tags
+
+Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
+
+| Tag | Name | Direction | Encoding / Summary |
+| :--- | :--- | :--- | :--- |
+| `0x01` | `ServerHello` | Host → Client | JSON (`version`, `nonce[32]`; post-auth fields empty) |
+| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`) |
+| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `monitors`, `activeMonitor`, `width`, `height`) |
+| `0x10` | `FrameUpdate` | Host → Client | Binary (`seq`, `width`, `height`, `monitor_index`, `MoveRect[]`, `DirtyTile[]`) |
+| `0x11` | `MonitorsChanged` | Host → Client | JSON (`monitors`, `activeMonitor`, `width`, `height`) |
+| `0x12` | `ClipboardUpdate` | Host → Client | UTF-8 string (up to `1 MiB`) |
+| `0x13` | `FileTransferAck` | Host → Client | JSON (`filename`, `ok`, `savedPath`, `error`) |
+| `0x14` | `Pong` | Host → Client | `u64 BE` echo of `Ping` timestamp/token |
+| `0x20` | `MouseEvent` | Client → Host | Binary (`x: i32`, `y: i32`, `button_mask: u8`, `wheel_delta_y: i16`, `wheel_delta_x: i16`) |
+| `0x21` | `KeyEvent` | Client → Host | Binary (`keysym: u32`, `pressed: u8`) |
+| `0x22` | `ClipboardSet` | Client → Host | UTF-8 string (up to `1 MiB`) |
+| `0x23` | `SelectMonitor` | Client → Host | `u32 BE` monitor index |
+| `0x24` | `RequestKeyframe` | Client → Host | Empty body; triggers full-frame refresh |
+| `0x25` | `FileUpload` | Client → Host | Binary (`name_len: u16 BE`, UTF-8 filename, raw bytes ≤ `25 MiB`) |
+| `0x26` | `Ping` | Client → Host | `u64 BE` keepalive nonce |
+
+---
+
+## 5. Hybrid Dirty-Tile Compression
+
+Inside each `FrameUpdate` (`0x10`), the host sends GPU-reported `MoveRect` blits first (applied in order on the client framebuffer) followed by `DirtyTile` rectangles:
+
+| `TileEncoding` | Tag | When Selected |
+| :--- | :--- | :--- |
+| `Lz4Rgba` | `1` | Tiles with `width × height ≤ 65,536` pixels (e.g. `256×256` or smaller) — lossless RGBA compressed with `lz4_flex` for razor-sharp IDE/terminal text. |
+| `Jpeg` | `2` | Larger motion regions (`> 65,536` pixels) — fast RGB JPEG (decoded via SIMD-accelerated `zune-jpeg`) for smooth 60 FPS video and full-screen scrolling over LAN or Tailscale. |
+| `RawRgba` | `3` | Fallback if LZ4 output does not shrink raw RGBA bytes. |
+
+---
+
+## 6. Windows Host Agent (`versyxdesk-host`) Details
+
+### Live Host-Side Permissions
+
+The host companion exposes four atomic flags toggled instantaneously from the GPUI status card (`ui.rs`) without disconnecting active sessions:
+
+- **`allow_input`**: Drops incoming `MouseEvent` / `KeyEvent` packets when disabled.
+- **`allow_clipboard`**: Suppresses both incoming `ClipboardSet` writes and outgoing `ClipboardUpdate` broadcasts when disabled.
+- **`allow_files`**: Rejects incoming `FileUpload` packets with a clear `FileTransferAck` error when disabled.
+- **`pause_screen`**: Freezes outgoing frame streaming while keeping the connection alive.
+
+### Incoming File Transfer Safety
+
+Incoming `FileUpload` filenames pass through `sanitize_native_filename(...)`:
+- Strips directory separators (`/`, `\`), drive prefixes, control characters, and `..` traversal sequences.
+- Rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+- Saves files into `Desktop\VersyxDesk Transfers` (or `--transfers-dir`), auto-deduplicating colliding filenames (`report (1).pdf`) and capping payload size at `25 MiB`.
+
+### CLI Reference (`versyxdesk-host.exe`)
+
+```text
+versyxdesk-host [OPTIONS]
+  --bind <IP>             Interface to listen on (default: 0.0.0.0; persisted in host.json)
+  -p, --port <PORT>       TCP port to listen on (default: 4685)
+  --token <SECRET>        Access token / password (alias: --password)
+  --reset-token           Generate and save a fresh 80-bit random VXD-... token
+  --fps <5..120>          Target capture framerate (default: 60)
+  --monitor <INDEX>       Default monitor index (default: 0)
+  --data-dir <PATH>       Override config/cert/log directory (default: %LOCALAPPDATA%\VersyxDesk-Host)
+  --transfers-dir <PATH>  Override incoming transfers directory
+  --minimized, --tray     Start minimized to the Windows system tray
+  --headless              Run without the GUI card window or tray icon
+  -h, --help              Print help
+```
+
+### Other Supported Transports
+
+Alongside Versyx Native (`direct_native.rs`), `versyxdesk-core` also implements:
+- **Direct RDP (`direct_rdp.rs`):** Pure-Rust `ironrdp` client with CredSSP/NLA, SChannel TLS, `DisplayControl` dynamic resize, and `Cliprdr` clipboard channel.
+- **Direct VNC (`direct_vnc.rs`):** Pure-Rust RFB 3.3/3.7/3.8 client with Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw decoders and ExtendedDesktopSize.
+- **Windows 11 Sandbox (`sandbox.rs`):** In-process interactive simulator requiring zero network connections.

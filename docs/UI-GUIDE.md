@@ -1,0 +1,88 @@
+# VersyxDesk UI & GPUI Engineering Guide
+
+This guide documents the **Versyx Digital** monochrome design system and the **GPUI + `gpui-component`** engineering patterns used across `crates/versyxdesk-app` and `crates/versyxdesk-host`.
+
+---
+
+## 1. Visual Language & Design System (`crates/versyxdesk-app/src/theme.rs`)
+
+VersyxDesk follows Versyx Digital's monochrome dark desktop aesthetic (**"Light is the accent."**) combined with a flat, compact, Zed/JetBrains-style native command bar.
+
+### Surface & Text Palette
+
+| Role | Hex | Helper (`theme.rs`) |
+| :--- | :--- | :--- |
+| App canvas & viewport stage | `#060606` | `bg_app()`, `bg_stage()` |
+| Tab bar & inputs | `#0A0A0A` | `bg_tabbar()`, `bg_input()` |
+| Composer bar | `#0C0C0C` | `bg_composer()` |
+| Top command bar | `#0E0E0E` | `bg_topbar()` |
+| Cards | `#111111` | `bg_card()` |
+| Elevated popovers & modals | `#141414` | `bg_elevated()` |
+| Hover surfaces & dark-chrome CTAs | `#171717` / `#212121` | `bg_card_hover()`, `bg_pill()`, `bg_pill_hover()` |
+| Active selected segment | `#1E1E1E` | `bg_tab_active()` |
+| Hairline borders | `#1B1B1B` / `#2F2F2F` | Soft & primary chrome separators |
+| Primary / secondary / supporting text | `#ECECEC` / `#BDBDBD` / `#9A9A9A` | High-contrast monochrome hierarchy |
+| Functional accents (sparingly) | Emerald `#4ADE80` · Muted Amber `#D9A85C` | Connected/Auto/Live status · Guardrails/CAD/Co-Pilot |
+
+### Typography (`Geist` & `Geist Mono`, Bundled in Binary)
+
+Fonts are embedded at compile time (`crates/versyxdesk-app/assets/fonts/`) and registered via `theme.rs`:
+
+- `UI_FONT = "Geist"`, `MONO_FONT = "Geist Mono"`
+- Disciplined size scale across 1080p, 1440p (2K), and 4K:
+  - `TEXT_2XS = 11.0` — Micro uppercase mono badges (`DIRECT`, `VISION`, `MCP`, `LIVE`)
+  - `TEXT_XS = 12.0` — Captions, mono metadata, eyebrows, toolbar controls, timestamps
+  - `TEXT_SM = 13.0` — Standard UI body, tabs, form labels, buttons, inputs
+  - `TEXT_BASE = 14.0` — Card titles, prominent labels
+  - `TEXT_LG = 16.0` — Modal titles, Sandbox title
+  - `TEXT_DISPLAY = 32.0` — Mission Control hero heading
+
+### Flat Native Toolbar & Control Principles
+
+- **Borderless at rest:** Toolbar buttons stay transparent at rest and show a subtle hover fill rather than surrounding every button with rounded borders.
+- **Vertical hairlines separate groups:** Use `1px` vertical separators between functional toolbar groups instead of nested pill containers.
+- **Sharp desktop radii (`3–4px`):** Reserve filled backgrounds for active/selected states (`Fit`, `Auto`, active control mode) and use a flush `2px` underline for secondary sidebar tabs (`Agent`, `DVR`, `Controls`, `Providers`).
+- **Dark-chrome primary CTAs:** Primary action buttons (`Launch Sandbox`, `Connect`, `Run Agent`, `Save & Use`) use restrained dark-chrome styling rather than glaring solid white fills.
+- **Sentence case:** Use `Fit`, `Fill`, `Run`, `Win` (keeping genuine acronyms like `CAD`, `PNG`, `DVR`, `MCP`, `AI` uppercase).
+
+---
+
+## 2. GPUI & Taffy Layout Cookbook (Hard-Won Rules)
+
+### 2.1 Never Use `Display::Block` Around `h_resizable` or Scroll Containers
+Taffy 0.9.0 can produce a false-positive `PerformLayout` cache hit on `Block` wrappers during `Fill` scaling, vertically collapsing the sidebar.
+- **Always** chain `.flex().flex_col().overflow_hidden()` on every `.flex_1().min_h(px(0.))` container wrapping `h_resizable(...)` or `overflow_y_scrollbar()`.
+
+### 2.2 Paint Video & DVR Frames Directly with `window.paint_image(...)`
+Never render live desktop frames or DVR preview thumbnails using `gpui::Img`. `gpui::Img::request_layout` enforces intrinsic aspect-ratio sizing, causing vertical overflow in `Fill` mode and mouse Y-coordinate drift.
+- Use custom `gpui::canvas` painting via `window.paint_image(bounds, Corners::default(), render_image, 0, false)` (`viewport.rs` and `sidebar/dvr_tab.rs`).
+- Compute exact inverse viewport-to-desktop coordinates using the same rendered `Bounds<Pixels>` across `ScaleMode::Fit`, `ScaleMode::Fill`, and `ScaleMode::Native` (`1:1`).
+
+### 2.3 Zero-Leak `RenderImage` GPU Texture Lifecycle
+Every `Arc<gpui::RenderImage>` uploads a Direct3D texture to the GPU.
+- Swizzle `RGBA → BGRA` off the UI thread (`background_executor` / `spawn_blocking`).
+- **Always** release the previous image via `window.drop_image(prev_img)` whenever replacing a frame or tearing down `DesktopFrameView`. Failing to call `drop_image` leaks gigabytes of VRAM during multi-hour 60 FPS sessions.
+- Keep 60 FPS frame swaps inside the isolated `DesktopFrameView` entity so `TopBar`, `Sidebar`, and `Markdown` views do zero work per frame.
+
+### 2.4 `gpui-component 0.5.1` Input & Grid Rules
+- **Multi-line textareas:** Always use `.multi_line(true).soft_wrap(true)` wrapped with `theme::styled_textarea(...)` (double `overflow_hidden()` + inner `.appearance(false).h_full().py(px(0.))`). Never use `.auto_grow()` inside a fixed-height container (`InputState::render` only clips horizontally).
+- **Single-line inputs:** Use `<Input as gpui::Styled>::h(...)` (inherent `Input::h` is multi-line only), and never chain `.border_color(...)` directly on `Input` (it runs inside `refine_style` and overwrites `focused_border(cx)`).
+- **Bi-directional synced inputs (e.g. Color Picker HSV/RGB/Hex):** `InputState::set_value(...)` fires `InputEvent::Change` asynchronously on the next observer flush. Always guard feedback loops with a stored fixed-point last-synced string comparison — never a transient synchronous `bool` flag.
+- **CSS Grid cards:** Never put `.overflow_hidden()` on auto-height `grid_cols(...)` cards (it can clip text or shadows), and always pair `.truncate()` with `.w_full()` inside `flex_col()`.
+
+### 2.5 Windows 11 Custom Integrated Title Bar (`topbar.rs`)
+The window opens with `TitlebarOptions { appears_transparent: true, .. }`:
+- Attach `WindowControlArea::Drag` **only** to empty flexible spacer siblings — never wrap interactive toolbar buttons in a drag region, or clicks are intercepted as `HTCAPTION`.
+- Attach `WindowControlArea::Min`, `WindowControlArea::Max`, and `WindowControlArea::Close` to the flush-right caption buttons so Windows 11 Aero Snap and Snap Layouts work natively.
+
+### 2.6 Keyboard Shortcuts & Focus Isolation
+- Clicking the remote desktop canvas reclaims keyboard focus from sidebar inputs so keystrokes route straight to the remote Windows host.
+- In the AI Agent chat composer (`sidebar/agent_tab.rs`), **`Ctrl+Enter`** submits the prompt via `intercept_keystrokes` + `InputEvent::PressEnter { secondary: true }`, while plain `Enter` inserts a newline and **`Esc`** stops an active autonomous agent run.
+
+### 2.7 Markdown Tables & Native Mermaid Diagrams (`markdown.rs`, `mermaid.rs`)
+- Agent responses render GFM Markdown with collapsible step traces, a one-click Copy response button, and independently horizontally scrollable tables and fenced code blocks (each block owns a stable `ScrollHandle` + horizontal `Scrollbar`).
+- Fenced ```` ```mermaid ```` blocks render natively in pure Rust via `mermaid.rs` (Flowcharts/Graphs, Sequence diagrams with `alt`/`else`/`opt`/`loop`/notes, State diagrams, Pie charts, and Class/ER diagrams) with per-diagram `Source` / `Diagram` toggle and `Copy`.
+
+### 2.8 Host Tray Card (`versyxdesk-host/src/ui.rs` & `tray.rs`)
+- **Never** invoke Win32 modal dialogs, tray callbacks, or `ShellExecuteW` synchronously inside a GPUI `cx.update(...)` or `Window` borrow — doing so triggers `RefCell already borrowed` panics on Windows. Route tray and OS shell events through channels or background threads.
+- Keep `versyxdesk-host` UI updates event-driven (signal repaint only when connection count, token, or live permission toggles actually change) so the tray app stays at `0.0%` CPU while idle.

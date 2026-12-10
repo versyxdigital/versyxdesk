@@ -1,63 +1,140 @@
-# AGENTS.md — VersyxDesk Engineering & Agent Guide
+# AGENTS.md — VersyxDesk Engineering & AI Agent Guide
 
-This guide covers development of **VersyxDesk**, the native pure-Rust remote desktop & AI workbench by **Versyx Digital** (`https://versyx.digital/branding.html`), built as a 3-crate Cargo workspace (`crates/versyxdesk-core` + `crates/versyxdesk-host` + `crates/versyxdesk-app`).
+This document is the primary engineering contract for AI coding agents (Claude Code, Codex, Antigravity, OpenCode, Cursor, etc.) and human contributors working on **VersyxDesk** — the native Rust Windows remote desktop & AI co-pilot workbench by **Versyx Digital**.
 
----
-
-## 1. Architecture Overview
-
-- `crates/versyxdesk-core`: Pure-Rust engine with zero GUI dependencies + headless `versyxdesk-server` binary.
-  - `desktop::native_proto` & `desktop::direct_native`: Encrypted TLS 1.3 + HMAC-SHA256 native VersyxDesk transport (default port `4685`) with GPU `MoveRect`s, hybrid LZ4/JPEG dirty-tile streaming, live multi-monitor switching, smooth mouse wheels, real-time clipboard sync, and direct file push.
-  - `desktop::direct_vnc`: Native pure-Rust RFB 3.3/3.7/3.8 client (VNCAuth DES, Tight Security 16, Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw, ExtendedDesktopSize, clipboard).
-  - `desktop::direct_rdp`: Native pure-Rust RDP client (IronRDP + Windows SChannel TLS + CredSSP/NLA + DisplayControl + Cliprdr + Unicode/scancode input + PDU coalescing).
-  - `desktop::sandbox`: Interactive built-in Windows 11 Simulator (`SandboxDesktopSession`).
-  - `desktop::protocol`, `keysyms`, `framebuffer`, `visual_diff`, `guardrails`: Length-prefixed wire instruction codec (`InstructionParser`), X11 keysyms, zero-copy RGBA framebuffers (`DesktopFramebuffer`), caret-filtered visual diffing, order-/alias-independent guardrails.
-  - `store::config`: Atomic persistent JSON config (`VERSYXDESK_DATA_DIR`, `.versyxdesk`, `%LOCALAPPDATA%\VersyxDesk`), secret masking, saved regions & guardrails.
-  - `desktop::session_manager`: Persistent sessions (`DesktopSession`), headless capture, clipboard paste + restore, 1–8 step `execute_action_sequence`, MCP Co-Pilot gate, 120-frame JPEG DVR timeline, 25 MB file staging.
-  - `agent`: Providers (`anthropic`, `openai-sub` PKCE/Device/Codex/API key, `ollama`, `local-harness`) and Autonomous/Co-Pilot/Ask loop + MCP Native fast path.
-  - `mcp` & `server`: Embedded `axum` REST API (`/api/*`), WebSockets (`/ws/stream`, `/ws/events`), and Streamable HTTP JSON-RPC 2.0 `/mcp` (`versyxdesk`, 16 desktop tools, `x-versyxdesk-session`).
-- `crates/versyxdesk-host`: Standalone zero-config Windows streaming agent (`versyxdesk-host.exe`, default port `4685`) using DXGI Desktop Duplication (+ automatic GDI fallback), Win32 `SendInput` (virtual-desktop multi-monitor mouse/wheel + layout-independent Unicode & scancode keyboard), `GetClipboardSequenceNumber` clipboard sync, and direct incoming file delivery (`Desktop\VersyxDesk Transfers`). Works on Windows Home & Pro with zero VNC/RDP server setup.
-- `crates/versyxdesk-app`: Native Windows desktop workbench (`versyxdesk.exe`) built with **GPUI** + **gpui-component**, official **Versyx Digital** monochrome branding (Geist + Geist Mono bundled fonts, exact `versyx-mark.svg` geometry), custom GFM Markdown renderer (`markdown.rs`), embedding `versyxdesk-core` in-process and running the `axum` HTTP/WS/MCP server on a background `tokio` runtime.
+> **Using an AI agent to *operate* a remote Windows PC through a running VersyxDesk instance?** Read [docs/AGENT-API.md](docs/AGENT-API.md).
+> **Deep dives:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) · [docs/UI-GUIDE.md](docs/UI-GUIDE.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 
-## 2. Commands (Run from Repo Root)
+## 1. Repository & Workspace Map
 
-```powershell
-cargo check --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release
-cargo run -p versyxdesk-core --bin versyxdesk-server
-cargo run -p versyxdesk-host --bin versyxdesk-host
-cargo run -p versyxdesk-app --bin versyxdesk
+VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC target):
+
+```text
+.
+├── Cargo.toml                         # Workspace manifest (version, shared deps)
+├── AGENTS.md                          # This guide (canonical agent engineering spec)
+├── CLAUDE.md                          # Claude Code entrypoint importing AGENTS.md
+├── CONTRIBUTING.md                    # Human + agent-assisted contributor guide
+├── README.md                          # End-user overview & quick setup
+├── .github/workflows/
+│   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
+│   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
+├── docs/
+│   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
+│   ├── AGENT-API.md                   # MCP server (16 tools), REST API, WebSockets, AI providers
+│   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
+│   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
+│   └── assets/                        # Sanitized documentation screenshots & app logo
+└── crates/
+    ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
+    │   ├── src/
+    │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
+    │   │   ├── desktop/               # native_proto, direct_native, direct_rdp, direct_vnc,
+    │   │   │                          # sandbox, framebuffer, canvas, keysyms, protocol,
+    │   │   │                          # visual_diff, guardrails, session_manager
+    │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
+    │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (16 tools)
+    │   │   ├── server/                # Axum HTTP/WS router + security_guard_middleware
+    │   │   ├── store/config.rs        # Atomic JSON config, secret masking, owner-only ACLs
+    │   │   └── types.rs               # Shared domain types
+    │   └── tests/engine_tests.rs      # Unit & integration test suite
+    ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
+    │   └── src/                       # main, capture (DXGI+GDI), input (SendInput),
+    │                                  # clipboard, tray, ui (GPUI status card)
+    └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
+        └── src/                       # main, state, theme, topbar, viewport, launcher,
+                                       # host_modal, color_picker, markdown, mermaid,
+                                       # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
 ```
 
 ---
 
-## 3. Critical Engineering Invariants
+## 2. Standard Commands (Run from Repo Root)
 
-1. **GPUI Flex Wrappers (`Display::Flex`, NEVER `Display::Block`) around `h_resizable` & scroll containers:** Always put `.flex().flex_col().overflow_hidden()` on `flex_1().min_h(px(0.))` containers wrapping `h_resizable` or `overflow_y_scrollbar()` — otherwise Taffy 0.9.0's `Block` layout triggers a false-positive `PerformLayout` cache hit in `FILL` mode that vertically squishes the sidebar.
-2. **Direct `window.paint_image(...)` for remote desktop & DVR frames:** Do not use `gpui::Img` for stretched `FILL` or fixed-height `Contain` previews because `gpui::Img::request_layout` forces `aspect_ratio`, causing vertical overflow and mouse Y drift.
-3. **GPUI `RenderImage` GPU texture cleanup, off-thread swizzle & `DesktopFrameView` isolation:** Swizzle RGBA->BGRA off the UI thread (`spawn_blocking` / `background_executor`), ALWAYS call `window.drop_image(prev)` whenever replacing or dropping `Arc<RenderImage>`, and keep 60 FPS video updates isolated inside the dedicated `DesktopFrameView` entity so TopBar, Sidebar, and Markdown views do zero work per frame.
-4. **`gpui-component 0.5.1` `Input` & Taffy Grid invariants:**
-   - Use `.multi_line(true).soft_wrap(true)` (never `.auto_grow()` inside a fixed-height box) wrapped via `theme::styled_textarea` (double `overflow_hidden()` with inner `.appearance(false).h_full().py(px(0.))`) because `InputState::render` only clips horizontally (`overflow_x_hidden()`).
-   - For single-line inputs, use `<Input as gpui::Styled>::h(...)` (inherent `Input::h` is multi-line only) and never chain `.border_color(...)` on `Input` (it runs in `refine_style` and clobbers `focused_border(cx)`).
-   - `InputState::set_value(...)` emits `InputEvent::Change` asynchronously on the next observer flush — always guard bi-directional synced inputs with fixed-point last-synced value checks (never a transient synchronous `bool` flag).
-   - Never put `.overflow_hidden()` on auto-height CSS Grid cards (`grid_cols(...)`), and always pair `.truncate()` with `.w_full()` inside `flex_col()`.
-5. **Windows 11 Custom Integrated Title Bar (`TitlebarOptions { appears_transparent: true }`):** Place `WindowControlArea::Drag` exclusively on empty flexible spacer siblings (never wrapping interactive toolbar buttons) and `WindowControlArea::Min / Max / Close` on flush-right caption buttons so clicking toolbar buttons hits `HTCLIENT` while empty chrome supports native OS drag, Aero Snap, and Windows 11 Snap Layouts.
-6. **Windows Process Hygiene (`CREATE_NO_WINDOW`) & URL Opening:** Always set `creation_flags(0x0800_0000)` on child processes, and use `cx.open_url(url)` instead of `cmd.exe /c start` so `&` in OAuth query strings is never truncated.
-7. **`watch::Sender::send_replace()`:** Always use `send_replace()` (never `send()`) on frame watch channels so frames are retained when zero receivers are attached.
-8. **Dev/Test Port Hygiene:** Never bind to or modify external production services/ports (`4580`, `C:\Services`, `C:\Caddy`). Use `127.0.0.1:4680` for local dev/smoke testing.
-9. **Secrets & Config Hygiene:** Never log or commit `.versyxdesk/`, API keys, OAuth tokens, VNC/RDP passwords, or private hostnames/IPs.
+```powershell
+# Typecheck entire workspace
+cargo check --locked --workspace
+
+# Run full unit & integration test suite
+cargo test --locked --workspace
+
+# Run strict linter (matches CI — must pass with 0 warnings)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+
+# Build optimized release binaries (target\release\versyxdesk*.exe)
+cargo build --locked --release --workspace
+
+# Run individual binaries in dev mode
+cargo run -p versyxdesk-core --bin versyxdesk-server
+cargo run -p versyxdesk-host --bin versyxdesk-host -- --bind 127.0.0.1 --port 14685
+cargo run -p versyxdesk-app  --bin versyxdesk
+```
+
+### Isolated Local Testing (Do Not Pollute User Config)
+
+When running live smoke tests or taking automated screenshots, always isolate state and ports via environment variables:
+
+```powershell
+$env:VERSYXDESK_DATA_DIR = "$env:TEMP\versyxdesk-dev-data"
+$env:VERSYXDESK_PORT     = "4690"
+cargo run -p versyxdesk-app --bin versyxdesk
+```
+
+For `versyxdesk-host`, always pass `--bind 127.0.0.1 --port <free-port> --data-dir <temp-dir>` during local tests so you never conflict with a running host on port `4685`.
 
 ---
 
-## 4. Antigravity Development Activity Logging (Agent Dashboard)
+## 3. Critical Engineering Invariants (Do Not Break)
 
-All Antigravity sessions and delegated subagents working on **VersyxDesk** must append development activity events as work happens for the local Agent Dashboard (`http://127.0.0.1:4317`).
+These invariants were established from real bugs discovered during live Windows testing. Breaking any of them causes subtle regressions.
 
-- **Log folder:** `<repo>\agent-activity` (git-ignored via `agent-activity/` in `.gitignore`; override with `AGENT_ACTIVITY_DIR` only for isolated tests).
-- **Format:** BOM-free UTF-8 JSON Lines (`.jsonl`), one complete JSON object per line, written via `node scripts/log-activity.mjs`.
-- **Attribution:** Fixed `project: "VersyxDesk"`, `source: "antigravity"`.
-- **Safety:** Always set `--text-kind summary` (or `verbatim` for exact safe quotes). Never log secrets, tokens, passwords, or base64 screenshots.
+### GPUI & Layout (`crates/versyxdesk-app` & `crates/versyxdesk-host`)
+
+1. **Flex wrappers (`Display::Flex`, never `Display::Block`) around `h_resizable` and scroll containers:**
+   Always chain `.flex().flex_col().overflow_hidden()` on `flex_1().min_h(px(0.))` wrappers around `h_resizable` or `overflow_y_scrollbar()`. Otherwise Taffy's `Block` layout triggers a false-positive `PerformLayout` cache hit in `Fill` mode and vertically collapses the sidebar.
+2. **Direct `window.paint_image(...)` for remote desktop & DVR frames:**
+   Never use `gpui::Img` for stretched `Fill` or fixed-height `Contain` previews — `gpui::Img::request_layout` forces `aspect_ratio`, causing vertical overflow and mouse Y-coordinate drift.
+3. **Zero-leak `RenderImage` GPU textures & `DesktopFrameView` isolation:**
+   - Convert RGBA → BGRA off the UI thread (`spawn_blocking` / background executor).
+   - **Always** call `window.drop_image(prev)` whenever replacing or dropping an `Arc<RenderImage>` so multi-hour 60 FPS sessions keep VRAM flat.
+   - Keep 60 FPS desktop frame swaps isolated inside the dedicated `DesktopFrameView` entity so TopBar, Sidebar, and Markdown/Mermaid views do zero repaint work per video frame.
+4. **`gpui-component` `InputState` & CSS Grid pitfalls:**
+   - For multi-line boxes inside fixed heights, use `.multi_line(true).soft_wrap(true)` (never `.auto_grow()`) wrapped with `theme::styled_textarea` (double `overflow_hidden()` + inner `.appearance(false).h_full().py(px(0.))`), because `InputState::render` only clips horizontally.
+   - For single-line inputs, use `<Input as gpui::Styled>::h(...)` (inherent `Input::h` is multi-line only) and never chain `.border_color(...)` on `Input` (it runs in `refine_style` and overwrites `focused_border(cx)`).
+   - `InputState::set_value(...)` emits `InputEvent::Change` asynchronously on the next observer flush — guard bi-directional synced inputs with fixed-point last-synced value checks, never a transient synchronous `bool` flag.
+   - Never put `.overflow_hidden()` on auto-height CSS Grid cards (`grid_cols(...)`), and always pair `.truncate()` with `.w_full()` inside `flex_col()`.
+5. **Windows 11 custom integrated title bar (`TitlebarOptions { appears_transparent: true }`):**
+   Place `WindowControlArea::Drag` **only** on empty flexible spacer siblings — never wrapping interactive buttons — and `WindowControlArea::Min / Max / Close` on flush-right caption buttons so toolbar clicks hit `HTCLIENT` while empty chrome keeps native OS drag, Aero Snap, and Snap Layouts.
+6. **No GPUI `RefCell` re-entrancy inside `versyxdesk-host` UI:**
+   Never invoke Win32 modal loops, tray menu callbacks, or `ShellExecuteW` synchronously inside a GPUI `cx.update(...)` / `Window` borrow. Dispatch OS tray / shell actions via channels or background threads so GPUI's internal `RefCell` is never borrowed re-entrantly.
+
+### Core Engine, Streaming & OS Hygiene (`crates/versyxdesk-core` & `crates/versyxdesk-host`)
+
+7. **`watch::Sender::send_replace()` for frame delivery:**
+   Always call `send_replace()` (never `send()`) on frame watch channels so the latest frame is retained even when zero UI/browser receivers are attached (headless MCP capture).
+8. **Windows process hygiene (`CREATE_NO_WINDOW`) & URL launching:**
+   Always set `creation_flags(0x0800_0000)` on spawned child processes (CLI harnesses, `taskkill`, PowerShell) so console windows never flash on screen. Use `cx.open_url(url)` instead of `cmd.exe /c start` so `&` in OAuth query strings is never truncated.
+9. **Versyx Native v2 security invariants (`native_proto.rs` & `versyxdesk-host`):**
+   - Strictly enforce TLS 1.3 (never allow TLS 1.2 or plaintext downgrade).
+   - Never disclose host name, monitor list, or resolutions in `ServerHello` prior to successful HMAC-SHA256 client authentication (`AuthResultPayload` carries post-auth metadata).
+   - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, and filename sanitization on all file transfers (max 25 MB, zero path traversal).
+10. **Local HTTP/MCP server security (`server/mod.rs`):**
+    Preserve `security_guard_middleware` (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth).
+11. **Secrets, ACLs & Config Hygiene:**
+    - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP passwords, or real private IPs/hostnames.
+    - Always mask secrets in `ConfigStore::get_sanitized_config()` and host public views.
+    - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
+    - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`) in tests, docs, and screenshots.
+
+---
+
+## 4. Verification Checklist Before Opening or Merging a PR
+
+- [ ] `cargo check --locked --workspace` passes cleanly.
+- [ ] `cargo test --locked --workspace` passes all unit and integration tests (add tests in `crates/versyxdesk-core/tests/engine_tests.rs` or unit modules for new behavior).
+- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes with **0 warnings**.
+- [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
+- [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
+- [ ] For **docs-only** commits merged directly to `main`, include `[skip ci]` in the merge/head commit message if you want to avoid triggering a release build in `.github/workflows/release.yml`.

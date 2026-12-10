@@ -1,0 +1,202 @@
+# VersyxDesk Agent & MCP API Guide
+
+This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
+
+By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
+- **Streamable HTTP MCP server:** `POST http://127.0.0.1:4680/mcp` (JSON-RPC 2.0, server name `versyxdesk`, 16 tools)
+- **REST API:** `http://127.0.0.1:4680/api/*`
+- **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
+
+---
+
+## 1. Connecting an External MCP Client
+
+Start `versyxdesk.exe` (or `versyxdesk-server.exe`) and connect to a host or launch the built-in Windows 11 Sandbox (`sandbox-win11`).
+
+### Generic Streamable HTTP MCP Config (`mcp_config.json` / Antigravity / Cursor / VS Code)
+
+```json
+{
+  "mcpServers": {
+    "versyxdesk": {
+      "url": "http://127.0.0.1:4680/mcp"
+    }
+  }
+}
+```
+
+### Claude Code / OpenAI Codex CLI
+
+```powershell
+# Claude Code
+claude mcp add --transport http versyxdesk http://127.0.0.1:4680/mcp
+
+# OpenAI Codex CLI (non-interactive)
+codex exec -c mcp_servers.versyxdesk.url="http://127.0.0.1:4680/mcp" \
+           -c mcp_servers.versyxdesk.default_tools_approval_mode="approve" -
+```
+
+### Targeting a Specific Session
+
+When multiple sessions are open, pass either:
+- The HTTP header `x-versyxdesk-session: <session-id>`, or
+- The `"sessionId": "<session-id>"` argument on any MCP tool call.
+
+If omitted, VersyxDesk targets the most recently active session automatically.
+
+### Security Guardrails on the Control Plane
+
+`security_guard_middleware` (`crates/versyxdesk-core/src/server/mod.rs`) protects all `/api/*`, `/mcp`, and `/ws/*` routes:
+- **DNS rebinding protection:** Only `localhost`, `127.0.0.1`, `[::1]`, or hosts listed in `VERSYXDESK_ALLOWED_HOSTS` are accepted in the `Host` header.
+- **Cross-site protection:** Mutating HTTP requests (`POST`/`PUT`/`DELETE`/`PATCH`) and WebSocket upgrades reject non-loopback `Origin` headers.
+- **Optional bearer auth:** If `VERSYXDESK_API_TOKEN` is set in the environment, every request (except `/api/health`) must supply `Authorization: Bearer <token>` (verified in constant time).
+
+---
+
+## 2. Recommended Agent Workflow (Best Practices)
+
+Follow this loop for fast, reliable, low-token remote desktop operation:
+
+1. **Orient first:** Call `desktop_info` to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`observe`), MCP approval mode, and saved named regions.
+2. **Capture with grid:** Call `desktop_screenshot` with `withGrid: true` (default) to get exact native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
+3. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
+4. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
+5. **Batch deterministic UI steps:** Use `desktop_action_sequence` (1–8 steps in a single round-trip) with `pauseBeforeSubmit: true` (default) to click, paste, and get a checkpoint screenshot before submitting a form or command.
+6. **Wait on visuals, not arbitrary sleeps:** Use `desktop_wait_for_change` (`mode: "change"` or `"change_then_settle"`, `ignoreCaret: true` by default) to detect when an app finishes loading or stops streaming output.
+7. **Respect human control & guardrails:** If a tool returns a guardrail block (e.g., `win+l` or a protected click zone) or an MCP Co-Pilot denial, stop and report clearly rather than retrying around it.
+
+---
+
+## 3. Complete MCP Tool Reference (16 Tools)
+
+Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
+
+| Tool | Required Args | Optional Args & Notes |
+| :--- | :--- | :--- |
+| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata, dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
+| `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
+| `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
+| `desktop_action_sequence` | `steps` (1–8 items) | `sessionId`, `pauseBeforeSubmit` (default `true`), `settleMs`, `checkpointWithGrid`, `checkpointRegion`, `checkpointRegionName`, `checkpointMaxWidth`. Stops immediately on error or guardrail block and returns a final checkpoint PNG. |
+| `desktop_regions` | `action` (`list` \| `save` \| `delete`) | `sessionId`, `name`, `description`, `x`, `y`, `width`, `height`. Persisted per host in `config.json`. |
+| `desktop_files` | `action` (`list` \| `write` \| `read`) | `sessionId`, `filename`, `content`, `encoding` (`"utf8"` \| `"base64"`). Max `25 MiB`; path traversal blocked. On Versyx Native sessions, `write` pushes directly to `Desktop\VersyxDesk Transfers` on the host. |
+| `desktop_click` | `x`, `y` | `sessionId`, `button` (`"left"` \| `"right"` \| `"middle"`). Subject to protected-zone guardrails. |
+| `desktop_double_click` | `x`, `y` | `sessionId`. |
+| `desktop_right_click` | `x`, `y` | `sessionId`. |
+| `desktop_drag` | `fromX`, `fromY`, `toX`, `toY` | `sessionId`. Guardrails block drags starting in, ending in, or crossing protected zones. |
+| `desktop_scroll` | `x`, `y`, `deltaY` | `sessionId`. Negative `deltaY` scrolls up; positive scrolls down. |
+| `desktop_type` | `text` | `sessionId`, `submit` (bool), `newlineMode` (`"shift_enter"` default \| `"enter"`), `method` (`"keys"` \| `"paste"`), `restoreClipboard` (bool). |
+| `desktop_paste` | `text` | `sessionId`, `submit` (bool), `restoreClipboard` (bool). Instant Unicode paste via clipboard + `Ctrl+V`. |
+| `desktop_press_key` | `key` | `sessionId`. Single key name (`Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Win`, `F5`, `Up`, `Down`, `Left`, `Right`, etc.). |
+| `desktop_hotkey` | `keys` (`string[]`) | `sessionId`. E.g. `["win", "r"]`, `["ctrl", "c"]`, `["alt", "f4"]`. Enforces host blocked-hotkey guardrails (`win+l` blocked by default). |
+| `desktop_clipboard` | *(none)* | `sessionId`, `text`. Omit `text` to read the synced remote clipboard; pass `text` to write it. |
+
+---
+
+## 4. Human Safety & Co-Pilot Approval Gates
+
+Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes through three layers:
+
+1. **Session Control Mode (`ControlMode`):**
+   - `human` — Human-first control; autonomous agent runs stop on `Esc`.
+   - `copilot` — Agent pauses for user approval before executing sensitive steps.
+   - `autonomous` — Agent runs continuously up to `maxSteps` until completion or `Esc`.
+   - `observe` — Read-only watch mode.
+2. **MCP Approval Gate (`McpApprovalMode`):**
+   - `auto` — External MCP calls execute immediately (still subject to guardrails).
+   - `confirm_submit` — External MCP calls that submit forms/commands (`Enter`, `submit: true`, destructive chords) pause and appear in the UI's Live MCP Stream with **Approve / Deny** buttons.
+   - `confirm_all` — Every mutating external MCP tool call waits for explicit user approval.
+3. **Host Guardrails (`crates/versyxdesk-core/src/desktop/guardrails.rs`):**
+   - **Blocked hotkeys:** Order- and alias-independent matching (`win+l`, `l+super`, `meta+l` all match `win+l`). `win+l` is blocked by default on every host (including legacy/hydrated configs).
+   - **Protected click zones:** Named rectangular `{ x, y, width, height }` regions where non-human clicks and drags are rejected. Human clicks are never blocked.
+
+---
+
+## 5. REST & WebSocket Reference
+
+### Core & Agent Endpoints
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/health` | Engine health, version, active session count, and active agent run summary |
+| `GET` / `POST` | `/api/agent/run` | Get active run + history, or start an agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
+| `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
+| `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
+| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery (`GET`), Streamable HTTP JSON-RPC 2.0 (`POST`), session close (`DELETE`) |
+| `GET` (WS) | `/ws/events` | Real-time JSON event stream (session status, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
+| `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
+
+### Hosts, Regions & Guardrails
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` / `POST` | `/api/hosts` | List sanitized hosts / create a new host (`native`, `rdp`, `vnc`, `sandbox`) |
+| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update, or delete a saved host |
+| `POST` | `/api/hosts/{id}/test` | Probe TCP reachability of a host |
+| `GET` / `PUT` | `/api/hosts/{id}/regions` | List or upsert named screen regions |
+| `DELETE` | `/api/hosts/{id}/regions/{name}` | Remove a named region |
+| `GET` / `PUT` | `/api/hosts/{id}/guardrails` | Read or update blocked hotkeys and protected click zones |
+
+### Sessions, DVR & Files
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` / `POST` | `/api/sessions` | List active sessions / open a persistent session (`{ hostId, width?, height? }`) |
+| `GET` / `DELETE` | `/api/sessions/{id}` | Inspect or terminate a session |
+| `GET` | `/api/sessions/{id}/screenshot` | Capture PNG screenshot (query params: `withGrid`, `gridStep`, `maxWidth`, `regionName`, `x/y/width/height`) |
+| `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |
+| `POST` | `/api/sessions/{id}/action` | Execute a single `DesktopAction` |
+| `POST` | `/api/sessions/{id}/action-sequence` | Execute a bounded 1–8 step sequence |
+| `POST` | `/api/sessions/{id}/control-mode` | Switch `human` / `copilot` / `autonomous` / `observe` |
+| `POST` | `/api/sessions/{id}/mcp-approval-mode` | Switch `auto` / `confirm_submit` / `confirm_all` |
+| `GET` | `/api/sessions/{id}/mcp-activities` | List recent and pending MCP gate requests |
+| `POST` | `/api/sessions/{id}/mcp-activities/{activityId}/approve` | Approve or deny a pending MCP call |
+| `POST` | `/api/sessions/{id}/clipboard` | Push clipboard text to the remote desktop |
+| `POST` | `/api/sessions/{id}/resize` | Resize session framebuffer / RDP DisplayControl |
+| `POST` | `/api/sessions/{id}/monitor` | Switch active monitor index (Versyx Native) |
+| `POST` | `/api/sessions/{id}/monitor-preset` | Apply display resolution / monitor preset |
+| `GET` / `DELETE` | `/api/sessions/{id}/actions` | Inspect or clear recorded action history |
+| `GET` / `DELETE` | `/api/sessions/{id}/timeline` | List or clear the 120-frame JPEG DVR timeline |
+| `POST` | `/api/sessions/{id}/timeline/snapshot` | Capture an explicit DVR checkpoint frame |
+| `GET` | `/api/sessions/{id}/files` | List staged/transferred files |
+| `POST` | `/api/sessions/{id}/files/upload` | Multipart upload (max `25 MiB` file, `36 MiB` request body limit) |
+| `GET` | `/api/sessions/{id}/files/{filename}` | Download a staged file |
+
+### AI Providers
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/providers` | Get sanitized provider & agent defaults config |
+| `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, grid toggle |
+| `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `local-harness`, or `ollama` |
+| `GET` | `/api/providers/anthropic/models` | List live Anthropic models |
+| `GET` | `/api/providers/openai-sub/models` | List available OpenAI / ChatGPT subscription models |
+| `GET` / `POST` | `/api/providers/openai-sub/oauth/*` | PKCE OAuth (`start`, `status`, `cancel`, `disconnect`), `import-codex`, Device Code (`device/start`, `device/poll`) |
+| `GET` | `/api/providers/local-harness/scan` | Scan `PATH` for installed CLI harnesses (`claude`, `codex`, `opencode`, `gemini`, `copilot`, `aider`, `goose`) |
+| `GET` / `POST` | `/api/providers/ollama/models` & `.../pull` | Probe local Ollama models (vision/tools/thinking capabilities) or pull a model |
+
+---
+
+## 6. Quick Smoke Test with `curl` / PowerShell
+
+With `versyxdesk.exe` or `versyxdesk-server.exe` running on `127.0.0.1:4680`:
+
+```powershell
+# 1. Verify health
+Invoke-RestMethod http://127.0.0.1:4680/api/health
+
+# 2. Start a built-in Windows 11 Sandbox session
+$sess = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:4680/api/sessions `
+  -ContentType "application/json" -Body '{"hostId":"sandbox-win11"}'
+$sid = $sess.session.id
+
+# 3. Call MCP tools/list
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:4680/mcp `
+  -ContentType "application/json" `
+  -Body '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+
+# 4. Call desktop_info via MCP
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:4680/mcp `
+  -ContentType "application/json" `
+  -Headers @{ "x-versyxdesk-session" = $sid } `
+  -Body '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_info","arguments":{}}}'
+```

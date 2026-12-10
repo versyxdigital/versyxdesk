@@ -1,0 +1,132 @@
+# VersyxDesk Architecture Guide
+
+This document describes the internal design of **VersyxDesk** across its three Cargo workspace crates, its threading and frame-delivery pipeline, local data storage, and testing strategy.
+
+---
+
+## 1. High-Level System Architecture
+
+VersyxDesk embeds its core engine directly inside the native desktop app (`versyxdesk.exe`), while also exposing a local-only Axum HTTP/WebSocket/MCP server so external coding agents and tools can operate active sessions safely.
+
+```mermaid
+flowchart LR
+    subgraph Remote["Remote Windows Host PC"]
+        DXGI["DXGI Desktop Duplication<br/>(+ GDI fallback)"]
+        Host["versyxdesk-host.exe<br/>(TLS 1.3 :4685 · Tray Card)"]
+        WinInput["Win32 SendInput · Clipboard<br/>Desktop\\VersyxDesk Transfers"]
+        DXGI --> Host
+        Host --> WinInput
+    end
+
+    subgraph Core["versyxdesk-core (Zero GUI Deps)"]
+        Transports["Transports<br/>Versyx Native · RDP · VNC · Sandbox"]
+        Session["DesktopSession<br/>Framebuffer · Guardrails · DVR · Files"]
+        Agent["AgentRunner<br/>Anthropic · OpenAI · Ollama · CLI Harness"]
+        Axum["Embedded Axum Server<br/>/api/* · /ws/* · /mcp (127.0.0.1:4680)"]
+        Transports <--> Session
+        Agent <--> Session
+        Axum <--> Session
+        Axum <--> Agent
+    end
+
+    subgraph UI["versyxdesk-app.exe (Native GPUI)"]
+        FrameView["DesktopFrameView<br/>(60 FPS isolated paint_image)"]
+        Chrome["TopBar · Sidebar · Launcher<br/>Markdown · Mermaid · ColorPicker"]
+        Session -- "watch::Receiver (Arc<RgbaFrame>)" --> FrameView
+        Session -- "broadcast::Sender (Events)" --> Chrome
+    end
+
+    ExtAgent["External MCP Clients<br/>(Claude Code, Codex, Antigravity)"] <--> Axum
+    Host <-->|"TLS 1.3 + HMAC-SHA256"| Transports
+```
+
+---
+
+## 2. Crate Responsibilities
+
+### `crates/versyxdesk-core`
+Pure-Rust engine with **zero GUI dependencies**. Compiles both as a library (embedded in-process by `versyxdesk-app`) and as a standalone headless server binary (`versyxdesk-server.exe`).
+
+| Module | Responsibility |
+| :--- | :--- |
+| `desktop::native_proto` | Versyx Native v2 wire framing, TLS 1.3 config & cert generation, channel-bound mutual HMAC-SHA256 auth, hybrid LZ4/JPEG dirty-tile codec, filename sanitization. |
+| `desktop::direct_native` | Async client connecting to `versyxdesk-host` over TLS 1.3 (`4685`), applying `MoveRect`s + dirty tiles directly to `DesktopFramebuffer`, pushing input/clipboard/files. |
+| `desktop::direct_rdp` | Pure-Rust Direct RDP client built on `ironrdp` + Windows SChannel TLS + CredSSP/NLA + `DisplayControl` resize + `Cliprdr` clipboard + Unicode/scancode input coalescing. |
+| `desktop::direct_vnc` | Pure-Rust Direct VNC (RFB 3.3/3.7/3.8) client supporting VNCAuth DES, Tight Security 16, Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw, ExtendedDesktopSize, and clipboard sync. |
+| `desktop::sandbox` | Self-contained interactive Windows 11 simulator (`SandboxDesktopSession`) with Desktop, Taskbar, Notepad, PowerShell, Calculator, File Explorer, Settings, and Run dialog. |
+| `desktop::framebuffer` & `desktop::canvas` | Server-side RGBA framebuffer compositor (`DesktopFramebuffer`), PNG/JPEG/region encoding, optional coordinate grid overlay, and direct `Arc<RgbaFrame>` snapshots. |
+| `desktop::keysyms` | Windows X11 keysym tables, Shift-aware text typing (`newline_mode: shift_enter \| enter`), and hotkey chord parsing. |
+| `desktop::visual_diff` | Clamped region extraction and caret-filtered RGBA pixel diffing powering `wait_for_change` (`change` and `change_then_settle`). |
+| `desktop::guardrails` | Order- and alias-independent blocked hotkeys (default `["win+l"]` on every host) and protected click/drag zones enforced strictly for non-human sources (`Agent`, `Mcp`). |
+| `desktop::session_manager` | Global `SESSION_MANAGER` owning persistent sessions that survive UI detach/reattach, clipboard paste + restore, 1–8 step `execute_action_sequence`, MCP Co-Pilot gate, 120-frame JPEG DVR timeline, and 25 MB file staging. |
+| `agent::runner` & `agent::tools` | Autonomous / Co-Pilot (`confirm`) / Ask loop, tool schemas across Anthropic/OpenAI/Ollama, and MCP Native fast path for local CLI harnesses. |
+| `agent::providers::*` | `anthropic.rs` (Messages API + `/v1/models`), `openai_sub.rs` (OAuth PKCE + Device Code + `~/.codex/auth.json` import + Codex SSE + API key), `ollama.rs` (`/api/tags` + `/api/show` capability probing + `/api/chat`), `harness.rs` (local CLI discovery, Windows `.exe`/`.cmd`/`.bat` resolution, stdin prompt piping, configurable/unlimited timeout, process-tree cleanup). |
+| `mcp::mod` | Streamable HTTP JSON-RPC 2.0 MCP server (`POST /mcp`) implementing 16 desktop tools with `x-versyxdesk-session` targeting. |
+| `server::*` | Embedded Axum HTTP/WS server (`/api/*`, `/ws/stream`, `/ws/events`, `/mcp`) guarded by `security_guard_middleware`. |
+| `store::config` | Atomic persistent JSON config store, secret masking for API responses, per-host saved regions & guardrails, Ollama URL normalization, and owner-only NTFS ACL locking. |
+
+### `crates/versyxdesk-host`
+Standalone Windows streaming host (`versyxdesk-host.exe`) designed for zero-configuration installation on Windows 10/11 Home and Pro:
+
+- **`main.rs`**: Async Tokio TCP/TLS 1.3 listener (`0.0.0.0:4685` default), connection semaphores (`16` pre-auth, `4` authenticated), per-IP brute-force lockout (`5` failures in `5m` → `60s` ban), `30s` dead-peer read idle timeout, rotating token generation, and `SharedHostState` live permission atomics (`allow_input`, `allow_clipboard`, `allow_files`, `pause_screen`).
+- **`capture.rs`**: Hardware-accelerated DXGI Desktop Duplication (`IDXGIOutputDuplication`) reading GPU `MoveRect`s and dirty rectangles with automatic GDI fallback on desktop switch or adapter reset. Sleeps completely (`0.0%` CPU) when zero authenticated clients are connected.
+- **`input.rs`**: Per-monitor DPI awareness and Win32 `SendInput` injection (virtual-desktop coordinate normalization across multi-monitor topologies, smooth wheel scrolling, layout-independent Unicode + scancode keystrokes).
+- **`clipboard.rs`**: Event-efficient clipboard watcher using Win32 `GetClipboardSequenceNumber` and `arboard` with echo-suppression so remote updates do not loop back.
+- **`ui.rs` & `tray.rs`**: Compact GPUI status card window + Windows system tray icon (`Hide to Tray`, live permission cards, token reveal/copy/rotate, TLS SHA-256 display, `Transfers Folder` & `Host Log` launchers).
+
+### `crates/versyxdesk-app`
+Native Windows desktop workbench (`versyxdesk.exe`) built with **GPUI** + **gpui-component**:
+
+- Embeds `versyxdesk-core` in-process and starts the Axum HTTP/WS/MCP server on a background `tokio` runtime (`127.0.0.1:4680` by default).
+- Renders remote desktop frames directly from the shared `watch::Receiver<Arc<RgbaFrame>>` inside an isolated `DesktopFrameView` entity (zero HTTP/WebSocket hop for the native GUI!).
+- Ships bundled `Geist` + `Geist Mono` fonts and Versyx Digital monochrome theme tokens (`theme.rs`).
+- Includes a custom GFM Markdown renderer (`markdown.rs`) with independently horizontally scrollable tables and code blocks, plus a pure-Rust native GPUI Mermaid diagram renderer (`mermaid.rs`) supporting flowcharts, sequence diagrams, state diagrams, pie charts, and class/ER diagrams.
+
+---
+
+## 3. Threading & Frame Pipeline
+
+Keeping 60 FPS desktop streaming crisp while keeping UI interaction at 0% stutter depends on strict thread separation:
+
+1. **Background `tokio` runtime:** Runs network transports (`direct_native`, `direct_rdp`, `direct_vnc`), the Axum HTTP/WS/MCP server, AI provider calls, and session timers.
+2. **Framebuffer publication (`watch::Sender::send_replace`):** When a transport applies dirty tiles to `DesktopFramebuffer`, it snapshots an immutable `Arc<RgbaFrame>` and publishes it via `send_replace()`. Calling `send_replace()` guarantees headless consumers (like MCP `desktop_screenshot`) always read the latest frame even when the GUI window is detached or minimized.
+3. **Off-thread pixel swizzle:** `DesktopFrameView` receives the `Arc<RgbaFrame>`, converts RGBA → BGRA off the GPUI foreground thread (`background_executor` / `spawn_blocking`), and wraps the buffer in `Arc<gpui::RenderImage>`.
+4. **Isolated paint & explicit GPU cleanup:** Only `DesktopFrameView` triggers `cx.notify()` on frame arrival. Before swapping in the next `Arc<RenderImage>`, it calls `window.drop_image(prev)` so Direct3D textures are released immediately and VRAM stays flat across multi-hour sessions.
+
+---
+
+## 4. Configuration, Storage & Environment Variables
+
+### Data Directories
+
+| Binary | Dev Mode (inside Cargo workspace) | Installed / Standalone Release |
+| :--- | :--- | :--- |
+| `versyxdesk` / `versyxdesk-server` | `<repo>\.versyxdesk\` | `%LOCALAPPDATA%\VersyxDesk\` |
+| `versyxdesk-host` | `<repo>\.versyxdesk-host\` | `%LOCALAPPDATA%\VersyxDesk-Host\` |
+
+Both client and host directories are locked down on creation with owner-only NTFS ACLs (`restrict_path_to_owner`), and JSON config files (`config.json`, `host.json`) are written atomically via temp file + rename.
+
+### Environment Variables
+
+| Variable | Applies To | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `VERSYXDESK_HOST` / `HOST` | `app`, `server` | `127.0.0.1` | Bind address for embedded HTTP/WS/MCP server |
+| `VERSYXDESK_PORT` / `PORT` | `app`, `server` | `4680` | Bind port for embedded HTTP/WS/MCP server |
+| `VERSYXDESK_DATA_DIR` | `app`, `server`, `host` | *(see table)* | Override data/config/transfers directory |
+| `VERSYXDESK_HOST_DATA_DIR` | `host` | *(see table)* | Host-specific data directory override (takes precedence over `VERSYXDESK_DATA_DIR`) |
+| `VERSYXDESK_HOST_TOKEN` | `host` | *(auto-generated)* | Override host access token via environment |
+| `VERSYXDESK_API_TOKEN` | `app`, `server` | *(unset)* | Require `Authorization: Bearer <token>` on `/api/*`, `/mcp`, `/ws/*` (recommended if binding non-loopback) |
+| `VERSYXDESK_ALLOWED_HOSTS` | `app`, `server` | *(unset)* | Comma-separated extra allowed `Host` / `Origin` hostnames beyond loopback |
+| `VERSYXDESK_WEB_DIST` | `server` | *(unset)* | Optional directory containing static web assets to serve |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | `core` | `""` / official API | Initial Anthropic provider seed on fresh config |
+| `OPENAI_API_KEY` / `OPENAI_BASE_URL` | `core` | `""` / official API | Initial OpenAI provider seed on fresh config |
+| `OLLAMA_HOST` | `core` | `http://127.0.0.1:11434` | Initial Ollama endpoint (normalized automatically) |
+| `CODEX_HOME` | `core` | `~/.codex` | Override directory searched when importing ChatGPT/Codex OAuth credentials |
+
+---
+
+## 5. Testing Strategy
+
+- **Unit & integration tests (`cargo test --locked --workspace`):** Located across crate modules and `crates/versyxdesk-core/tests/engine_tests.rs`. Covers wire instruction parsing, X11 keysyms, framebuffer `SRC`/copy/grid compositing, visual diffing & caret filtering, guardrails, clipboard paste + restore, named regions, bounded action sequences, MCP Co-Pilot approval gates, DVR timeline ring buffer, file transfer traversal protection, native protocol TLS/HMAC/tile round-trips, and live HTTP + MCP JSON-RPC 2.0 integration tests against the Windows 11 Sandbox.
+- **Static analysis (`cargo clippy --locked --workspace --all-targets -- -D warnings`):** Enforced strictly on every PR in `.github/workflows/ci.yml`.
+- **Visual & live smoke testing:** Launch `versyxdesk` with an isolated `VERSYXDESK_DATA_DIR` and `VERSYXDESK_PORT`, start the built-in Windows 11 Sandbox, and verify UI rendering, scaling (`Fit` / `Fill` / `1:1`), keyboard focus, Mermaid/Markdown rendering, and MCP calls end-to-end.

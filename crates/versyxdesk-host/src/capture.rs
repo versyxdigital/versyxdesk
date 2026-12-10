@@ -623,46 +623,55 @@ impl DxgiCapturer {
             }
         }
 
-        // Skip pure cursor-shape/position updates when no pixels changed.
+        // Skip pure cursor-shape/position updates or empty-rect presents when no desktop pixels changed!
         // Also skip uninitialized initial DXGI frames where LastPresentTime == 0 so we don't transmit an all-black frame.
-        if frame_info.LastPresentTime == 0 && dirty_rects.is_empty() && move_rects.is_empty() {
-            if !send_keyframe {
-                return Ok(None);
+        if !send_keyframe
+            && dirty_rects.is_empty()
+            && move_rects.is_empty()
+            && (frame_info.LastPresentTime == 0
+                || frame_info.AccumulatedFrames == 0
+                || frame_info.TotalMetadataBufferSize > 0)
+        {
+            return Ok(None);
+        }
+
+        if frame_info.LastPresentTime == 0
+            && dirty_rects.is_empty()
+            && move_rects.is_empty()
+            && !self.has_captured_once
+        {
+            drop(_release_guard);
+            self.empty_present_skips = self.empty_present_skips.saturating_add(1);
+            if self.empty_present_skips >= 3
+                && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+                && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                    &bgra,
+                    (w as usize) * 4,
+                    w,
+                    h,
+                    0,
+                    0,
+                    w,
+                    h,
+                    quality,
+                    &mut self.encode_scratch,
+                )
+            {
+                self.has_captured_once = true;
+                // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
+                return Ok(Some((
+                    NativeFrameUpdate {
+                        seq,
+                        width: w,
+                        height: h,
+                        monitor_index: self.monitor.index,
+                        moves: Vec::new(),
+                        tiles: vec![tile],
+                    },
+                    true,
+                )));
             }
-            if !self.has_captured_once {
-                drop(_release_guard);
-                self.empty_present_skips = self.empty_present_skips.saturating_add(1);
-                if self.empty_present_skips >= 3
-                    && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
-                    && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
-                        &bgra,
-                        (w as usize) * 4,
-                        w,
-                        h,
-                        0,
-                        0,
-                        w,
-                        h,
-                        quality,
-                        &mut self.encode_scratch,
-                    )
-                {
-                    self.has_captured_once = true;
-                    // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
-                    return Ok(Some((
-                        NativeFrameUpdate {
-                            seq,
-                            width: w,
-                            height: h,
-                            monitor_index: self.monitor.index,
-                            moves: Vec::new(),
-                            tiles: vec![tile],
-                        },
-                        true,
-                    )));
-                }
-                return Ok(None);
-            }
+            return Ok(None);
         }
 
         // Fast-path: pure GPU move-rect frame (e.g. smooth scrolling) requires ZERO GPU->CPU readback!

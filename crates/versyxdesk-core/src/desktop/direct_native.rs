@@ -2,7 +2,7 @@ use crate::desktop::native_proto::{
     ClientAuthPayload, FrameDecodeScratch, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
     MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeMessage,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
-    compute_client_auth_hmac, read_native_message, read_native_message_with_limit,
+    compute_client_auth_hmac, read_native_message_or_eof, read_native_message_with_limit,
     verify_server_auth_hmac, write_native_message,
 };
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame};
@@ -11,7 +11,7 @@ use rustls::pki_types::ServerName;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
@@ -236,10 +236,10 @@ async fn run_direct_native_loop(
     )
     .await?;
 
-    // 3. Read AuthResult & verify mutual server proof
+    // 3. Read AuthResult & verify mutual server proof (post-auth host metadata lives here)
     let auth = match tokio::time::timeout(
         Duration::from_secs(10),
-        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES),
+        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
     )
     .await
     .map_err(|_| "Timed out waiting for authentication response".to_string())??
@@ -267,18 +267,41 @@ async fn run_direct_native_loop(
         );
     }
 
-    if hello.width == 0
-        || hello.height == 0
-        || hello.width > MAX_NATIVE_FB_WIDTH
-        || hello.height > MAX_NATIVE_FB_HEIGHT
+    // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
+    let (init_w, init_h, init_name, init_monitors, init_active_mon) =
+        if auth.width > 0 && auth.height > 0 {
+            (
+                auth.width,
+                auth.height,
+                if auth.host_name.is_empty() {
+                    hello.host_name.clone()
+                } else {
+                    auth.host_name.clone()
+                },
+                auth.monitors.clone(),
+                auth.active_monitor,
+            )
+        } else {
+            (
+                hello.width,
+                hello.height,
+                hello.host_name.clone(),
+                hello.monitors.clone(),
+                hello.active_monitor,
+            )
+        };
+
+    if init_w == 0
+        || init_h == 0
+        || init_w > MAX_NATIVE_FB_WIDTH
+        || init_h > MAX_NATIVE_FB_HEIGHT
     {
         return Err(format!(
-            "VersyxDesk Native host reported invalid display dimensions {}x{}",
-            hello.width, hello.height
+            "VersyxDesk Native host reported invalid display dimensions {init_w}x{init_h}"
         ));
     }
-    let mut cur_w = hello.width;
-    let mut cur_h = hello.height;
+    let mut cur_w = init_w;
+    let mut cur_h = init_h;
     let fb_bytes = (cur_w as usize)
         .checked_mul(cur_h as usize)
         .and_then(|p| p.checked_mul(4))
@@ -290,9 +313,9 @@ async fn run_direct_native_loop(
         .send(DirectNativeEvent::Ready {
             width: cur_w,
             height: cur_h,
-            name: hello.host_name.clone(),
-            monitors: hello.monitors.clone(),
-            active_monitor: hello.active_monitor,
+            name: init_name,
+            monitors: init_monitors,
+            active_monitor: init_active_mon,
         })
         .await;
 
@@ -345,24 +368,34 @@ async fn run_direct_native_loop(
                             NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
                             NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
                             NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
-                            NativeOutbound::Close => return Ok::<(), String>(()),
+                            NativeOutbound::Close => {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    writer.shutdown(),
+                                )
+                                .await;
+                                return Ok::<(), String>(());
+                            }
                         };
                         write_native_message(&mut writer, &wire_msg).await?;
                     }
                 }
             }
         }
+        // Send TLS close_notify so the host sees a clean EOF instead of unexpected-eof.
+        let _ = tokio::time::timeout(Duration::from_millis(250), writer.shutdown()).await;
         Ok::<(), String>(())
     });
 
-    // Dedicated cancel-safe reader task: ONLY calls read_native_message in a tight loop.
+    // Dedicated cancel-safe reader task: ONLY calls read_native_message_or_eof in a tight loop.
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
     let reader_task = tokio::spawn(async move {
         let mut decode_scratch = FrameDecodeScratch::default();
         loop {
-            let msg = match read_native_message(&mut reader).await {
-                Ok(m) => m,
+            let msg = match read_native_message_or_eof(&mut reader).await {
+                Ok(Some(m)) => m,
+                Ok(None) => return Ok::<(), String>(()),
                 Err(err) => {
                     if *reader_shutdown.borrow() {
                         return Ok::<(), String>(());
@@ -441,6 +474,8 @@ async fn run_direct_native_loop(
             }
         }
         _ = shutdown_rx.changed() => {
+            // Allow writer_task to flush TLS close_notify cleanly before tearing down.
+            let _ = tokio::time::timeout(Duration::from_millis(300), &mut writer_task).await;
             writer_task.abort();
             reader_task.abort();
             Ok(())

@@ -1855,8 +1855,8 @@ async fn direct_native_tls_end_to_end_live_session() {
         AuthResultPayload, FileTransferAckPayload, MonitorsChangedPayload, NATIVE_PROTOCOL_VERSION,
         NativeFrameUpdate, NativeMessage, ServerHelloPayload, build_server_tls_config,
         cert_sha256_bytes, compute_server_auth_hmac, encode_dirty_tile_from_bgra,
-        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
-        write_native_message,
+        load_or_generate_host_cert, read_native_message, read_native_message_or_eof,
+        verify_client_auth_hmac, write_native_message,
     };
     use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
     use tokio::net::TcpListener;
@@ -1907,16 +1907,17 @@ async fn direct_native_tls_end_to_end_live_session() {
                 },
             ];
 
+            // Pre-auth ServerHello discloses NO hostname/monitors/resolutions
             write_native_message(
                 &mut writer,
                 &NativeMessage::ServerHello(ServerHelloPayload {
                     version: NATIVE_PROTOCOL_VERSION,
-                    host_name: "MockNativePC".into(),
+                    host_name: String::new(),
                     nonce,
-                    monitors: monitors.clone(),
+                    monitors: Vec::new(),
                     active_monitor: 0,
-                    width: 64,
-                    height: 48,
+                    width: 0,
+                    height: 0,
                 }),
             )
             .await
@@ -1940,6 +1941,11 @@ async fn direct_native_tls_end_to_end_live_session() {
                         ok: false,
                         message: "Bad token".into(),
                         server_hmac: [0u8; 32],
+                        host_name: String::new(),
+                        monitors: Vec::new(),
+                        active_monitor: 0,
+                        width: 0,
+                        height: 0,
                     }),
                 )
                 .await
@@ -1953,12 +1959,18 @@ async fn direct_native_tls_end_to_end_live_session() {
                 &nonce,
                 &auth.client_nonce,
             );
+            // Post-auth AuthResult returns host metadata alongside mutual-auth server_hmac
             write_native_message(
                 &mut writer,
                 &NativeMessage::AuthResult(AuthResultPayload {
                     ok: true,
                     message: "OK".into(),
                     server_hmac,
+                    host_name: "MockNativePC".into(),
+                    monitors: monitors.clone(),
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
                 }),
             )
             .await
@@ -1984,64 +1996,74 @@ async fn direct_native_tls_end_to_end_live_session() {
             .await
             .unwrap();
 
-            // Process inbound commands until client closes
-            while let Ok(msg) = read_native_message(&mut reader).await {
-                match msg {
-                    NativeMessage::MouseEvent {
-                        x,
-                        y,
-                        button_mask,
-                        wheel_delta_y,
-                        ..
-                    } => {
-                        let _ = server_log_tx.send(format!(
-                            "mouse:{x},{y},{button_mask},{wheel_delta_y}"
-                        ));
+            // Process inbound commands until client closes cleanly with TLS close_notify
+            loop {
+                match read_native_message_or_eof(&mut reader).await {
+                    Ok(None) => {
+                        let _ = server_log_tx.send("clean_tls_eof".to_string());
+                        break;
                     }
-                    NativeMessage::KeyEvent { keysym, pressed } => {
-                        let _ = server_log_tx.send(format!("key:{keysym},{pressed}"));
+                    Err(e) => {
+                        let _ = server_log_tx.send(format!("err:{e}"));
+                        break;
                     }
-                    NativeMessage::ClipboardSet(txt) => {
-                        let _ = server_log_tx.send(format!("clip:{txt}"));
-                        write_native_message(
-                            &mut writer,
-                            &NativeMessage::ClipboardUpdate(format!("echo:{txt}")),
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    NativeMessage::SelectMonitor(idx) => {
-                        let _ = server_log_tx.send(format!("mon:{idx}"));
-                        write_native_message(
-                            &mut writer,
-                            &NativeMessage::MonitorsChanged(MonitorsChangedPayload {
-                                monitors: monitors.clone(),
-                                active_monitor: idx,
-                                width: 80,
-                                height: 60,
-                            }),
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    NativeMessage::FileUpload { filename, data } => {
-                        let _ = server_log_tx.send(format!("file:{filename}:{}", data.len()));
-                        write_native_message(
-                            &mut writer,
-                            &NativeMessage::FileTransferAck(FileTransferAckPayload {
-                                filename,
-                                ok: true,
-                                saved_path: Some("C:\\Users\\Test\\Desktop\\VersyxDesk Transfers\\hello.txt".into()),
-                                error: None,
-                            }),
-                        )
-                        .await
-                        .unwrap();
-                    }
-                    NativeMessage::Ping(seq) => {
-                        let _ = write_native_message(&mut writer, &NativeMessage::Pong(seq)).await;
-                    }
-                    _ => {}
+                    Ok(Some(msg)) => match msg {
+                        NativeMessage::MouseEvent {
+                            x,
+                            y,
+                            button_mask,
+                            wheel_delta_y,
+                            ..
+                        } => {
+                            let _ = server_log_tx.send(format!(
+                                "mouse:{x},{y},{button_mask},{wheel_delta_y}"
+                            ));
+                        }
+                        NativeMessage::KeyEvent { keysym, pressed } => {
+                            let _ = server_log_tx.send(format!("key:{keysym},{pressed}"));
+                        }
+                        NativeMessage::ClipboardSet(txt) => {
+                            let _ = server_log_tx.send(format!("clip:{txt}"));
+                            write_native_message(
+                                &mut writer,
+                                &NativeMessage::ClipboardUpdate(format!("echo:{txt}")),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        NativeMessage::SelectMonitor(idx) => {
+                            let _ = server_log_tx.send(format!("mon:{idx}"));
+                            write_native_message(
+                                &mut writer,
+                                &NativeMessage::MonitorsChanged(MonitorsChangedPayload {
+                                    monitors: monitors.clone(),
+                                    active_monitor: idx,
+                                    width: 80,
+                                    height: 60,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        NativeMessage::FileUpload { filename, data } => {
+                            let _ = server_log_tx.send(format!("file:{filename}:{}", data.len()));
+                            write_native_message(
+                                &mut writer,
+                                &NativeMessage::FileTransferAck(FileTransferAckPayload {
+                                    filename,
+                                    ok: true,
+                                    saved_path: Some("C:\\Users\\Test\\Desktop\\VersyxDesk Transfers\\hello.txt".into()),
+                                    error: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        NativeMessage::Ping(seq) => {
+                            let _ = write_native_message(&mut writer, &NativeMessage::Pong(seq)).await;
+                        }
+                        _ => {}
+                    },
                 }
             }
         }
@@ -2166,6 +2188,10 @@ async fn direct_native_tls_end_to_end_live_session() {
     assert!(received.contains(&"clip:hello-native".to_string()));
     assert!(received.contains(&"mon:1".to_string()));
     assert!(received.contains(&"file:hello.txt:14".to_string()));
+    assert!(
+        received.contains(&"clean_tls_eof".to_string()),
+        "Expected clean TLS close_notify EOF on client close, got: {received:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -2273,6 +2299,19 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 ok: true,
                 message: "OK".into(),
                 server_hmac,
+                host_name: "FloodHost".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: w,
+                    height: h,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: w,
+                height: h,
             }),
         )
         .await
@@ -2661,4 +2700,62 @@ async fn http_host_traversal_dns_rebinding_cswsh_and_csrf_upload_blocked() {
 
     SESSION_MANAGER.delete_session(&sess.id);
     handle.shutdown();
+}
+
+#[test]
+fn host_cert_metadata_and_owner_only_acl_hardening() {
+    use versyxdesk_core::desktop::native_proto::load_or_generate_host_cert;
+    use versyxdesk_core::store::config::restrict_path_to_owner;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-acl-cert-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, fp) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    assert!(!cert_der.is_empty());
+    assert!(!key_der.is_empty());
+    assert!(fp.contains(':'));
+
+    // Cert DER must include our Versyx Digital CN/O rather than default rcgen self signed cert
+    let cert_ascii = String::from_utf8_lossy(&cert_der);
+    assert!(
+        cert_ascii.contains("VersyxDesk Native Host"),
+        "Expected CN=VersyxDesk Native Host in DER cert"
+    );
+    assert!(
+        cert_ascii.contains("Versyx Digital"),
+        "Expected O=Versyx Digital in DER cert"
+    );
+
+    let secret_file = tmp_dir.join("host.json");
+    std::fs::write(&secret_file, b"{\"token\":\"test\"}").unwrap();
+    restrict_path_to_owner(&secret_file).unwrap();
+
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("icacls")
+            .arg(&secret_file)
+            .output()
+            .expect("icacls should run on Windows");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("BUILTIN\\Users"),
+            "BUILTIN\\Users must NOT have access to hardened secret file:\n{text}"
+        );
+        assert!(
+            !text.contains("Authenticated Users"),
+            "Authenticated Users must NOT have access to hardened secret file:\n{text}"
+        );
+        assert!(
+            !text.contains("CodexSandboxUsers"),
+            "Sandbox groups must NOT have access to hardened secret file:\n{text}"
+        );
+        assert!(
+            text.contains("NT AUTHORITY\\SYSTEM") && text.contains("BUILTIN\\Administrators"),
+            "SYSTEM and Administrators should retain access:\n{text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

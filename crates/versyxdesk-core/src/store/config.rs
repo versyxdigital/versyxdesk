@@ -15,10 +15,143 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 use url::Url;
 
+/// Restricts NTFS/POSIX permissions on a sensitive directory or file (`config.json`, `host.json`,
+/// `host-key.der`) so only the owning user (plus `SYSTEM` and `Administrators` on Windows) can read
+/// or modify it. Strips inherited ACEs (`BUILTIN\Users`, `Authenticated Users`, sandbox groups).
+pub fn restrict_path_to_owner(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        };
+        use windows::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::{BOOL, PCWSTR, PWSTR};
+
+        let is_dir = path.is_dir();
+
+        // 1. Resolve current process user SID as an SDDL string (e.g. "S-1-5-21-...").
+        let user_sid: String = unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+                .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+
+            let sid_res = (|| -> Result<String, String> {
+                let mut needed = 0u32;
+                let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+                if needed == 0 {
+                    return Err("GetTokenInformation returned zero size".into());
+                }
+                let mut buf = vec![0u8; needed as usize];
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr() as *mut c_void),
+                    needed,
+                    &mut needed,
+                )
+                .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
+                let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+                let mut sid_pwstr = PWSTR::null();
+                ConvertSidToStringSidW(tu.User.Sid, &mut sid_pwstr)
+                    .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
+                let sid_str = sid_pwstr
+                    .to_string()
+                    .map_err(|e| format!("Invalid UTF-16 SID string: {e}"))?;
+                let _ = LocalFree(Some(HLOCAL(sid_pwstr.0 as *mut c_void)));
+                Ok(sid_str)
+            })();
+            let _ = CloseHandle(token);
+            sid_res?
+        };
+
+        // 2. Protected DACL (D:P) strips all inherited ACEs and grants Full Control ONLY to
+        //    SYSTEM (SY), Administrators (BA), and the current user SID.
+        let sddl = if is_dir {
+            format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})")
+        } else {
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})")
+        };
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let path_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"))?;
+
+            let apply_res = (|| -> Result<(), String> {
+                let mut dacl_present = BOOL(0);
+                let mut dacl_defaulted = BOOL(0);
+                let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+                GetSecurityDescriptorDacl(
+                    sd,
+                    &mut dacl_present,
+                    &mut dacl_ptr,
+                    &mut dacl_defaulted,
+                )
+                .map_err(|e| format!("GetSecurityDescriptorDacl failed: {e}"))?;
+                if !dacl_present.as_bool() || dacl_ptr.is_null() {
+                    return Err("Parsed security descriptor missing DACL".into());
+                }
+
+                let err = SetNamedSecurityInfoW(
+                    PCWSTR(path_wide.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(dacl_ptr),
+                    None,
+                );
+                if err != ERROR_SUCCESS {
+                    return Err(format!("SetNamedSecurityInfoW failed: {err:?}"));
+                }
+                Ok(())
+            })();
+
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            apply_res
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {mode:o} failed: {e}"))
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        let _ = restrict_path_to_owner(parent);
     }
     let file_name = path
         .file_name()
@@ -27,6 +160,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
+        let _ = restrict_path_to_owner(&tmp_path);
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -39,6 +173,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    let _ = restrict_path_to_owner(path);
     Ok(())
 }
 
@@ -94,16 +229,9 @@ pub fn resolve_data_dir() -> PathBuf {
                 return ancestor.join(".versyxdesk");
             }
         }
-        // 3. Standalone portable mode: use `.versyxdesk` next to exe if present
-        if let Some(exe_dir) = exe_path.parent() {
-            let portable_dir = exe_dir.join(".versyxdesk");
-            if portable_dir.is_dir() {
-                return portable_dir;
-            }
-        }
     }
 
-    // 4. Standalone installed/copied exe: store in per-user LocalAppData\VersyxDesk
+    // 3. Proper installed application: store in per-user LocalAppData\VersyxDesk
     #[cfg(target_os = "windows")]
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let trimmed = local_app_data.trim();

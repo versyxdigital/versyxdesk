@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
@@ -25,10 +25,11 @@ use versyxdesk_core::desktop::native_proto::{
     AuthResultPayload, FileTransferAckPayload, MAX_PREAUTH_PACKET_BYTES, MonitorsChangedPayload,
     NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage,
     ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
-    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message,
+    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message_or_eof,
     read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
     write_native_message,
 };
+use versyxdesk_core::store::config::restrict_path_to_owner;
 use versyxdesk_core::types::MonitorInfo;
 
 const MAX_PREAUTH_CONCURRENT: usize = 16;
@@ -55,6 +56,7 @@ struct CliArgs {
     token: Option<String>,
     fps: Option<u32>,
     monitor: u32,
+    data_dir: Option<PathBuf>,
     transfers_dir: Option<PathBuf>,
     reset_token: bool,
     show_help: bool,
@@ -67,6 +69,7 @@ fn parse_cli_args() -> CliArgs {
         token: None,
         fps: None,
         monitor: 0,
+        data_dir: None,
         transfers_dir: None,
         reset_token: false,
         show_help: false,
@@ -107,6 +110,12 @@ fn parse_cli_args() -> CliArgs {
                     i += 1;
                 }
             }
+            "--data-dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.data_dir = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
             "--transfers-dir" => {
                 if let Some(v) = args.get(i + 1) {
                     out.transfers_dir = Some(PathBuf::from(v));
@@ -136,29 +145,29 @@ OPTIONS:
   --reset-token           Generate and save a fresh random access token
   --fps <5..120>          Target capture framerate (default: 60)
   --monitor <INDEX>       Default monitor index to stream (default: 0)
+  --data-dir <PATH>       Override host config/cert/log directory (default: %LOCALAPPDATA%\VersyxDesk-Host)
   --transfers-dir <PATH>  Directory where incoming uploaded files are saved
   -h, --help              Show this help message
 "#
     );
 }
 
-fn resolve_host_data_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("VERSYXDESK_DATA_DIR") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+fn resolve_host_data_dir(cli_override: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli_override {
+        return p.to_path_buf();
+    }
+    for key in ["VERSYXDESK_HOST_DATA_DIR", "VERSYXDESK_DATA_DIR"] {
+        if let Ok(explicit) = std::env::var(key) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
     }
     if let Ok(exe_path) = std::env::current_exe() {
         for ancestor in exe_path.ancestors().skip(1).take(5) {
             if ancestor.join("Cargo.toml").is_file() && ancestor.join("crates").is_dir() {
-                return ancestor.join(".versyxdesk");
-            }
-        }
-        if let Some(exe_dir) = exe_path.parent() {
-            let portable = exe_dir.join(".versyxdesk");
-            if portable.is_dir() {
-                return portable;
+                return ancestor.join(".versyxdesk-host");
             }
         }
     }
@@ -166,12 +175,12 @@ fn resolve_host_data_dir() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let trimmed = local_app_data.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("VersyxDesk");
+            return PathBuf::from(trimmed).join("VersyxDesk-Host");
         }
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".versyxdesk")
+        .join(".versyxdesk-host")
 }
 
 fn generate_readable_token() -> String {
@@ -244,6 +253,9 @@ fn sanitize_client_name(raw: &str) -> String {
 
 fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<HostAgentConfig> {
     fs::create_dir_all(data_dir)?;
+    if let Err(err) = restrict_path_to_owner(data_dir) {
+        tracing::warn!("Could not lock down NTFS/POSIX ACL on {}: {err}", data_dir.display());
+    }
     let cfg_path = data_dir.join("host.json");
     let mut cfg = if cfg_path.is_file() {
         fs::read_to_string(&cfg_path)
@@ -307,6 +319,9 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
 
     if dirty && let Ok(json) = serde_json::to_string_pretty(&cfg) {
         let _ = atomic_write_file(&cfg_path, json.as_bytes());
+    }
+    if cfg_path.is_file() {
+        let _ = restrict_path_to_owner(&cfg_path);
     }
 
     Ok(cfg)
@@ -504,7 +519,7 @@ fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
     log_path
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     enable_per_monitor_dpi_awareness();
 
@@ -514,7 +529,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let data_dir = resolve_host_data_dir();
+    let data_dir = resolve_host_data_dir(cli.data_dir.as_deref());
+    let _ = fs::create_dir_all(&data_dir);
+    let _ = restrict_path_to_owner(&data_dir);
     let log_path = init_non_blocking_logging(&data_dir);
     let cfg = load_or_create_host_config(&data_dir, &cli)?;
     let transfers_dir = default_transfers_dir(&data_dir, &cfg);
@@ -656,26 +673,22 @@ async fn handle_client(
     let (read_half, mut writer) = tokio::io::split(tls_stream);
     let mut reader = BufReader::with_capacity(64 * 1024, read_half);
 
-    // Enumerate monitors and choose initial monitor
-    let initial_monitors = enumerate_monitors();
-    let initial_idx = (shared.default_monitor as usize).min(initial_monitors.len().saturating_sub(1));
-    let initial_mon = initial_monitors[initial_idx].clone();
-
-    // Generate 32-byte per-connection random challenge nonce
+    // Generate 32-byte per-connection random challenge nonce.
+    // Do NOT enumerate monitors or disclose host_name/resolutions before authentication!
     let mut nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut nonce);
 
-    // 1. Send ServerHello
+    // 1. Send minimal pre-auth ServerHello (protocol version + challenge nonce only)
     write_native_message(
         &mut writer,
         &NativeMessage::ServerHello(ServerHelloPayload {
             version: NATIVE_PROTOCOL_VERSION,
-            host_name: shared.host_name.clone(),
+            host_name: String::new(),
             nonce,
-            monitors: initial_monitors.iter().map(|m| m.info.clone()).collect(),
-            active_monitor: initial_mon.info.index,
-            width: initial_mon.info.width,
-            height: initial_mon.info.height,
+            monitors: Vec::new(),
+            active_monitor: 0,
+            width: 0,
+            height: 0,
         }),
     )
     .await?;
@@ -706,6 +719,11 @@ async fn handle_client(
                     "VersyxDesk Native v{NATIVE_PROTOCOL_VERSION} mutual auth required. Update your VersyxDesk client."
                 ),
                 server_hmac: [0u8; 32],
+                host_name: String::new(),
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
             }),
         )
         .await;
@@ -731,6 +749,11 @@ async fn handle_client(
                 ok: false,
                 message: "Invalid VersyxDesk host access token/password.".into(),
                 server_hmac: [0u8; 32],
+                host_name: String::new(),
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
             }),
         )
         .await;
@@ -751,6 +774,11 @@ async fn handle_client(
                         "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
                     ),
                     server_hmac: [0u8; 32],
+                    host_name: String::new(),
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
                 }),
             )
             .await;
@@ -758,6 +786,11 @@ async fn handle_client(
         }
     };
     drop(preauth_permit);
+
+    // Post-auth only: enumerate monitors and return host metadata alongside mutual-auth proof
+    let initial_monitors = enumerate_monitors();
+    let initial_idx = (shared.default_monitor as usize).min(initial_monitors.len().saturating_sub(1));
+    let initial_mon = initial_monitors[initial_idx].clone();
 
     let server_hmac = compute_server_auth_hmac(
         &shared.access_token,
@@ -771,6 +804,11 @@ async fn handle_client(
             ok: true,
             message: "Authenticated".into(),
             server_hmac,
+            host_name: shared.host_name.clone(),
+            monitors: initial_monitors.iter().map(|m| m.info.clone()).collect(),
+            active_monitor: initial_mon.info.index,
+            width: initial_mon.info.width,
+            height: initial_mon.info.height,
         }),
     )
     .await?;
@@ -810,6 +848,7 @@ async fn handle_client(
                 break;
             }
         }
+        let _ = tokio::time::timeout(Duration::from_millis(250), writer.shutdown()).await;
         let _ = writer_shutdown.send(true);
     });
 
@@ -868,14 +907,15 @@ async fn handle_client(
     let reader_shutdown_tx = shutdown_tx.clone();
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
-            match read_native_message(&mut reader).await {
-                Ok(NativeMessage::MouseEvent {
+            match read_native_message_or_eof(&mut reader).await {
+                Ok(None) => break None,
+                Ok(Some(NativeMessage::MouseEvent {
                     x,
                     y,
                     button_mask,
                     wheel_delta_y,
                     wheel_delta_x,
-                }) => {
+                })) => {
                     let mon = reader_mon_info.lock().unwrap().clone();
                     reader_shared.input.lock().unwrap().inject_mouse(
                         &mon,
@@ -886,21 +926,21 @@ async fn handle_client(
                         wheel_delta_x,
                     );
                 }
-                Ok(NativeMessage::KeyEvent { keysym, pressed }) => {
+                Ok(Some(NativeMessage::KeyEvent { keysym, pressed })) => {
                     reader_shared.input.lock().unwrap().inject_key(keysym, pressed);
                 }
-                Ok(NativeMessage::ClipboardSet(text)) => {
+                Ok(Some(NativeMessage::ClipboardSet(text))) => {
                     let cb = reader_shared.clipboard.clone();
                     let _ = tokio::task::spawn_blocking(move || cb.set_from_remote(&text)).await;
                 }
-                Ok(NativeMessage::SelectMonitor(monitor_index)) => {
+                Ok(Some(NativeMessage::SelectMonitor(monitor_index))) => {
                     reader_mon_idx.store(monitor_index, Ordering::SeqCst);
                     reader_keyframe.store(true, Ordering::SeqCst);
                 }
-                Ok(NativeMessage::RequestKeyframe) => {
+                Ok(Some(NativeMessage::RequestKeyframe)) => {
                     reader_keyframe.store(true, Ordering::SeqCst);
                 }
-                Ok(NativeMessage::FileUpload { filename, data }) => {
+                Ok(Some(NativeMessage::FileUpload { filename, data })) => {
                     let dir = reader_shared.transfers_dir.clone();
                     let ack = tokio::task::spawn_blocking(move || {
                         save_incoming_file(&dir, &filename, &data)
@@ -914,10 +954,10 @@ async fn handle_client(
                     });
                     let _ = reader_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                 }
-                Ok(NativeMessage::Ping(seq)) => {
+                Ok(Some(NativeMessage::Ping(seq))) => {
                     let _ = reader_ctrl_tx.try_send(NativeMessage::Pong(seq));
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
         };
@@ -949,10 +989,11 @@ async fn handle_client(
     let _ = capture_task.await;
     clip_task.abort();
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
-    tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]");
-
-    if let Some(err) = read_err {
-        return Err(err);
+    match read_err {
+        None => tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]"),
+        Some(err) => {
+            tracing::warn!("Client {peer} disconnected: {err} [active clients: {remaining}]")
+        }
     }
     Ok(())
 }

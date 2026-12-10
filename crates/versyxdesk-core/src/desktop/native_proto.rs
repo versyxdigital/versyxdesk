@@ -104,11 +104,16 @@ pub struct NativeFrameUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct ServerHelloPayload {
     pub version: u16,
+    #[serde(default)]
     pub host_name: String,
     pub nonce: [u8; 32],
+    #[serde(default)]
     pub monitors: Vec<MonitorInfo>,
+    #[serde(default)]
     pub active_monitor: u32,
+    #[serde(default)]
     pub width: u32,
+    #[serde(default)]
     pub height: u32,
 }
 
@@ -129,6 +134,17 @@ pub struct AuthResultPayload {
     pub message: String,
     #[serde(default)]
     pub server_hmac: [u8; 32],
+    /// Post-auth host metadata (never leaked before client proves possession of access token).
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
+    #[serde(default)]
+    pub active_monitor: u32,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,7 +306,11 @@ pub fn cert_sha256_fingerprint(der: &[u8]) -> String {
 }
 
 /// Generates or reloads a persistent self-signed ECDSA TLS certificate for `versyxdesk-host`.
+/// Applies owner-only NTFS/POSIX permissions to `cert_dir` and `host-key.der`.
 pub fn load_or_generate_host_cert(cert_dir: &Path) -> Result<(Vec<u8>, Vec<u8>, String), String> {
+    use chrono::{Datelike, Duration as ChronoDuration, Utc};
+    use rcgen::{CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair};
+
     let cert_path = cert_dir.join("host-cert.der");
     let key_path = cert_dir.join("host-key.der");
     if cert_path.is_file()
@@ -299,21 +319,52 @@ pub fn load_or_generate_host_cert(cert_dir: &Path) -> Result<(Vec<u8>, Vec<u8>, 
         && !cert_der.is_empty()
         && !key_der.is_empty()
     {
+        let _ = crate::store::config::restrict_path_to_owner(cert_dir);
+        let _ = crate::store::config::restrict_path_to_owner(&key_path);
         let fp = cert_sha256_fingerprint(&cert_der);
         return Ok((cert_der, key_der, fp));
     }
 
-    let _ = std::fs::create_dir_all(cert_dir);
-    let certified = rcgen::generate_simple_self_signed(vec![
+    std::fs::create_dir_all(cert_dir)
+        .map_err(|e| format!("Failed creating host cert directory: {e}"))?;
+    let _ = crate::store::config::restrict_path_to_owner(cert_dir);
+
+    let mut params = CertificateParams::new(vec![
         "versyxdesk.local".to_string(),
         "localhost".to_string(),
     ])
-    .map_err(|e| format!("Failed generating host TLS certificate: {e}"))?;
+    .map_err(|e| format!("Failed building TLS certificate params: {e}"))?;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "VersyxDesk Native Host");
+    dn.push(DnType::OrganizationName, "Versyx Digital");
+    params.distinguished_name = dn;
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-    let cert_der = certified.cert.der().to_vec();
-    let key_der = certified.key_pair.serialize_der();
-    let _ = std::fs::write(&cert_path, &cert_der);
-    let _ = std::fs::write(&key_path, &key_der);
+    let start = Utc::now() - ChronoDuration::days(1);
+    let end = Utc::now() + ChronoDuration::days(3650);
+    params.not_before = rcgen::date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
+    params.not_after = rcgen::date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
+
+    let key_pair =
+        KeyPair::generate().map_err(|e| format!("Failed generating host ECDSA key pair: {e}"))?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| format!("Failed self-signing host TLS certificate: {e}"))?;
+
+    let cert_der = cert.der().to_vec();
+    let key_der = key_pair.serialize_der();
+
+    let cert_tmp = cert_dir.join(format!("host-cert.der.tmp.{}", uuid::Uuid::new_v4()));
+    let key_tmp = cert_dir.join(format!("host-key.der.tmp.{}", uuid::Uuid::new_v4()));
+    std::fs::write(&cert_tmp, &cert_der)
+        .map_err(|e| format!("Failed writing host TLS certificate: {e}"))?;
+    std::fs::write(&key_tmp, &key_der)
+        .map_err(|e| format!("Failed writing host TLS private key: {e}"))?;
+    let _ = crate::store::config::restrict_path_to_owner(&key_tmp);
+    let _ = std::fs::rename(&cert_tmp, &cert_path);
+    let _ = std::fs::rename(&key_tmp, &key_path);
+    let _ = crate::store::config::restrict_path_to_owner(&key_path);
+
     let fp = cert_sha256_fingerprint(&cert_der);
     Ok((cert_der, key_der, fp))
 }
@@ -437,15 +488,22 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one length-prefixed framed `NativeMessage` with an explicit maximum packet byte cap
-/// (use `MAX_PREAUTH_PACKET_BYTES` before authentication to block pre-auth OOM DoS).
-pub async fn read_native_message_with_limit<R: AsyncRead + Unpin>(
+/// Reads one length-prefixed framed `NativeMessage` with an explicit maximum packet byte cap,
+/// returning `Ok(None)` when the peer closes cleanly at a frame boundary (e.g. TLS `close_notify`).
+pub async fn read_native_message_or_eof_with_limit<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_packet_bytes: usize,
-) -> Result<NativeMessage, String> {
-    let mut len_buf = [0u8; 4];
+) -> Result<Option<NativeMessage>, String> {
+    let mut first = [0u8; 1];
+    match reader.read(&mut first).await {
+        Ok(0) => return Ok(None),
+        Ok(1) => {}
+        Ok(_) => unreachable!(),
+        Err(e) => return Err(format!("Native read length failed: {e}")),
+    }
+    let mut len_buf = [first[0], 0, 0, 0];
     reader
-        .read_exact(&mut len_buf)
+        .read_exact(&mut len_buf[1..])
         .await
         .map_err(|e| format!("Native read length failed: {e}"))?;
     let total_len = u32::from_be_bytes(len_buf) as usize;
@@ -458,7 +516,25 @@ pub async fn read_native_message_with_limit<R: AsyncRead + Unpin>(
         .read_exact(&mut body)
         .await
         .map_err(|e| format!("Native read body failed: {e}"))?;
-    decode_native_payload(body[0], &body[1..])
+    decode_native_payload(body[0], &body[1..]).map(Some)
+}
+
+/// Reads one length-prefixed framed `NativeMessage`, returning `Ok(None)` on clean peer EOF.
+pub async fn read_native_message_or_eof<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<NativeMessage>, String> {
+    read_native_message_or_eof_with_limit(reader, MAX_NATIVE_PACKET_BYTES).await
+}
+
+/// Reads one length-prefixed framed `NativeMessage` with an explicit maximum packet byte cap
+/// (use `MAX_PREAUTH_PACKET_BYTES` before authentication to block pre-auth OOM DoS).
+pub async fn read_native_message_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_packet_bytes: usize,
+) -> Result<NativeMessage, String> {
+    read_native_message_or_eof_with_limit(reader, max_packet_bytes)
+        .await?
+        .ok_or_else(|| "Native read length failed: unexpected EOF".to_string())
 }
 
 /// Reads one length-prefixed framed `NativeMessage` from an async stream.

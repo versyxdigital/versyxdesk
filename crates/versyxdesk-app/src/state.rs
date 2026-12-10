@@ -1690,7 +1690,7 @@ impl VersyxDeskWorkbench {
     pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_modal_edit_id = None;
         self.host_modal_error = None;
-        self.host_modal_protocol = HostProtocol::Rdp;
+        self.host_modal_protocol = HostProtocol::Native;
         self.host_modal_security = RdpSecurity::Any;
         self.host_modal_resize_method = ResizeMethod::DisplayUpdate;
         self.host_modal_ignore_cert = true;
@@ -1704,11 +1704,15 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.name, "", window, cx);
         set(&self.host_modal_inputs.description, "", window, cx);
         set(&self.host_modal_inputs.hostname, "", window, cx);
-        set(&self.host_modal_inputs.port, "3389", window, cx);
+        set(&self.host_modal_inputs.port, "4685", window, cx);
         set(&self.host_modal_inputs.username, "", window, cx);
         set(&self.host_modal_inputs.password, "", window, cx);
         self.host_modal_inputs.password.update(cx, |s, cx| {
-            s.set_placeholder("Password", window, cx);
+            s.set_placeholder(
+                "VXD-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)",
+                window,
+                cx,
+            );
         });
         set(&self.host_modal_inputs.domain, "", window, cx);
         set(&self.host_modal_inputs.width, "1280", window, cx);

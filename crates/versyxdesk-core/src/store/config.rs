@@ -700,7 +700,11 @@ impl ConfigStore {
         }
 
         let proto = input.protocol.unwrap_or(HostProtocol::Rdp);
-        let default_port = if proto == HostProtocol::Vnc { 5900 } else { 3389 };
+        let default_port = match proto {
+            HostProtocol::Native => crate::desktop::native_proto::NATIVE_DEFAULT_PORT,
+            HostProtocol::Vnc => 5900,
+            HostProtocol::Rdp | HostProtocol::Sandbox => 3389,
+        };
         let initial_password = match input.password.as_deref() {
             None | Some("__UNCHANGED__") => String::new(),
             Some(p) => p.to_string(),
@@ -735,12 +739,11 @@ impl ConfigStore {
             color_depth: Some(input.color_depth.unwrap_or(24)),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
-            tags: Some(input.tags.unwrap_or_else(|| {
-                if proto == HostProtocol::Rdp {
-                    vec!["windows".into(), "rdp".into()]
-                } else {
-                    vec!["sandbox".into()]
-                }
+            tags: Some(input.tags.unwrap_or_else(|| match proto {
+                HostProtocol::Native => vec!["windows".into(), "native".into()],
+                HostProtocol::Rdp => vec!["windows".into(), "rdp".into()],
+                HostProtocol::Vnc => vec!["windows".into(), "vnc".into()],
+                HostProtocol::Sandbox => vec!["sandbox".into()],
             })),
             created_at: now.clone(),
             updated_at: now,

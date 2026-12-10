@@ -124,7 +124,7 @@ pub fn render_launcher(
                                                         .text_size(px(theme::TEXT_BASE))
                                                         .text_color(theme::text_secondary())
                                                         .child(
-                                                            "Native remote desktop workbench for direct RDP and VNC with live AI co-pilot, DVR replay, and a built-in Streamable HTTP MCP server.",
+                                                            "Native remote desktop workbench for Versyx Native (DXGI), direct RDP, and VNC with live AI co-pilot, DVR replay, and a built-in Streamable HTTP MCP server.",
                                                         ),
                                                 ),
                                         )
@@ -225,7 +225,7 @@ pub fn render_launcher(
                                                                         .font_family(theme::MONO_FONT)
                                                                         .text_size(px(theme::TEXT_XS))
                                                                         .text_color(theme::text_muted())
-                                                                        .child("Direct RFB 3.8 + IronRDP"),
+                                                                        .child("Versyx Native · RDP · VNC"),
                                                                 ),
                                                         ),
                                                 )
@@ -844,7 +844,7 @@ pub fn render_launcher(
                                                                 .font_family(theme::MONO_FONT)
                                                                 .text_size(px(theme::TEXT_XS))
                                                                 .text_color(theme::text_dim())
-                                                                .child("Direct RDP (3389) or VNC (5900)"),
+                                                                .child("Versyx Native (4685) · RDP (3389) · VNC (5900)"),
                                                         ),
                                                 ),
                                         ),
@@ -895,9 +895,16 @@ fn render_host_card(
         .map(|(id, exp)| id == &host.id && std::time::Instant::now() < *exp)
         .unwrap_or(false);
     let proto_label = match host.protocol {
+        HostProtocol::Native => "NATIVE",
         HostProtocol::Rdp => "RDP",
         HostProtocol::Vnc => "VNC",
         HostProtocol::Sandbox => "SANDBOX",
+    };
+    let connect_label = match host.protocol {
+        HostProtocol::Native => "Connect Native",
+        HostProtocol::Rdp => "Connect RDP",
+        HostProtocol::Vnc => "Connect VNC",
+        HostProtocol::Sandbox => "Connect Sandbox",
     };
     let sec_label = format!(
         "{:?}",
@@ -1066,10 +1073,15 @@ fn render_host_card(
                         .gap(px(5.))
                         .child(meta_pill(proto_label))
                         .child(direct_badge())
+                        .when(host.protocol == HostProtocol::Native, |r| {
+                            r.child(meta_pill("TLS 1.3 · DXGI"))
+                        })
                         .when(host.protocol == HostProtocol::Rdp, |r| {
                             r.child(meta_pill(&sec_label))
                         })
-                        .child(meta_pill(&res_label)),
+                        .when(host.protocol != HostProtocol::Native, |r| {
+                            r.child(meta_pill(&res_label))
+                        }),
                 )
                 .child(
                     div()
@@ -1090,7 +1102,7 @@ fn render_host_card(
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch_host(&hid_connect, window, cx);
                         }))
-                        .child(format!("▶  Connect {proto_label}")),
+                        .child(format!("▶  {connect_label}")),
                 ),
         )
 }

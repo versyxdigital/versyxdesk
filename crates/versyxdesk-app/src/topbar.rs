@@ -145,6 +145,7 @@ pub fn render_topbar(
                 .when(!compact_bar || active_info.is_none(), |left| {
                     left.child(if let Some(info) = active_info {
                         let proto = match info.protocol {
+                            HostProtocol::Native => "NATIVE",
                             HostProtocol::Sandbox => "SBX",
                             HostProtocol::Rdp => "RDP",
                             HostProtocol::Vnc => "VNC",
@@ -183,7 +184,7 @@ pub fn render_topbar(
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_muted())
-                                    .child("Direct RDP / VNC"),
+                                    .child("Native · RDP · VNC"),
                             )
                             .into_any_element()
                     })
@@ -967,6 +968,7 @@ pub fn render_topbar_popovers(
                                             let has_session =
                                                 wb.sessions.iter().any(|s| s.host_id == host.id);
                                             let proto = match host.protocol {
+                                                HostProtocol::Native => "NATIVE",
                                                 HostProtocol::Sandbox => "SANDBOX",
                                                 HostProtocol::Rdp => "RDP",
                                                 HostProtocol::Vnc => "VNC",
@@ -1268,6 +1270,19 @@ pub fn render_topbar_popovers(
             ("1600×900", 1600, 900),
             ("1920×1080", 1920, 1080),
         ];
+        let active_info = wb.active_session.as_ref().map(|s| s.get_info());
+        let is_native_sess = active_info
+            .as_ref()
+            .map(|i| i.protocol == HostProtocol::Native)
+            .unwrap_or(false);
+        let remote_monitors = active_info
+            .as_ref()
+            .map(|i| i.remote_monitors.clone())
+            .unwrap_or_default();
+        let active_mon_idx = active_info
+            .as_ref()
+            .map(|i| i.active_monitor_index)
+            .unwrap_or(0);
         layer = layer.child(
             div()
                 .id("popover-display")
@@ -1317,149 +1332,255 @@ pub fn render_topbar_popovers(
                                 ),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(theme::TEXT_2XS))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::text_muted())
-                                .child("RESOLUTION PRESETS"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(presets.into_iter().enumerate().map(|(ix, (lbl, w, h))| {
-                                    div()
-                                        .id(("disp-preset", ix))
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded_md()
-                                        .bg(theme::bg_pill())
-                                        .border_1()
-                                        .border_color(theme::border_hairline())
-                                        .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_XS))
-                                        .text_color(theme::text_secondary())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::bg_pill_hover()))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(ref s) = this.active_session {
-                                                let (nw, nh) = s.request_resize(w, h);
-                                                this.resize_w_input.update(cx, |st, cx| {
-                                                    st.set_value(nw.to_string(), window, cx)
-                                                });
-                                                this.resize_h_input.update(cx, |st, cx| {
-                                                    st.set_value(nh.to_string(), window, cx)
-                                                });
-                                                this.display_popover_open = false;
-                                                this.show_toast(
-                                                    format!("Requested {nw}×{nh} display resize"),
-                                                    "info",
-                                                    cx,
-                                                );
-                                                this.refresh_all_snapshots(cx);
-                                            }
-                                        }))
-                                        .child(lbl)
-                                }))
-                                .child(
-                                    div()
-                                        .id("disp-match-window")
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded_md()
-                                        .bg(theme::bg_tab_active())
-                                        .border_1()
-                                        .border_color(theme::border_strong())
-                                        .text_size(px(theme::TEXT_XS))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::text_primary())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::bg_pill_hover()))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.match_viewport_size(window, cx);
-                                        }))
-                                        .child("Match Window"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().child(theme::styled_input(&wb.resize_w_input)))
-                        .child(
-                            div()
-                                .text_size(px(theme::TEXT_SM))
-                                .text_color(theme::text_dim())
-                                .child("×"),
-                        )
-                        .child(div().flex_1().min_w_0().child(theme::styled_input(&wb.resize_h_input)))
-                        .child(
-                            div()
-                                .id("disp-apply")
-                                .h(px(34.))
-                                .px(px(14.))
-                                .rounded_lg()
-                                .bg(theme::btn_elevated_bg())
-                                .border_1()
-                                .border_color(theme::btn_elevated_border())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::text_white())
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(theme::btn_elevated_hover())
-                                        .border_color(theme::btn_elevated_border_hover())
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let w = this
-                                        .resize_w_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .parse::<u32>()
-                                        .unwrap_or(1280)
-                                        .clamp(320, 3840);
-                                    let h = this
-                                        .resize_h_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .parse::<u32>()
-                                        .unwrap_or(720)
-                                        .clamp(240, 2160);
-                                    if let Some(ref s) = this.active_session {
-                                        let (nw, nh) = s.request_resize(w, h);
-                                        this.resize_w_input.update(cx, |st, cx| {
-                                            st.set_value(nw.to_string(), window, cx)
-                                        });
-                                        this.resize_h_input.update(cx, |st, cx| {
-                                            st.set_value(nh.to_string(), window, cx)
-                                        });
-                                        this.display_popover_open = false;
-                                        this.show_toast(
-                                            format!("Requested {nw}×{nh} display resize"),
-                                            "info",
-                                            cx,
-                                        );
-                                        this.refresh_all_snapshots(cx);
-                                    }
-                                }))
-                                .child("Apply"),
-                        ),
-                )
+                .when(!remote_monitors.is_empty(), |col| {
+                    let count = remote_monitors.len();
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_muted())
+                                    .child(format!("CONNECTED MONITORS ({count})")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .children(remote_monitors.into_iter().map(|mon| {
+                                        let idx = mon.index;
+                                        let is_cur = idx == active_mon_idx;
+                                        div()
+                                            .id(("disp-mon", idx as usize))
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .rounded_lg()
+                                            .bg(if is_cur {
+                                                theme::signal_live_bg()
+                                            } else {
+                                                theme::bg_pill()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_cur {
+                                                theme::signal_live_border()
+                                            } else {
+                                                theme::border_hairline()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if is_cur {
+                                                    s
+                                                } else {
+                                                    s.bg(theme::bg_pill_hover())
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(ref s) = this.active_session {
+                                                    s.select_monitor(idx);
+                                                    this.display_popover_open = false;
+                                                    this.refresh_all_snapshots(cx);
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .size(px(7.))
+                                                            .rounded_full()
+                                                            .bg(if is_cur {
+                                                                theme::signal_live()
+                                                            } else {
+                                                                theme::text_dim()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(theme::TEXT_XS))
+                                                            .font_weight(if is_cur {
+                                                                gpui::FontWeight::SEMIBOLD
+                                                            } else {
+                                                                gpui::FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if is_cur {
+                                                                theme::signal_live_text()
+                                                            } else {
+                                                                theme::text_primary()
+                                                            })
+                                                            .child(mon.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_muted())
+                                                    .child(format!("{}×{}", mon.width, mon.height)),
+                                            )
+                                    })),
+                            ),
+                    )
+                })
+                .when(!is_native_sess, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_muted())
+                                    .child("RESOLUTION PRESETS"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .children(presets.into_iter().enumerate().map(|(ix, (lbl, w, h))| {
+                                        div()
+                                            .id(("disp-preset", ix))
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .rounded_md()
+                                            .bg(theme::bg_pill())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(ref s) = this.active_session {
+                                                    let (nw, nh) = s.request_resize(w, h);
+                                                    this.resize_w_input.update(cx, |st, cx| {
+                                                        st.set_value(nw.to_string(), window, cx)
+                                                    });
+                                                    this.resize_h_input.update(cx, |st, cx| {
+                                                        st.set_value(nh.to_string(), window, cx)
+                                                    });
+                                                    this.display_popover_open = false;
+                                                    this.show_toast(
+                                                        format!("Requested {nw}×{nh} display resize"),
+                                                        "info",
+                                                        cx,
+                                                    );
+                                                    this.refresh_all_snapshots(cx);
+                                                }
+                                            }))
+                                            .child(lbl)
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("disp-match-window")
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .rounded_md()
+                                            .bg(theme::bg_tab_active())
+                                            .border_1()
+                                            .border_color(theme::border_strong())
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.match_viewport_size(window, cx);
+                                            }))
+                                            .child("Match Window"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(theme::styled_input(&wb.resize_w_input)))
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .text_color(theme::text_dim())
+                                    .child("×"),
+                            )
+                            .child(div().flex_1().min_w_0().child(theme::styled_input(&wb.resize_h_input)))
+                            .child(
+                                div()
+                                    .id("disp-apply")
+                                    .h(px(34.))
+                                    .px(px(14.))
+                                    .rounded_lg()
+                                    .bg(theme::btn_elevated_bg())
+                                    .border_1()
+                                    .border_color(theme::btn_elevated_border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::btn_elevated_hover())
+                                            .border_color(theme::btn_elevated_border_hover())
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let w = this
+                                            .resize_w_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>()
+                                            .unwrap_or(1280)
+                                            .clamp(320, 3840);
+                                        let h = this
+                                            .resize_h_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .parse::<u32>()
+                                            .unwrap_or(720)
+                                            .clamp(240, 2160);
+                                        if let Some(ref s) = this.active_session {
+                                            let (nw, nh) = s.request_resize(w, h);
+                                            this.resize_w_input.update(cx, |st, cx| {
+                                                st.set_value(nw.to_string(), window, cx)
+                                            });
+                                            this.resize_h_input.update(cx, |st, cx| {
+                                                st.set_value(nh.to_string(), window, cx)
+                                            });
+                                            this.display_popover_open = false;
+                                            this.show_toast(
+                                                format!("Requested {nw}×{nh} display resize"),
+                                                "info",
+                                                cx,
+                                            );
+                                            this.refresh_all_snapshots(cx);
+                                        }
+                                    }))
+                                    .child("Apply"),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .pt_2()

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/versyxdesk-core",
     "crates/versyxdesk-app",
+    "crates/versyxdesk-host",
 ]
 
 [workspace.package]
@@ -14,6 +15,7 @@ description = "VersyxDesk — Native Remote Desktop & AI Workbench by Versyx Dig
 
 [workspace.dependencies]
 anyhow = "1"
+arboard = "3.7"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
 bytes = "1"
@@ -22,6 +24,7 @@ des = "0.8"
 dirs = "6"
 flate2 = "1.1"
 futures-util = "0.3"
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 ironrdp-cliprdr = "0.9"
 ironrdp-connector = "0.12"
@@ -34,13 +37,19 @@ ironrdp-session = "0.13"
 ironrdp-svc = "0.10"
 ironrdp-tls = { version = "0.3", features = ["native-tls"] }
 ironrdp-tokio = "0.12"
+lz4_flex = "0.11"
 rand = "0.9"
+rcgen = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "charset", "http2", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

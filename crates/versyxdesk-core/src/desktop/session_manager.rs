@@ -1,3 +1,4 @@
+use crate::desktop::direct_native::{DirectNativeEvent, DirectNativeHandle, connect_direct_native};
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::framebuffer::{
@@ -17,7 +18,7 @@ use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
     ActionSource, CapturedScreenshot, ControlMode, DesktopAction, HostConfig, HostProtocol,
-    McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorPreset, MouseButton,
+    McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton,
     NewlineMode, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
     SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod, VisualWaitMode,
     VisualWaitOptions, VisualWaitResult,
@@ -46,36 +47,71 @@ type PendingScreenshotMap = Mutex<HashMap<String, oneshot::Sender<Result<Vec<u8>
 
 #[derive(Clone)]
 enum TransportHandle {
-    DirectVnc(DirectVncHandle),
-    DirectRdp(DirectRdpHandle),
+    Native(DirectNativeHandle),
+    Vnc(DirectVncHandle),
+    Rdp(DirectRdpHandle),
 }
 
 impl TransportHandle {
     fn send_mouse(&self, x: i32, y: i32, mask: u32) {
         match self {
-            TransportHandle::DirectVnc(h) => h.send_mouse(x, y, mask),
-            TransportHandle::DirectRdp(h) => h.send_mouse(x, y, mask),
+            TransportHandle::Native(h) => h.send_mouse(x, y, mask),
+            TransportHandle::Vnc(h) => h.send_mouse(x, y, mask),
+            TransportHandle::Rdp(h) => h.send_mouse(x, y, mask),
+        }
+    }
+
+    fn send_wheel(&self, x: i32, y: i32, mask: u32, delta_y: i16, delta_x: i16) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.send_wheel(x, y, mask, delta_y, delta_x);
+                true
+            }
+            _ => false,
         }
     }
 
     fn send_key(&self, keysym_val: u32, pressed: bool) {
         match self {
-            TransportHandle::DirectVnc(h) => h.send_key(keysym_val, pressed),
-            TransportHandle::DirectRdp(h) => h.send_key(keysym_val, pressed),
+            TransportHandle::Native(h) => h.send_key(keysym_val, pressed),
+            TransportHandle::Vnc(h) => h.send_key(keysym_val, pressed),
+            TransportHandle::Rdp(h) => h.send_key(keysym_val, pressed),
         }
     }
 
     fn send_clipboard(&self, text: &str) {
         match self {
-            TransportHandle::DirectVnc(h) => h.send_clipboard(text),
-            TransportHandle::DirectRdp(h) => h.send_clipboard(text),
+            TransportHandle::Native(h) => h.send_clipboard(text),
+            TransportHandle::Vnc(h) => h.send_clipboard(text),
+            TransportHandle::Rdp(h) => h.send_clipboard(text),
         }
     }
 
     fn send_resize(&self, width: u32, height: u32) {
         match self {
-            TransportHandle::DirectVnc(h) => h.send_resize(width, height),
-            TransportHandle::DirectRdp(h) => h.send_resize(width, height),
+            TransportHandle::Native(_) => {}
+            TransportHandle::Vnc(h) => h.send_resize(width, height),
+            TransportHandle::Rdp(h) => h.send_resize(width, height),
+        }
+    }
+
+    fn select_monitor(&self, monitor_index: u32) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.select_monitor(monitor_index);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn send_file(&self, filename: String, data: Vec<u8>) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.send_file(filename, data);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -108,8 +144,9 @@ impl TransportHandle {
 
     fn close(&self) {
         match self {
-            TransportHandle::DirectVnc(h) => h.close(),
-            TransportHandle::DirectRdp(h) => h.close(),
+            TransportHandle::Native(h) => h.close(),
+            TransportHandle::Vnc(h) => h.close(),
+            TransportHandle::Rdp(h) => h.close(),
         }
     }
 }
@@ -178,6 +215,8 @@ struct SessionMutableState {
     pub control_mode: ControlMode,
     pub mcp_approval_mode: McpApprovalMode,
     pub monitor_preset: MonitorPreset,
+    pub remote_monitors: Vec<MonitorInfo>,
+    pub active_monitor_index: u32,
     pub clipboard_text: String,
     pub recorded_actions: Vec<RecordedAction>,
     pub mcp_activities: Vec<McpActivityRecord>,
@@ -229,6 +268,8 @@ impl DesktopSession {
                 control_mode: ControlMode::Human,
                 mcp_approval_mode: McpApprovalMode::Auto,
                 monitor_preset,
+                remote_monitors: Vec::new(),
+                active_monitor_index: 0,
                 clipboard_text: String::new(),
                 recorded_actions: Vec::new(),
                 mcp_activities: Vec::new(),
@@ -302,6 +343,8 @@ impl DesktopSession {
             control_mode: st.control_mode,
             mcp_approval_mode: st.mcp_approval_mode,
             monitor_preset: st.monitor_preset,
+            remote_monitors: st.remote_monitors.clone(),
+            active_monitor_index: st.active_monitor_index,
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -330,6 +373,8 @@ impl DesktopSession {
             control_mode: st.control_mode,
             mcp_approval_mode: st.mcp_approval_mode,
             monitor_preset: st.monitor_preset,
+            remote_monitors: st.remote_monitors.clone(),
+            active_monitor_index: st.active_monitor_index,
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -434,6 +479,36 @@ impl DesktopSession {
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
         });
+    }
+
+    pub fn select_monitor(&self, monitor_index: u32) -> bool {
+        let sent = self
+            .transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.select_monitor(monitor_index))
+            .unwrap_or(false);
+        if sent {
+            let label = {
+                let mut st = self.state.lock().unwrap();
+                st.active_monitor_index = monitor_index;
+                st.remote_monitors
+                    .iter()
+                    .find(|m| m.index == monitor_index)
+                    .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
+                    .unwrap_or_else(|| format!("Monitor {}", monitor_index + 1))
+            };
+            self.broadcast_event(SessionStreamEvent::AgentHud {
+                text: format!("Switching display: {label}"),
+                kind: "info".into(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: self.get_info(),
+            });
+        }
+        sent
     }
 
     pub fn request_resize(&self, width: u32, height: u32) -> (u32, u32) {
@@ -597,10 +672,142 @@ impl DesktopSession {
             return;
         }
         match self.host.protocol {
+            HostProtocol::Native => self.connect_direct_native_transport(),
             HostProtocol::Vnc => self.connect_direct_vnc_transport(),
             HostProtocol::Rdp => self.connect_direct_rdp_transport(),
             HostProtocol::Sandbox => {}
         }
+    }
+
+    fn connect_direct_native_transport(self: &Arc<Self>) {
+        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (handle, mut ev_rx) = connect_direct_native(self.host.clone());
+        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Native(handle));
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                let Some(sess) = weak.upgrade() else { break };
+                if sess.disposed.load(Ordering::Relaxed)
+                    || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                {
+                    break;
+                }
+                match ev {
+                    DirectNativeEvent::Ready {
+                        width,
+                        height,
+                        monitors,
+                        active_monitor,
+                        ..
+                    } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.width = width;
+                            st.height = height;
+                            st.remote_monitors = monitors;
+                            st.active_monitor_index = active_monitor;
+                            st.connected = true;
+                            st.connecting = false;
+                            st.last_error = None;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectNativeEvent::Frame(frame) => {
+                        sess.ingest_direct_frame(frame);
+                    }
+                    DirectNativeEvent::MonitorsChanged {
+                        monitors,
+                        active_monitor,
+                        width,
+                        height,
+                    } => {
+                        sess.width_atomic.store(width, Ordering::Relaxed);
+                        sess.height_atomic.store(height, Ordering::Relaxed);
+                        let label = monitors
+                            .iter()
+                            .find(|m| m.index == active_monitor)
+                            .map(|m| format!("{} ({}×{})", m.name, m.width, m.height))
+                            .unwrap_or_else(|| format!("Monitor {} ({}×{})", active_monitor + 1, width, height));
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.width = width;
+                            st.height = height;
+                            st.remote_monitors = monitors;
+                            st.active_monitor_index = active_monitor;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::AgentHud {
+                            text: format!("Active display: {label}"),
+                            kind: "info".into(),
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectNativeEvent::Clipboard(text) => {
+                        sess.state.lock().unwrap().clipboard_text = text.clone();
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                    }
+                    DirectNativeEvent::FileTransferAck {
+                        filename,
+                        ok,
+                        saved_path,
+                        error,
+                    } => {
+                        let (text, kind) = if ok {
+                            let dest = saved_path
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("remote host");
+                            (format!("Delivered to remote PC: {filename} ({dest})"), "info")
+                        } else {
+                            (
+                                format!(
+                                    "Remote file delivery failed ({filename}): {}",
+                                    error.as_deref().unwrap_or("unknown error")
+                                ),
+                                "warning",
+                            )
+                        };
+                        sess.broadcast_event(SessionStreamEvent::AgentHud {
+                            text,
+                            kind: kind.into(),
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
+                    }
+                    DirectNativeEvent::Error(err) => {
+                        tracing::warn!("Direct Native session {} error: {err}", sess.id);
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                            st.last_error = Some(err);
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
+                    DirectNativeEvent::Closed => {
+                        *sess.transport_handle.lock().unwrap() = None;
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            st.connected = false;
+                            st.connecting = false;
+                        }
+                        *sess.browser_stream_tx.lock().unwrap() = None;
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     fn ingest_direct_frame(&self, frame: Arc<RgbaFrame>) {
@@ -630,7 +837,7 @@ impl DesktopSession {
     fn connect_direct_vnc_transport(self: &Arc<Self>) {
         let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (handle, mut ev_rx) = connect_direct_vnc(self.host.clone());
-        *self.transport_handle.lock().unwrap() = Some(TransportHandle::DirectVnc(handle));
+        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Vnc(handle));
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -713,7 +920,7 @@ impl DesktopSession {
         rdp_host.width = Some(w);
         rdp_host.height = Some(h);
         let (handle, mut ev_rx) = connect_direct_rdp(rdp_host);
-        *self.transport_handle.lock().unwrap() = Some(TransportHandle::DirectRdp(handle));
+        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Rdp(handle));
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -836,6 +1043,35 @@ impl DesktopSession {
         let cx = x.clamp(0, w as i32 - 1);
         let cy = y.clamp(0, h as i32 - 1);
         self.send_mouse_to_target(cx, cy, mask);
+    }
+
+    /// Lock-free (on `self.state`) human mouse wheel forwarding for GPUI viewport.
+    /// `delta_y` uses Win32 `MOUSEEVENTF_WHEEL` sign convention (`+120` = scroll up, `-120` = scroll down).
+    pub fn send_human_wheel(&self, x: i32, y: i32, mask: i32, delta_y: i16, delta_x: i16) {
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Relaxed));
+        if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
+            return;
+        }
+        let (w, h) = self.dimensions();
+        let cx = x.clamp(0, w as i32 - 1);
+        let cy = y.clamp(0, h as i32 - 1);
+        let handled = self
+            .transport_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|h| h.send_wheel(cx, cy, mask.max(0) as u32, delta_y, delta_x))
+            .unwrap_or(false);
+        if !handled && delta_y != 0 {
+            let wheel_bit = if delta_y > 0 { 8 } else { 16 };
+            let ticks = (delta_y.unsigned_abs() / 120).clamp(1, 5);
+            for _ in 0..ticks {
+                self.send_mouse_to_target(cx, cy, mask | wheel_bit);
+                self.send_mouse_to_target(cx, cy, mask);
+            }
+        }
     }
 
     /// Lock-free (on `self.state`) human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
@@ -1795,15 +2031,29 @@ impl DesktopSession {
             DesktopAction::Scroll { x, y, delta_y } => {
                 let cx = clamp_x(*x);
                 let cy = clamp_y(*y);
-                let mask = if *delta_y < 0 { 8 } else { 16 };
                 let raw_ticks = (delta_y.abs() as f64 / 100.0).round() as u32;
                 let ticks = if raw_ticks == 0 { 3 } else { raw_ticks }.clamp(1, 10);
                 self.broadcast_cursor(cx, cy, "scroll", &label);
-                for _ in 0..ticks {
-                    self.send_mouse_to_target(cx, cy, mask);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    self.send_mouse_to_target(cx, cy, 0);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                let native_wheel_delta = if *delta_y < 0 {
+                    (ticks as i16).saturating_mul(120)
+                } else {
+                    -(ticks as i16).saturating_mul(120)
+                };
+                let sent_native = self
+                    .transport_handle
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|h| h.send_wheel(cx, cy, 0, native_wheel_delta, 0))
+                    .unwrap_or(false);
+                if !sent_native {
+                    let mask = if *delta_y < 0 { 8 } else { 16 };
+                    for _ in 0..ticks {
+                        self.send_mouse_to_target(cx, cy, mask);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        self.send_mouse_to_target(cx, cy, 0);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
                 }
             }
             DesktopAction::TypeText {
@@ -2218,6 +2468,9 @@ impl DesktopSession {
         let target_path = dir.join(&clean);
         fs::write(&target_path, content).map_err(|e| format!("Failed writing file: {e}"))?;
         let meta = fs::metadata(&target_path).map_err(|e| format!("Stat failed: {e}"))?;
+        if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            let _ = handle.send_file(clean.clone(), content.to_vec());
+        }
         Ok(self.finish_transferred_file_info(clean, target_path, meta))
     }
 
@@ -2241,6 +2494,9 @@ impl DesktopSession {
         let meta = tokio::fs::metadata(&target_path)
             .await
             .map_err(|e| format!("Stat failed: {e}"))?;
+        if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+            let _ = handle.send_file(clean.clone(), content);
+        }
         Ok(self.finish_transferred_file_info(clean, target_path, meta))
     }
 

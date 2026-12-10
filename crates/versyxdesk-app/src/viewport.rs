@@ -334,14 +334,25 @@ pub fn render_viewport(
             };
             let delta = evt.delta.pixel_delta(px(24.));
             let dy: f32 = delta.y.into();
-            if dy.abs() > 0.5 {
-                let bit = if dy > 0.0 { 8i32 } else { 16i32 };
-                let ticks = (dy.abs() / 24.0).round().clamp(1.0, 5.0) as u32;
+            let dx: f32 = delta.x.into();
+            if dy.abs() > 0.5 || dx.abs() > 0.5 {
+                let wheel_y = if dy.abs() > 0.5 {
+                    let scaled = (dy / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16;
+                    if scaled == 0 {
+                        if dy > 0.0 { 120 } else { -120 }
+                    } else {
+                        scaled
+                    }
+                } else {
+                    0
+                };
+                let wheel_x = if dx.abs() > 0.5 {
+                    (dx / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16
+                } else {
+                    0
+                };
                 let base = i32::from(this.pressed_mouse_mask);
-                for _ in 0..ticks {
-                    s.send_human_mouse(rx, ry, base | bit);
-                    s.send_human_mouse(rx, ry, base);
-                }
+                s.send_human_wheel(rx, ry, base, wheel_y, wheel_x);
                 // Stop propagation so scrolling the remote PC does not double-scroll 1:1 viewport!
                 cx.stop_propagation();
             }
@@ -738,6 +749,9 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_muted())
                                     .child(match info.protocol {
+                                        HostProtocol::Native => {
+                                            "Establishing encrypted VersyxDesk Native (TLS 1.3) stream"
+                                        }
                                         HostProtocol::Vnc => "Negotiating direct RFB/VNC handshake",
                                         HostProtocol::Rdp => {
                                             "Negotiating direct RDP (TLS / CredSSP) handshake"

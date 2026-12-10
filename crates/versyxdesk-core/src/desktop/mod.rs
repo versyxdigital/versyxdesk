@@ -1,9 +1,11 @@
 pub mod canvas;
+pub mod direct_native;
 pub mod direct_rdp;
 pub mod direct_vnc;
 pub mod framebuffer;
 pub mod guardrails;
 pub mod keysyms;
+pub mod native_proto;
 pub mod protocol;
 pub mod sandbox;
 pub mod session_manager;

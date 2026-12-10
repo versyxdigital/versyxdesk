@@ -41,6 +41,7 @@ pub fn router() -> Router<()> {
         )
         .route("/api/sessions/{id}/clipboard", post(set_clipboard))
         .route("/api/sessions/{id}/resize", post(resize_session))
+        .route("/api/sessions/{id}/monitor", post(select_monitor))
         .route("/api/sessions/{id}/monitor-preset", post(set_monitor_preset))
         .route(
             "/api/sessions/{id}/actions",
@@ -444,6 +445,29 @@ async fn resize_session(
     (
         StatusCode::OK,
         Json(json!({ "width": w, "height": h, "session": sess.get_info() })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectMonitorBody {
+    monitor_index: u32,
+}
+
+async fn select_monitor(
+    Path(id): Path<String>,
+    Json(body): Json<SelectMonitorBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    let switched = sess.select_monitor(body.monitor_index);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": switched, "session": sess.get_info() })),
     )
 }
 

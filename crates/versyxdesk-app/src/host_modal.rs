@@ -21,6 +21,7 @@ pub fn render_host_modal(
 
     let is_edit = wb.host_modal_edit_id.is_some();
     let is_rdp = wb.host_modal_protocol == HostProtocol::Rdp;
+    let is_native = wb.host_modal_protocol == HostProtocol::Native;
     let res_presets: [(&str, &str, &str); 4] = [
         ("1280×720", "1280", "720"),
         ("1440×900", "1440", "900"),
@@ -115,7 +116,7 @@ pub fn render_host_modal(
                                                 div()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .text_color(theme::text_muted())
-                                                    .child("Direct native RDP or VNC connection"),
+                                                    .child("Versyx Native (DXGI), Direct RDP, or Direct VNC"),
                                             ),
                                     ),
                             )
@@ -193,21 +194,60 @@ pub fn render_host_modal(
                                                     .gap_2()
                                                     .child(protocol_pill(
                                                         0,
-                                                        "RDP (Windows Native)",
+                                                        "Versyx Native",
+                                                        HostProtocol::Native,
+                                                        wb.host_modal_protocol,
+                                                        "4685",
+                                                        cx,
+                                                    ))
+                                                    .child(protocol_pill(
+                                                        1,
+                                                        "Direct RDP",
                                                         HostProtocol::Rdp,
                                                         wb.host_modal_protocol,
                                                         "3389",
                                                         cx,
                                                     ))
                                                     .child(protocol_pill(
-                                                        1,
-                                                        "VNC (Direct RFB)",
+                                                        2,
+                                                        "Direct VNC",
                                                         HostProtocol::Vnc,
                                                         wb.host_modal_protocol,
                                                         "5900",
                                                         cx,
                                                     )),
                                             ))
+                                            .when(is_native, |col| {
+                                                col.child(
+                                                    div()
+                                                        .px(px(11.))
+                                                        .py(px(8.))
+                                                        .rounded_lg()
+                                                        .bg(theme::signal_live_bg())
+                                                        .border_1()
+                                                        .border_color(theme::signal_live_border())
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .size(px(7.))
+                                                                .rounded_full()
+                                                                .bg(theme::signal_live()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(px(theme::TEXT_XS))
+                                                                .text_color(theme::signal_live_text())
+                                                                .child(
+                                                                    "Run VersyxDesk-Host.exe on the target Windows PC and paste its Access Token below. Streams at 60 FPS over TLS 1.3 with zero VNC/RDP setup.",
+                                                                ),
+                                                        ),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .flex()
@@ -251,7 +291,11 @@ pub fn render_host_modal(
                                                         )))
                                                     })
                                                     .child(div().flex_1().min_w_0().child(field_group(
-                                                        "Password",
+                                                        if is_native {
+                                                            "Host Access Token / Password"
+                                                        } else {
+                                                            "Password"
+                                                        },
                                                         theme::styled_secret_input(
                                                             &wb.host_modal_inputs.password,
                                                         ),
@@ -302,124 +346,98 @@ pub fn render_host_modal(
                                                     ]),
                                                 ))
                                             })
-                                            .when_some(wb.host_modal_error.as_ref(), |col, err| {
-                                                col.child(
+                                            .when(!is_native, |col| {
+                                                col.child(field_group(
+                                                    "Display Resolution",
                                                     div()
-                                                        .px(px(10.))
-                                                        .py(px(8.))
-                                                        .rounded_lg()
-                                                        .bg(theme::rose_bg())
-                                                        .border_1()
-                                                        .border_color(theme::rose_border())
                                                         .flex()
-                                                        .items_center()
+                                                        .flex_col()
                                                         .gap_2()
                                                         .child(
-                                                            Icon::new(IconName::TriangleAlert)
-                                                                .size(px(14.))
-                                                                .text_color(theme::rose_400())
-                                                                .flex_none(),
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .gap(px(6.))
+                                                                .children(
+                                                                    res_presets.into_iter().enumerate().map(
+                                                                        |(ix, (lbl, w, h))| {
+                                                                            div()
+                                                                                .id(("hm-res", ix))
+                                                                                .px(px(9.))
+                                                                                .py(px(4.))
+                                                                                .rounded_md()
+                                                                                .bg(theme::bg_pill())
+                                                                                .border_1()
+                                                                                .border_color(theme::border_hairline())
+                                                                                .font_family(theme::MONO_FONT)
+                                                                                .text_size(px(theme::TEXT_XS))
+                                                                                .text_color(theme::text_secondary())
+                                                                                .cursor_pointer()
+                                                                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                                                                .on_click(cx.listener(
+                                                                                    move |this, _, window, cx| {
+                                                                                        this.host_modal_inputs
+                                                                                            .width
+                                                                                            .update(cx, |s, cx| {
+                                                                                                s.set_value(
+                                                                                                    w.to_string(),
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                )
+                                                                                            });
+                                                                                        this.host_modal_inputs
+                                                                                            .height
+                                                                                            .update(cx, |s, cx| {
+                                                                                                s.set_value(
+                                                                                                    h.to_string(),
+                                                                                                    window,
+                                                                                                    cx,
+                                                                                                )
+                                                                                            });
+                                                                                    },
+                                                                                ))
+                                                                                .child(lbl)
+                                                                        },
+                                                                    ),
+                                                                ),
                                                         )
                                                         .child(
                                                             div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .text_size(px(theme::TEXT_XS))
-                                                                .text_color(theme::rose_200())
-                                                                .child(err.clone()),
+                                                                .flex()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div().flex_1().min_w_0().child(
+                                                                        field_group(
+                                                                            "Width (px)",
+                                                                            theme::styled_input(
+                                                                                &wb.host_modal_inputs.width,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div().flex_1().min_w_0().child(
+                                                                        field_group(
+                                                                            "Height (px)",
+                                                                            theme::styled_input(
+                                                                                &wb.host_modal_inputs.height,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div().w(px(100.)).flex_none().child(
+                                                                        field_group(
+                                                                            "DPI",
+                                                                            theme::styled_input(
+                                                                                &wb.host_modal_inputs.dpi,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
                                                         ),
-                                                )
+                                                ))
                                             })
-                                            .child(field_group(
-                                                "Display Resolution",
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_wrap()
-                                                            .gap(px(6.))
-                                                            .children(
-                                                                res_presets.into_iter().enumerate().map(
-                                                                    |(ix, (lbl, w, h))| {
-                                                                        div()
-                                                                            .id(("hm-res", ix))
-                                                                            .px(px(9.))
-                                                                            .py(px(4.))
-                                                                            .rounded_md()
-                                                                            .bg(theme::bg_pill())
-                                                                            .border_1()
-                                                                            .border_color(theme::border_hairline())
-                                                                            .font_family(theme::MONO_FONT)
-                                                                            .text_size(px(theme::TEXT_XS))
-                                                                            .text_color(theme::text_secondary())
-                                                                            .cursor_pointer()
-                                                                            .hover(|s| s.bg(theme::bg_pill_hover()))
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, window, cx| {
-                                                                                    this.host_modal_inputs
-                                                                                        .width
-                                                                                        .update(cx, |s, cx| {
-                                                                                            s.set_value(
-                                                                                                w.to_string(),
-                                                                                                window,
-                                                                                                cx,
-                                                                                            )
-                                                                                        });
-                                                                                    this.host_modal_inputs
-                                                                                        .height
-                                                                                        .update(cx, |s, cx| {
-                                                                                            s.set_value(
-                                                                                                h.to_string(),
-                                                                                                window,
-                                                                                                cx,
-                                                                                            )
-                                                                                        });
-                                                                                },
-                                                                            ))
-                                                                            .child(lbl)
-                                                                    },
-                                                                ),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .gap_2()
-                                                            .child(
-                                                                div().flex_1().min_w_0().child(
-                                                                    field_group(
-                                                                        "Width (px)",
-                                                                        theme::styled_input(
-                                                                            &wb.host_modal_inputs.width,
-                                                                        ),
-                                                                    ),
-                                                                ),
-                                                            )
-                                                            .child(
-                                                                div().flex_1().min_w_0().child(
-                                                                    field_group(
-                                                                        "Height (px)",
-                                                                        theme::styled_input(
-                                                                            &wb.host_modal_inputs.height,
-                                                                        ),
-                                                                    ),
-                                                                ),
-                                                            )
-                                                            .child(
-                                                                div().w(px(100.)).flex_none().child(
-                                                                    field_group(
-                                                                        "DPI",
-                                                                        theme::styled_input(
-                                                                            &wb.host_modal_inputs.dpi,
-                                                                        ),
-                                                                    ),
-                                                                ),
-                                                            ),
-                                                    ),
-                                            ))
                                             .when(is_rdp, |col| {
                                                 col.child(
                                                     div()
@@ -616,11 +634,22 @@ fn protocol_pill(
                 .trim()
                 .to_string();
             this.host_modal_protocol = proto;
-            // Only auto-switch port if blank or still on standard RDP/VNC default
-            if cur_port.is_empty() || cur_port == "3389" || cur_port == "5900" {
+            // Only auto-switch port if blank or still on a standard default
+            if cur_port.is_empty() || cur_port == "4685" || cur_port == "3389" || cur_port == "5900"
+            {
                 this.host_modal_inputs
                     .port
                     .update(cx, |s, cx| s.set_value(default_port.to_string(), window, cx));
+            }
+            if this.host_modal_edit_id.is_none() {
+                let placeholder = if proto == HostProtocol::Native {
+                    "VXD-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)"
+                } else {
+                    "Password"
+                };
+                this.host_modal_inputs
+                    .password
+                    .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
             }
             cx.notify();
         }))

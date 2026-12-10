@@ -21,7 +21,7 @@ fn main() {
         res.set("InternalName", "versyxdesk");
         res.set(
             "Comments",
-            "Native Windows GPUI remote desktop workbench (Direct VNC & Direct RDP) with AI co-pilot and MCP server by Versyx Digital.",
+            "Native Windows GPUI remote desktop workbench (Versyx Native DXGI, Direct RDP & Direct VNC) with AI co-pilot and MCP server by Versyx Digital.",
         );
         if let Err(err) = res.compile() {
             panic!("Failed compiling Windows EXE icon & version resources: {err}");

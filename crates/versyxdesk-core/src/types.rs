@@ -5,9 +5,22 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostProtocol {
+    Native,
     Rdp,
     Vnc,
     Sandbox,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,6 +778,10 @@ pub struct SessionInfo {
     pub clipboard_text: String,
     pub recorded_action_count: usize,
     pub timeline_count: usize,
+    #[serde(default)]
+    pub remote_monitors: Vec<MonitorInfo>,
+    #[serde(default)]
+    pub active_monitor_index: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

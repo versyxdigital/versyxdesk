@@ -1,12 +1,13 @@
 # AGENTS.md — VersyxDesk Engineering & Agent Guide
 
-This guide covers development of **VersyxDesk**, the native pure-Rust remote desktop & AI workbench by **Versyx Digital** (`https://versyx.digital/branding.html`), built as a 2-crate Cargo workspace (`crates/versyxdesk-core` + `crates/versyxdesk-app`).
+This guide covers development of **VersyxDesk**, the native pure-Rust remote desktop & AI workbench by **Versyx Digital** (`https://versyx.digital/branding.html`), built as a 3-crate Cargo workspace (`crates/versyxdesk-core` + `crates/versyxdesk-host` + `crates/versyxdesk-app`).
 
 ---
 
 ## 1. Architecture Overview
 
 - `crates/versyxdesk-core`: Pure-Rust engine with zero GUI dependencies + headless `versyxdesk-server` binary.
+  - `desktop::native_proto` & `desktop::direct_native`: Encrypted TLS 1.3 + HMAC-SHA256 native VersyxDesk transport (default port `4685`) with GPU `MoveRect`s, hybrid LZ4/JPEG dirty-tile streaming, live multi-monitor switching, smooth mouse wheels, real-time clipboard sync, and direct file push.
   - `desktop::direct_vnc`: Native pure-Rust RFB 3.3/3.7/3.8 client (VNCAuth DES, Tight Security 16, Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw, ExtendedDesktopSize, clipboard).
   - `desktop::direct_rdp`: Native pure-Rust RDP client (IronRDP + Windows SChannel TLS + CredSSP/NLA + DisplayControl + Cliprdr + Unicode/scancode input + PDU coalescing).
   - `desktop::sandbox`: Interactive built-in Windows 11 Simulator (`SandboxDesktopSession`).
@@ -15,6 +16,7 @@ This guide covers development of **VersyxDesk**, the native pure-Rust remote des
   - `desktop::session_manager`: Persistent sessions (`DesktopSession`), headless capture, clipboard paste + restore, 1–8 step `execute_action_sequence`, MCP Co-Pilot gate, 120-frame JPEG DVR timeline, 25 MB file staging.
   - `agent`: Providers (`anthropic`, `openai-sub` PKCE/Device/Codex/API key, `ollama`, `local-harness`) and Autonomous/Co-Pilot/Ask loop + MCP Native fast path.
   - `mcp` & `server`: Embedded `axum` REST API (`/api/*`), WebSockets (`/ws/stream`, `/ws/events`), and Streamable HTTP JSON-RPC 2.0 `/mcp` (`versyxdesk`, 16 desktop tools, `x-versyxdesk-session`).
+- `crates/versyxdesk-host`: Standalone zero-config Windows streaming agent (`versyxdesk-host.exe`, default port `4685`) using DXGI Desktop Duplication (+ automatic GDI fallback), Win32 `SendInput` (virtual-desktop multi-monitor mouse/wheel + layout-independent Unicode & scancode keyboard), `GetClipboardSequenceNumber` clipboard sync, and direct incoming file delivery (`Desktop\VersyxDesk Transfers`). Works on Windows Home & Pro with zero VNC/RDP server setup.
 - `crates/versyxdesk-app`: Native Windows desktop workbench (`versyxdesk.exe`) built with **GPUI** + **gpui-component**, official **Versyx Digital** monochrome branding (Geist + Geist Mono bundled fonts, exact `versyx-mark.svg` geometry), custom GFM Markdown renderer (`markdown.rs`), embedding `versyxdesk-core` in-process and running the `axum` HTTP/WS/MCP server on a background `tokio` runtime.
 
 ---
@@ -27,6 +29,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
 cargo run -p versyxdesk-core --bin versyxdesk-server
+cargo run -p versyxdesk-host --bin versyxdesk-host
 cargo run -p versyxdesk-app --bin versyxdesk
 ```
 

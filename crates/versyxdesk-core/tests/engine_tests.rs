@@ -1739,3 +1739,417 @@ fn direct_rdp_extended_scancodes_and_guardrail_aliases() {
     assert_eq!(normalize_hotkey_signature("Ctrl + PgUp"), "ctrl+pageup");
     assert_eq!(normalize_hotkey_signature("Shift + ArrowDown"), "shift+down");
 }
+
+#[test]
+fn native_proto_hmac_and_filename_security() {
+    use versyxdesk_core::desktop::native_proto::{
+        compute_auth_hmac, sanitize_native_filename, verify_auth_hmac,
+    };
+
+    let nonce = [0xABu8; 32];
+    let other_nonce = [0xCDu8; 32];
+    let proof = compute_auth_hmac("VXD-TEST-9942-ABCD", &nonce);
+    assert!(verify_auth_hmac("VXD-TEST-9942-ABCD", &nonce, &proof));
+    assert!(!verify_auth_hmac("VXD-WRONG-TOKEN", &nonce, &proof));
+    assert!(!verify_auth_hmac("VXD-TEST-9942-ABCD", &other_nonce, &proof));
+
+    assert_eq!(sanitize_native_filename("report_2026.pdf").unwrap(), "report_2026.pdf");
+    assert!(sanitize_native_filename(r"C:\evil\path\notes.txt").is_err());
+    assert!(sanitize_native_filename("../secret.txt").is_err());
+    assert!(sanitize_native_filename("..").is_err());
+    assert!(sanitize_native_filename("CON.txt").is_err());
+    assert!(sanitize_native_filename("LPT1").is_err());
+    assert!(sanitize_native_filename("trailing.").is_err());
+    assert!(sanitize_native_filename("trailing ").is_err());
+}
+
+#[test]
+fn native_proto_dirty_tiles_lz4_jpeg_and_overlapping_move_rect() {
+    use versyxdesk_core::desktop::native_proto::{
+        MoveRect, NativeFrameUpdate, TileEncoding, apply_frame_update_to_rgba,
+        encode_dirty_tile_from_bgra,
+    };
+
+    // 1. Small UI tile (64x64 = 4,096 px <= 65,536) -> lossless LZ4 RGBA roundtrip from BGRA pitch
+    let w = 64u32;
+    let h = 64u32;
+    let pitch = (w as usize * 4) + 16; // padded row pitch like DXGI staging texture
+    let mut bgra = vec![0u8; pitch * h as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let off = y * pitch + x * 4;
+            // Solid accent block at (10..26, 10..26) in BGRA -> RGBA (240, 120, 30, 255)
+            if (10..26).contains(&x) && (10..26).contains(&y) {
+                bgra[off] = 30; // B
+                bgra[off + 1] = 120; // G
+                bgra[off + 2] = 240; // R
+                bgra[off + 3] = 255; // A
+            } else {
+                bgra[off] = 15;
+                bgra[off + 1] = 25;
+                bgra[off + 2] = 35;
+                bgra[off + 3] = 255;
+            }
+        }
+    }
+    let tile = encode_dirty_tile_from_bgra(&bgra, pitch, w, h, 0, 0, w, h, 82).unwrap();
+    assert_eq!(tile.encoding, TileEncoding::Lz4Rgba);
+
+    let mut fb = vec![0u8; (w * h * 4) as usize];
+    let mut cur_w = w;
+    let mut cur_h = h;
+    apply_frame_update_to_rgba(
+        &mut fb,
+        &mut cur_w,
+        &mut cur_h,
+        &NativeFrameUpdate {
+            seq: 1,
+            width: w,
+            height: h,
+            monitor_index: 0,
+            moves: vec![],
+            tiles: vec![tile],
+        },
+    )
+    .unwrap();
+    let px_off = ((15 * w + 15) * 4) as usize;
+    assert_eq!(&fb[px_off..px_off + 4], &[240, 120, 30, 255]);
+
+    // 2. Overlapping MoveRect shifting the 16x16 block right & down by +4 px (overlaps source!)
+    apply_frame_update_to_rgba(
+        &mut fb,
+        &mut cur_w,
+        &mut cur_h,
+        &NativeFrameUpdate {
+            seq: 2,
+            width: w,
+            height: h,
+            monitor_index: 0,
+            moves: vec![MoveRect {
+                src_x: 10,
+                src_y: 10,
+                dst_x: 14,
+                dst_y: 14,
+                w: 16,
+                h: 16,
+            }],
+            tiles: vec![],
+        },
+    )
+    .unwrap();
+    let shifted_off = ((28 * w + 28) * 4) as usize;
+    assert_eq!(&fb[shifted_off..shifted_off + 4], &[240, 120, 30, 255]);
+
+    // 3. Large motion tile (400x300 = 120,000 px > 65,536) -> JPEG encoding
+    let lw = 400u32;
+    let lh = 300u32;
+    let lbgra = vec![128u8; (lw * lh * 4) as usize];
+    let ltile = encode_dirty_tile_from_bgra(&lbgra, (lw * 4) as usize, lw, lh, 0, 0, lw, lh, 80).unwrap();
+    assert_eq!(ltile.encoding, TileEncoding::Jpeg);
+}
+
+#[tokio::test]
+async fn direct_native_tls_end_to_end_live_session() {
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, FileTransferAckPayload, MonitorsChangedPayload, NATIVE_PROTOCOL_VERSION,
+        NativeFrameUpdate, NativeMessage, ServerHelloPayload, build_server_tls_config,
+        encode_dirty_tile_from_bgra, load_or_generate_host_cert, read_native_message,
+        verify_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-native-tls-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, fp) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    assert!(fp.contains(':'));
+    let server_tls = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(server_tls);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-E2E-7721-TEST".to_string();
+
+    let (server_log_tx, mut server_log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let server_secret = secret.clone();
+    let server_task = tokio::spawn(async move {
+        // Expect 2 connections: #1 bad token (rejected), #2 valid token (full session)
+        for conn_num in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (mut reader, mut writer) = tokio::io::split(tls);
+            let nonce = [0x33u8 + conn_num as u8; 32];
+            let monitors = vec![
+                MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 64,
+                    height: 48,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                },
+                MonitorInfo {
+                    index: 1,
+                    name: "Display 2".into(),
+                    width: 80,
+                    height: 60,
+                    x: 64,
+                    y: 0,
+                    primary: false,
+                },
+            ];
+
+            write_native_message(
+                &mut writer,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: "MockNativePC".into(),
+                    nonce,
+                    monitors: monitors.clone(),
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let auth = match read_native_message(&mut reader).await.unwrap() {
+                NativeMessage::ClientAuth(c) => c,
+                other => panic!("Expected ClientAuth, got {other:?}"),
+            };
+
+            if !verify_auth_hmac(&server_secret, &nonce, &auth.hmac_sha256) {
+                write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(AuthResultPayload {
+                        ok: false,
+                        message: "Bad token".into(),
+                    }),
+                )
+                .await
+                .unwrap();
+                continue;
+            }
+
+            write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Send initial keyframe (solid emerald BGRA: B=94, G=197, R=34, A=255 -> RGBA 34,197,94,255)
+            let mut bgra = vec![0u8; 64 * 48 * 4];
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[94, 197, 34, 255]);
+            }
+            let tile = encode_dirty_tile_from_bgra(&bgra, 64 * 4, 64, 48, 0, 0, 64, 48, 82).unwrap();
+            write_native_message(
+                &mut writer,
+                &NativeMessage::FrameUpdate(NativeFrameUpdate {
+                    seq: 1,
+                    width: 64,
+                    height: 48,
+                    monitor_index: 0,
+                    moves: vec![],
+                    tiles: vec![tile],
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Process inbound commands until client closes
+            while let Ok(msg) = read_native_message(&mut reader).await {
+                match msg {
+                    NativeMessage::MouseEvent {
+                        x,
+                        y,
+                        button_mask,
+                        wheel_delta_y,
+                        ..
+                    } => {
+                        let _ = server_log_tx.send(format!(
+                            "mouse:{x},{y},{button_mask},{wheel_delta_y}"
+                        ));
+                    }
+                    NativeMessage::KeyEvent { keysym, pressed } => {
+                        let _ = server_log_tx.send(format!("key:{keysym},{pressed}"));
+                    }
+                    NativeMessage::ClipboardSet(txt) => {
+                        let _ = server_log_tx.send(format!("clip:{txt}"));
+                        write_native_message(
+                            &mut writer,
+                            &NativeMessage::ClipboardUpdate(format!("echo:{txt}")),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    NativeMessage::SelectMonitor(idx) => {
+                        let _ = server_log_tx.send(format!("mon:{idx}"));
+                        write_native_message(
+                            &mut writer,
+                            &NativeMessage::MonitorsChanged(MonitorsChangedPayload {
+                                monitors: monitors.clone(),
+                                active_monitor: idx,
+                                width: 80,
+                                height: 60,
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    NativeMessage::FileUpload { filename, data } => {
+                        let _ = server_log_tx.send(format!("file:{filename}:{}", data.len()));
+                        write_native_message(
+                            &mut writer,
+                            &NativeMessage::FileTransferAck(FileTransferAckPayload {
+                                filename,
+                                ok: true,
+                                saved_path: Some("C:\\Users\\Test\\Desktop\\VersyxDesk Transfers\\hello.txt".into()),
+                                error: None,
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    NativeMessage::Ping(seq) => {
+                        let _ = write_native_message(&mut writer, &NativeMessage::Pong(seq)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let make_host = |pw: &str| HostConfig {
+        id: "native-e2e".into(),
+        name: "MockNativePC".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(pw.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 1. Bad token must be rejected cleanly with DirectNativeEvent::Error
+    let (_bad_h, mut bad_rx) = connect_direct_native(make_host("WRONG-TOKEN"));
+    let first_bad = tokio::time::timeout(std::time::Duration::from_secs(5), bad_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match first_bad {
+        DirectNativeEvent::Error(e) => assert!(e.contains("Bad token"), "unexpected error: {e}"),
+        other => panic!("Expected auth error on bad token, got {other:?}"),
+    }
+
+    // 2. Valid token succeeds, receives Ready + RGBA Frame, and round-trips all controls
+    let (handle, mut ev_rx) = connect_direct_native(make_host(&secret));
+    let mut got_ready = false;
+    let mut got_frame = false;
+    let mut got_clip = false;
+    let mut got_mon = false;
+    let mut got_file_ack = false;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+        else {
+            break;
+        };
+        match ev {
+            DirectNativeEvent::Ready {
+                width,
+                height,
+                monitors,
+                active_monitor,
+                ..
+            } => {
+                assert_eq!((width, height), (64, 48));
+                assert_eq!(monitors.len(), 2);
+                assert_eq!(active_monitor, 0);
+                got_ready = true;
+            }
+            DirectNativeEvent::Frame(f) => {
+                assert_eq!((f.width, f.height), (64, 48));
+                assert_eq!(&f.data[0..4], &[34, 197, 94, 255]);
+                got_frame = true;
+                // Now exercise mouse wheel, key, clipboard, monitor select, and file upload
+                handle.send_wheel(20, 15, 1, 120, 0);
+                handle.send_key(keysym::ENTER, true);
+                handle.send_clipboard("hello-native");
+                handle.select_monitor(1);
+                handle.send_file("hello.txt".into(), b"Versyx Native!".to_vec());
+            }
+            DirectNativeEvent::Clipboard(t) => {
+                assert_eq!(t, "echo:hello-native");
+                got_clip = true;
+            }
+            DirectNativeEvent::MonitorsChanged {
+                active_monitor,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!((active_monitor, width, height), (1, 80, 60));
+                got_mon = true;
+            }
+            DirectNativeEvent::FileTransferAck { filename, ok, .. } => {
+                assert_eq!(filename, "hello.txt");
+                assert!(ok);
+                got_file_ack = true;
+            }
+            DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
+            DirectNativeEvent::Closed => break,
+        }
+        if got_ready && got_frame && got_clip && got_mon && got_file_ack {
+            break;
+        }
+    }
+
+    assert!(got_ready && got_frame && got_clip && got_mon && got_file_ack);
+    handle.close();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+
+    let mut received = Vec::new();
+    while let Ok(item) = server_log_rx.try_recv() {
+        received.push(item);
+    }
+    assert!(received.contains(&"mouse:20,15,1,120".to_string()));
+    assert!(received.contains(&format!("key:{},true", keysym::ENTER)));
+    assert!(received.contains(&"clip:hello-native".to_string()));
+    assert!(received.contains(&"mon:1".to_string()));
+    assert!(received.contains(&"file:hello.txt:14".to_string()));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

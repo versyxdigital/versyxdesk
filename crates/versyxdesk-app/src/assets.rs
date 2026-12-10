@@ -41,7 +41,6 @@ impl AssetSource for VersyxAssets {
 }
 
 /// Custom Lucide SVG icons bundled directly in `versyxdesk-app`.
-#[allow(dead_code)] // Remove once topbar/update_modal reference all variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersyxIcon {
     CircleHelp,

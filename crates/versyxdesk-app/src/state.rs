@@ -23,6 +23,10 @@ use versyxdesk_core::types::{
     ResizeMethod, SanitizedConfig, SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
     TransferredFileInfo, TypeMethod,
 };
+use versyxdesk_core::updater::{
+    self, DownloadProgress, DownloadStage, InstallEligibility, StagedUpdate, UpdateCheckOutcome,
+    UpdateReleaseInfo, UpdateTarget,
+};
 use gpui::{
     App, AppContext as _, Bounds, Context, Corners, Entity, FocusHandle, Focusable as _,
     IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
@@ -44,6 +48,34 @@ pub enum BannerKind {
     Success,
     Info,
     Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate {
+        latest_version: Option<String>,
+    },
+    Available {
+        release: UpdateReleaseInfo,
+    },
+    Downloading {
+        release: UpdateReleaseInfo,
+        progress: DownloadProgress,
+        save_only: bool,
+    },
+    ReadyToInstall {
+        release: UpdateReleaseInfo,
+        staged: StagedUpdate,
+    },
+    Installing {
+        release: UpdateReleaseInfo,
+    },
+    Error {
+        message: String,
+        release: Option<UpdateReleaseInfo>,
+    },
 }
 
 /// Dedicated GPUI view entity for the live remote desktop video surface.
@@ -292,6 +324,17 @@ pub struct VersyxDeskWorkbench {
     pub clipboard_popover_open: bool,
     pub display_popover_open: bool,
     pub host_switcher_open: bool,
+    pub help_popover_open: bool,
+
+    // Client update system state
+    pub update_modal_open: bool,
+    pub update_state: UpdateUiState,
+    pub update_etag: Option<String>,
+    pub update_cached_release: Option<UpdateReleaseInfo>,
+    pub install_eligibility: InstallEligibility,
+    pub update_download_abort: Option<tokio::task::AbortHandle>,
+    update_check_generation: u64,
+    update_download_generation: u64,
 
     // Host modal state
     pub host_modal_open: bool,
@@ -578,6 +621,10 @@ impl VersyxDeskWorkbench {
             ProviderId::Ollama => ProvidersSubTab::Ollama,
         };
 
+        let check_updates_on_launch =
+            cfg.updates.check_on_launch && !updater::startup_update_check_disabled();
+        let install_eligibility = updater::current_install_eligibility();
+
         Self::start_background_loops(cx);
 
         let mut wb = Self {
@@ -635,6 +682,15 @@ impl VersyxDeskWorkbench {
             clipboard_popover_open: false,
             display_popover_open: false,
             host_switcher_open: false,
+            help_popover_open: false,
+            update_modal_open: false,
+            update_state: UpdateUiState::Idle,
+            update_etag: None,
+            update_cached_release: None,
+            install_eligibility,
+            update_download_abort: None,
+            update_check_generation: 0,
+            update_download_generation: 0,
             host_modal_open: false,
             host_modal_edit_id: None,
             host_modal_error: None,
@@ -794,6 +850,23 @@ impl VersyxDeskWorkbench {
         }
 
         wb.trigger_discovery(cx);
+
+        // Quiet background update check ~1.5s after launch (never pops modals, error toasts, or downloads).
+        if check_updates_on_launch {
+            let weak_update = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = weak_update.update(cx, |this, cx| {
+                    if matches!(this.update_state, UpdateUiState::Idle) {
+                        this.check_for_updates(false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+
         wb
     }
 
@@ -1506,11 +1579,15 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_modal_open || self.host_modal_open || self.dvr_zoom_open {
+            return;
+        }
         let was_focused = self.viewport_focus.is_focused(window);
         let had_popover = self.clipboard_popover_open
             || self.display_popover_open
             || self.host_switcher_open
-            || self.grid_popover_open;
+            || self.grid_popover_open
+            || self.help_popover_open;
         if !was_focused {
             window.focus(&self.viewport_focus);
         }
@@ -1559,12 +1636,14 @@ impl VersyxDeskWorkbench {
 
     pub fn has_active_overlay(&self) -> bool {
         self.host_modal_open
+            || self.update_modal_open
             || self.dvr_zoom_open
             || self.host_switcher_open
             || self.clipboard_popover_open
             || self.display_popover_open
             || self.grid_popover_open
             || self.grid_mode_dropdown_open
+            || self.help_popover_open
     }
 
     pub fn handle_viewport_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
@@ -1597,6 +1676,9 @@ impl VersyxDeskWorkbench {
         if self.dismiss_active_overlay(window, cx) {
             return true;
         }
+        if self.update_modal_open && matches!(self.update_state, UpdateUiState::Installing { .. }) {
+            return true;
+        }
         if let Some(ref run) = self.active_run
             && matches!(
                 run.status,
@@ -1618,6 +1700,11 @@ impl VersyxDeskWorkbench {
         if self.dvr_zoom_open {
             self.dvr_zoom_open = false;
             dismissed = true;
+        } else if self.update_modal_open {
+            if !matches!(self.update_state, UpdateUiState::Installing { .. }) {
+                self.update_modal_open = false;
+                dismissed = true;
+            }
         } else if self.host_modal_open {
             self.host_modal_open = false;
             self.host_modal_error = None;
@@ -1629,6 +1716,7 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
+            || self.help_popover_open
         {
             self.close_topbar_popovers();
             dismissed = true;
@@ -1653,6 +1741,7 @@ impl VersyxDeskWorkbench {
         self.grid_popover_open = false;
         self.grid_mode_dropdown_open = false;
         self.grid_dragging = GridColorDrag::None;
+        self.help_popover_open = false;
     }
 
     pub fn grid_rgb(&self) -> (u8, u8, u8) {
@@ -3061,5 +3150,458 @@ impl VersyxDeskWorkbench {
     /// (avoids `cmd.exe /c start` truncating OAuth query parameters at `&`).
     pub fn open_system_url(&self, url: &str, cx: &mut App) {
         cx.open_url(url);
+    }
+
+    // ==================== Client Update Lifecycle ====================
+
+    pub fn is_version_skipped(&self, version: &str) -> bool {
+        let Some(ref skipped) = self.sanitized_config.updates.skipped_version else {
+            return false;
+        };
+        let norm_skipped = skipped.trim().trim_start_matches(['v', 'V']);
+        let norm_ver = version.trim().trim_start_matches(['v', 'V']);
+        !norm_skipped.is_empty() && norm_skipped.eq_ignore_ascii_case(norm_ver)
+    }
+
+    /// Returns `true` when the Help (`?`) toolbar icon should show the subtle emerald dot.
+    pub fn has_visible_update_indicator(&self) -> bool {
+        match &self.update_state {
+            UpdateUiState::Available { release } => !self.is_version_skipped(&release.version),
+            UpdateUiState::ReadyToInstall { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Returns a human-readable warning when remote sessions or an AI agent run are currently active.
+    pub fn active_work_warning_summary(&self) -> Option<String> {
+        let session_count = self.sessions.len().max(usize::from(self.active_session.is_some()));
+        let agent_running = self
+            .active_run
+            .as_ref()
+            .is_some_and(|r| {
+                matches!(
+                    r.status,
+                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+                )
+            });
+
+        match (session_count > 0, agent_running) {
+            (true, true) => Some(format!(
+                "{session_count} active remote session{} and an active AI agent run are in progress.",
+                if session_count == 1 { "" } else { "s" }
+            )),
+            (true, false) => Some(format!(
+                "{session_count} active remote session{} currently open.",
+                if session_count == 1 { " is" } else { "s are" }
+            )),
+            (false, true) => Some("An AI agent run is currently in progress.".to_string()),
+            (false, false) => None,
+        }
+    }
+
+    pub fn open_update_modal_from_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.close_topbar_popovers();
+        self.release_held_modifiers(cx);
+        self.update_modal_open = true;
+
+        let should_check = match &self.update_state {
+            UpdateUiState::Checking
+            | UpdateUiState::Downloading { .. }
+            | UpdateUiState::ReadyToInstall { .. }
+            | UpdateUiState::Installing { .. } => false,
+            UpdateUiState::Available { release } => self.is_version_skipped(&release.version),
+            UpdateUiState::Idle
+            | UpdateUiState::UpToDate { .. }
+            | UpdateUiState::Error { .. } => true,
+        };
+
+        if should_check {
+            self.check_for_updates(true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn close_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateUiState::Installing { .. }) {
+            return;
+        }
+        self.update_modal_open = false;
+        if self.active_session.is_some() && !self.has_active_overlay() {
+            window.focus(&self.viewport_focus);
+        }
+        cx.notify();
+    }
+
+    /// Queries GitHub Releases (or `VERSYXDESK_UPDATE_URL` in isolated tests) for updates.
+    ///
+    /// - `manual == false`: quiet launch check that never opens the modal, never displays error
+    ///   toasts, and never starts downloads.
+    /// - `manual == true`: user-initiated check that opens the update modal and displays updates
+    ///   even if the discovered version was previously skipped.
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. } | UpdateUiState::Installing { .. }
+        ) {
+            if manual {
+                self.update_modal_open = true;
+                cx.notify();
+            }
+            return;
+        }
+        if !manual && !matches!(self.update_state, UpdateUiState::Idle) {
+            return;
+        }
+
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let check_gen = self.update_check_generation;
+        if manual {
+            self.update_modal_open = true;
+        }
+        self.update_state = UpdateUiState::Checking;
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let current_ver = versyxdesk_core::core_version().to_string();
+        let cached_etag = self.update_etag.clone();
+        let cached_release = self.update_cached_release.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    updater::check_for_update(
+                        UpdateTarget::Client,
+                        &current_ver,
+                        cached_etag.as_deref(),
+                        cached_release.as_ref(),
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Update check task failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.update_check_generation != check_gen {
+                    return;
+                }
+                if matches!(
+                    this.update_state,
+                    UpdateUiState::Downloading { .. }
+                        | UpdateUiState::ReadyToInstall { .. }
+                        | UpdateUiState::Installing { .. }
+                ) {
+                    return;
+                }
+                match res {
+                    Ok(check_res) => {
+                        this.update_etag = check_res.etag;
+                        match check_res.outcome {
+                            UpdateCheckOutcome::UpToDate { latest_version, .. } => {
+                                this.update_cached_release = None;
+                                this.update_state = UpdateUiState::UpToDate { latest_version };
+                            }
+                            UpdateCheckOutcome::UpdateAvailable(release) => {
+                                this.update_cached_release = Some(release.clone());
+                                this.update_state = UpdateUiState::Available { release };
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if manual || this.update_modal_open {
+                            this.update_state = UpdateUiState::Error {
+                                message: err,
+                                release: None,
+                            };
+                        } else {
+                            tracing::debug!("Silent startup update check failed: {err}");
+                            this.update_state = UpdateUiState::Idle;
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_update_download(&mut self, save_only: bool, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            UpdateUiState::Available { release } => release.clone(),
+            UpdateUiState::Error {
+                release: Some(release),
+                ..
+            } => release.clone(),
+            _ => match self.update_cached_release.clone() {
+                Some(r) => r,
+                None => return,
+            },
+        };
+
+        if let Some(prev_abort) = self.update_download_abort.take() {
+            prev_abort.abort();
+        }
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        let dl_gen = self.update_download_generation;
+
+        let initial_progress = DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+            stage: DownloadStage::FetchingChecksums,
+        };
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            progress: initial_progress,
+            save_only,
+        };
+        cx.notify();
+
+        let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(initial_progress);
+        let rt = self.tokio_rt.clone();
+        let release_for_dl = release.clone();
+        let join_handle = rt.spawn(async move {
+            updater::download_and_verify_update(
+                &release_for_dl,
+                UpdateTarget::Client,
+                move |p| {
+                    progress_tx.send_replace(p);
+                },
+            )
+            .await
+        });
+        self.update_download_abort = Some(join_handle.abort_handle());
+
+        // Stream download/verification progress onto the UI thread without blocking rendering.
+        let weak_prog = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            while progress_rx.changed().await.is_ok() {
+                let next = *progress_rx.borrow_and_update();
+                let keep_going = weak_prog
+                    .update(cx, |this, cx| {
+                        if this.update_download_generation != dl_gen {
+                            return false;
+                        }
+                        if let UpdateUiState::Downloading { progress, .. } = &mut this.update_state
+                        {
+                            *progress = next;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let weak_done = cx.entity().downgrade();
+        let release_for_done = release;
+        cx.spawn(async move |_, cx| {
+            let res = join_handle.await;
+            let _ = weak_done.update(cx, |this, cx| {
+                if this.update_download_generation != dl_gen {
+                    return;
+                }
+                this.update_download_abort = None;
+                match res {
+                    Ok(Ok(staged)) => {
+                        this.update_state = UpdateUiState::ReadyToInstall {
+                            release: release_for_done,
+                            staged,
+                        };
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        this.update_state = UpdateUiState::Error {
+                            message: err,
+                            release: Some(release_for_done),
+                        };
+                        cx.notify();
+                    }
+                    Err(join_err) if join_err.is_cancelled() => {
+                        // Cancelled explicitly by `cancel_update_download`.
+                    }
+                    Err(join_err) => {
+                        this.update_state = UpdateUiState::Error {
+                            message: format!("Update download task failed: {join_err}"),
+                            release: Some(release_for_done),
+                        };
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        if let Some(abort) = self.update_download_abort.take() {
+            abort.abort();
+        }
+        let release = match &self.update_state {
+            UpdateUiState::Downloading { release, .. } => Some(release.clone()),
+            _ => self.update_cached_release.clone(),
+        };
+        if let Some(release) = release {
+            self.update_state = UpdateUiState::Available { release };
+        } else {
+            self.update_state = UpdateUiState::Idle;
+        }
+        cx.notify();
+    }
+
+    pub fn retry_from_update_error(&mut self, cx: &mut Context<Self>) {
+        let failed_release = match &self.update_state {
+            UpdateUiState::Error { release, .. } => release.clone(),
+            _ => None,
+        };
+        if failed_release.is_some() {
+            let save_only = !self.install_eligibility.is_supported();
+            self.start_update_download(save_only, cx);
+        } else {
+            self.check_for_updates(true, cx);
+        }
+    }
+
+    pub fn save_verified_update_as(&mut self, cx: &mut Context<Self>) {
+        let UpdateUiState::ReadyToInstall { release, staged } = &self.update_state else {
+            return;
+        };
+        let staged = staged.clone();
+        let default_name = format!("VersyxDesk-v{}.exe", release.version);
+        let default_dir = std::env::var_os("USERPROFILE")
+            .map(|p| {
+                let base = std::path::PathBuf::from(p);
+                let downloads = base.join("Downloads");
+                if downloads.is_dir() {
+                    downloads
+                } else {
+                    base.join("Desktop")
+                }
+            })
+            .filter(|p| p.is_dir())
+            .unwrap_or_default();
+        // Use GPUI's native Windows STA foreground Save dialog.
+        let prompt_rx = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(dest_path))) = prompt_rx.await else {
+                return;
+            };
+            let copy_dest = dest_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::verify_staged_update(&staged)?;
+                    std::fs::copy(&staged.staged_path, &copy_dest).map_err(|e| {
+                        format!(
+                            "Failed saving verified update to {}: {e}",
+                            copy_dest.display()
+                        )
+                    })?;
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(()) => this.show_toast(
+                    format!("Saved verified EXE to {}", dest_path.display()),
+                    "success",
+                    cx,
+                ),
+                Err(err) => this.show_toast(err, "error", cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn skip_available_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let version = match &self.update_state {
+            UpdateUiState::Available { release }
+            | UpdateUiState::ReadyToInstall { release, .. } => release.version.clone(),
+            _ => return,
+        };
+        CONFIG_STORE.set_skipped_update_version(Some(version.clone()));
+        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.update_modal_open = false;
+        if self.active_session.is_some() && !self.has_active_overlay() {
+            window.focus(&self.viewport_focus);
+        }
+        self.show_toast(
+            format!("Skipped v{version} — open Help menu anytime to check again"),
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn install_staged_update_and_restart(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let UpdateUiState::ReadyToInstall { release, staged } = &self.update_state else {
+            return;
+        };
+        let release = release.clone();
+        let staged = staged.clone();
+
+        self.update_state = UpdateUiState::Installing {
+            release: release.clone(),
+        };
+        cx.notify();
+
+        // Cleanly stop any active AI run and close open remote desktop sessions before relaunch.
+        if let Some(run) = AGENT_RUNNER.get_active_run()
+            && matches!(
+                run.status,
+                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+            )
+        {
+            AGENT_RUNNER.stop_run();
+        }
+        let all_session_ids: Vec<String> = SESSION_MANAGER
+            .list_sessions()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        if self.active_session.is_some() {
+            self.detach_session(window, cx);
+        }
+        for sid in all_session_ids {
+            SESSION_MANAGER.delete_session(&sid);
+        }
+        self.sessions = SESSION_MANAGER.list_sessions();
+        self.active_run = AGENT_RUNNER.get_active_run();
+        cx.notify();
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { updater::apply_staged_update_and_relaunch(&staged) })
+                .await;
+            match res {
+                Ok(()) => {
+                    let _ = cx.update(|app| app.quit());
+                }
+                Err(err) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.update_state = UpdateUiState::Error {
+                            message: err,
+                            release: Some(release),
+                        };
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 }

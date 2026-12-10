@@ -10,6 +10,7 @@ mod sidebar;
 mod state;
 mod theme;
 mod topbar;
+mod update_modal;
 mod viewport;
 
 use versyxdesk_core::server::start_server;
@@ -109,6 +110,10 @@ impl Render for VersyxDeskWorkbench {
                 sidebar::dvr_tab::render_dvr_zoom_modal(self, window, cx),
                 |root, zoom| root.child(zoom),
             )
+            .when_some(
+                update_modal::render_update_modal(self, window, cx),
+                |root, modal| root.child(modal),
+            )
             // Global HUD Toast (works across Mission Control, Host Modal, and Active Sessions!)
             .when_some(self.hud_toast.as_ref(), |root, toast| {
                 let (bg, border, col) = match toast.kind.as_str() {
@@ -170,6 +175,9 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    // Wait for any previous updated PID to release port 4680 and remove `<current_exe>.old`.
+    versyxdesk_core::updater::handle_startup_update_handoff();
 
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

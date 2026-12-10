@@ -147,9 +147,11 @@ pub fn restrict_path_to_owner(path: &Path) -> Result<(), String> {
     }
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
         let _ = restrict_path_to_owner(parent);
     }

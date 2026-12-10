@@ -18,6 +18,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 ├── CLAUDE.md                          # Claude Code entrypoint importing AGENTS.md
 ├── CONTRIBUTING.md                    # Human + agent-assisted contributor guide
 ├── README.md                          # End-user overview & quick setup
+├── .agents/
+│   └── skills/                        # Reusable skills (release, PR review, QA smoke, host debug, security, screenshots)
 ├── .github/workflows/
 │   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
@@ -42,7 +44,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, capture (DXGI+GDI), input (SendInput),
-    │                                  # clipboard, tray, ui (GPUI status card)
+    │                                  # clipboard, desktop_switch, service, ipc, tray, ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, state, theme, topbar, viewport, launcher,
                                        # host_modal, color_picker, markdown, mermaid,
@@ -107,8 +109,9 @@ These invariants were established from real bugs discovered during live Windows 
    - Never put `.overflow_hidden()` on auto-height CSS Grid cards (`grid_cols(...)`), and always pair `.truncate()` with `.w_full()` inside `flex_col()`.
 5. **Windows 11 custom integrated title bar (`TitlebarOptions { appears_transparent: true }`):**
    Place `WindowControlArea::Drag` **only** on empty flexible spacer siblings — never wrapping interactive buttons — and `WindowControlArea::Min / Max / Close` on flush-right caption buttons so toolbar clicks hit `HTCLIENT` while empty chrome keeps native OS drag, Aero Snap, and Snap Layouts.
-6. **No GPUI `RefCell` re-entrancy inside `versyxdesk-host` UI:**
-   Never invoke Win32 modal loops, tray menu callbacks, or `ShellExecuteW` synchronously inside a GPUI `cx.update(...)` / `Window` borrow. Dispatch OS tray / shell actions via channels or background threads so GPUI's internal `RefCell` is never borrowed re-entrantly.
+6. **No GPUI `RefCell` re-entrancy & safe shell launching inside `versyxdesk-host` UI:**
+   - Never invoke Win32 modal loops, tray menu callbacks, or `ShellExecuteW`/`ShellExecuteExW` synchronously inside a GPUI `cx.update(...)` / `Window` borrow. Dispatch OS tray / shell actions via channels or background threads so GPUI's internal `RefCell` is never borrowed re-entrantly.
+   - Always invoke `ShellExecuteExW` on a dedicated COM STA thread (`CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`) with `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`, check file associations via `AssocQueryStringW` (`ASSOCF_INIT_IGNOREUNKNOWN`) with `notepad.exe` / `explorer.exe` fallbacks, and serve `SYSTEM`-mode logs over local IPC (`IpcRequest::ReadLog`) rather than loosening `%ProgramData%\VersyxDesk-Host` ACLs.
 
 ### Core Engine, Streaming & OS Hygiene (`crates/versyxdesk-core` & `crates/versyxdesk-host`)
 
@@ -137,4 +140,6 @@ These invariants were established from real bugs discovered during live Windows 
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes with **0 warnings**.
 - [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
 - [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
+- [ ] **Branching & release flow:** Develop features/fixes on `develop`, bump `[workspace.package].version` in `Cargo.toml` when preparing a release, and merge `develop` → `main` via PR (triggers `.github/workflows/release.yml`). See `.agents/skills/release-versyxdesk/SKILL.md` for the full release runbook.
+- [ ] **Clean borderless screenshots:** When capturing GPUI documentation screenshots (`docs/assets/`), use client-area bounds (`GetClientRect` + `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`) or `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` — never raw `GetWindowRect`, which captures Windows 11's invisible `8px` L/R/B DWM shadow border as black padding. See `.agents/skills/capture-docs-screenshots/SKILL.md`.
 - [ ] For **docs-only** commits merged directly to `main`, include `[skip ci]` in the merge/head commit message if you want to avoid triggering a release build in `.github/workflows/release.yml`.

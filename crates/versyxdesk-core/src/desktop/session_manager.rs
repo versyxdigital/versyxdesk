@@ -225,6 +225,7 @@ struct SessionMutableState {
     pub recorded_actions: Vec<RecordedAction>,
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
+    pub remote_file_paths: HashMap<String, String>,
     pub last_mouse_x: i32,
     pub last_mouse_y: i32,
     pub last_timeline_capture_at: Option<Instant>,
@@ -283,6 +284,7 @@ impl DesktopSession {
                 recorded_actions: Vec::new(),
                 mcp_activities: Vec::new(),
                 timeline_frames: Vec::new(),
+                remote_file_paths: HashMap::new(),
                 last_mouse_x: 0,
                 last_mouse_y: 0,
                 last_timeline_capture_at: None,
@@ -781,8 +783,30 @@ impl DesktopSession {
                             let dest = saved_path
                                 .as_deref()
                                 .filter(|s| !s.is_empty())
-                                .unwrap_or("remote host");
-                            (format!("Delivered to remote PC: {filename} ({dest})"), "info")
+                                .unwrap_or("Desktop\\VersyxDesk Transfers");
+                            if let Some(ref sp) = saved_path
+                                && !sp.is_empty()
+                            {
+                                sess.state
+                                    .lock()
+                                    .unwrap()
+                                    .remote_file_paths
+                                    .insert(filename.clone(), sp.clone());
+                            }
+                            let local_path = sess.get_transfers_dir().join(&filename);
+                            let size = fs::symlink_metadata(&local_path)
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            sess.broadcast_event(SessionStreamEvent::FileTransferred {
+                                file: TransferredFileInfo {
+                                    name: filename.clone(),
+                                    size,
+                                    updated_at: Utc::now().to_rfc3339(),
+                                    path: local_path.to_string_lossy().to_string(),
+                                    remote_path: saved_path.clone(),
+                                },
+                            });
+                            (format!("Delivered to remote PC: {dest}"), "info")
                         } else {
                             (
                                 format!(
@@ -2554,19 +2578,36 @@ impl DesktopSession {
             .unwrap_or_else(|_| std::time::SystemTime::now())
             .into();
 
+        let remote_path = self
+            .state
+            .lock()
+            .unwrap()
+            .remote_file_paths
+            .get(&clean)
+            .cloned();
         let info = TransferredFileInfo {
             name: clean.clone(),
             size: meta.len(),
             updated_at: modified.to_rfc3339(),
             path: target_path.to_string_lossy().to_string(),
+            remote_path,
         };
         self.broadcast_event(SessionStreamEvent::FileTransferred { file: info.clone() });
-        self.broadcast_event(SessionStreamEvent::AgentHud {
-            text: format!(
-                "File transferred: {} ({} KB)",
+        let hud_msg = if self.host.protocol == HostProtocol::Native {
+            format!(
+                "Sending {} ({} KB) to remote PC…",
                 clean,
                 (meta.len() / 1024).max(1)
-            ),
+            )
+        } else {
+            format!(
+                "Staged file: {} ({} KB)",
+                clean,
+                (meta.len() / 1024).max(1)
+            )
+        };
+        self.broadcast_event(SessionStreamEvent::AgentHud {
+            text: hud_msg,
             kind: "info".into(),
             timestamp: Utc::now().timestamp_millis(),
         });
@@ -2628,6 +2669,7 @@ impl DesktopSession {
         let Ok(entries) = fs::read_dir(&dir) else {
             return vec![];
         };
+        let remote_map = self.state.lock().unwrap().remote_file_paths.clone();
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
@@ -2639,11 +2681,14 @@ impl DesktopSession {
                     .modified()
                     .unwrap_or_else(|_| std::time::SystemTime::now())
                     .into();
+                let name = entry.file_name().to_string_lossy().to_string();
+                let remote_path = remote_map.get(&name).cloned();
                 out.push(TransferredFileInfo {
-                    name: entry.file_name().to_string_lossy().to_string(),
+                    name,
                     size: meta.len(),
                     updated_at: modified.to_rfc3339(),
                     path: path.to_string_lossy().to_string(),
+                    remote_path,
                 });
             }
         }

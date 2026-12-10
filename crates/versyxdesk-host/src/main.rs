@@ -549,13 +549,22 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(&bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
-    let lan_ip = detect_primary_lan_ip().unwrap_or_else(|| "127.0.0.1".into());
+    let connect_ip = if local_addr.ip().is_unspecified() {
+        detect_primary_lan_ip().unwrap_or_else(|| "127.0.0.1".into())
+    } else {
+        local_addr.ip().to_string()
+    };
+    let listen_summary = if local_addr.ip().is_unspecified() {
+        format!("{local_addr}  (LAN IP: {connect_ip}:{})", local_addr.port())
+    } else {
+        local_addr.to_string()
+    };
     println!();
     println!("  ┌─────────────────────────────────────────────────────────────────────┐");
     println!("  │  VersyxDesk Native Host  ·  Pure-Rust DXGI Desktop Streaming Agent  │");
     println!("  └─────────────────────────────────────────────────────────────────────┘");
     println!("  Host Name      : {host_name}");
-    println!("  Listening On   : {local_addr}  (LAN IP: {lan_ip}:{})", local_addr.port());
+    println!("  Listening On   : {listen_summary}");
     println!("  Access Token   : {}", cfg.token);
     println!("  TLS SHA-256    : {cert_fp}");
     println!("  Target FPS     : {} fps  (TLS 1.3 + GPU Dirty-Rects)", cfg.fps);
@@ -570,7 +579,7 @@ async fn main() -> anyhow::Result<()> {
     }
     println!();
     println!("  In VersyxDesk Client -> Add Host -> Protocol: Versyx Native");
-    println!("  Enter Host/IP ({lan_ip}), Port ({}), and the Access Token above.", local_addr.port());
+    println!("  Enter Host/IP ({connect_ip}), Port ({}), and the Access Token above.", local_addr.port());
     println!("  Press Ctrl+C to stop.");
     println!();
 

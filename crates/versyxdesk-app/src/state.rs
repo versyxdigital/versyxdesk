@@ -950,10 +950,15 @@ impl VersyxDeskWorkbench {
                     });
                 }
                 SessionStreamEvent::AgentHud { text, kind, .. } => {
+                    let duration_ms = if text.starts_with("Delivered to remote PC:") {
+                        6500
+                    } else {
+                        3200
+                    };
                     self.hud_toast = Some(HudToast {
                         text,
                         kind,
-                        expires_at: Instant::now() + Duration::from_millis(3200),
+                        expires_at: Instant::now() + Duration::from_millis(duration_ms),
                     });
                 }
                 SessionStreamEvent::AgentRunUpdate { run } => {
@@ -2369,15 +2374,17 @@ impl VersyxDeskWorkbench {
                 host_name.to_lowercase().replace(' ', "-"),
                 chrono::Utc::now().format("%Y%m%d-%H%M%S")
             );
-            let picked = cx
-                .background_executor()
-                .spawn(async move {
-                    rfd::FileDialog::new()
-                        .set_file_name(&default_name)
-                        .add_filter("PNG Image", &["png"])
-                        .save_file()
-                })
-                .await;
+            let default_dir = std::env::var_os("USERPROFILE")
+                .map(|p| std::path::PathBuf::from(p).join("Desktop"))
+                .filter(|p| p.is_dir())
+                .unwrap_or_default();
+            // Use GPUI's native STA foreground save dialog (parented to the active window).
+            let picked = match cx.update(|app| {
+                app.prompt_for_new_path(&default_dir, Some(&default_name))
+            }) {
+                Ok(rx) => rx.await.ok().and_then(|res| res.ok()).flatten(),
+                Err(_) => None,
+            };
             if let Some(path) = picked {
                 let write_path = path.clone();
                 let buf = shot.buffer;
@@ -2405,14 +2412,25 @@ impl VersyxDeskWorkbench {
             return;
         };
         let is_native = sess.host.protocol == HostProtocol::Native;
+        // Use GPUI's built-in native Windows STA IFileOpenDialog (running rfd on MTA
+        // background_executor silently failed with COM RPC_E_CHANGED_MODE on Windows!).
+        let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(if is_native { "Send to PC" } else { "Upload" }.into()),
+        });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
             let (uploaded, failed) = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some(paths) = rfd::FileDialog::new().pick_files() else {
-                        return (0usize, 0usize);
-                    };
                     let mut count = 0usize;
                     let mut errs = 0usize;
                     for path in paths {

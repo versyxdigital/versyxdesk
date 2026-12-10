@@ -1463,9 +1463,9 @@ async fn decode_tight<R: AsyncRead + Unpin>(
         .map_err(|e| format!("VNC Tight comp_ctl read error: {e}"))?;
 
     // Lower 4 bits reset zlib streams 0..3
-    for i in 0..4 {
+    for (i, stream) in decoder.tight.iter_mut().enumerate() {
         if (comp_ctl & (1 << i)) != 0 {
-            decoder.tight[i] = Decompress::new(true);
+            *stream = Decompress::new(true);
         }
     }
 

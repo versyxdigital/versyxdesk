@@ -246,124 +246,285 @@ pub fn render_controls_tab(
                     ),
                 )
                 // ---------------- 3. FILE TRANSFER ----------------
-                .child(
-                    section_card(
-                        if is_native_session {
-                            "File Transfer (Direct to PC)"
-                        } else {
-                            "File Transfer (Local Staging)"
-                        },
-                        Some(
-                            div()
-                                .id("ctrl-upload")
-                                .flex_none()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded_md()
-                                .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if has_session {
-                                    theme::text_secondary()
-                                } else {
-                                    theme::text_dim()
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_and_upload_file(cx);
-                                }))
-                                .child("+ Upload")
-                                .into_any_element(),
-                        ),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .when(wb.transferred_files.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .text_size(px(theme::TEXT_XS))
-                                        .text_color(theme::text_dim())
-                                        .child(if is_native_session {
-                                            "Drop files onto the viewport or click + Upload — delivered directly to Desktop\\VersyxDesk Transfers (max 25 MB)."
-                                        } else if has_session {
-                                            "Drop files onto the viewport or click + Upload to stage locally for MCP / desktop_files (max 25 MB)."
-                                        } else {
-                                            "Connect to a session to transfer or stage files."
-                                        }),
-                                )
-                            })
-                            .children(wb.transferred_files.iter().enumerate().map(|(ix, f)| {
-                                let fname = f.name.clone();
+                .child({
+                    // Resolve the best known destination folder on the remote PC (confirmed from FileTransferAck when available)
+                    let confirmed_remote_dir: Option<String> = wb
+                        .transferred_files
+                        .iter()
+                        .find_map(|f| f.remote_path.as_deref())
+                        .and_then(|rp| {
+                            rp.rsplit_once('\\')
+                                .or_else(|| rp.rsplit_once('/'))
+                                .map(|(dir, _)| dir.to_string())
+                        });
+                    let remote_dest_display = confirmed_remote_dir
+                        .unwrap_or_else(|| "Desktop\\VersyxDesk Transfers".to_string());
+                    let copy_dest_path = remote_dest_display.clone();
+
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                            this.stage_dropped_files(paths.paths(), cx);
+                        }))
+                        .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                            style.rounded(px(12.)).border_1().border_color(theme::signal_live())
+                        })
+                        .child(section_card(
+                            if is_native_session {
+                                "File Transfer (Direct to PC)"
+                            } else {
+                                "File Transfer (Local Staging)"
+                            },
+                            Some(
                                 div()
+                                    .id("ctrl-upload")
+                                    .flex_none()
                                     .px(px(8.))
-                                    .py(px(5.))
+                                    .py(px(4.))
                                     .rounded_md()
-                                    .bg(theme::bg_input())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if has_session {
+                                        theme::text_secondary()
+                                    } else {
+                                        theme::text_dim()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_and_upload_file(cx);
+                                    }))
+                                    .child("+ Upload")
+                                    .into_any_element(),
+                            ),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .when(has_session, |col| {
+                                    col.child(
                                         div()
-                                            .flex_1()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded_md()
+                                            .bg(theme::bg_elevated())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
                                             .flex()
                                             .items_center()
+                                            .justify_between()
                                             .gap_2()
-                                            .min_w_0()
                                             .child(
-                                                Icon::new(IconName::File)
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(theme::text_dim())
+                                                            .child(if is_native_session {
+                                                                "Saves directly on remote PC:"
+                                                            } else {
+                                                                "Staged locally for AI / MCP tools:"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(if is_native_session {
+                                                                theme::signal_live_text()
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            })
+                                                            .child(if is_native_session {
+                                                                remote_dest_display.clone()
+                                                            } else {
+                                                                "%LOCALAPPDATA%\\VersyxDesk\\transfers".to_string()
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(is_native_session, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("ctrl-copy-remote-dir")
+                                                        .flex_none()
+                                                        .p(px(4.))
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme::bg_white_06()))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                gpui::ClipboardItem::new_string(
+                                                                    copy_dest_path.clone(),
+                                                                ),
+                                                            );
+                                                            this.show_toast(
+                                                                format!("Copied host path: {copy_dest_path}"),
+                                                                "info",
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(
+                                                            Icon::new(IconName::Copy)
+                                                                .size(px(12.))
+                                                                .text_color(theme::text_muted()),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(wb.transferred_files.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(theme::text_dim())
+                                            .child(if has_session {
+                                                "Drop files here or onto the desktop, or click + Upload (max 25 MB)."
+                                            } else {
+                                                "Connect to a session to transfer or stage files."
+                                            }),
+                                    )
+                                })
+                                .children(wb.transferred_files.iter().enumerate().map(|(ix, f)| {
+                                    let fname = f.name.clone();
+                                    let remote_path_opt = f.remote_path.clone();
+                                    let copy_file_path = remote_path_opt.clone().unwrap_or_else(|| {
+                                        format!("{}\\{}", remote_dest_display, f.name)
+                                    });
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded_md()
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(if is_native_session && remote_path_opt.is_some() {
+                                                        IconName::CircleCheck
+                                                    } else {
+                                                        IconName::File
+                                                    })
                                                     .size(px(12.))
                                                     .flex_none()
-                                                    .text_color(theme::text_muted()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_family(theme::MONO_FONT)
-                                                    .text_size(px(theme::TEXT_XS))
-                                                    .text_color(theme::text_primary())
-                                                    .child(f.name.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .font_family(theme::MONO_FONT)
-                                                    .text_size(px(theme::TEXT_2XS))
-                                                    .text_color(theme::text_dim())
-                                                    .child(format!("{} KB", f.size.div_ceil(1024))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("file-del", ix))
-                                                    .p(px(3.))
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::rose_bg()))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.delete_transferred_file(
-                                                            fname.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(
-                                                        Icon::new(IconName::Close)
-                                                            .size(px(11.))
-                                                            .text_color(theme::rose_300()),
-                                                    ),
-                                            ),
-                                    )
-                            })),
-                    ),
-                )
+                                                    .text_color(if is_native_session && remote_path_opt.is_some() {
+                                                        theme::signal_live_text()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_XS))
+                                                                .text_color(theme::text_primary())
+                                                                .child(f.name.clone()),
+                                                        )
+                                                        .when(is_native_session, |col| {
+                                                            col.child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(theme::TEXT_2XS))
+                                                                    .text_color(if remote_path_opt.is_some() {
+                                                                        theme::signal_live_text()
+                                                                    } else {
+                                                                        theme::text_dim()
+                                                                    })
+                                                                    .child(match remote_path_opt.as_deref() {
+                                                                        Some(rp) => format!("Delivered -> {rp}"),
+                                                                        None => "In Desktop\\VersyxDesk Transfers".to_string(),
+                                                                    }),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::MONO_FONT)
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .text_color(theme::text_dim())
+                                                        .child(format!("{} KB", f.size.div_ceil(1024))),
+                                                )
+                                                .when(is_native_session, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id(("file-copy", ix))
+                                                            .p(px(3.))
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme::bg_white_06()))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    gpui::ClipboardItem::new_string(
+                                                                        copy_file_path.clone(),
+                                                                    ),
+                                                                );
+                                                                this.show_toast(
+                                                                    "Copied remote file path",
+                                                                    "info",
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                            .child(
+                                                                Icon::new(IconName::Copy)
+                                                                    .size(px(11.))
+                                                                    .text_color(theme::text_muted()),
+                                                            ),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(("file-del", ix))
+                                                        .p(px(3.))
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(theme::rose_bg()))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.delete_transferred_file(
+                                                                fname.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(
+                                                            Icon::new(IconName::Close)
+                                                                .size(px(11.))
+                                                                .text_color(theme::rose_300()),
+                                                        ),
+                                                ),
+                                        )
+                                })),
+                        ))
+                })
                 // ---------------- 4. NAMED REGIONS ----------------
                 .child(
                     section_card(

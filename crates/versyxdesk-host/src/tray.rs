@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    ShowWindow,
+    WindowRestored,
     CopyAddress,
     CopyToken,
     OpenTransfers,
@@ -27,11 +27,16 @@ pub struct TrayHandle {
 struct TraySharedState {
     tooltip: String,
     tx: mpsc::UnboundedSender<TrayAction>,
+    main_hwnd: Arc<AtomicIsize>,
     taskbar_created_msg: u32,
 }
 
 impl TrayHandle {
-    pub fn spawn(tx: mpsc::UnboundedSender<TrayAction>, initial_tip: String) -> Self {
+    pub fn spawn(
+        tx: mpsc::UnboundedSender<TrayAction>,
+        main_hwnd: Arc<AtomicIsize>,
+        initial_tip: String,
+    ) -> Self {
         #[cfg(target_os = "windows")]
         {
             let hwnd = Arc::new(AtomicIsize::new(0));
@@ -39,6 +44,7 @@ impl TrayHandle {
             let state = Arc::new(Mutex::new(TraySharedState {
                 tooltip: initial_tip,
                 tx,
+                main_hwnd,
                 taskbar_created_msg: 0,
             }));
 
@@ -61,7 +67,7 @@ impl TrayHandle {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (tx, initial_tip);
+            let _ = (tx, main_hwnd, initial_tip);
             Self {}
         }
     }
@@ -102,14 +108,16 @@ impl TrayHandle {
     }
 }
 
-pub fn hide_window(hwnd: isize) {
+/// Asynchronously hides the window to the tray without synchronously re-entering GPUI's WndProc
+/// (avoids `RefCell already borrowed` inside `on_window_should_close` / `on_click`).
+pub fn hide_window_async(hwnd: isize) {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindowAsync};
         if hwnd != 0 {
             unsafe {
-                let _ = ShowWindow(HWND(hwnd as *mut core::ffi::c_void), SW_HIDE);
+                let _ = ShowWindowAsync(HWND(hwnd as *mut core::ffi::c_void), SW_HIDE);
             }
         }
     }
@@ -119,51 +127,34 @@ pub fn hide_window(hwnd: isize) {
     }
 }
 
-pub fn show_and_focus_window(hwnd: isize) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-        };
-        if hwnd != 0 {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
-            unsafe {
-                let _ = ShowWindow(h, SW_SHOW);
-                let _ = ShowWindow(h, SW_RESTORE);
-                let _ = SetForegroundWindow(h);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd;
-    }
-}
-
+/// Opens a folder or file in Windows Explorer on a detached background thread so `ShellExecuteW`'s
+/// internal COM message pump never re-enters GPUI's UI thread while `AppCell` is borrowed.
 pub fn open_path_in_explorer(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::{PCWSTR, w};
+        let owned = path.to_path_buf();
+        std::thread::spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::{PCWSTR, w};
 
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+            let wide: Vec<u16> = owned
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        });
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -198,10 +189,11 @@ mod win_tray {
         DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
         LoadIconW, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-        TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, ShowWindowAsync,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
+        WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCWSTR, w};
 
@@ -292,6 +284,23 @@ mod win_tray {
         }
     }
 
+    /// Restores and focuses the main GPUI card window directly from the tray thread (never inside
+    /// GPUI's `AppCell` borrow, and while Windows foreground-activation permission is active).
+    unsafe fn restore_main_window(ctx: &TrayContext) {
+        if let Ok(st) = ctx.state.lock() {
+            let raw = st.main_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                let target = HWND(raw as *mut c_void);
+                unsafe {
+                    let _ = ShowWindowAsync(target, SW_SHOW);
+                    let _ = ShowWindowAsync(target, SW_RESTORE);
+                    let _ = SetForegroundWindow(target);
+                }
+            }
+            let _ = st.tx.send(TrayAction::WindowRestored);
+        }
+    }
+
     unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
@@ -363,9 +372,7 @@ mod win_tray {
                 WM_TRAY_CALLBACK => {
                     let event = (lparam.0 as u32) & 0xFFFF;
                     if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
-                        if let Ok(st) = ctx.state.lock() {
-                            let _ = st.tx.send(TrayAction::ShowWindow);
-                        }
+                        unsafe { restore_main_window(ctx) };
                     } else if event == WM_RBUTTONUP {
                         unsafe { show_context_menu(hwnd, ctx) };
                     }
@@ -384,8 +391,11 @@ mod win_tray {
                 }
                 WM_COMMAND => {
                     let cmd = wparam.0 & 0xFFFF;
+                    if cmd == MENU_SHOW {
+                        unsafe { restore_main_window(ctx) };
+                        return LRESULT(0);
+                    }
                     let action = match cmd {
-                        MENU_SHOW => Some(TrayAction::ShowWindow),
                         MENU_COPY_ADDR => Some(TrayAction::CopyAddress),
                         MENU_COPY_TOKEN => Some(TrayAction::CopyToken),
                         MENU_OPEN_TRANSFERS => Some(TrayAction::OpenTransfers),

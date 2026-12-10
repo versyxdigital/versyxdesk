@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
@@ -41,6 +41,7 @@ const MAX_AUTHENTICATED_CLIENTS: usize = 4;
 const AUTH_MAX_FAILURES: u32 = 5;
 const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(300);
 const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+const CLIENT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +471,7 @@ pub struct SharedHostState {
 
     disconnect_tx: broadcast::Sender<()>,
     shutdown_tx: watch::Sender<bool>,
+    pub ui_notify: Arc<Notify>,
 }
 
 impl SharedHostState {
@@ -516,6 +518,7 @@ impl SharedHostState {
             .map_err(|e| format!("Failed saving host.json: {e}"))?;
         let _ = restrict_path_to_owner(&cfg_path);
         *self.access_token.write().unwrap() = next.clone();
+        self.ui_notify.notify_waiters();
         tracing::info!("Regenerated host access token via Host UI");
         Ok(next)
     }
@@ -618,8 +621,11 @@ fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
     let make_writer = NonBlockingHostLogMakeWriter { log_tx: tx };
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(
+                    "info,gpui=warn,gpui_component=warn,blade_graphics=warn,naga=warn",
+                )
+            }),
         )
         .with_target(false)
         .with_ansi(false)
@@ -746,6 +752,7 @@ fn main() -> anyhow::Result<()> {
         pause_screen: AtomicBool::new(false),
         disconnect_tx,
         shutdown_tx,
+        ui_notify: Arc::new(Notify::new()),
     });
 
     // Single shared blocking clipboard watcher so multiple clients all receive local clipboard
@@ -1005,6 +1012,7 @@ async fn handle_client(
         });
     }
     let client_num = shared.active_clients.fetch_add(1, Ordering::SeqCst) + 1;
+    shared.ui_notify.notify_waiters();
     tracing::info!(
         "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
     );
@@ -1099,7 +1107,16 @@ async fn handle_client(
     let reader_shutdown_tx = shutdown_tx.clone();
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
-            match read_native_message_or_eof(&mut reader).await {
+            let next_msg = match tokio::time::timeout(
+                CLIENT_READ_IDLE_TIMEOUT,
+                read_native_message_or_eof(&mut reader),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => break Some("Client keepalive timed out (30s idle)".into()),
+            };
+            match next_msg {
                 Ok(None) => break None,
                 Ok(Some(NativeMessage::MouseEvent {
                     x,
@@ -1203,6 +1220,7 @@ async fn handle_client(
             shared.input.lock().unwrap().release_all();
             shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
             let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            shared.ui_notify.notify_waiters();
             tracing::info!("Client {peer} disconnected by host [active clients: {remaining}]");
             return Ok(());
         }
@@ -1217,6 +1235,7 @@ async fn handle_client(
     clip_task.abort();
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+    shared.ui_notify.notify_waiters();
     match read_err {
         None => tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]"),
         Some(err) => {

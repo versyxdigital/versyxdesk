@@ -262,37 +262,47 @@ impl HostCardView {
         let token_cache = shared.current_token();
         let clients = shared.connected_clients_snapshot();
 
-        let weak = cx.entity().downgrade();
+        // Task 1: Purely event-driven tray action handler (0 wakeups/sec when idle, 0ms latency!)
+        let weak_tray = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let mut ticks: u64 = 0;
+            while let Some(act) = tray_rx.recv().await {
+                if weak_tray
+                    .update(cx, |this, cx| this.handle_tray_action(act, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Task 2: Purely event-driven host state watcher (connect/disconnect/token updates)
+        let weak_ev = cx.entity().downgrade();
+        let ui_notify = shared.ui_notify.clone();
+        cx.spawn(async move |_, cx| {
+            loop {
+                ui_notify.notified().await;
+                if weak_ev
+                    .update(cx, |this, cx| this.sync_live_state(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Task 3: Lightweight 1Hz tick ONLY when connected+visible (elapsed clock) or toast/copied active
+        let weak_tick = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_secs(1))
                     .await;
-                ticks = ticks.wrapping_add(1);
-
-                // Drain any pending tray actions immediately
-                let mut actions = Vec::new();
-                while let Ok(act) = tray_rx.try_recv() {
-                    actions.push(act);
-                }
-
-                let should_poll_status = ticks.is_multiple_of(4); // ~480ms live sync
-                if actions.is_empty() && !should_poll_status {
-                    continue;
-                }
-
-                let keep_going = weak
-                    .update(cx, |this, cx| {
-                        for act in actions {
-                            this.handle_tray_action(act, cx);
-                        }
-                        if should_poll_status {
-                            this.sync_live_state(cx);
-                        }
-                    })
-                    .is_ok();
-                if !keep_going {
+                if weak_tick
+                    .update(cx, |this, cx| this.tick_timers(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -331,14 +341,12 @@ impl HostCardView {
     fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
         self.hidden_in_tray.store(true, Ordering::SeqCst);
         let h = self.hwnd.load(Ordering::Acquire);
-        tray::hide_window(h);
+        tray::hide_window_async(h);
         cx.notify();
     }
 
-    fn restore_from_tray(&mut self, cx: &mut Context<Self>) {
+    fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
         self.hidden_in_tray.store(false, Ordering::SeqCst);
-        let h = self.hwnd.load(Ordering::Acquire);
-        tray::show_and_focus_window(h);
         self.sync_live_state(cx);
         cx.notify();
     }
@@ -352,7 +360,7 @@ impl HostCardView {
 
     fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
         match action {
-            TrayAction::ShowWindow => self.restore_from_tray(cx),
+            TrayAction::WindowRestored => self.on_restored_from_tray(cx),
             TrayAction::CopyAddress => {
                 let addr = self.shared.connect_address();
                 self.copy_field(CopiedField::Address, addr, "host address", cx);
@@ -374,35 +382,35 @@ impl HostCardView {
         }
     }
 
-    fn sync_live_state(&mut self, cx: &mut Context<Self>) {
+    fn tick_timers(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let mut dirty = false;
-
+        let mut need_repaint = false;
         if let Some((_, exp)) = self.copied
             && now >= exp
         {
             self.copied = None;
-            dirty = true;
+            need_repaint = true;
         }
         if let Some(ref t) = self.toast
             && now >= t.expires_at
         {
             self.toast = None;
-            dirty = true;
+            need_repaint = true;
         }
+        // Only tick the UI for the HH:MM:SS elapsed clock while visible AND connected.
+        if !self.hidden_in_tray.load(Ordering::Relaxed) && (need_repaint || !self.clients.is_empty())
+        {
+            cx.notify();
+        }
+    }
 
+    fn sync_live_state(&mut self, cx: &mut Context<Self>) {
         let live_clients = self.shared.connected_clients_snapshot();
         let live_token = self.shared.current_token();
         if live_token != self.token_cache {
             self.token_cache = live_token;
-            dirty = true;
         }
 
-        let count_changed = live_clients.len() != self.clients.len()
-            || live_clients
-                .first()
-                .map(|c| c.id)
-                != self.clients.first().map(|c| c.id);
         let has_clients = !live_clients.is_empty();
         self.clients = live_clients;
 
@@ -421,8 +429,7 @@ impl HostCardView {
         };
         self.tray.update_status(&tip, has_clients);
 
-        // Only repaint while visible on screen (saves GPU/CPU completely when hidden in tray!)
-        if !self.hidden_in_tray.load(Ordering::Relaxed) && (dirty || count_changed || has_clients) {
+        if !self.hidden_in_tray.load(Ordering::Relaxed) {
             cx.notify();
         }
     }
@@ -1450,12 +1457,12 @@ fn perm_tile(
 }
 
 pub fn run_host_gui(shared: Arc<SharedHostState>, start_minimized: bool) {
+    let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let (tray_tx, tray_rx) = mpsc::unbounded_channel::<TrayAction>();
     let initial_tip = format!("VersyxDesk Host · Ready ({})", shared.connect_address());
-    let tray_handle = TrayHandle::spawn(tray_tx, initial_tip);
+    let tray_handle = TrayHandle::spawn(tray_tx, hwnd_slot.clone(), initial_tip);
     let tray_for_cleanup = tray_handle.clone();
 
-    let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let quitting = Arc::new(AtomicBool::new(false));
     let hidden_in_tray = Arc::new(AtomicBool::new(start_minimized));
 
@@ -1496,7 +1503,7 @@ pub fn run_host_gui(shared: Arc<SharedHostState>, start_minimized: bool) {
                         hwnd_c.store(win32.hwnd.get(), Ordering::Release);
                     }
 
-                    // Intercept clicking the × button -> hide to system tray instead of killing the host!
+                    // Intercept clicking the × button -> hide asynchronously to system tray!
                     let hwnd_close = hwnd_c.clone();
                     let quit_close = quit_c.clone();
                     let hidden_close = hidden_c.clone();
@@ -1505,7 +1512,7 @@ pub fn run_host_gui(shared: Arc<SharedHostState>, start_minimized: bool) {
                             return true;
                         }
                         hidden_close.store(true, Ordering::SeqCst);
-                        tray::hide_window(hwnd_close.load(Ordering::Acquire));
+                        tray::hide_window_async(hwnd_close.load(Ordering::Acquire));
                         false
                     });
 

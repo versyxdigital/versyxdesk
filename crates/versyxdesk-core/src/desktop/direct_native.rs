@@ -388,12 +388,28 @@ async fn run_direct_native_loop(
     });
 
     // Dedicated cancel-safe reader task: ONLY calls read_native_message_or_eof in a tight loop.
+    // Client sends Ping every 5s and host replies Pong immediately, so 30s of total silence indicates
+    // a dead/half-open TCP link and cleanly drops the stale session instead of hanging forever.
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
     let reader_task = tokio::spawn(async move {
         let mut decode_scratch = FrameDecodeScratch::default();
         loop {
-            let msg = match read_native_message_or_eof(&mut reader).await {
+            let next_msg = match tokio::time::timeout(
+                Duration::from_secs(30),
+                read_native_message_or_eof(&mut reader),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    if *reader_shutdown.borrow() {
+                        return Ok::<(), String>(());
+                    }
+                    return Err("Connection timed out (host stopped responding to keepalive).".into());
+                }
+            };
+            let msg = match next_msg {
                 Ok(Some(m)) => m,
                 Ok(None) => return Ok::<(), String>(()),
                 Err(err) => {

@@ -208,9 +208,9 @@ fn shell_execute_sync(path: &Path, verb: Option<&str>) -> Result<(), String> {
         .map_err(|_| "Shell opener thread panicked".to_string())?
 }
 
-/// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\X:` -> `X:`) so
+/// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\X:\` -> `X:\`) so
 /// Windows Shell APIs (`ShellExecuteExW`, Explorer `/select`, and Packaged `notepad.exe`) accept
-/// the path cleanly.
+/// the path cleanly without corrupting volume/device paths such as `\\?\C:` or `\\?\Volume{...}`.
 #[cfg(target_os = "windows")]
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     use std::ffi::OsString;
@@ -231,9 +231,10 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
             unc.extend_from_slice(&rest[4..]);
             return PathBuf::from(OsString::from_wide(&unc));
         }
-        if rest.len() >= 2
+        if rest.len() >= 3
             && u8::try_from(rest[0]).is_ok_and(|b| b.is_ascii_alphabetic())
             && rest[1] == b':' as u16
+            && rest[2] == b'\\' as u16
         {
             return PathBuf::from(OsString::from_wide(rest));
         }
@@ -250,7 +251,18 @@ pub(crate) fn normalize_shell_path(path: &Path) -> PathBuf {
         use std::ffi::OsString;
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-        let unprefixed = strip_verbatim_prefix(path);
+        if path.as_os_str().is_empty() {
+            return PathBuf::new();
+        }
+        // Normalize '/' -> '\' first so mixed-slash verbatim inputs like `\\?\UNC/srv/share` or
+        // `//?/C:/a/../b` are recognized by `strip_verbatim_prefix` before `std::path::absolute`.
+        let slashed_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+            .collect();
+        let slashed = PathBuf::from(OsString::from_wide(&slashed_wide));
+        let unprefixed = strip_verbatim_prefix(&slashed);
         let resolved = std::path::absolute(&unprefixed).unwrap_or(unprefixed);
         let cleaned = strip_verbatim_prefix(&resolved);
         let wide: Vec<u16> = cleaned
@@ -262,20 +274,32 @@ pub(crate) fn normalize_shell_path(path: &Path) -> PathBuf {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        if path.as_os_str().is_empty() {
+            return PathBuf::new();
+        }
         std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
     }
 }
 
 /// Resolves a Windows system executable under `%SystemRoot%` (e.g. `%SystemRoot%\explorer.exe` or
 /// `%SystemRoot%\System32\notepad.exe`) to avoid PATH/CWD hijacking, falling back to `fallback` if
-/// `%SystemRoot%` is unset or the file does not exist.
+/// `%SystemRoot%` is unset, relative, or the file does not exist.
 #[cfg(target_os = "windows")]
 fn resolve_system_binary(rel_parts: &[&str], fallback: &str) -> PathBuf {
     if let Some(root) = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
-        .filter(|v| !v.is_empty())
+        .and_then(|v| {
+            let trimmed = v.to_str().map(str::trim);
+            match trimmed {
+                Some("") => None,
+                Some(s) => Some(PathBuf::from(s)),
+                None if !v.is_empty() => Some(PathBuf::from(v)),
+                None => None,
+            }
+        })
+        .filter(|p| p.is_absolute())
     {
-        let mut candidate = PathBuf::from(root);
+        let mut candidate = root;
         for part in rel_parts {
             candidate.push(part);
         }
@@ -354,7 +378,11 @@ fn explorer_select_raw_arg(path: &Path) -> String {
     let normalized = normalize_shell_path(path);
     // Explorer expects `/select,"<path>"` (unquoted flag + quoted path) so paths containing spaces
     // select the target file instead of falling back to the Documents folder.
-    let sanitized = normalized.to_string_lossy().replace('"', "");
+    let mut sanitized = normalized.to_string_lossy().replace('"', "");
+    // Trim non-root trailing backslashes so `"<path>\"` cannot escape the closing quote.
+    while sanitized.ends_with('\\') && sanitized.len() > 3 && !sanitized.ends_with(r":\") {
+        sanitized.pop();
+    }
     format!("/select,\"{sanitized}\"")
 }
 
@@ -792,11 +820,29 @@ mod tests {
             Path::new(r"C:\ProgramData\VersyxDesk-Host\host.log")
         );
         assert_eq!(
-            normalize_shell_path(Path::new(
-                r"\\?\UNC\fileserver\share\VersyxDesk-Host\host.log"
-            )),
+            normalize_shell_path(Path::new(r"\\?\UNC\fileserver\share\VersyxDesk-Host\host.log")),
             Path::new(r"\\fileserver\share\VersyxDesk-Host\host.log")
         );
+        // Mixed-slash and lowercase UNC verbatim inputs must also strip the verbatim prefix and collapse `..`.
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\UNC/fileserver/share/a/../host.log")),
+            Path::new(r"\\fileserver\share\host.log")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\unc\fileserver\share\host.log")),
+            Path::new(r"\\fileserver\share\host.log")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new("//?/C:/ProgramData/sub/../VersyxDesk-Host/host.log")),
+            Path::new(r"C:\ProgramData\VersyxDesk-Host\host.log")
+        );
+        // Bare drive device paths (`\\?\C:`) must not be turned into drive-relative `C:`.
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\C:")),
+            Path::new(r"\\?\C:")
+        );
+        // Empty path stays empty rather than resolving to CWD.
+        assert_eq!(normalize_shell_path(Path::new("")), Path::new(""));
 
         let rel = normalize_shell_path(Path::new("logs/sub/../service-host.log"));
         assert!(rel.is_absolute());
@@ -832,6 +878,10 @@ mod tests {
         assert_eq!(
             explorer_select_raw_arg(Path::new(r"\\?\UNC\server\share\host.log")),
             r#"/select,"\\server\share\host.log""#
+        );
+        assert_eq!(
+            explorer_select_raw_arg(Path::new(r"C:\Temp\VersyxDesk Host\")),
+            r#"/select,"C:\Temp\VersyxDesk Host""#
         );
 
         let rel_arg = explorer_select_raw_arg(Path::new("relative/dir/host.log"));

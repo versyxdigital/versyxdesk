@@ -228,10 +228,20 @@ fn short_fingerprint(fp: &str) -> String {
     }
 }
 
-fn format_service_log_snapshot(source_path: &str, content: &str, truncated: bool) -> String {
+const IPC_SNAPSHOT_SOURCE_NOTE: &str =
+    "Fetched via SYSTEM service IPC — click \"Host Log\" again to refresh.";
+const DIRECT_SNAPSHOT_SOURCE_NOTE: &str =
+    "Read from SYSTEM host log — click \"Host Log\" again to refresh.";
+
+fn format_service_log_snapshot_with_note(
+    source_path: &str,
+    source_note: &str,
+    content: &str,
+    truncated: bool,
+) -> String {
     let mut out = String::with_capacity(content.len() + 256);
     out.push_str(&format!(
-        "# VersyxDesk Host Log Snapshot ({source_path})\r\n# Fetched via SYSTEM service IPC — click \"Host Log\" again to refresh.\r\n\r\n"
+        "# VersyxDesk Host Log Snapshot ({source_path})\r\n# {source_note}\r\n\r\n"
     ));
     if truncated {
         out.push_str("[... earlier log entries omitted (showing latest 256 KB) ...]\r\n");
@@ -244,26 +254,13 @@ fn format_service_log_snapshot(source_path: &str, content: &str, truncated: bool
     out
 }
 
-fn write_service_log_snapshot_in_dir(
-    base_dir: &Path,
-    source_path: &str,
-    content: &str,
-    truncated: bool,
-) -> Result<PathBuf, String> {
-    let normalized_dir = tray::normalize_shell_path(base_dir);
-    let snap_path = normalized_dir.join("service-host.log");
-    let body = format_service_log_snapshot(source_path, content, truncated);
-    versyxdesk_core::store::config::atomic_write_bytes(&snap_path, body.as_bytes())
-        .map_err(|e| format!("Failed writing log snapshot: {e}"))?;
-    Ok(snap_path)
+#[cfg(test)]
+fn format_service_log_snapshot(source_path: &str, content: &str, truncated: bool) -> String {
+    format_service_log_snapshot_with_note(source_path, IPC_SNAPSHOT_SOURCE_NOTE, content, truncated)
 }
 
-fn write_service_log_snapshot(
-    source_path: &str,
-    content: &str,
-    truncated: bool,
-) -> Result<PathBuf, String> {
-    let base_dir = ["VERSYXDESK_HOST_DATA_DIR", "VERSYXDESK_DATA_DIR"]
+fn resolve_service_log_snapshot_dir() -> PathBuf {
+    ["VERSYXDESK_HOST_DATA_DIR", "VERSYXDESK_DATA_DIR"]
         .into_iter()
         .find_map(|key| {
             std::env::var(key)
@@ -279,9 +276,75 @@ fn write_service_log_snapshot(
                 .filter(|s| !s.is_empty())
                 .map(|s| PathBuf::from(s).join("VersyxDesk-Host"))
         })
-        .unwrap_or_else(|| std::env::temp_dir().join("VersyxDesk-Host"));
+        .unwrap_or_else(|| std::env::temp_dir().join("VersyxDesk-Host"))
+}
 
-    write_service_log_snapshot_in_dir(&base_dir, source_path, content, truncated)
+fn write_service_log_snapshot_in_dir_with_note(
+    base_dir: &Path,
+    source_path: &str,
+    source_note: &str,
+    content: &str,
+    truncated: bool,
+) -> Result<PathBuf, String> {
+    let normalized_dir = tray::normalize_shell_path(base_dir);
+    let snap_path = normalized_dir.join("service-host.log");
+    let body = format_service_log_snapshot_with_note(source_path, source_note, content, truncated);
+    versyxdesk_core::store::config::atomic_write_bytes(&snap_path, body.as_bytes())
+        .map_err(|e| format!("Failed writing log snapshot: {e}"))?;
+    Ok(snap_path)
+}
+
+fn write_service_log_snapshot(
+    source_path: &str,
+    content: &str,
+    truncated: bool,
+) -> Result<PathBuf, String> {
+    let base_dir = resolve_service_log_snapshot_dir();
+    write_service_log_snapshot_in_dir_with_note(
+        &base_dir,
+        source_path,
+        IPC_SNAPSHOT_SOURCE_NOTE,
+        content,
+        truncated,
+    )
+}
+
+fn snapshot_direct_service_log_in_dir(log_path: &Path, base_dir: &Path) -> Result<PathBuf, String> {
+    let (content, truncated) = ipc::read_log_tail(log_path, ipc::DEFAULT_LOG_IPC_READ_BYTES)?;
+    let source_path = log_path.to_string_lossy();
+    write_service_log_snapshot_in_dir_with_note(
+        base_dir,
+        &source_path,
+        DIRECT_SNAPSHOT_SOURCE_NOTE,
+        &content,
+        truncated,
+    )
+}
+
+fn snapshot_direct_service_log(log_path: &Path) -> Result<PathBuf, String> {
+    let base_dir = resolve_service_log_snapshot_dir();
+    snapshot_direct_service_log_in_dir(log_path, &base_dir)
+}
+
+fn format_install_service_args(migrate_from: Option<&Path>) -> String {
+    let Some(dir) = migrate_from.filter(|p| !p.as_os_str().is_empty()) else {
+        return "--install-service".to_string();
+    };
+    let normalized = tray::normalize_shell_path(dir);
+    let mut cleaned = normalized.to_string_lossy().replace('"', "");
+    // Strip non-root trailing backslashes so `"<path>\"` never escapes the closing quote.
+    while cleaned.ends_with('\\') && cleaned.len() > 3 && !cleaned.ends_with(r":\") {
+        cleaned.pop();
+    }
+    // If a drive root like `C:\` still ends with `\`, double trailing backslashes per
+    // Windows `CommandLineToArgvW` quoting rules so the closing quote stays a delimiter.
+    if cleaned.ends_with('\\') {
+        let trailing = cleaned.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing {
+            cleaned.push('\\');
+        }
+    }
+    format!("--install-service --migrate-from \"{cleaned}\"")
 }
 
 fn classify_remote_log_open_error(svc_state: ServiceState, open_err: &std::io::Error) -> String {
@@ -783,14 +846,7 @@ impl HostCardView {
             HostBackend::Local(shared) => Some(shared.clone()),
             HostBackend::RemoteIpc { .. } => None,
         };
-        let args = if let Some(ref shared) = local_shared {
-            format!(
-                "--install-service --migrate-from \"{}\"",
-                shared.data_dir.display()
-            )
-        } else {
-            "--install-service".to_string()
-        };
+        let args = format_install_service_args(local_shared.as_ref().map(|s| s.data_dir.as_path()));
 
         self.service_busy = Some("Installing service...");
         self.show_toast("Approve UAC prompt to install SYSTEM service", false, cx);
@@ -1066,29 +1122,41 @@ impl HostCardView {
                                     return (res, Some(ServiceState::Running));
                                 }
                                 Ok(IpcResponse::Error { message }) => {
-                                    return (Err(message), None);
+                                    return (Err(message), Some(ServiceState::Running));
                                 }
                                 Ok(IpcResponse::State { .. }) => {
                                     return (
                                         Err("Unexpected service response reading host log"
                                             .to_string()),
-                                        None,
+                                        Some(ServiceState::Running),
                                     );
                                 }
                                 Err(_) => {
                                     // IPC failed (e.g., service stopped or older service binary without
-                                    // `ReadLog`): fall back to direct file open if permitted, otherwise
-                                    // query live SCM state so the error toast is never stale.
+                                    // `ReadLog`): query live SCM state and fall back to reading the log
+                                    // directly if permitted (copying to an owner-readable atomic snapshot
+                                    // so Windows 11 Packaged Notepad still succeeds when the Host Card is
+                                    // elevated and the service is stopped).
+                                    let svc_state = service::query_service_state();
                                     if !log_path.as_os_str().is_empty() {
                                         match std::fs::File::open(&log_path) {
                                             Ok(f) => {
                                                 drop(f);
-                                                let res = tray::open_log_file_sync(&log_path)
-                                                    .map(|()| None);
-                                                return (res, None);
+                                                let res = snapshot_direct_service_log(&log_path)
+                                                    .and_then(|snap_path| {
+                                                        tray::open_log_file_sync(&snap_path)?;
+                                                        Ok(Some(
+                                                            "Opened SYSTEM host log snapshot"
+                                                                .to_string(),
+                                                        ))
+                                                    })
+                                                    .or_else(|_| {
+                                                        tray::open_log_file_sync(&log_path)
+                                                            .map(|()| None)
+                                                    });
+                                                return (res, Some(svc_state));
                                             }
                                             Err(open_err) => {
-                                                let svc_state = service::query_service_state();
                                                 return (
                                                     Err(classify_remote_log_open_error(
                                                         svc_state, &open_err,
@@ -1098,7 +1166,6 @@ impl HostCardView {
                                             }
                                         }
                                     }
-                                    let svc_state = service::query_service_state();
                                     let msg = if matches!(
                                         svc_state,
                                         ServiceState::Stopped
@@ -1107,6 +1174,8 @@ impl HostCardView {
                                     ) {
                                         "Host service stopped — log requires Administrator access"
                                             .to_string()
+                                    } else if svc_state == ServiceState::StartPending {
+                                        "Host service is starting — try again shortly".to_string()
                                     } else {
                                         "Host log path is unavailable".to_string()
                                     };
@@ -1148,20 +1217,30 @@ impl HostCardView {
 
             let _ = weak.update(cx, |this, cx| {
                 this.log_opening = false;
+                let mut state_updated = false;
                 if let Some(st) = observed_svc_state {
-                    this.service_state = st;
-                    if this.backend.is_remote()
-                        && st != ServiceState::Running
-                        && !this.backend.is_unreachable()
-                    {
-                        this.backend = HostBackend::RemoteIpc { unreachable: true };
-                        this.snapshot.clients.clear();
-                        this.update_tray_tooltip();
+                    if this.service_state != st {
+                        this.service_state = st;
+                        state_updated = true;
+                    }
+                    if this.backend.is_remote() {
+                        if st != ServiceState::Running && !this.backend.is_unreachable() {
+                            this.backend = HostBackend::RemoteIpc { unreachable: true };
+                            this.snapshot.clients.clear();
+                            this.update_tray_tooltip();
+                            state_updated = true;
+                        } else if st == ServiceState::Running && this.backend.is_unreachable() {
+                            this.refresh_remote_now(cx);
+                        }
                     }
                 }
                 match res {
                     Ok(Some(msg)) => this.show_toast(msg, false, cx),
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if state_updated {
+                            cx.notify();
+                        }
+                    }
                     Err(err) => this.show_toast(err, true, cx),
                 }
             });
@@ -2453,10 +2532,12 @@ fn run_host_gui_inner(backend: HostBackend, initial: HostSnapshot, start_minimiz
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_remote_log_open_error, format_service_log_snapshot,
-        write_service_log_snapshot_in_dir,
+        IPC_SNAPSHOT_SOURCE_NOTE, classify_remote_log_open_error, format_install_service_args,
+        format_service_log_snapshot, snapshot_direct_service_log_in_dir,
+        write_service_log_snapshot_in_dir_with_note,
     };
     use crate::service::ServiceState;
+    use std::path::Path;
 
     #[test]
     fn service_log_snapshot_formats_empty_and_truncated_states() {
@@ -2482,9 +2563,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
-        let first = write_service_log_snapshot_in_dir(
+        let first = write_service_log_snapshot_in_dir_with_note(
             &tmp_dir,
             r"C:\ProgramData\VersyxDesk-Host\host.log",
+            IPC_SNAPSHOT_SOURCE_NOTE,
             "first-entry\n",
             false,
         )
@@ -2497,9 +2579,10 @@ mod tests {
                 .contains("first-entry")
         );
 
-        let second = write_service_log_snapshot_in_dir(
+        let second = write_service_log_snapshot_in_dir_with_note(
             &tmp_dir,
             r"C:\ProgramData\VersyxDesk-Host\host.log",
+            IPC_SNAPSHOT_SOURCE_NOTE,
             "second-entry\n",
             true,
         )
@@ -2516,6 +2599,23 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["service-host.log".to_string()]);
+
+        // Direct-open elevated fallback also writes an atomic user-readable snapshot cleanly.
+        let fake_service_log = tmp_dir.join("host.log");
+        std::fs::write(&fake_service_log, "direct-fallback-entry\n").expect("write source log");
+        let snap_dir = tmp_dir.join("snap-out");
+        let direct_snap =
+            snapshot_direct_service_log_in_dir(&fake_service_log, &snap_dir).expect("direct snap");
+        let direct_text = std::fs::read_to_string(&direct_snap).expect("read direct snap");
+        assert!(direct_text.contains("direct-fallback-entry"));
+        assert!(direct_text.contains("Read from SYSTEM host log"));
+
+        let snap_entries: Vec<String> = std::fs::read_dir(&snap_dir)
+            .expect("read snap dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(snap_entries, vec!["service-host.log".to_string()]);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2545,5 +2645,35 @@ mod tests {
             classify_remote_log_open_error(ServiceState::Running, &not_found)
                 .contains("Could not open host log")
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn format_install_service_args_normalizes_and_quotes_migrate_dir() {
+        assert_eq!(format_install_service_args(None), "--install-service");
+        assert_eq!(
+            format_install_service_args(Some(Path::new(""))),
+            "--install-service"
+        );
+        assert_eq!(
+            format_install_service_args(Some(Path::new("C:/Temp/VersyxDesk Host/"))),
+            r#"--install-service --migrate-from "C:\Temp\VersyxDesk Host""#
+        );
+        assert_eq!(
+            format_install_service_args(Some(Path::new(r"\\?\C:\Temp\host\"))),
+            r#"--install-service --migrate-from "C:\Temp\host""#
+        );
+        assert_eq!(
+            format_install_service_args(Some(Path::new(r"C:\"))),
+            r#"--install-service --migrate-from "C:\\""#
+        );
+
+        let rel = format_install_service_args(Some(Path::new("local/sub/../host-data")));
+        let quoted = rel
+            .strip_prefix("--install-service --migrate-from ")
+            .expect("must include --migrate-from");
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
+        assert!(!quoted.contains('/'));
+        assert!(quoted.ends_with(r#"\local\host-data""#));
     }
 }

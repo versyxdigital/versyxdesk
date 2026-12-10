@@ -372,6 +372,20 @@ mod win_pipe {
         serde_json::from_slice(&body).map_err(|e| format!("IPC decode error: {e}"))
     }
 
+    pub(super) fn handle_pipe_client<F>(pipe: HANDLE, handler: F) -> Result<(), String>
+    where
+        F: FnOnce(IpcRequest) -> IpcResponse,
+    {
+        let req = read_framed_handle::<IpcRequest>(pipe, MAX_IPC_REQUEST_BYTES)?;
+        let resp = handler(req);
+        let framed = encode_framed_json(&resp, MAX_IPC_RESPONSE_BYTES)?;
+        write_all_handle(pipe, &framed)?;
+        unsafe {
+            let _ = FlushFileBuffers(pipe);
+        }
+        Ok(())
+    }
+
     pub fn run_server(shared: Arc<SharedHostState>, shutdown: watch::Receiver<bool>) {
         let wide_name = to_wide_null(CONTROL_PIPE_NAME);
         // Local-only DACL: SYSTEM (Full), Built-in Administrators (Full), Interactive console users (R/W).
@@ -428,17 +442,8 @@ mod win_pipe {
                 }
             };
 
-            if connected
-                && !*shutdown.borrow()
-                && let Ok(req) = read_framed_handle::<IpcRequest>(pipe, MAX_IPC_REQUEST_BYTES)
-            {
-                let resp = dispatch_ipc_request(&shared, req);
-                if let Ok(framed) = encode_framed_json(&resp, MAX_IPC_RESPONSE_BYTES) {
-                    let _ = write_all_handle(pipe, &framed);
-                    unsafe {
-                        let _ = FlushFileBuffers(pipe);
-                    }
-                }
+            if connected && !*shutdown.borrow() {
+                let _ = handle_pipe_client(pipe, |req| dispatch_ipc_request(&shared, req));
             }
 
             unsafe {
@@ -454,8 +459,11 @@ mod win_pipe {
         }
     }
 
-    pub fn client_roundtrip(req: &IpcRequest) -> Result<IpcResponse, String> {
-        let wide_name = to_wide_null(CONTROL_PIPE_NAME);
+    pub(super) fn client_roundtrip_on_pipe(
+        pipe_name: &str,
+        req: &IpcRequest,
+    ) -> Result<IpcResponse, String> {
+        let wide_name = to_wide_null(pipe_name);
         let framed = encode_framed_json(req, MAX_IPC_REQUEST_BYTES)?;
 
         let handle = unsafe {
@@ -494,6 +502,78 @@ mod win_pipe {
             let _ = CloseHandle(handle);
         }
         result
+    }
+
+    pub fn client_roundtrip(req: &IpcRequest) -> Result<IpcResponse, String> {
+        client_roundtrip_on_pipe(CONTROL_PIPE_NAME, req)
+    }
+
+    #[cfg(test)]
+    pub(super) fn serve_one_test_connection<F>(
+        pipe_name: &str,
+        ready: std::sync::mpsc::Sender<()>,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(IpcRequest) -> IpcResponse,
+    {
+        let wide_name = to_wide_null(pipe_name);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_name.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                500,
+                None,
+            )
+        };
+        if pipe.is_invalid() {
+            return Err("CreateNamedPipeW failed in test".into());
+        }
+        let _ = ready.send(());
+
+        let connected = unsafe {
+            match ConnectNamedPipe(pipe, None) {
+                Ok(()) => true,
+                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+            }
+        };
+        let res = if connected {
+            handle_pipe_client(pipe, handler)
+        } else {
+            Err("ConnectNamedPipe failed in test".into())
+        };
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+        }
+        res
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_raw_to_test_pipe(pipe_name: &str, raw: &[u8]) -> Result<(), String> {
+        let wide_name = to_wide_null(pipe_name);
+        let handle = unsafe {
+            let _ = WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), 1000);
+            CreateFileW(
+                PCWSTR(wide_name.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+            .map_err(|e| format!("test CreateFileW failed: {e}"))?
+        };
+        let res = write_all_handle(handle, raw);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        res
     }
 }
 
@@ -674,6 +754,28 @@ mod tests {
             assert!(tail.chars().all(|c| c == '🚀'));
         }
 
+        // 1b. Single-line file with trailing '\n' split mid-emoji (no earlier '\n' in slice).
+        let single_line_nl = format!("{}\n", "🚀".repeat(20)); // 81 bytes
+        std::fs::write(&tmp, &single_line_nl).expect("write single-line utf8 with nl");
+        for cap in [14usize, 15, 16, 18] {
+            let (tail, trunc) = read_log_tail(&tmp, cap).expect("single-line nl utf8 tail");
+            assert!(trunc);
+            assert!(
+                !tail.contains('\u{FFFD}'),
+                "unexpected replacement char for nl cap={cap}: {tail:?}"
+            );
+            assert!(tail.ends_with('\n'));
+            assert!(tail.trim_end_matches('\n').chars().all(|c| c == '🚀'));
+        }
+
+        // 1c. Tiny cap smaller than a single 4-byte emoji (all continuation bytes -> empty, no panic).
+        std::fs::write(&tmp, &single_line).expect("rewrite single-line utf8");
+        for cap in [1usize, 2, 3] {
+            let (tail, trunc) = read_log_tail(&tmp, cap).expect("tiny utf8 tail");
+            assert!(trunc);
+            assert!(tail.is_empty(), "expected empty tail for cap={cap}, got {tail:?}");
+        }
+
         // 2. Multi-line file with 3-byte CJK characters truncated mid-character before a newline.
         let multi_line = "日本語ログ行1\n日本語ログ行2\n最終行OK\n";
         std::fs::write(&tmp, multi_line).expect("write multi-line utf8");
@@ -684,5 +786,76 @@ mod tests {
         assert_eq!(tail, "最終行OK\n");
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_named_pipe_enforces_split_request_and_response_caps() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pid = std::process::id();
+
+        // 1. Live 256 KiB ReadLog response (> 16 KiB request cap, < 2 MiB response cap) succeeds.
+        let pipe_ok = format!(r"\\.\pipe\VersyxDeskHostIpcTest-{pid}-ok");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let pipe_ok_srv = pipe_ok.clone();
+        let srv = std::thread::spawn(move || {
+            win_pipe::serve_one_test_connection(&pipe_ok_srv, ready_tx, |req| match req {
+                IpcRequest::ReadLog { max_bytes } => IpcResponse::Log {
+                    content: "L".repeat(max_bytes.min(MAX_LOG_IPC_READ_BYTES)),
+                    path: r"C:\ProgramData\VersyxDesk-Host\host.log".into(),
+                    truncated: true,
+                },
+                other => panic!("unexpected request: {other:?}"),
+            })
+        });
+        ready_rx.recv().expect("server pipe created");
+        let resp = win_pipe::client_roundtrip_on_pipe(
+            &pipe_ok,
+            &IpcRequest::ReadLog {
+                max_bytes: DEFAULT_LOG_IPC_READ_BYTES,
+            },
+        )
+        .expect("256 KiB named pipe response should succeed");
+        srv.join().expect("server thread").expect("server ok");
+        match resp {
+            IpcResponse::Log {
+                content,
+                truncated,
+                ..
+            } => {
+                assert_eq!(content.len(), DEFAULT_LOG_IPC_READ_BYTES);
+                assert!(truncated);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 2. Live server rejects oversized (> 16 KiB) and 0-byte inbound frames before invoking handler.
+        for bad_len in [0u32, (MAX_IPC_REQUEST_BYTES + 1) as u32] {
+            let pipe_bad = format!(r"\\.\pipe\VersyxDeskHostIpcTest-{pid}-bad-{bad_len}");
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let handler_called = Arc::new(AtomicBool::new(false));
+            let handler_called_c = handler_called.clone();
+            let pipe_bad_srv = pipe_bad.clone();
+            let srv = std::thread::spawn(move || {
+                win_pipe::serve_one_test_connection(&pipe_bad_srv, ready_tx, |_req| {
+                    handler_called_c.store(true, Ordering::SeqCst);
+                    IpcResponse::Error {
+                        message: "should not run".into(),
+                    }
+                })
+            });
+            ready_rx.recv().expect("server bad-len pipe created");
+            let hdr = bad_len.to_be_bytes();
+            let _ = win_pipe::write_raw_to_test_pipe(&pipe_bad, &hdr);
+            let srv_res = srv.join().expect("server bad-len thread");
+            assert!(
+                srv_res.is_err(),
+                "expected server to reject frame length {bad_len}"
+            );
+            assert!(
+                !handler_called.load(Ordering::SeqCst),
+                "handler must not be invoked for rejected length {bad_len}"
+            );
+        }
     }
 }

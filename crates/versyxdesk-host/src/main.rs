@@ -2,13 +2,20 @@
 
 mod capture;
 mod clipboard;
+mod desktop_switch;
 mod input;
+mod ipc;
+mod service;
 mod tray;
 mod ui;
 
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
 use crate::clipboard::HostClipboardSync;
-use crate::input::{InputInjector, enable_per_monitor_dpi_awareness};
+use crate::desktop_switch::{
+    InputDesktopTracker, is_running_as_system, resolve_active_user_transfers_dir,
+    restrict_service_data_dir,
+};
+use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -63,9 +70,17 @@ struct CliArgs {
     monitor: u32,
     data_dir: Option<PathBuf>,
     transfers_dir: Option<PathBuf>,
+    migrate_from: Option<PathBuf>,
     reset_token: bool,
     headless: bool,
     minimized: bool,
+    run_service: bool,
+    session_worker: bool,
+    install_service: bool,
+    uninstall_service: bool,
+    start_service: bool,
+    stop_service: bool,
+    service_status: bool,
     show_help: bool,
 }
 
@@ -78,9 +93,17 @@ fn parse_cli_args() -> CliArgs {
         monitor: 0,
         data_dir: None,
         transfers_dir: None,
+        migrate_from: None,
         reset_token: false,
         headless: false,
         minimized: false,
+        run_service: false,
+        session_worker: false,
+        install_service: false,
+        uninstall_service: false,
+        start_service: false,
+        stop_service: false,
+        service_status: false,
         show_help: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -91,6 +114,19 @@ fn parse_cli_args() -> CliArgs {
             "--reset-token" => out.reset_token = true,
             "--headless" => out.headless = true,
             "--minimized" | "--tray" => out.minimized = true,
+            "--service" => out.run_service = true,
+            "--session-worker" => out.session_worker = true,
+            "--install-service" => out.install_service = true,
+            "--uninstall-service" => out.uninstall_service = true,
+            "--start-service" => out.start_service = true,
+            "--stop-service" => out.stop_service = true,
+            "--service-status" => out.service_status = true,
+            "--migrate-from" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.migrate_from = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
             "--bind" => {
                 if let Some(v) = args.get(i + 1) {
                     out.bind = Some(v.clone());
@@ -160,6 +196,11 @@ OPTIONS:
   --transfers-dir <PATH>  Directory where incoming uploaded files are saved
   --minimized, --tray     Start minimized to the Windows system tray
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
+  --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
+  --uninstall-service     Stop & remove the SYSTEM Windows Service
+  --start-service         Start the installed Windows Service
+  --stop-service          Stop the installed Windows Service
+  --service-status        Print the current Windows Service state
   -h, --help              Show this help message
 "#
     );
@@ -446,14 +487,17 @@ pub struct SharedHostState {
     pub data_dir: PathBuf,
     pub log_path: PathBuf,
     pub transfers_dir: PathBuf,
+    transfers_dir_explicit: bool,
     pub fps: u32,
     pub monitors: Vec<MonitorInfo>,
+    pub running_as_service: bool,
+    pub active_desktop_name: RwLock<String>,
 
     access_token: RwLock<String>,
     config_snapshot: Mutex<HostAgentConfig>,
     cert_sha256: [u8; 32],
     default_monitor: u32,
-    input: Mutex<InputInjector>,
+    input: InputThreadHandle,
     clipboard: HostClipboardSync,
     clipboard_tx: broadcast::Sender<String>,
     active_clients: AtomicU64,
@@ -479,6 +523,29 @@ impl SharedHostState {
         self.access_token.read().unwrap().clone()
     }
 
+    pub fn current_transfers_dir(&self) -> PathBuf {
+        if self.running_as_service
+            && !self.transfers_dir_explicit
+            && let Some(user_dir) = resolve_active_user_transfers_dir()
+        {
+            return user_dir;
+        }
+        self.transfers_dir.clone()
+    }
+
+    pub fn set_active_desktop_name(&self, name: &str) {
+        let mut changed = false;
+        if let Ok(mut slot) = self.active_desktop_name.write()
+            && *slot != name
+        {
+            *slot = name.to_string();
+            changed = true;
+        }
+        if changed {
+            self.ui_notify.notify_waiters();
+        }
+    }
+
     pub fn connect_address(&self) -> String {
         format!("{}:{}", self.connect_ip, self.listen_port)
     }
@@ -489,8 +556,8 @@ impl SharedHostState {
 
     pub fn set_allow_input(&self, allow: bool) {
         self.allow_input.store(allow, Ordering::SeqCst);
-        if !allow && let Ok(mut inp) = self.input.lock() {
-            inp.release_all();
+        if !allow {
+            self.input.release_all();
         }
     }
 
@@ -506,6 +573,10 @@ impl SharedHostState {
         self.pause_screen.store(paused, Ordering::SeqCst);
     }
 
+    pub fn rotate_access_token(&self) -> Result<String, String> {
+        self.regenerate_token()
+    }
+
     pub fn regenerate_token(&self) -> Result<String, String> {
         let next = generate_readable_token();
         let cfg_path = self.data_dir.join("host.json");
@@ -516,7 +587,11 @@ impl SharedHostState {
         };
         atomic_write_file(&cfg_path, json.as_bytes())
             .map_err(|e| format!("Failed saving host.json: {e}"))?;
-        let _ = restrict_path_to_owner(&cfg_path);
+        if self.running_as_service {
+            let _ = restrict_service_data_dir(&self.data_dir);
+        } else {
+            let _ = restrict_path_to_owner(&cfg_path);
+        }
         *self.access_token.write().unwrap() = next.clone();
         self.ui_notify.notify_waiters();
         tracing::info!("Regenerated host access token via Host UI");
@@ -529,18 +604,14 @@ impl SharedHostState {
             tracing::info!("Disconnecting {count} active client(s) via Host UI");
         }
         let _ = self.disconnect_tx.send(());
-        if let Ok(mut inp) = self.input.lock() {
-            inp.release_all();
-        }
+        self.input.release_all();
     }
 
     pub fn request_shutdown(&self) {
         tracing::info!("Shutting down VersyxDesk Native Host...");
         let _ = self.disconnect_tx.send(());
         let _ = self.shutdown_tx.send(true);
-        if let Ok(mut inp) = self.input.lock() {
-            inp.release_all();
-        }
+        self.input.release_all();
     }
 }
 
@@ -643,16 +714,84 @@ fn main() -> anyhow::Result<()> {
         print_help();
         return Ok(());
     }
+    if cli.service_status {
+        tray::attach_parent_console();
+        let st = service::query_service_state();
+        println!("VersyxDeskHost service status: {}", st.label());
+        return Ok(());
+    }
+    if cli.install_service {
+        tray::attach_parent_console();
+        let msg = service::install_and_start_service(cli.migrate_from.as_deref())?;
+        println!("{msg}");
+        return Ok(());
+    }
+    if cli.uninstall_service {
+        tray::attach_parent_console();
+        let msg = service::uninstall_service()?;
+        println!("{msg}");
+        return Ok(());
+    }
+    if cli.start_service {
+        tray::attach_parent_console();
+        let msg = service::start_service()?;
+        println!("{msg}");
+        return Ok(());
+    }
+    if cli.stop_service {
+        tray::attach_parent_console();
+        let msg = service::stop_service()?;
+        println!("{msg}");
+        return Ok(());
+    }
+    if cli.run_service {
+        let data_dir = cli
+            .data_dir
+            .clone()
+            .unwrap_or_else(service::service_data_dir);
+        return service::run_windows_service(data_dir);
+    }
+
+    // Normal desktop GUI launch with no custom port/bind overrides:
+    // If the SYSTEM service is already active on the control pipe, attach the Host Card directly
+    // to the running service instead of trying to bind port 4685 twice!
+    let custom_standalone =
+        cli.headless || cli.session_worker || cli.bind.is_some() || cli.port.is_some() || cli.data_dir.is_some();
+    if !custom_standalone
+        && let Some(snapshot) = ipc::probe_service_ipc()
+    {
+        ui::run_host_gui_service(snapshot, cli.minimized);
+        return Ok(());
+    }
+
+    let is_headless = cli.headless || cli.session_worker;
     if cli.headless {
         tray::attach_parent_console();
     }
 
-    let data_dir = resolve_host_data_dir(cli.data_dir.as_deref());
+    let running_as_service = cli.session_worker || is_running_as_system();
+    let data_dir = if cli.session_worker && cli.data_dir.is_none() {
+        service::service_data_dir()
+    } else {
+        resolve_host_data_dir(cli.data_dir.as_deref())
+    };
     let _ = fs::create_dir_all(&data_dir);
-    let _ = restrict_path_to_owner(&data_dir);
+    if running_as_service {
+        let _ = restrict_service_data_dir(&data_dir);
+    } else {
+        let _ = restrict_path_to_owner(&data_dir);
+    }
     let log_path = init_non_blocking_logging(&data_dir);
     let cfg = load_or_create_host_config(&data_dir, &cli)?;
-    let transfers_dir = default_transfers_dir(&data_dir, &cfg);
+    let transfers_dir_explicit = cfg
+        .transfers_dir
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let transfers_dir = if running_as_service && !transfers_dir_explicit {
+        resolve_active_user_transfers_dir().unwrap_or_else(|| default_transfers_dir(&data_dir, &cfg))
+    } else {
+        default_transfers_dir(&data_dir, &cfg)
+    };
     let host_name = detect_machine_name();
 
     let (cert_der, key_der, cert_fp) = load_or_generate_host_cert(&data_dir)
@@ -671,7 +810,27 @@ fn main() -> anyhow::Result<()> {
 
     let monitors = enumerate_monitors();
     let bind_addr = format!("{}:{}", cfg.bind, cfg.port);
-    let listener = rt.block_on(TcpListener::bind(&bind_addr))?;
+    let listener = if cli.session_worker {
+        // Retry briefly if an older standalone host or previous session worker is still releasing the port.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match rt.block_on(TcpListener::bind(&bind_addr)) {
+                Ok(l) => break l,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    tracing::warn!(
+                        "Port {bind_addr} busy during service handoff; retrying in 400ms..."
+                    );
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    } else {
+        rt.block_on(TcpListener::bind(&bind_addr))?
+    };
     let local_addr = listener.local_addr()?;
 
     let connect_ip = if local_addr.ip().is_unspecified() {
@@ -711,10 +870,15 @@ fn main() -> anyhow::Result<()> {
         println!();
     } else {
         tracing::info!(
-            "VersyxDesk Host listening on {} (TLS 1.3 · {} fps · {} display(s))",
+            "VersyxDesk Host listening on {} (TLS 1.3 · {} fps · {} display(s){})",
             listen_summary,
             cfg.fps,
-            monitors.len()
+            monitors.len(),
+            if running_as_service {
+                " · SYSTEM Service Worker"
+            } else {
+                ""
+            }
         );
     }
 
@@ -731,13 +895,16 @@ fn main() -> anyhow::Result<()> {
         data_dir,
         log_path,
         transfers_dir,
+        transfers_dir_explicit,
         fps: cfg.fps,
         monitors: monitors.iter().map(|m| m.info.clone()).collect(),
+        running_as_service,
+        active_desktop_name: RwLock::new("Default".to_string()),
         access_token: RwLock::new(cfg.token.clone()),
         config_snapshot: Mutex::new(cfg),
         cert_sha256,
         default_monitor: cli.monitor,
-        input: Mutex::new(InputInjector::new()),
+        input: InputThreadHandle::spawn(running_as_service),
         clipboard: HostClipboardSync::new(),
         clipboard_tx,
         active_clients: AtomicU64::new(0),
@@ -755,6 +922,12 @@ fn main() -> anyhow::Result<()> {
         ui_notify: Arc::new(Notify::new()),
     });
 
+    // Expose the local Named Pipe IPC server when running as the SYSTEM session worker so
+    // interactive tray cards attach cleanly without colliding on port 4685.
+    if cli.session_worker {
+        ipc::spawn_ipc_server(shared.clone(), shutdown_rx.clone());
+    }
+
     // Single shared blocking clipboard watcher so multiple clients all receive local clipboard
     // updates without racing `poll_local_change()` and without calling Win32 OpenClipboard on Tokio.
     {
@@ -763,11 +936,17 @@ fn main() -> anyhow::Result<()> {
         std::thread::Builder::new()
             .name("versyxdesk-host-clipboard".into())
             .spawn(move || {
+                let mut tracker = InputDesktopTracker::new();
                 while !*clip_shutdown.borrow() {
                     std::thread::sleep(Duration::from_millis(200));
                     if clip_shared.active_clients.load(Ordering::Relaxed) == 0
                         || !clip_shared.allow_clipboard.load(Ordering::Relaxed)
                     {
+                        continue;
+                    }
+                    let _ = tracker.sync_to_input_desktop();
+                    // Never read or broadcast clipboard while on Secure Desktop (UAC / Lock Screen)
+                    if tracker.is_secure_desktop() {
                         continue;
                     }
                     if let Some(text) = clip_shared.clipboard.poll_local_change() {
@@ -821,12 +1000,12 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    if cli.headless {
+    if is_headless {
         rt.block_on(async {
             let _ = server_task.await;
         });
     } else {
-        ui::run_host_gui(shared.clone(), cli.minimized);
+        ui::run_host_gui_local(shared.clone(), cli.minimized);
         shared.request_shutdown();
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
@@ -1127,8 +1306,8 @@ async fn handle_client(
                 })) => {
                     if reader_shared.allow_input.load(Ordering::Relaxed) {
                         let mon = reader_mon_info.lock().unwrap().clone();
-                        reader_shared.input.lock().unwrap().inject_mouse(
-                            &mon,
+                        reader_shared.input.send_mouse(
+                            mon,
                             x,
                             y,
                             button_mask,
@@ -1139,13 +1318,20 @@ async fn handle_client(
                 }
                 Ok(Some(NativeMessage::KeyEvent { keysym, pressed })) => {
                     if reader_shared.allow_input.load(Ordering::Relaxed) {
-                        reader_shared.input.lock().unwrap().inject_key(keysym, pressed);
+                        reader_shared.input.send_key(keysym, pressed);
                     }
                 }
                 Ok(Some(NativeMessage::ClipboardSet(text))) => {
                     if reader_shared.allow_clipboard.load(Ordering::Relaxed) {
                         let cb = reader_shared.clipboard.clone();
-                        let _ = tokio::task::spawn_blocking(move || cb.set_from_remote(&text)).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let mut tracker = InputDesktopTracker::new();
+                            let _ = tracker.sync_to_input_desktop();
+                            if !tracker.is_secure_desktop() {
+                                cb.set_from_remote(&text);
+                            }
+                        })
+                        .await;
                     }
                 }
                 Ok(Some(NativeMessage::SelectMonitor(monitor_index))) => {
@@ -1167,7 +1353,7 @@ async fn handle_client(
                             .await;
                         continue;
                     }
-                    let dir = reader_shared.transfers_dir.clone();
+                    let dir = reader_shared.current_transfers_dir();
                     let ack = tokio::task::spawn_blocking(move || {
                         save_incoming_file(&dir, &filename, &data)
                     })
@@ -1217,7 +1403,7 @@ async fn handle_client(
             // Return directly through shared cleanup below
             let _ = capture_task.await;
             clip_task.abort();
-            shared.input.lock().unwrap().release_all();
+            shared.input.release_all();
             shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
             let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
             shared.ui_notify.notify_waiters();
@@ -1230,7 +1416,7 @@ async fn handle_client(
     let _ = shutdown_tx.send(true);
     drop(ctrl_tx);
     drop(frame_tx);
-    shared.input.lock().unwrap().release_all();
+    shared.input.release_all();
     let _ = capture_task.await;
     clip_task.abort();
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
@@ -1342,6 +1528,15 @@ fn run_capture_thread(
     let target_fps = fps.clamp(5, 120);
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
     let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+
+    // Attach this dedicated capture thread to the active Windows input desktop (`Default` or
+    // `Winlogon` for UAC / Lock Screen) before initializing DXGI / GDI.
+    let mut desktop_tracker = InputDesktopTracker::new();
+    if desktop_tracker.sync_to_input_desktop().is_ok() {
+        shared.set_active_desktop_name(desktop_tracker.current_desktop_name());
+    }
+    let mut last_desktop_check = Instant::now();
+
     let mut monitors = enumerate_monitors();
     let mut current_idx = active_monitor_idx.load(Ordering::SeqCst);
     let mut current_mon = pick_monitor(&monitors, current_idx);
@@ -1354,9 +1549,29 @@ fn run_capture_thread(
     let mut frame_seq: u64 = 0;
     let mut paused_notice_sent = false;
     let mut user_paused_notice_sent = false;
+    let mut consecutive_secure_reinits: u32 = 0;
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() {
+        // Proactively detect Windows desktop transitions (Default <-> Winlogon UAC / Lock Screen)
+        // when running as SYSTEM so we reattach DXGI/GDI within milliseconds without pausing!
+        if last_desktop_check.elapsed() >= Duration::from_millis(250) {
+            last_desktop_check = Instant::now();
+            if let Ok(true) = desktop_tracker.sync_to_input_desktop() {
+                let dname = desktop_tracker.current_desktop_name().to_string();
+                shared.set_active_desktop_name(&dname);
+                tracing::info!("Capture thread switched to Windows input desktop '{dname}'");
+                // Drop previous DXGI duplication BEFORE opening on the new desktop.
+                drop(capturer);
+                monitors = enumerate_monitors();
+                current_mon = pick_monitor(&monitors, current_idx);
+                current_idx = current_mon.info.index;
+                *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+                capturer = DesktopCapturer::open_quiet(&current_mon);
+                keyframe_flag.store(true, Ordering::SeqCst);
+                paused_notice_sent = false;
+            }
+        }
         // Host-side Pause Screen permission toggle (instant privacy shield without disconnecting)
         if shared.pause_screen.load(Ordering::Relaxed) {
             if !user_paused_notice_sent {
@@ -1414,8 +1629,9 @@ fn run_capture_thread(
             }
         }
 
-        // Periodically try upgrading GDI fallback back to DXGI (e.g. after UAC/lock screen clears)
+        // Periodically try upgrading GDI fallback back to DXGI once back on Default desktop
         if !dxgi_disabled_for_format
+            && !desktop_tracker.is_secure_desktop()
             && capturer.backend_name() == "GDI"
             && last_dxgi_retry.elapsed() >= Duration::from_secs(5)
         {
@@ -1439,6 +1655,7 @@ fn run_capture_thread(
 
         match capturer.capture_frame(next_seq, frame_timeout_ms, quality, force_kf) {
             Ok(Some((payload, _is_keyframe))) => {
+                consecutive_secure_reinits = 0;
                 if paused_notice_sent {
                     tracing::info!(
                         "Desktop capture resumed ({} {}×{})",
@@ -1464,6 +1681,40 @@ fn run_capture_thread(
                 keyframe_flag.store(true, Ordering::SeqCst);
             }
             Err(CaptureError::ReinitRequired(reason)) => {
+                // First attempt immediate desktop reattachment: when running as SYSTEM, Windows
+                // triggers DXGI_ERROR_ACCESS_LOST at the exact instant UAC or Lock Screen opens.
+                // Switching this thread onto Winlogon and re-opening capture streams UAC seamlessly!
+                if let Ok(switched) = desktop_tracker.sync_to_input_desktop() {
+                    let dname = desktop_tracker.current_desktop_name().to_string();
+                    shared.set_active_desktop_name(&dname);
+                    if switched {
+                        consecutive_secure_reinits = 0;
+                    }
+                    if (switched || desktop_tracker.is_secure_desktop())
+                        && consecutive_secure_reinits < 2
+                    {
+                        consecutive_secure_reinits += 1;
+                        tracing::info!(
+                            "Reattaching desktop capture on '{dname}' after {reason} (attempt {consecutive_secure_reinits})"
+                        );
+                        drop(capturer);
+                        std::thread::sleep(Duration::from_millis(60));
+                        monitors = enumerate_monitors();
+                        let next_mon = pick_monitor(&monitors, current_idx);
+                        current_mon = next_mon;
+                        current_idx = current_mon.info.index;
+                        *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+                        capturer = if consecutive_secure_reinits == 1 {
+                            DesktopCapturer::open_quiet(&current_mon)
+                        } else {
+                            DesktopCapturer::open_gdi(&current_mon)
+                        };
+                        keyframe_flag.store(true, Ordering::SeqCst);
+                        paused_notice_sent = false;
+                        continue;
+                    }
+                }
+
                 if !paused_notice_sent {
                     tracing::warn!(
                         "Desktop capture paused ({reason}) — lock screen, UAC prompt, or inactive desktop. Waiting to resume..."
@@ -1483,13 +1734,16 @@ fn run_capture_thread(
                     paused_notice_sent = true;
                 }
                 // Sleep cleanly in short chunks so disconnect/shutdown exits promptly
-                let wait_ms = if paused_notice_sent { 1000 } else { 250 };
+                let wait_ms = if paused_notice_sent { 600 } else { 250 };
                 for _ in 0..(wait_ms / 50) {
                     if *shutdown_rx.borrow() {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                drop(capturer);
+                let _ = desktop_tracker.sync_to_input_desktop();
+                shared.set_active_desktop_name(desktop_tracker.current_desktop_name());
                 monitors = enumerate_monitors();
                 let next_mon = pick_monitor(&monitors, current_idx);
                 let dims_changed = next_mon.info.width != current_mon.info.width

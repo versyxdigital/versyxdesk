@@ -21,6 +21,8 @@ pub struct TrayHandle {
     state: Arc<Mutex<TraySharedState>>,
     #[cfg(target_os = "windows")]
     connected: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    service_mode: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "windows")]
@@ -36,11 +38,13 @@ impl TrayHandle {
         tx: mpsc::UnboundedSender<TrayAction>,
         main_hwnd: Arc<AtomicIsize>,
         initial_tip: String,
+        is_service_mode: bool,
     ) -> Self {
         #[cfg(target_os = "windows")]
         {
             let hwnd = Arc::new(AtomicIsize::new(0));
             let connected = Arc::new(AtomicBool::new(false));
+            let service_mode = Arc::new(AtomicBool::new(is_service_mode));
             let state = Arc::new(Mutex::new(TraySharedState {
                 tooltip: initial_tip,
                 tx,
@@ -51,10 +55,11 @@ impl TrayHandle {
             let hwnd_c = hwnd.clone();
             let state_c = state.clone();
             let connected_c = connected.clone();
+            let service_mode_c = service_mode.clone();
             std::thread::Builder::new()
                 .name("versyxdesk-host-tray".into())
                 .spawn(move || {
-                    win_tray::run_tray_loop(hwnd_c, state_c, connected_c);
+                    win_tray::run_tray_loop(hwnd_c, state_c, connected_c, service_mode_c);
                 })
                 .ok();
 
@@ -62,13 +67,25 @@ impl TrayHandle {
                 hwnd,
                 state,
                 connected,
+                service_mode,
             }
         }
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (tx, main_hwnd, initial_tip);
+            let _ = (tx, main_hwnd, initial_tip, is_service_mode);
             Self {}
+        }
+    }
+
+    pub fn set_service_mode(&self, enabled: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            self.service_mode.store(enabled, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = enabled;
         }
     }
 
@@ -212,6 +229,7 @@ mod win_tray {
     struct TrayContext {
         state: Arc<Mutex<TraySharedState>>,
         connected: Arc<AtomicBool>,
+        service_mode: Arc<AtomicBool>,
         icon: HICON,
         icon_owned: bool,
     }
@@ -330,7 +348,12 @@ mod win_tray {
                 MENU_DISCONNECT,
                 w!("Disconnect Client(s)"),
             );
-            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit VersyxDesk Host"));
+            let quit_label = if ctx.service_mode.load(Ordering::Relaxed) {
+                w!("Close Host Card (Service Stays On)")
+            } else {
+                w!("Quit VersyxDesk Host")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_label);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -428,6 +451,7 @@ mod win_tray {
         hwnd_slot: Arc<AtomicIsize>,
         state: Arc<Mutex<TraySharedState>>,
         connected: Arc<AtomicBool>,
+        service_mode: Arc<AtomicBool>,
     ) {
         unsafe {
             let hinst = match GetModuleHandleW(PCWSTR::null()) {
@@ -496,6 +520,7 @@ mod win_tray {
             let ctx = Box::new(TrayContext {
                 state,
                 connected,
+                service_mode,
                 icon,
                 icon_owned,
             });

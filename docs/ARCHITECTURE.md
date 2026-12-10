@@ -70,9 +70,10 @@ Standalone Windows streaming host (`versyxdesk-host.exe`) designed for zero-conf
 
 - **`main.rs`**: Async Tokio TCP/TLS 1.3 listener (`0.0.0.0:4685` default), connection semaphores (`16` pre-auth, `4` authenticated), per-IP brute-force lockout (`5` failures in `5m` → `60s` ban), `30s` dead-peer read idle timeout, rotating token generation, and `SharedHostState` live permission atomics (`allow_input`, `allow_clipboard`, `allow_files`, `pause_screen`).
 - **`capture.rs`**: Hardware-accelerated DXGI Desktop Duplication (`IDXGIOutputDuplication`) reading GPU `MoveRect`s and dirty rectangles with automatic GDI fallback on desktop switch or adapter reset. Sleeps completely (`0.0%` CPU) when zero authenticated clients are connected.
-- **`input.rs`**: Per-monitor DPI awareness and Win32 `SendInput` injection (virtual-desktop coordinate normalization across multi-monitor topologies, smooth wheel scrolling, layout-independent Unicode + scancode keystrokes).
-- **`clipboard.rs`**: Event-efficient clipboard watcher using Win32 `GetClipboardSequenceNumber` and `arboard` with echo-suppression so remote updates do not loop back.
-- **`ui.rs` & `tray.rs`**: Compact GPUI status card window + Windows system tray icon (`Hide to Tray`, live permission cards, token reveal/copy/rotate, TLS SHA-256 display, `Transfers Folder` & `Host Log` launchers).
+- **`input.rs`**: Dedicated `versyxdesk-host-input` OS thread with per-monitor DPI awareness, `InputDesktopTracker` desktop following, `sas.dll!SendSAS` support for `Ctrl+Alt+Del`, and Win32 `SendInput` injection (virtual-desktop coordinate normalization across multi-monitor topologies, smooth wheel scrolling, layout-independent Unicode + scancode keystrokes).
+- **`desktop_switch.rs`, `service.rs` & `ipc.rs`**: Optional `NT AUTHORITY\SYSTEM` Windows Service (`--install-service` / `--service` / `--session-worker`) enabling UAC prompts, elevated Administrator windows, and Windows Lock/Login screen control, plus a local-only Named Pipe (`\\.\pipe\VersyxDeskHostControl`) connecting the interactive GPUI Host Card to the background `SYSTEM` worker.
+- **`clipboard.rs`**: Event-efficient clipboard watcher using Win32 `GetClipboardSequenceNumber` and `arboard` with echo-suppression (and Secure Desktop suppression while on `Winlogon`).
+- **`ui.rs` & `tray.rs`**: Compact GPUI status card window + Windows system tray icon operating seamlessly in either standalone user mode or `SYSTEM` Service Controller mode (`Hide to Tray`, live permission cards, token reveal/copy/rotate, TLS SHA-256 display, one-click `Install SYSTEM Service`, `Transfers Folder` & `Host Log` launchers).
 
 ### `crates/versyxdesk-app`
 Native Windows desktop workbench (`versyxdesk.exe`) built with **GPUI** + **gpui-component**:

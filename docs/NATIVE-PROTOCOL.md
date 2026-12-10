@@ -142,8 +142,23 @@ versyxdesk-host [OPTIONS]
   --transfers-dir <PATH>  Override incoming transfers directory
   --minimized, --tray     Start minimized to the Windows system tray
   --headless              Run without the GUI card window or tray icon
+  --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
+  --uninstall-service     Stop & remove the SYSTEM Windows Service
+  --start-service         Start the installed Windows Service
+  --stop-service          Stop the installed Windows Service
+  --service-status        Print the current Windows Service state
   -h, --help              Print help
 ```
+
+### Windows `SYSTEM` Service Mode (UAC, Elevated Apps & Lock Screen)
+
+When installed with `--install-service` (or via the **Install SYSTEM Service** button in the Host Card):
+
+1. **Admin-Only Binary & Data Isolation:** The executable is copied to `%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe` so standard users cannot tamper with the `SYSTEM` service binary, and `%ProgramData%\VersyxDesk-Host` is ACL-restricted to `SYSTEM` and `Administrators` only (`host.json`, `host-cert.der`, and `host-key.der` are migrated automatically from `%LOCALAPPDATA%\VersyxDesk-Host` if not already present).
+2. **Session-0 Supervisor + Console Session Worker:** The `VersyxDeskHost` Windows Service (`--service`) runs in Session 0 as `NT AUTHORITY\SYSTEM`, monitors `WTSGetActiveConsoleSessionId()`, and spawns `--session-worker` into the active physical console session (`CreateProcessAsUserW` with duplicated `SYSTEM` token + `TokenSessionId`, bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object).
+3. **Seamless Input Desktop Switching:** Both the capture thread and the dedicated Win32 input thread (`versyxdesk-host-input`) track the active input desktop via `OpenInputDesktop` + `SetThreadDesktop`, following transitions between `Default` and `Winlogon` (UAC prompts and Lock/Login screens) without disconnecting. Clipboard polling is suppressed while on `Winlogon`.
+4. **Secure Attention Sequence (`Ctrl+Alt+Del`):** `--install-service` enables bit 0 of `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration`, allowing the `SYSTEM` input thread to dispatch real `Ctrl+Alt+Del` via `sas.dll!SendSAS(FALSE)`.
+5. **Local-Only Named Pipe IPC (`\\.\pipe\VersyxDeskHostControl`):** The `SYSTEM` session worker exposes a length-prefixed JSON control pipe (`PIPE_REJECT_REMOTE_CLIENTS`, SDDL granting `SYSTEM`, `Administrators`, and local Interactive Users). Launching `VersyxDesk-Host.exe` normally detects the running pipe and attaches the GPUI Host Card as a lightweight tray controller without colliding on port `4685`.
 
 ### Other Supported Transports
 

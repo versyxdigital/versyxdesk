@@ -19,7 +19,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 ├── CONTRIBUTING.md                    # Human + agent-assisted contributor guide
 ├── README.md                          # End-user overview & quick setup
 ├── .agents/
-│   └── skills/                        # Reusable project skills (release & screenshot runbooks)
+│   └── skills/                        # Reusable skills (release, QA smoke, host debug, security, screenshots)
 ├── .github/workflows/
 │   ├── ci.yml                         # PR checks: cargo clippy (-D warnings) + cargo test
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release

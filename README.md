@@ -33,7 +33,7 @@ When you want a hand, switch on the **AI sidebar** to work alongside your prefer
 
 ## Key Features
 
-- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, multi-monitor switching, bidirectional clipboard sync, and drag-and-drop file transfer.
+- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, multi-monitor switching, bidirectional clipboard sync, drag-and-drop file transfer, and optional one-click **Windows Service mode** for full UAC admin prompt, elevated window, `Ctrl+Alt+Del`, and Lock Screen control.
 - **Direct RDP & VNC Included** — Already using Windows Remote Desktop or a VNC server? Connect directly from the same launcher without extra bridges or middleware.
 - **Human + AI Co-Pilot Modes** — Switch instantly between **Human**, **Co-Pilot** (approve sensitive actions before they run), **Auto**, and **Watch** modes. Press **`Esc`** at any time to stop an AI run immediately.
 - **Bring Your Own AI** — Works with **Anthropic Claude**, **OpenAI / ChatGPT**, **Local Ollama**, your installed CLI agents (**Claude Code**, **OpenAI Codex**, **OpenCode**, etc.), or any external **MCP** tool.
@@ -127,9 +127,9 @@ Launch **`VersyxDesk.exe`** and click **Launch Sandbox** on the home screen to e
 
 - **Where files are stored:**
   - Client config & staged transfers live in `%LOCALAPPDATA%\VersyxDesk\`.
-  - Host config, TLS certificate/key, and rolling log live in `%LOCALAPPDATA%\VersyxDesk-Host\`.
+  - Host config, TLS certificate/key, and rolling log live in `%LOCALAPPDATA%\VersyxDesk-Host\` (or `C:\ProgramData\VersyxDesk-Host\` when installed as a Windows Service, locked to `SYSTEM` and Administrators).
   - Incoming files dragged onto a Versyx Native session are saved to `Desktop\VersyxDesk Transfers` on the host PC.
-- **Keep the Host PC unlocked:** Because `VersyxDesk-Host.exe` runs as a standard signed-in Windows user app (not a `SYSTEM` Windows Service), the host PC should remain signed in and unlocked; Windows Lock Screen and UAC secure-desktop prompts are not streamed.
+- **UAC Admin Prompts & Lock Screen (Optional Windows Service Mode):** By default, double-clicking `VersyxDesk-Host.exe` runs in standard portable user mode (no admin rights required, so UAC prompts and the Windows Lock Screen appear paused). To view and control UAC admin dialogs, elevated Administrator apps, `Ctrl+Alt+Del`, and the Windows Lock/Login screen, click **Install SYSTEM Service (UAC & Lock Screen)** inside the VersyxDesk Host card (or run `VersyxDesk-Host.exe --install-service` in an Administrator PowerShell). Your existing Access Token and TLS certificate migrate automatically so connected clients keep working with zero changes.
 
 ---
 

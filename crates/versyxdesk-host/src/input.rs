@@ -1,4 +1,7 @@
+use crate::desktop_switch::{InputDesktopTracker, send_sas_ctrl_alt_del};
 use std::collections::HashMap;
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::types::MonitorInfo;
 
@@ -39,6 +42,122 @@ fn is_modifier_keysym(keysym: u32) -> bool {
         keysym,
         0xFFE1 | 0xFFE2 | 0xFFE3 | 0xFFE4 | 0xFFE9 | 0xFFEA | 0xFE03 | 0xFFEB | 0xFFEC
     )
+}
+
+#[derive(Debug, Clone)]
+enum InputCommand {
+    Mouse {
+        monitor: MonitorInfo,
+        x: i32,
+        y: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    },
+    Key {
+        keysym: u32,
+        pressed: bool,
+    },
+    ReleaseAll,
+}
+
+/// Dedicated OS thread handle for input injection so `SetThreadDesktop` can follow `Default` <->
+/// `Winlogon` (UAC / Lock Screen) switches cleanly without touching Tokio worker threads.
+#[derive(Clone)]
+pub struct InputThreadHandle {
+    tx: std_mpsc::SyncSender<InputCommand>,
+}
+
+impl InputThreadHandle {
+    pub fn spawn(allow_sas: bool) -> Self {
+        let (tx, rx) = std_mpsc::sync_channel::<InputCommand>(512);
+        std::thread::Builder::new()
+            .name("versyxdesk-host-input".into())
+            .spawn(move || {
+                let mut injector = InputInjector::new();
+                let mut tracker = InputDesktopTracker::new();
+                let _ = tracker.sync_to_input_desktop();
+                let mut last_sync = Instant::now();
+
+                while let Ok(cmd) = rx.recv() {
+                    if last_sync.elapsed() >= Duration::from_millis(80) {
+                        let _ = tracker.sync_to_input_desktop();
+                        last_sync = Instant::now();
+                    }
+                    match cmd {
+                        InputCommand::Mouse {
+                            monitor,
+                            x,
+                            y,
+                            button_mask,
+                            wheel_delta_y,
+                            wheel_delta_x,
+                        } => {
+                            injector.inject_mouse(
+                                &monitor,
+                                x,
+                                y,
+                                button_mask,
+                                wheel_delta_y,
+                                wheel_delta_x,
+                            );
+                        }
+                        InputCommand::Key { keysym, pressed } => {
+                            // Real Ctrl+Alt+Del triggers Windows SAS (`SendSAS(FALSE)`) when running as SYSTEM!
+                            if allow_sas
+                                && pressed
+                                && keysym == 0xFFFF
+                                && injector.has_ctrl()
+                                && injector.has_alt()
+                            {
+                                injector.release_all();
+                                if send_sas_ctrl_alt_del() {
+                                    tracing::info!(
+                                        "Dispatched Windows SAS (Ctrl+Alt+Del) via SendSAS"
+                                    );
+                                    continue;
+                                }
+                            }
+                            injector.inject_key(keysym, pressed);
+                        }
+                        InputCommand::ReleaseAll => {
+                            injector.release_all();
+                        }
+                    }
+                }
+                injector.release_all();
+            })
+            .ok();
+
+        Self { tx }
+    }
+
+    pub fn send_mouse(
+        &self,
+        monitor: MonitorInfo,
+        x: i32,
+        y: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    ) {
+        let _ = self.tx.try_send(InputCommand::Mouse {
+            monitor,
+            x,
+            y,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        });
+    }
+
+    pub fn send_key(&self, keysym: u32, pressed: bool) {
+        let _ = self.tx.try_send(InputCommand::Key { keysym, pressed });
+    }
+
+    pub fn release_all(&self) {
+        let _ = self.tx.try_send(InputCommand::ReleaseAll);
+    }
 }
 
 #[derive(Default)]

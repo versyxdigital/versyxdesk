@@ -1,5 +1,7 @@
+use crate::ipc::{self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PermissionKind};
+use crate::service::{self, ServiceState};
 use crate::tray::{self, TrayAction, TrayHandle};
-use crate::{ConnectedClientInfo, SharedHostState};
+use crate::SharedHostState;
 use gpui::{
     App, AppContext as _, Application, Bounds, ClipboardItem, Context, Corners, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Render,
@@ -10,6 +12,7 @@ use gpui::{
 use gpui_component::{Icon, IconName, Root, Theme, ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
@@ -18,8 +21,8 @@ use tokio::sync::mpsc;
 const UI_FONT: &str = "Geist";
 const MONO_FONT: &str = "Geist Mono";
 
-const CARD_WIDTH: f32 = 404.0;
-const CARD_HEIGHT: f32 = 700.0;
+const CARD_WIDTH: f32 = 408.0;
+const CARD_HEIGHT: f32 = 752.0;
 const TITLEBAR_HEIGHT: f32 = 40.0;
 
 // Official Versyx Digital Monochrome + Signal Palette
@@ -192,12 +195,15 @@ fn render_versyx_mark(size_px: f32) -> impl IntoElement {
     .flex_none()
 }
 
-fn format_elapsed(d: Duration) -> String {
-    let total = d.as_secs();
+fn format_elapsed_secs(total: u64) -> String {
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn peer_ip_display(peer: &str) -> &str {
+    peer.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(peer)
 }
 
 fn mask_token(token: &str) -> String {
@@ -235,23 +241,44 @@ struct ToastMsg {
     expires_at: Instant,
 }
 
+enum HostBackend {
+    Local(Arc<SharedHostState>),
+    RemoteIpc { unreachable: bool },
+}
+
+impl HostBackend {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteIpc { .. })
+    }
+
+    fn is_unreachable(&self) -> bool {
+        matches!(self, Self::RemoteIpc { unreachable: true })
+    }
+}
+
 struct HostCardView {
-    shared: Arc<SharedHostState>,
+    backend: HostBackend,
+    snapshot: HostSnapshot,
+    snapshot_at: Instant,
+    service_state: ServiceState,
+    service_busy: Option<&'static str>,
+    ipc_poller_started: bool,
+
     tray: TrayHandle,
     hwnd: Arc<AtomicIsize>,
     quitting: Arc<AtomicBool>,
     hidden_in_tray: Arc<AtomicBool>,
 
-    clients: Vec<ConnectedClientInfo>,
-    token_cache: String,
     show_token: bool,
     copied: Option<(CopiedField, Instant)>,
     toast: Option<ToastMsg>,
 }
 
 impl HostCardView {
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        shared: Arc<SharedHostState>,
+        backend: HostBackend,
+        initial_snapshot: HostSnapshot,
         tray: TrayHandle,
         mut tray_rx: mpsc::UnboundedReceiver<TrayAction>,
         hwnd: Arc<AtomicIsize>,
@@ -259,10 +286,14 @@ impl HostCardView {
         hidden_in_tray: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let token_cache = shared.current_token();
-        let clients = shared.connected_clients_snapshot();
+        let is_remote = backend.is_remote();
+        let service_state = if is_remote {
+            ServiceState::Running
+        } else {
+            service::query_service_state()
+        };
 
-        // Task 1: Purely event-driven tray action handler (0 wakeups/sec when idle, 0ms latency!)
+        // Task 1: Purely event-driven tray action handler (0 wakeups/sec when idle)
         let weak_tray = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             while let Some(act) = tray_rx.recv().await {
@@ -276,21 +307,23 @@ impl HostCardView {
         })
         .detach();
 
-        // Task 2: Purely event-driven host state watcher (connect/disconnect/token updates)
-        let weak_ev = cx.entity().downgrade();
-        let ui_notify = shared.ui_notify.clone();
-        cx.spawn(async move |_, cx| {
-            loop {
-                ui_notify.notified().await;
-                if weak_ev
-                    .update(cx, |this, cx| this.sync_live_state(cx))
-                    .is_err()
-                {
-                    break;
+        // Task 2 (Local Mode): Event-driven in-process host state watcher
+        if let HostBackend::Local(ref shared) = backend {
+            let weak_ev = cx.entity().downgrade();
+            let ui_notify = shared.ui_notify.clone();
+            cx.spawn(async move |_, cx| {
+                loop {
+                    ui_notify.notified().await;
+                    if weak_ev
+                        .update(cx, |this, cx| this.sync_local_state(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
 
         // Task 3: Lightweight 1Hz tick ONLY when connected+visible (elapsed clock) or toast/copied active
         let weak_tick = cx.entity().downgrade();
@@ -309,30 +342,107 @@ impl HostCardView {
         })
         .detach();
 
-        Self {
-            shared,
+        let mut view = Self {
+            backend,
+            snapshot: initial_snapshot,
+            snapshot_at: Instant::now(),
+            service_state,
+            service_busy: None,
+            ipc_poller_started: false,
             tray,
             hwnd,
             quitting,
             hidden_in_tray,
-            clients,
-            token_cache,
             show_token: false,
             copied: None,
             toast: None,
+        };
+
+        if is_remote {
+            view.ensure_ipc_poller(cx);
         }
+        view.update_tray_tooltip();
+        view
+    }
+
+    fn ensure_ipc_poller(&mut self, cx: &mut Context<Self>) {
+        if self.ipc_poller_started {
+            return;
+        }
+        self.ipc_poller_started = true;
+        let weak = cx.entity().downgrade();
+        let hidden = self.hidden_in_tray.clone();
+        cx.spawn(async move |_, cx| {
+            loop {
+                let sleep_ms = if hidden.load(Ordering::Relaxed) {
+                    3500
+                } else {
+                    1200
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
+
+                let poll_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ipc_res = ipc::send_ipc_request(&IpcRequest::GetState);
+                        let svc_state = if ipc_res.is_ok() {
+                            ServiceState::Running
+                        } else {
+                            service::query_service_state()
+                        };
+                        (ipc_res, svc_state)
+                    })
+                    .await;
+
+                let keep_going = weak.update(cx, |this, cx| {
+                    if !this.backend.is_remote() {
+                        return false;
+                    }
+                    this.service_state = poll_res.1;
+                    match poll_res.0 {
+                        Ok(IpcResponse::State { snapshot, .. }) => {
+                            this.backend = HostBackend::RemoteIpc { unreachable: false };
+                            this.apply_snapshot(*snapshot, cx);
+                        }
+                        Ok(IpcResponse::Error { .. }) | Err(_) => {
+                            if !this.backend.is_unreachable() {
+                                this.backend = HostBackend::RemoteIpc { unreachable: true };
+                                this.snapshot.clients.clear();
+                                this.update_tray_tooltip();
+                            }
+                            if !this.hidden_in_tray.load(Ordering::Relaxed) {
+                                cx.notify();
+                            }
+                        }
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn show_toast(&mut self, text: impl Into<String>, is_warn: bool, cx: &mut Context<Self>) {
         self.toast = Some(ToastMsg {
             text: text.into(),
             is_warn,
-            expires_at: Instant::now() + Duration::from_millis(2400),
+            expires_at: Instant::now() + Duration::from_millis(2600),
         });
         cx.notify();
     }
 
-    fn copy_field(&mut self, field: CopiedField, value: String, label: &str, cx: &mut Context<Self>) {
+    fn copy_field(
+        &mut self,
+        field: CopiedField,
+        value: String,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
         self.copied = Some((field, Instant::now() + Duration::from_millis(1600)));
         self.show_toast(format!("Copied {label}"), false, cx);
@@ -347,38 +457,441 @@ impl HostCardView {
 
     fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
         self.hidden_in_tray.store(false, Ordering::SeqCst);
-        self.sync_live_state(cx);
+        match &self.backend {
+            HostBackend::Local(_) => self.sync_local_state(cx),
+            HostBackend::RemoteIpc { .. } => self.refresh_remote_now(cx),
+        }
         cx.notify();
     }
 
-    fn quit_host(&mut self, cx: &mut Context<Self>) {
+    fn quit_or_close_card(&mut self, cx: &mut Context<Self>) {
         self.quitting.store(true, Ordering::SeqCst);
-        self.shared.request_shutdown();
+        if let HostBackend::Local(ref shared) = self.backend {
+            shared.request_shutdown();
+        }
         self.tray.shutdown();
         cx.quit();
+    }
+
+    fn update_tray_tooltip(&self) {
+        let has_clients = !self.snapshot.clients.is_empty();
+        let tip = if self.backend.is_unreachable() {
+            format!("VersyxDesk Host · {}", self.service_state.label())
+        } else if has_clients {
+            if self.snapshot.clients.len() == 1 {
+                let c = &self.snapshot.clients[0];
+                format!(
+                    "VersyxDesk Host · Connected: {} ({})",
+                    c.client_name,
+                    peer_ip_display(&c.peer)
+                )
+            } else {
+                format!(
+                    "VersyxDesk Host · {} clients connected",
+                    self.snapshot.clients.len()
+                )
+            }
+        } else if self.snapshot.running_as_service {
+            format!(
+                "VersyxDesk Host (SYSTEM) · Ready ({})",
+                self.snapshot.connect_address()
+            )
+        } else {
+            format!("VersyxDesk Host · Ready ({})", self.snapshot.connect_address())
+        };
+        self.tray.update_status(&tip, has_clients);
+    }
+
+    fn apply_snapshot(&mut self, snapshot: HostSnapshot, cx: &mut Context<Self>) {
+        self.snapshot = snapshot;
+        self.snapshot_at = Instant::now();
+        self.update_tray_tooltip();
+        if !self.hidden_in_tray.load(Ordering::Relaxed) {
+            cx.notify();
+        }
+    }
+
+    fn sync_local_state(&mut self, cx: &mut Context<Self>) {
+        if let HostBackend::Local(ref shared) = self.backend {
+            let snap = HostSnapshot::from_shared(shared);
+            self.apply_snapshot(snap, cx);
+        }
+    }
+
+    fn refresh_remote_now(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let ipc_res = ipc::send_ipc_request(&IpcRequest::GetState);
+                    let svc_state = if ipc_res.is_ok() {
+                        ServiceState::Running
+                    } else {
+                        service::query_service_state()
+                    };
+                    (ipc_res, svc_state)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.service_state = res.1;
+                if let Ok(IpcResponse::State { snapshot, .. }) = res.0 {
+                    this.backend = HostBackend::RemoteIpc { unreachable: false };
+                    this.apply_snapshot(*snapshot, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_remote_mutation(
+        &mut self,
+        req: IpcRequest,
+        fallback_toast: Option<(String, bool)>,
+        reveal_token: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ipc::send_ipc_request(&req) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(IpcResponse::State { snapshot, message }) => {
+                    this.backend = HostBackend::RemoteIpc { unreachable: false };
+                    if reveal_token {
+                        this.show_token = true;
+                    }
+                    this.apply_snapshot(*snapshot, cx);
+                    if let Some((txt, is_warn)) = fallback_toast {
+                        this.show_toast(txt, is_warn, cx);
+                    } else if let Some(msg) = message {
+                        this.show_toast(msg, false, cx);
+                    }
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    this.show_toast(message, true, cx);
+                }
+                Err(err) => {
+                    this.backend = HostBackend::RemoteIpc { unreachable: true };
+                    this.show_toast(err, true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_permission(&mut self, kind: PermissionKind, cx: &mut Context<Self>) {
+        let (next, toast_text, is_warn) = match kind {
+            PermissionKind::Input => {
+                let next = !self.snapshot.allow_input;
+                (
+                    next,
+                    if next {
+                        "Remote input enabled"
+                    } else {
+                        "Switched to view-only mode"
+                    },
+                    false,
+                )
+            }
+            PermissionKind::Clipboard => {
+                let next = !self.snapshot.allow_clipboard;
+                (
+                    next,
+                    if next {
+                        "Clipboard sync enabled"
+                    } else {
+                        "Clipboard sync disabled"
+                    },
+                    false,
+                )
+            }
+            PermissionKind::Files => {
+                let next = !self.snapshot.allow_files;
+                (
+                    next,
+                    if next {
+                        "Incoming file transfers enabled"
+                    } else {
+                        "Incoming file transfers blocked"
+                    },
+                    false,
+                )
+            }
+            PermissionKind::PauseScreen => {
+                let next = !self.snapshot.pause_screen;
+                (
+                    next,
+                    if next {
+                        "Screen streaming paused"
+                    } else {
+                        "Screen streaming resumed"
+                    },
+                    next,
+                )
+            }
+        };
+
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                match kind {
+                    PermissionKind::Input => shared.set_allow_input(next),
+                    PermissionKind::Clipboard => shared.set_allow_clipboard(next),
+                    PermissionKind::Files => shared.set_allow_files(next),
+                    PermissionKind::PauseScreen => shared.set_pause_screen(next),
+                }
+                self.sync_local_state(cx);
+                self.show_toast(toast_text, is_warn, cx);
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::SetPermission { kind, value: next },
+                    Some((toast_text.to_string(), is_warn)),
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn rotate_token(&mut self, cx: &mut Context<Self>) {
+        match &self.backend {
+            HostBackend::Local(shared) => match shared.regenerate_token() {
+                Ok(_) => {
+                    self.show_token = true;
+                    self.sync_local_state(cx);
+                    self.show_toast("Generated new access token", false, cx);
+                }
+                Err(err) => {
+                    self.show_toast(err, true, cx);
+                }
+            },
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::RotateToken,
+                    Some(("Generated new access token".to_string(), false)),
+                    true,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn disconnect_all(&mut self, cx: &mut Context<Self>) {
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                shared.disconnect_all_clients();
+                self.show_toast("Disconnected remote client(s)", false, cx);
+                self.sync_local_state(cx);
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::DisconnectAll,
+                    Some(("Disconnected remote client(s)".to_string(), false)),
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Launches the elevated `--install-service` UAC flow and seamlessly transitions this open
+    /// Host Card from Standalone User Mode into `SYSTEM` Service Controller Mode once started.
+    fn trigger_install_service(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy.is_some() {
+            return;
+        }
+        let local_shared = match &self.backend {
+            HostBackend::Local(shared) => Some(shared.clone()),
+            HostBackend::RemoteIpc { .. } => None,
+        };
+        let args = if let Some(ref shared) = local_shared {
+            format!(
+                "--install-service --migrate-from \"{}\"",
+                shared.data_dir.display()
+            )
+        } else {
+            "--install-service".to_string()
+        };
+
+        self.service_busy = Some("Installing service...");
+        self.show_toast("Approve UAC prompt to install SYSTEM service", false, cx);
+        service::launch_elevated_self(args);
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let deadline = Instant::now() + Duration::from_secs(35);
+            let mut handed_off = false;
+
+            while Instant::now() < deadline {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+
+                let st = cx
+                    .background_executor()
+                    .spawn(async { service::query_service_state() })
+                    .await;
+
+                if matches!(st, ServiceState::StartPending | ServiceState::Running) {
+                    // Release our standalone port 4685 listener so the SYSTEM worker binds cleanly.
+                    if let Some(ref shared) = local_shared
+                        && !handed_off
+                    {
+                        shared.request_shutdown();
+                        handed_off = true;
+                    }
+
+                    if let Some(snap) = cx
+                        .background_executor()
+                        .spawn(async { ipc::probe_service_ipc() })
+                        .await
+                    {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.service_busy = None;
+                            this.service_state = ServiceState::Running;
+                            this.backend = HostBackend::RemoteIpc { unreachable: false };
+                            this.tray.set_service_mode(true);
+                            this.apply_snapshot(snap, cx);
+                            this.ensure_ipc_poller(cx);
+                            this.show_toast(
+                                "SYSTEM service active — UAC & Lock Screen enabled",
+                                false,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let final_st = cx
+                .background_executor()
+                .spawn(async { service::query_service_state() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.service_busy = None;
+                this.service_state = final_st;
+                if handed_off {
+                    this.backend = HostBackend::RemoteIpc { unreachable: true };
+                    this.tray.set_service_mode(true);
+                    this.ensure_ipc_poller(cx);
+                    this.show_toast("Service installed — waiting for worker...", true, cx);
+                } else {
+                    this.show_toast("Service install cancelled or timed out", true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_start_service(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy.is_some() {
+            return;
+        }
+        self.service_busy = Some("Starting service...");
+        self.show_toast("Approve UAC prompt to start SYSTEM service", false, cx);
+        service::launch_elevated_self("--start-service".to_string());
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while Instant::now() < deadline {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                if let Some(snap) = cx
+                    .background_executor()
+                    .spawn(async { ipc::probe_service_ipc() })
+                    .await
+                {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.service_busy = None;
+                        this.service_state = ServiceState::Running;
+                        this.backend = HostBackend::RemoteIpc { unreachable: false };
+                        this.apply_snapshot(snap, cx);
+                        this.show_toast("SYSTEM service running", false, cx);
+                    });
+                    return;
+                }
+            }
+            let st = cx
+                .background_executor()
+                .spawn(async { service::query_service_state() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.service_busy = None;
+                this.service_state = st;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_uninstall_service(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy.is_some() {
+            return;
+        }
+        self.service_busy = Some("Uninstalling...");
+        self.show_toast("Approve UAC prompt to uninstall SYSTEM service", true, cx);
+        service::launch_elevated_self("--uninstall-service".to_string());
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while Instant::now() < deadline {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let st = cx
+                    .background_executor()
+                    .spawn(async { service::query_service_state() })
+                    .await;
+                if st == ServiceState::NotInstalled {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.service_busy = None;
+                        this.service_state = ServiceState::NotInstalled;
+                        this.backend = HostBackend::RemoteIpc { unreachable: true };
+                        this.snapshot.clients.clear();
+                        this.update_tray_tooltip();
+                        this.show_toast("SYSTEM service uninstalled", false, cx);
+                    });
+                    return;
+                }
+            }
+            let st = cx
+                .background_executor()
+                .spawn(async { service::query_service_state() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.service_busy = None;
+                this.service_state = st;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
         match action {
             TrayAction::WindowRestored => self.on_restored_from_tray(cx),
             TrayAction::CopyAddress => {
-                let addr = self.shared.connect_address();
+                let addr = self.snapshot.connect_address();
                 self.copy_field(CopiedField::Address, addr, "host address", cx);
             }
             TrayAction::CopyToken => {
-                let tok = self.shared.current_token();
+                let tok = self.snapshot.access_token.clone();
                 self.copy_field(CopiedField::Token, tok, "access token", cx);
             }
             TrayAction::OpenTransfers => {
-                let _ = std::fs::create_dir_all(&self.shared.transfers_dir);
-                tray::open_path_in_explorer(&self.shared.transfers_dir);
+                let dir = PathBuf::from(&self.snapshot.transfers_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                tray::open_path_in_explorer(&dir);
             }
-            TrayAction::DisconnectAll => {
-                self.shared.disconnect_all_clients();
-                self.show_toast("Disconnected remote client(s)", false, cx);
-                self.sync_live_state(cx);
-            }
-            TrayAction::Quit => self.quit_host(cx),
+            TrayAction::DisconnectAll => self.disconnect_all(cx),
+            TrayAction::Quit => self.quit_or_close_card(cx),
         }
     }
 
@@ -397,39 +910,9 @@ impl HostCardView {
             self.toast = None;
             need_repaint = true;
         }
-        // Only tick the UI for the HH:MM:SS elapsed clock while visible AND connected.
-        if !self.hidden_in_tray.load(Ordering::Relaxed) && (need_repaint || !self.clients.is_empty())
+        if !self.hidden_in_tray.load(Ordering::Relaxed)
+            && (need_repaint || !self.snapshot.clients.is_empty())
         {
-            cx.notify();
-        }
-    }
-
-    fn sync_live_state(&mut self, cx: &mut Context<Self>) {
-        let live_clients = self.shared.connected_clients_snapshot();
-        let live_token = self.shared.current_token();
-        if live_token != self.token_cache {
-            self.token_cache = live_token;
-        }
-
-        let has_clients = !live_clients.is_empty();
-        self.clients = live_clients;
-
-        let tip = if has_clients {
-            if self.clients.len() == 1 {
-                format!(
-                    "VersyxDesk Host · Connected: {} ({})",
-                    self.clients[0].client_name,
-                    self.clients[0].peer.ip()
-                )
-            } else {
-                format!("VersyxDesk Host · {} clients connected", self.clients.len())
-            }
-        } else {
-            format!("VersyxDesk Host · Ready ({})", self.shared.connect_address())
-        };
-        self.tray.update_status(&tip, has_clients);
-
-        if !self.hidden_in_tray.load(Ordering::Relaxed) {
             cx.notify();
         }
     }
@@ -437,32 +920,52 @@ impl HostCardView {
 
 impl Render for HostCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_connected = !self.clients.is_empty();
-        let primary_client = self.clients.first().cloned();
-        let connect_addr = self.shared.connect_address();
-        let token_display = if self.show_token {
-            self.token_cache.clone()
+        let unreachable = self.backend.is_unreachable();
+        let is_service = self.snapshot.running_as_service || self.backend.is_remote();
+        let on_secure_desktop = self
+            .snapshot
+            .active_desktop
+            .eq_ignore_ascii_case("Winlogon");
+        let is_connected = !unreachable && !self.snapshot.clients.is_empty();
+        let primary_client: Option<ConnectedClientDto> = if unreachable {
+            None
         } else {
-            mask_token(&self.token_cache)
+            self.snapshot.clients.first().cloned()
         };
-        let short_fp = short_fingerprint(&self.shared.cert_fp);
+        let delta_secs = self.snapshot_at.elapsed().as_secs();
 
-        let allow_input = self.shared.allow_input.load(Ordering::Relaxed);
-        let allow_clipboard = self.shared.allow_clipboard.load(Ordering::Relaxed);
-        let allow_files = self.shared.allow_files.load(Ordering::Relaxed);
-        let pause_screen = self.shared.pause_screen.load(Ordering::Relaxed);
+        let connect_addr = self.snapshot.connect_address();
+        let token_display = if self.show_token {
+            self.snapshot.access_token.clone()
+        } else {
+            mask_token(&self.snapshot.access_token)
+        };
+        let short_fp = short_fingerprint(&self.snapshot.cert_fp);
+
+        let allow_input = self.snapshot.allow_input;
+        let allow_clipboard = self.snapshot.allow_clipboard;
+        let allow_files = self.snapshot.allow_files;
+        let pause_screen = self.snapshot.pause_screen;
 
         let copied_addr = matches!(self.copied, Some((CopiedField::Address, _)));
         let copied_tok = matches!(self.copied, Some((CopiedField::Token, _)));
         let copied_fp = matches!(self.copied, Some((CopiedField::Fingerprint, _)));
 
-        let display_summary = match self.shared.monitors.as_slice() {
+        let display_summary = match self.snapshot.monitors.as_slice() {
             [] => "Default Display".to_string(),
             [m] => format!("{} · {}×{}", m.name, m.width, m.height),
             list => {
                 let p = list.iter().find(|m| m.primary).unwrap_or(&list[0]);
                 format!("{} displays · {}×{}", list.len(), p.width, p.height)
             }
+        };
+
+        let title_dot = if unreachable {
+            rose_text()
+        } else if pause_screen || on_secure_desktop {
+            amber_text()
+        } else {
+            live_dot()
         };
 
         div()
@@ -502,12 +1005,7 @@ impl Render for HostCardView {
                                     .text_color(text_white())
                                     .child("VersyxDesk Host"),
                             )
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(if pause_screen { amber_text() } else { live_dot() }),
-                            ),
+                            .child(div().size(px(7.)).rounded_full().bg(title_dot)),
                     )
                     .child(
                         div()
@@ -569,9 +1067,10 @@ impl Render for HostCardView {
                             .unwrap_or('V')
                             .to_ascii_uppercase()
                             .to_string();
-                        let elapsed = format_elapsed(client.connected_at.elapsed());
-                        let extra = if self.clients.len() > 1 {
-                            format!("  +{} more", self.clients.len() - 1)
+                        let elapsed =
+                            format_elapsed_secs(client.connected_secs.saturating_add(delta_secs));
+                        let extra = if self.snapshot.clients.len() > 1 {
+                            format!("  +{} more", self.snapshot.clients.len() - 1)
                         } else {
                             String::new()
                         };
@@ -622,7 +1121,10 @@ impl Render for HostCardView {
                                                     .text_size(px(14.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(text_white())
-                                                    .child(format!("{}{}", client.client_name, extra)),
+                                                    .child(format!(
+                                                        "{}{}",
+                                                        client.client_name, extra
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -630,7 +1132,9 @@ impl Render for HostCardView {
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(11.5))
                                                     .text_color(text_secondary())
-                                                    .child(format!("{}", client.peer.ip())),
+                                                    .child(
+                                                        peer_ip_display(&client.peer).to_string(),
+                                                    ),
                                             ),
                                     ),
                             )
@@ -646,19 +1150,41 @@ impl Render for HostCardView {
                                             .px(px(7.))
                                             .py(px(2.))
                                             .rounded_full()
-                                            .bg(rgba(0x16a34a2e))
+                                            .bg(if on_secure_desktop {
+                                                amber_bg()
+                                            } else {
+                                                rgba(0x16a34a2e).into()
+                                            })
                                             .border_1()
-                                            .border_color(live_border())
+                                            .border_color(if on_secure_desktop {
+                                                amber_border()
+                                            } else {
+                                                live_border()
+                                            })
                                             .flex()
                                             .items_center()
                                             .gap(px(5.))
-                                            .child(div().size(px(6.)).rounded_full().bg(live_dot()))
+                                            .child(div().size(px(6.)).rounded_full().bg(
+                                                if on_secure_desktop {
+                                                    amber_text()
+                                                } else {
+                                                    live_dot()
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .text_size(px(10.5))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(live_text())
-                                                    .child("Connected"),
+                                                    .text_color(if on_secure_desktop {
+                                                        amber_text()
+                                                    } else {
+                                                        live_text()
+                                                    })
+                                                    .child(if on_secure_desktop {
+                                                        "Secure Desktop"
+                                                    } else {
+                                                        "Connected"
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -670,6 +1196,24 @@ impl Render for HostCardView {
                                     ),
                             )
                     } else {
+                        let subtitle = if is_service {
+                            format!("TLS 1.3 · SYSTEM Service · {} FPS", self.snapshot.fps)
+                        } else {
+                            format!("TLS 1.3 · DXGI · {} FPS", self.snapshot.fps)
+                        };
+                        let (badge_bg, badge_border, badge_dot, badge_txt, badge_label) =
+                            if unreachable {
+                                (
+                                    amber_bg(),
+                                    amber_border(),
+                                    amber_text(),
+                                    amber_text(),
+                                    self.service_state.label(),
+                                )
+                            } else {
+                                (live_bg(), live_border(), live_dot(), live_text(), "Ready")
+                            };
+
                         div()
                             .w_full()
                             .rounded(px(12.))
@@ -714,7 +1258,7 @@ impl Render for HostCardView {
                                                     .text_size(px(14.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(text_white())
-                                                    .child(self.shared.host_name.clone()),
+                                                    .child(self.snapshot.host_name.clone()),
                                             )
                                             .child(
                                                 div()
@@ -722,10 +1266,7 @@ impl Render for HostCardView {
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(11.))
                                                     .text_color(text_dim())
-                                                    .child(format!(
-                                                        "TLS 1.3 · DXGI · {} FPS",
-                                                        self.shared.fps
-                                                    )),
+                                                    .child(subtitle),
                                             ),
                                     ),
                             )
@@ -735,19 +1276,19 @@ impl Render for HostCardView {
                                     .px(px(8.))
                                     .py(px(3.))
                                     .rounded_full()
-                                    .bg(live_bg())
+                                    .bg(badge_bg)
                                     .border_1()
-                                    .border_color(live_border())
+                                    .border_color(badge_border)
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
-                                    .child(div().size(px(6.)).rounded_full().bg(live_dot()))
+                                    .child(div().size(px(6.)).rounded_full().bg(badge_dot))
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(live_text())
-                                            .child("Ready"),
+                                            .text_color(badge_txt)
+                                            .child(badge_label),
                                     ),
                             )
                     })
@@ -809,7 +1350,7 @@ impl Render for HostCardView {
                                                 },
                                                 copied_addr,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    let a = this.shared.connect_address();
+                                                    let a = this.snapshot.connect_address();
                                                     this.copy_field(
                                                         CopiedField::Address,
                                                         a,
@@ -889,7 +1430,8 @@ impl Render for HostCardView {
                                                         },
                                                         copied_tok,
                                                         cx.listener(|this, _, _, cx| {
-                                                            let t = this.shared.current_token();
+                                                            let t =
+                                                                this.snapshot.access_token.clone();
                                                             this.copy_field(
                                                                 CopiedField::Token,
                                                                 t,
@@ -903,31 +1445,14 @@ impl Render for HostCardView {
                                                         IconName::Redo2,
                                                         false,
                                                         cx.listener(|this, _, _, cx| {
-                                                            match this.shared.regenerate_token() {
-                                                                Ok(tok) => {
-                                                                    this.token_cache = tok;
-                                                                    this.show_token = true;
-                                                                    this.show_toast(
-                                                                        "Generated new access token",
-                                                                        false,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                                Err(err) => {
-                                                                    this.show_toast(
-                                                                        err,
-                                                                        true,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            }
+                                                            this.rotate_token(cx);
                                                         }),
                                                     )),
                                             ),
                                     ),
                             ),
                     )
-                    // ---- LIVE PERMISSIONS CARD (2x2 GRID, RUSTDESK-INSPIRED) ----
+                    // ---- LIVE PERMISSIONS CARD (2x2 GRID) ----
                     .child(
                         div()
                             .w_full()
@@ -971,20 +1496,7 @@ impl Render for HostCardView {
                                         allow_input,
                                         false,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = !this
-                                                .shared
-                                                .allow_input
-                                                .load(Ordering::Relaxed);
-                                            this.shared.set_allow_input(next);
-                                            this.show_toast(
-                                                if next {
-                                                    "Remote input enabled"
-                                                } else {
-                                                    "Switched to view-only mode"
-                                                },
-                                                false,
-                                                cx,
-                                            );
+                                            this.toggle_permission(PermissionKind::Input, cx);
                                         }),
                                     ))
                                     .child(perm_tile(
@@ -995,20 +1507,7 @@ impl Render for HostCardView {
                                         allow_clipboard,
                                         false,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = !this
-                                                .shared
-                                                .allow_clipboard
-                                                .load(Ordering::Relaxed);
-                                            this.shared.set_allow_clipboard(next);
-                                            this.show_toast(
-                                                if next {
-                                                    "Clipboard sync enabled"
-                                                } else {
-                                                    "Clipboard sync disabled"
-                                                },
-                                                false,
-                                                cx,
-                                            );
+                                            this.toggle_permission(PermissionKind::Clipboard, cx);
                                         }),
                                     )),
                             )
@@ -1025,20 +1524,7 @@ impl Render for HostCardView {
                                         allow_files,
                                         false,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = !this
-                                                .shared
-                                                .allow_files
-                                                .load(Ordering::Relaxed);
-                                            this.shared.set_allow_files(next);
-                                            this.show_toast(
-                                                if next {
-                                                    "Incoming file transfers enabled"
-                                                } else {
-                                                    "Incoming file transfers blocked"
-                                                },
-                                                false,
-                                                cx,
-                                            );
+                                            this.toggle_permission(PermissionKind::Files, cx);
                                         }),
                                     ))
                                     .child(perm_tile(
@@ -1053,25 +1539,12 @@ impl Render for HostCardView {
                                         !pause_screen,
                                         pause_screen,
                                         cx.listener(|this, _, _, cx| {
-                                            let next = !this
-                                                .shared
-                                                .pause_screen
-                                                .load(Ordering::Relaxed);
-                                            this.shared.set_pause_screen(next);
-                                            this.show_toast(
-                                                if next {
-                                                    "Screen streaming paused"
-                                                } else {
-                                                    "Screen streaming resumed"
-                                                },
-                                                next,
-                                                cx,
-                                            );
+                                            this.toggle_permission(PermissionKind::PauseScreen, cx);
                                         }),
                                     )),
                             ),
                     )
-                    // ---- SYSTEM DETAILS & QUICK LINKS ----
+                    // ---- SYSTEM DETAILS, SERVICE MODE & QUICK LINKS ----
                     .child(
                         div()
                             .w_full()
@@ -1083,6 +1556,37 @@ impl Render for HostCardView {
                             .flex()
                             .flex_col()
                             .gap(px(7.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(text_dim())
+                                            .child("Privilege"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.))
+                                            .text_color(if is_service && !unreachable {
+                                                live_text()
+                                            } else {
+                                                text_secondary()
+                                            })
+                                            .child(if is_service && !unreachable {
+                                                "SYSTEM · UAC & Lock Screen"
+                                            } else if unreachable {
+                                                self.service_state.label()
+                                            } else {
+                                                "User session · No UAC"
+                                            }),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -1137,7 +1641,7 @@ impl Render for HostCardView {
                                                 },
                                                 copied_fp,
                                                 cx.listener(|this, _, _, cx| {
-                                                    let fp = this.shared.cert_fp.clone();
+                                                    let fp = this.snapshot.cert_fp.clone();
                                                     this.copy_field(
                                                         CopiedField::Fingerprint,
                                                         fp,
@@ -1169,15 +1673,14 @@ impl Render for HostCardView {
                                             .gap(px(6.))
                                             .cursor_pointer()
                                             .hover(|s| {
-                                                s.bg(bg_card_hover()).border_color(border_hairline())
+                                                s.bg(bg_card_hover())
+                                                    .border_color(border_hairline())
                                             })
                                             .on_click(cx.listener(|this, _, _, _| {
-                                                let _ = std::fs::create_dir_all(
-                                                    &this.shared.transfers_dir,
-                                                );
-                                                tray::open_path_in_explorer(
-                                                    &this.shared.transfers_dir,
-                                                );
+                                                let dir =
+                                                    PathBuf::from(&this.snapshot.transfers_dir);
+                                                let _ = std::fs::create_dir_all(&dir);
+                                                tray::open_path_in_explorer(&dir);
                                             }))
                                             .child(
                                                 Icon::new(IconName::FolderOpen)
@@ -1208,10 +1711,12 @@ impl Render for HostCardView {
                                             .gap(px(6.))
                                             .cursor_pointer()
                                             .hover(|s| {
-                                                s.bg(bg_card_hover()).border_color(border_hairline())
+                                                s.bg(bg_card_hover())
+                                                    .border_color(border_hairline())
                                             })
                                             .on_click(cx.listener(|this, _, _, _| {
-                                                tray::open_path_in_explorer(&this.shared.log_path);
+                                                let log_p = PathBuf::from(&this.snapshot.log_path);
+                                                tray::open_path_in_explorer(&log_p);
                                             }))
                                             .child(
                                                 Icon::new(IconName::File)
@@ -1226,7 +1731,72 @@ impl Render for HostCardView {
                                                     .child("Host Log"),
                                             ),
                                     ),
-                            ),
+                            )
+                            // One-click SYSTEM Service installer (Local Mode) or Service recovery (Stopped)
+                            .when(!is_service || unreachable, |card| {
+                                let is_start = unreachable
+                                    && matches!(
+                                        self.service_state,
+                                        ServiceState::Stopped | ServiceState::StopPending
+                                    );
+                                let label = if let Some(busy) = self.service_busy {
+                                    busy
+                                } else if is_start {
+                                    "Start SYSTEM Service"
+                                } else {
+                                    "Install SYSTEM Service (UAC & Lock Screen)"
+                                };
+                                card.child(
+                                    div()
+                                        .id("install-or-start-svc-btn")
+                                        .w_full()
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .rounded(px(7.))
+                                        .bg(if self.service_busy.is_some() {
+                                            amber_bg()
+                                        } else {
+                                            bg_field()
+                                        })
+                                        .border_1()
+                                        .border_color(if self.service_busy.is_some() {
+                                            amber_border()
+                                        } else {
+                                            live_border()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(bg_card_hover()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if is_start {
+                                                this.trigger_start_service(cx);
+                                            } else {
+                                                this.trigger_install_service(cx);
+                                            }
+                                        }))
+                                        .child(div().size(px(6.)).rounded_full().bg(
+                                            if self.service_busy.is_some() {
+                                                amber_text()
+                                            } else {
+                                                live_dot()
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if self.service_busy.is_some() {
+                                                    amber_text()
+                                                } else {
+                                                    text_primary()
+                                                })
+                                                .child(label),
+                                        ),
+                                )
+                            }),
                     )
                     // Spacer pushes bottom action controls cleanly to bottom edge
                     .child(div().flex_1())
@@ -1248,9 +1818,7 @@ impl Render for HostCardView {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rose_bg_hover()))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.shared.disconnect_all_clients();
-                                    this.show_toast("Disconnected remote client(s)", false, cx);
-                                    this.sync_live_state(cx);
+                                    this.disconnect_all(cx);
                                 }))
                                 .child(
                                     Icon::new(IconName::Close)
@@ -1262,15 +1830,18 @@ impl Render for HostCardView {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rose_text())
-                                        .child(if self.clients.len() > 1 {
-                                            format!("Disconnect All ({})", self.clients.len())
+                                        .child(if self.snapshot.clients.len() > 1 {
+                                            format!(
+                                                "Disconnect All ({})",
+                                                self.snapshot.clients.len()
+                                            )
                                         } else {
                                             "Disconnect Client".to_string()
                                         }),
                                 ),
                         )
                     })
-                    // ---- FOOTER STRIP (HIDE TO TRAY · QUIT HOST) ----
+                    // ---- FOOTER STRIP ----
                     .child(
                         div()
                             .w_full()
@@ -1295,18 +1866,56 @@ impl Render for HostCardView {
                             )
                             .child(
                                 div()
-                                    .id("quit-host-btn")
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rose_bg()).text_color(rose_text()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.quit_host(cx);
-                                    }))
-                                    .text_size(px(11.5))
-                                    .text_color(text_dim())
-                                    .child("Quit Host"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(
+                                        is_service && self.service_state != ServiceState::NotInstalled,
+                                        |row| {
+                                            row.child(
+                                                div()
+                                                    .id("uninstall-svc-btn")
+                                                    .px(px(8.))
+                                                    .py(px(5.))
+                                                    .rounded(px(6.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(rose_bg()).text_color(rose_text())
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trigger_uninstall_service(cx);
+                                                    }))
+                                                    .text_size(px(11.5))
+                                                    .text_color(text_dim())
+                                                    .child("Uninstall Service"),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id("quit-host-btn")
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded(px(6.))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if is_service {
+                                                    s.bg(bg_white_06()).text_color(text_primary())
+                                                } else {
+                                                    s.bg(rose_bg()).text_color(rose_text())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.quit_or_close_card(cx);
+                                            }))
+                                            .text_size(px(11.5))
+                                            .text_color(text_dim())
+                                            .child(if is_service {
+                                                "Close Card"
+                                            } else {
+                                                "Quit Host"
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -1456,11 +2065,32 @@ fn perm_tile(
         )
 }
 
-pub fn run_host_gui(shared: Arc<SharedHostState>, start_minimized: bool) {
+pub fn run_host_gui_local(shared: Arc<SharedHostState>, start_minimized: bool) {
+    let initial = HostSnapshot::from_shared(&shared);
+    run_host_gui_inner(HostBackend::Local(shared), initial, start_minimized);
+}
+
+pub fn run_host_gui_service(initial: HostSnapshot, start_minimized: bool) {
+    run_host_gui_inner(
+        HostBackend::RemoteIpc { unreachable: false },
+        initial,
+        start_minimized,
+    );
+}
+
+fn run_host_gui_inner(backend: HostBackend, initial: HostSnapshot, start_minimized: bool) {
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let (tray_tx, tray_rx) = mpsc::unbounded_channel::<TrayAction>();
-    let initial_tip = format!("VersyxDesk Host · Ready ({})", shared.connect_address());
-    let tray_handle = TrayHandle::spawn(tray_tx, hwnd_slot.clone(), initial_tip);
+    let is_service = backend.is_remote() || initial.running_as_service;
+    let initial_tip = if is_service {
+        format!(
+            "VersyxDesk Host (SYSTEM) · Ready ({})",
+            initial.connect_address()
+        )
+    } else {
+        format!("VersyxDesk Host · Ready ({})", initial.connect_address())
+    };
+    let tray_handle = TrayHandle::spawn(tray_tx, hwnd_slot.clone(), initial_tip, is_service);
     let tray_for_cleanup = tray_handle.clone();
 
     let quitting = Arc::new(AtomicBool::new(false));
@@ -1473,7 +2103,6 @@ pub fn run_host_gui(shared: Arc<SharedHostState>, start_minimized: bool) {
             register_versyx_fonts(cx);
 
             let bounds = Bounds::centered(None, size(px(CARD_WIDTH), px(CARD_HEIGHT)), cx);
-            let shared_c = shared.clone();
             let tray_c = tray_handle.clone();
             let hwnd_c = hwnd_slot.clone();
             let quit_c = quitting.clone();
@@ -1518,7 +2147,7 @@ pub fn run_host_gui(shared: Arc<SharedHostState>, start_minimized: bool) {
 
                     let view = cx.new(|cx| {
                         HostCardView::new(
-                            shared_c, tray_c, tray_rx, hwnd_c, quit_c, hidden_c, cx,
+                            backend, initial, tray_c, tray_rx, hwnd_c, quit_c, hidden_c, cx,
                         )
                     });
                     cx.new(|cx| Root::new(view, window, cx))

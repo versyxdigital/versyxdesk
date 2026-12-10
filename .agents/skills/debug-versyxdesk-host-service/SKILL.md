@@ -56,11 +56,22 @@ function Invoke-HostIpc([string]$JsonPayload) {
 
     $hdr = New-Object byte[] 4
     $off = 0
-    while ($off -lt 4) { $off += $pipe.Read($hdr, $off, 4 - $off) }
+    while ($off -lt 4) {
+      $n = $pipe.Read($hdr, $off, 4 - $off)
+      if ($n -le 0) { throw "Unexpected EOF reading IPC header" }
+      $off += $n
+    }
     $respLen = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($hdr, 0))
+    if ($respLen -le 0 -or $respLen -gt 2097152) {
+      throw "Invalid IPC response length: $respLen"
+    }
     $body = New-Object byte[] $respLen
     $off = 0
-    while ($off -lt $respLen) { $off += $pipe.Read($body, $off, $respLen - $off) }
+    while ($off -lt $respLen) {
+      $n = $pipe.Read($body, $off, $respLen - $off)
+      if ($n -le 0) { throw "Unexpected EOF reading IPC body" }
+      $off += $n
+    }
     return ([System.Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json)
   } finally {
     $pipe.Dispose()

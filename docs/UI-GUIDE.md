@@ -84,5 +84,5 @@ The window opens with `TitlebarOptions { appears_transparent: true, .. }`:
 - Fenced ```` ```mermaid ```` blocks render natively in pure Rust via `mermaid.rs` (Flowcharts/Graphs, Sequence diagrams with `alt`/`else`/`opt`/`loop`/notes, State diagrams, Pie charts, and Class/ER diagrams) with per-diagram `Source` / `Diagram` toggle and `Copy`.
 
 ### 2.8 Host Tray Card (`versyxdesk-host/src/ui.rs` & `tray.rs`)
-- **Never** invoke Win32 modal dialogs, tray callbacks, or `ShellExecuteW` synchronously inside a GPUI `cx.update(...)` or `Window` borrow — doing so triggers `RefCell already borrowed` panics on Windows. Route tray and OS shell events through channels or background threads.
+- **Never** invoke Win32 modal dialogs, tray callbacks, or `ShellExecuteW`/`ShellExecuteExW` synchronously inside a GPUI `cx.update(...)` or `Window` borrow — doing so triggers `RefCell already borrowed` panics on Windows. Route tray and OS shell events through channels or dedicated COM STA background threads (`SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`).
 - Keep `versyxdesk-host` UI updates event-driven (signal repaint only when connection count, token, or live permission toggles actually change) so the tray app stays at `0.0%` CPU while idle.

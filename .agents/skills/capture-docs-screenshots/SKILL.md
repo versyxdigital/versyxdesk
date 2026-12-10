@@ -19,10 +19,10 @@ Never run screenshot sessions against your daily user config or live host port `
 # Client workbench
 $env:VERSYXDESK_DATA_DIR = "$env:TEMP\versyxdesk-shots-app"
 $env:VERSYXDESK_PORT     = "4695"
-cargo run --release -p versyxdesk-app --bin versyxdesk
+cargo run --locked --release -p versyxdesk-app --bin versyxdesk
 
 # Host status card (loopback + free port)
-cargo run --release -p versyxdesk-host --bin versyxdesk-host -- `
+cargo run --locked --release -p versyxdesk-host --bin versyxdesk-host -- `
   --bind 127.0.0.1 --port 14685 --data-dir "$env:TEMP\versyxdesk-shots-host"
 ```
 

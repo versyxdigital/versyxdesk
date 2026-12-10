@@ -144,42 +144,122 @@ pub fn run_windows_service(data_dir: PathBuf) -> anyhow::Result<()> {
     }
 }
 
-/// Launches the current `VersyxDesk-Host.exe` elevated via UAC (`ShellExecuteW("runas")`) on a
-/// detached background thread so GPUI's UI thread never re-enters Win32 modal loops.
-pub fn launch_elevated_self(args: String) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevatedLaunchError {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for ElevatedLaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("UAC elevation prompt was cancelled"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn classify_elevated_shell_error(err: windows::core::Error) -> ElevatedLaunchError {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    if err.code() == ERROR_CANCELLED.to_hresult() {
+        ElevatedLaunchError::Cancelled
+    } else {
+        ElevatedLaunchError::Failed(format!("ShellExecuteExW failed: {err}"))
+    }
+}
+
+/// Synchronously launches the current `VersyxDesk-Host.exe` elevated via UAC
+/// (`ShellExecuteExW("runas")`) on a dedicated COM STA thread with
+/// `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`, returning once elevation succeeds, is cancelled, or
+/// fails. Always call from a background executor — never directly on GPUI's UI thread.
+pub fn launch_elevated_self_sync(args: String) -> Result<(), ElevatedLaunchError> {
     #[cfg(target_os = "windows")]
     {
-        std::thread::spawn(move || {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::Win32::UI::Shell::ShellExecuteW;
-            use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-            use windows::core::{PCWSTR, w};
+        let handle = std::thread::Builder::new()
+            .name("versyxdesk-uac-launch".into())
+            .spawn(move || -> Result<(), ElevatedLaunchError> {
+                use std::os::windows::ffi::OsStrExt;
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::System::Com::{
+                    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+                    CoUninitialize,
+                };
+                use windows::Win32::UI::Shell::{
+                    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+                };
+                use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+                use windows::core::{PCWSTR, w};
 
-            let Ok(exe) = std::env::current_exe() else {
-                return;
-            };
-            let exe_w: Vec<u16> = exe
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                let _ = ShellExecuteW(
-                    None,
-                    w!("runas"),
-                    PCWSTR(exe_w.as_ptr()),
-                    PCWSTR(args_w.as_ptr()),
-                    PCWSTR::null(),
-                    SW_HIDE,
-                );
-            }
-        });
+                let exe = std::env::current_exe().map_err(|e| {
+                    let msg = format!("Failed resolving current executable path: {e}");
+                    tracing::warn!("{msg}");
+                    ElevatedLaunchError::Failed(msg)
+                })?;
+                let exe = crate::tray::normalize_shell_path(&exe);
+                let exe_w: Vec<u16> = exe
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+
+                unsafe {
+                    let hr =
+                        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                    let need_uninit = hr.is_ok();
+
+                    let mut sei = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                        hwnd: HWND::default(),
+                        lpVerb: w!("runas"),
+                        lpFile: PCWSTR(exe_w.as_ptr()),
+                        lpParameters: PCWSTR(args_w.as_ptr()),
+                        lpDirectory: PCWSTR::null(),
+                        nShow: SW_HIDE.0,
+                        ..Default::default()
+                    };
+                    let res = ShellExecuteExW(&mut sei);
+
+                    if need_uninit {
+                        CoUninitialize();
+                    }
+
+                    if let Err(err) = res {
+                        let classified = classify_elevated_shell_error(err);
+                        match &classified {
+                            ElevatedLaunchError::Cancelled => {
+                                tracing::info!("Elevated launch cancelled by user (UAC declined)");
+                            }
+                            ElevatedLaunchError::Failed(msg) => {
+                                tracing::warn!("Elevated launch failed: {msg}");
+                            }
+                        }
+                        return Err(classified);
+                    }
+                    Ok(())
+                }
+            })
+            .map_err(|e| {
+                let msg = format!("Failed spawning UAC launcher thread: {e}");
+                tracing::warn!("{msg}");
+                ElevatedLaunchError::Failed(msg)
+            })?;
+
+        handle.join().map_err(|_| {
+            let msg = "UAC launcher thread panicked".to_string();
+            tracing::warn!("{msg}");
+            ElevatedLaunchError::Failed(msg)
+        })?
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = args;
+        Err(ElevatedLaunchError::Failed(
+            "Elevated UAC launch is only supported on Windows".into(),
+        ))
     }
 }
 
@@ -955,5 +1035,26 @@ mod win_scm {
             c.terminate_and_close();
         }
         append_service_log(data_dir, "VersyxDeskHost SYSTEM service supervisor stopped");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::{ElevatedLaunchError, classify_elevated_shell_error};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED};
+
+    #[test]
+    fn classify_elevated_shell_error_distinguishes_uac_cancel_from_other_errors() {
+        let cancel = windows::core::Error::from_hresult(ERROR_CANCELLED.to_hresult());
+        assert_eq!(
+            classify_elevated_shell_error(cancel),
+            ElevatedLaunchError::Cancelled
+        );
+
+        let denied = windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult());
+        match classify_elevated_shell_error(denied) {
+            ElevatedLaunchError::Failed(msg) => assert!(msg.contains("ShellExecuteExW failed")),
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

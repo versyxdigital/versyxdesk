@@ -14,7 +14,7 @@ Follow this runbook when preparing a new VersyxDesk release or merging `develop`
 ## 1. Check Branch & Working Tree Hygiene
 
 1. Confirm you are on `develop` (not committing feature/fix work straight to `main`).
-2. Run `git status` and verify no untracked scratch files, `.versyxdesk/` configs, secrets, API keys, or local tooling directories (such as `.github/projections/` or `.projections-bookmarks.json`) are staged or committed.
+2. Run `git status` and verify no untracked scratch files, `.versyxdesk/` configs, secrets, API keys, or local tooling files are staged or committed.
 3. Confirm `Cargo.lock` is in sync with `Cargo.toml` so `--locked` commands pass in CI.
 
 ## 2. Bump Workspace Version (When Publishing a New Tag)
@@ -22,7 +22,7 @@ Follow this runbook when preparing a new VersyxDesk release or merging `develop`
 If this merge should publish a new GitHub Release in `.github/workflows/release.yml`:
 
 1. Update `[workspace.package].version` in `Cargo.toml` (for example `"0.1.1"` -> `"0.1.2"`).
-2. Run `cargo check --locked --workspace` (or `cargo update --workspace` if `Cargo.lock` needs the bumped workspace package versions refreshed) so `Cargo.lock` matches `Cargo.toml`.
+2. Run `cargo update --workspace` to refresh the bumped workspace package versions in `Cargo.lock`, then verify with `cargo check --locked --workspace`.
 3. Note: `.github/workflows/release.yml` automatically skips creating a duplicate GitHub Release if tag `v<version>` already exists on `origin`.
 4. For docs-only commits merged directly to `main` that should not trigger a Windows build, include `[skip ci]` in the merge/head commit message.
 

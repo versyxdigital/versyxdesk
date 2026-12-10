@@ -36,7 +36,7 @@ Verify every invariant holds:
 ## 3. Boundary 3 — Windows `SYSTEM` Service, IPC, ACLs & Secret Hygiene (`service.rs`, `ipc.rs`, `desktop_switch.rs`, `store/config.rs`)
 
 - **Admin-only binary & data isolation:** Service runs only from `%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe`; `%ProgramData%\VersyxDesk-Host`, `host.json`, and `host-key.der` remain locked to `SYSTEM` + `Administrators` only via `restrict_service_data_dir` and `restrict_path_to_owner`.
-- **Local-only Named Pipe IPC (`\\.\pipe\VersyxDeskHostControl`):** Verify `PIPE_REJECT_REMOTE_CLIENTS` flag, local SDDL (`SY`, `BA`, `IU`), bounded frame sizes (`MAX_IPC_MESSAGE_BYTES`), and capped `ReadLog` reads (`MAX_LOG_IPC_READ_BYTES = 256 KiB`).
+- **Local-only Named Pipe IPC (`\\.\pipe\VersyxDeskHostControl`):** Verify `PIPE_REJECT_REMOTE_CLIENTS` flag, local SDDL (`SY`, `BA`, `IU`), split bounded frame sizes (`MAX_IPC_REQUEST_BYTES = 16 KiB`, `MAX_IPC_RESPONSE_BYTES = 2 MiB`), and capped `ReadLog` reads (`MAX_LOG_IPC_READ_BYTES = 256 KiB`).
 - **Secure Desktop hygiene:** Clipboard polling and remote `ClipboardSet` writes remain suppressed while on `Winlogon`.
 - **Secret masking & atomic writes:** Secrets stay masked in `ConfigStore::get_sanitized_config()` and host public views; config writes stay atomic (temp file + rename) with `restrict_path_to_owner(...)`.
 - **Process hygiene:** Spawned Windows child processes set `creation_flags(0x0800_0000)` (`CREATE_NO_WINDOW`).
@@ -49,7 +49,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
 # 2. Scan tracked repo files for accidentally staged secrets, real tokens, or local user paths
-git grep -n -E "(sk-ant-|sk-proj-|ghp_|C:\\\\Users\\\\)" -- ':!Cargo.lock'
+git grep -n -E '(sk-ant-|sk-proj-|ghp_|C:\\Users\\|C:\\\\Users\\\\)' -- ':!Cargo.lock'
 git grep -n -E "VXD-[A-Z0-9]{4}-" -- ':!Cargo.lock' | Select-String -NotMatch "VXD-DEMO-"
 git status --ignored -s
 ```

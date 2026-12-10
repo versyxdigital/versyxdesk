@@ -26,12 +26,14 @@ cargo test --locked --workspace
 Launch `versyxdesk-server` (or `versyxdesk`) against a fresh temp directory and dev port (`4690`):
 
 ```powershell
+cargo build --locked -p versyxdesk-core --bin versyxdesk-server
+
 $tmpData = Join-Path $env:TEMP ("versyxdesk-smoke-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 $env:VERSYXDESK_DATA_DIR = $tmpData
 $env:VERSYXDESK_PORT     = "4690"
 
-$proc = Start-Process -FilePath "cargo" `
-  -ArgumentList "run --locked -p versyxdesk-core --bin versyxdesk-server -- --host 127.0.0.1 --port 4690" `
+$proc = Start-Process -FilePath "target\debug\versyxdesk-server.exe" `
+  -ArgumentList "--host 127.0.0.1 --port 4690" `
   -PassThru -NoNewWindow
 ```
 
@@ -98,6 +100,6 @@ Check manually or via clean borderless screenshots (use the `capture-docs-screen
 Always stop test processes and remove temp data directories after verification:
 
 ```powershell
-if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
 Remove-Item -Recurse -Force $tmpData -ErrorAction SilentlyContinue
 ```

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -208,6 +208,84 @@ fn shell_execute_sync(path: &Path, verb: Option<&str>) -> Result<(), String> {
         .map_err(|_| "Shell opener thread panicked".to_string())?
 }
 
+/// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\X:` -> `X:`) so
+/// Windows Shell APIs (`ShellExecuteExW`, Explorer `/select`, and Packaged `notepad.exe`) accept
+/// the path cleanly.
+#[cfg(target_os = "windows")]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const VERBATIM: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = wide.strip_prefix(VERBATIM) {
+        if rest.len() >= 4
+            && matches!(rest[0], 0x55 | 0x75) // 'U' | 'u'
+            && matches!(rest[1], 0x4E | 0x6E) // 'N' | 'n'
+            && matches!(rest[2], 0x43 | 0x63) // 'C' | 'c'
+            && rest[3] == b'\\' as u16
+        {
+            let mut unc = Vec::with_capacity(2 + rest.len() - 4);
+            unc.push(b'\\' as u16);
+            unc.push(b'\\' as u16);
+            unc.extend_from_slice(&rest[4..]);
+            return PathBuf::from(OsString::from_wide(&unc));
+        }
+        if rest.len() >= 2
+            && u8::try_from(rest[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && rest[1] == b':' as u16
+        {
+            return PathBuf::from(OsString::from_wide(rest));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Normalizes a filesystem path into a clean, absolute, non-verbatim OS path with native separators
+/// so `ShellExecuteExW`, Explorer `/select`, and Packaged `notepad.exe` handle relative,
+/// forward-slash, and `\\?\` paths reliably.
+pub(crate) fn normalize_shell_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let unprefixed = strip_verbatim_prefix(path);
+        let resolved = std::path::absolute(&unprefixed).unwrap_or(unprefixed);
+        let cleaned = strip_verbatim_prefix(&resolved);
+        let wide: Vec<u16> = cleaned
+            .as_os_str()
+            .encode_wide()
+            .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+            .collect();
+        PathBuf::from(OsString::from_wide(&wide))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Resolves a Windows system executable under `%SystemRoot%` (e.g. `%SystemRoot%\explorer.exe` or
+/// `%SystemRoot%\System32\notepad.exe`) to avoid PATH/CWD hijacking, falling back to `fallback` if
+/// `%SystemRoot%` is unset or the file does not exist.
+#[cfg(target_os = "windows")]
+fn resolve_system_binary(rel_parts: &[&str], fallback: &str) -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+    {
+        let mut candidate = PathBuf::from(root);
+        for part in rel_parts {
+            candidate.push(part);
+        }
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
 /// Opens a directory in Windows Explorer (blocking helper — call from a background executor).
 pub fn open_directory_sync(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -215,11 +293,13 @@ pub fn open_directory_sync(path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if shell_execute_sync(path, Some("open")).is_ok() {
+        let normalized = normalize_shell_path(path);
+        if shell_execute_sync(&normalized, Some("open")).is_ok() {
             return Ok(());
         }
-        std::process::Command::new("explorer.exe")
-            .arg(path)
+        let explorer = resolve_system_binary(&["explorer.exe"], "explorer.exe");
+        std::process::Command::new(explorer)
+            .arg(&normalized)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -269,29 +349,42 @@ fn has_registered_file_association(path: &Path) -> bool {
     !exe.is_empty() && !exe.to_ascii_lowercase().ends_with("openwith.exe")
 }
 
+#[cfg(target_os = "windows")]
+fn explorer_select_raw_arg(path: &Path) -> String {
+    let normalized = normalize_shell_path(path);
+    // Explorer expects `/select,"<path>"` (unquoted flag + quoted path) so paths containing spaces
+    // select the target file instead of falling back to the Documents folder.
+    let sanitized = normalized.to_string_lossy().replace('"', "");
+    format!("/select,\"{sanitized}\"")
+}
+
 /// Opens a text/log file using the user's configured handler (default verb via STA
 /// `ShellExecuteExW`), falling back to `notepad.exe` if `.log` is unassociated and finally to
-/// `explorer.exe /select,<path>`. Call from a background executor, never on GPUI's UI thread.
+/// `explorer.exe /select,"<path>"`. Call from a background executor, never on GPUI's UI thread.
 pub fn open_log_file_sync(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if has_registered_file_association(path) && shell_execute_sync(path, None).is_ok() {
+        let normalized = normalize_shell_path(path);
+        if has_registered_file_association(&normalized)
+            && shell_execute_sync(&normalized, None).is_ok()
+        {
             return Ok(());
         }
-        if std::process::Command::new("notepad.exe")
-            .arg(path)
+        let notepad = resolve_system_binary(&["System32", "notepad.exe"], "notepad.exe");
+        if std::process::Command::new(notepad)
+            .arg(&normalized)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .is_ok()
         {
             return Ok(());
         }
-        let select_arg = format!("/select,{}", path.display());
-        std::process::Command::new("explorer.exe")
-            .arg(select_arg)
+        let explorer = resolve_system_binary(&["explorer.exe"], "explorer.exe");
+        std::process::Command::new(explorer)
+            .raw_arg(explorer_select_raw_arg(&normalized))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -673,7 +766,10 @@ mod win_tray {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::has_registered_file_association;
+    use super::{
+        explorer_select_raw_arg, has_registered_file_association, normalize_shell_path,
+        resolve_system_binary,
+    };
     use std::path::Path;
 
     #[test]
@@ -683,5 +779,94 @@ mod tests {
             "file.versyxdesk_unassociated_ext_test"
         )));
         assert!(!has_registered_file_association(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn normalize_shell_path_handles_forward_slashes_relative_and_verbatim_paths() {
+        assert_eq!(
+            normalize_shell_path(Path::new("C:/ProgramData/VersyxDesk-Host/host.log")),
+            Path::new(r"C:\ProgramData\VersyxDesk-Host\host.log")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(r"\\?\C:\ProgramData\VersyxDesk-Host\host.log")),
+            Path::new(r"C:\ProgramData\VersyxDesk-Host\host.log")
+        );
+        assert_eq!(
+            normalize_shell_path(Path::new(
+                r"\\?\UNC\fileserver\share\VersyxDesk-Host\host.log"
+            )),
+            Path::new(r"\\fileserver\share\VersyxDesk-Host\host.log")
+        );
+
+        let rel = normalize_shell_path(Path::new("logs/sub/../service-host.log"));
+        assert!(rel.is_absolute());
+        let rel_str = rel.to_string_lossy();
+        assert!(!rel_str.contains('/'), "unexpected forward slash: {rel_str}");
+        assert!(
+            !rel_str.starts_with(r"\\?\"),
+            "unexpected verbatim prefix: {rel_str}"
+        );
+        assert!(rel_str.ends_with(r"\logs\service-host.log"));
+    }
+
+    #[test]
+    fn explorer_select_raw_arg_quotes_only_normalized_path() {
+        assert_eq!(
+            explorer_select_raw_arg(Path::new(r"C:\ProgramData\VersyxDesk-Host\host.log")),
+            r#"/select,"C:\ProgramData\VersyxDesk-Host\host.log""#
+        );
+        assert_eq!(
+            explorer_select_raw_arg(Path::new(
+                r"C:\Users\Jane Doe\AppData\Local\VersyxDesk-Host\service-host.log"
+            )),
+            r#"/select,"C:\Users\Jane Doe\AppData\Local\VersyxDesk-Host\service-host.log""#
+        );
+        assert_eq!(
+            explorer_select_raw_arg(Path::new("C:/Temp/VersyxDesk Host/host.log")),
+            r#"/select,"C:\Temp\VersyxDesk Host\host.log""#
+        );
+        assert_eq!(
+            explorer_select_raw_arg(Path::new(r"\\?\C:\Temp\host.log")),
+            r#"/select,"C:\Temp\host.log""#
+        );
+        assert_eq!(
+            explorer_select_raw_arg(Path::new(r"\\?\UNC\server\share\host.log")),
+            r#"/select,"\\server\share\host.log""#
+        );
+
+        let rel_arg = explorer_select_raw_arg(Path::new("relative/dir/host.log"));
+        let quoted_path = rel_arg
+            .strip_prefix("/select,")
+            .expect("must start with /select,");
+        assert!(quoted_path.starts_with('"') && quoted_path.ends_with('"'));
+        assert!(quoted_path.ends_with(r#"\relative\dir\host.log""#));
+        assert!(!quoted_path.contains('/'));
+    }
+
+    #[test]
+    fn resolve_system_binary_qualifies_known_binaries_and_falls_back() {
+        let notepad = resolve_system_binary(&["System32", "notepad.exe"], "notepad.exe");
+        assert!(notepad.is_absolute());
+        assert!(
+            notepad
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\system32\notepad.exe")
+        );
+
+        let explorer = resolve_system_binary(&["explorer.exe"], "explorer.exe");
+        assert!(explorer.is_absolute());
+        assert!(
+            explorer
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"\explorer.exe")
+        );
+
+        let fallback = resolve_system_binary(
+            &["System32", "definitely_missing_versyxdesk_bin.exe"],
+            "fallback.exe",
+        );
+        assert_eq!(fallback, Path::new("fallback.exe"));
     }
 }

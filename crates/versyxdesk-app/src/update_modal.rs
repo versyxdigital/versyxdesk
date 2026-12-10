@@ -19,7 +19,7 @@ const UPDATE_NOTES_MD_SCOPE: usize = 0x5658_5550;
 
 pub fn render_update_modal(
     wb: &VersyxDeskWorkbench,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
     if !wb.update_modal_open {
@@ -27,6 +27,7 @@ pub fn render_update_modal(
     }
 
     let current_ver = versyxdesk_core::core_version();
+    let max_modal_h = (f32::from(window.viewport_size().height) - 48.0).clamp(240.0, 620.0);
     let is_installing = matches!(wb.update_state, UpdateUiState::Installing { .. });
     let header_title = match &wb.update_state {
         UpdateUiState::Idle | UpdateUiState::Checking => "Checking for Updates",
@@ -87,7 +88,7 @@ pub fn render_update_modal(
                     .id("update-modal-card")
                     .w(px(520.))
                     .max_w_full()
-                    .max_h(px(620.))
+                    .max_h(px(max_modal_h))
                     .rounded(px(theme::RADIUS_MD))
                     .bg(theme::bg_modal())
                     .border_1()
@@ -499,10 +500,12 @@ fn render_available_content(
                 ),
         )
         // Contextual notices
-        .when_some(active_work_warning, |col, summary| {
-            col.child(amber_notice(format!(
-                "{summary} Installing an update will close active sessions and restart VersyxDesk."
-            )))
+        .when(can_install_in_place, |col| {
+            col.when_some(active_work_warning, |c, summary| {
+                c.child(amber_notice(format!(
+                    "{summary} Installing an update will close active sessions and restart VersyxDesk."
+                )))
+            })
         })
         .when_some(eligibility_notice, |col, notice| col.child(notice))
         .into_any_element();
@@ -1173,11 +1176,10 @@ fn primary_button(
 }
 
 fn open_safe_url(raw: &str, cx: &mut App) {
-    let trimmed = raw.trim();
-    if markdown::is_safe_external_url(trimmed) {
-        cx.open_url(trimmed);
+    if let Some(safe_url) = markdown::sanitize_external_url(raw) {
+        cx.open_url(&safe_url);
     } else {
-        tracing::warn!(url = %trimmed, "Blocked unsafe external update URL");
+        tracing::warn!(url = %raw.trim(), "Blocked unsafe external update URL");
     }
 }
 

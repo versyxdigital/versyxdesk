@@ -14,64 +14,11 @@ use markdown::mdast::{self, AlignKind, Node};
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// Returns `true` only for well-formed `http://` or `https://` URLs with a non-empty host
-/// and no whitespace or control characters, preventing arbitrary protocol handlers
-/// (`file://`, `javascript:`, `ms-msdt:`, etc.) from being launched via `cx.open_url`.
-pub(crate) fn is_safe_external_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_ascii_control() || c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-
-    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-    if authority.is_empty() {
-        return false;
-    }
-
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, hp)| hp);
-    if host_port.is_empty() {
-        return false;
-    }
-
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
-            return false;
-        };
-        if ipv6_host.is_empty() {
-            return false;
-        }
-        return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
-    }
-
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if host.is_empty() || host.bytes().all(|b| b == b'.') {
-        return false;
-    }
-    if let Some(port) = port
-        && !port.bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    true
+/// Delegates to `versyxdesk_core::updater::sanitize_external_url` so only canonical
+/// `http://` or `https://` URLs without raw quotes, backslashes, userinfo, or control
+/// characters can be passed to `cx.open_url`.
+pub(crate) fn sanitize_external_url(raw: &str) -> Option<String> {
+    versyxdesk_core::updater::sanitize_external_url(raw)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,11 +234,10 @@ impl InlineBuilder {
             InteractiveText::new(id, styled)
                 .on_click(ranges, move |ix, _, cx| {
                     if let Some(url) = urls.get(ix) {
-                        let trimmed = url.trim();
-                        if is_safe_external_url(trimmed) {
-                            cx.open_url(trimmed);
+                        if let Some(safe_url) = sanitize_external_url(url) {
+                            cx.open_url(&safe_url);
                         } else {
-                            tracing::warn!(url = %trimmed, "Blocked unsafe markdown link URL");
+                            tracing::warn!(url = %url.trim(), "Blocked unsafe markdown link URL");
                         }
                     }
                 })
@@ -1165,15 +1111,31 @@ mod tests {
     #[test]
     fn external_url_guard_allows_only_safe_http_and_https_urls() {
         let safe = [
-            "https://github.com/versyxdigital/versyxdesk/releases/tag/v0.1.3",
-            "http://example.com",
-            "HTTPS://VERSYX.DIGITAL/docs?ref=release&lang=en#install",
-            "  https://versyx.digital/versyxdesk  ",
-            "http://127.0.0.1:4680/api/health",
-            "https://[::1]:8443/status",
+            (
+                "https://github.com/versyxdigital/versyxdesk/releases/tag/v0.1.3",
+                "https://github.com/versyxdigital/versyxdesk/releases/tag/v0.1.3",
+            ),
+            ("http://example.com", "http://example.com/"),
+            (
+                "HTTPS://VERSYX.DIGITAL/docs?ref=release&lang=en#install",
+                "https://versyx.digital/docs?ref=release&lang=en#install",
+            ),
+            (
+                "  https://versyx.digital/versyxdesk  ",
+                "https://versyx.digital/versyxdesk",
+            ),
+            (
+                "http://127.0.0.1:4680/api/health",
+                "http://127.0.0.1:4680/api/health",
+            ),
+            ("https://[::1]:8443/status", "https://[::1]:8443/status"),
         ];
-        for url in safe {
-            assert!(is_safe_external_url(url), "expected safe URL: {url:?}");
+        for (raw, expected) in safe {
+            assert_eq!(
+                sanitize_external_url(raw).as_deref(),
+                Some(expected),
+                "expected canonical safe URL for: {raw:?}"
+            );
         }
 
         let unsafe_urls = [
@@ -1186,10 +1148,20 @@ mod tests {
             "https://#frag",
             "https://:443/path",
             "https://user@/path",
+            "https://github.com@evil.com/releases",
+            "https://user:pass@example.com/path",
             "https://[]/path",
             "https://[unclosed/path",
+            "https://[not-ipv6]/path",
+            "https://example.com:",
+            "https://example.com:/path",
+            "https://[::1]:",
+            "https://[::1]:/path",
+            "https://example.com:99999/path",
             "https://example.com:notaport/path",
             "https://.../path",
+            "https://example.com/\"--flag",
+            "https://example.com/path\\windows",
             "https://example.com/with space",
             "https://example.com/with\ttab",
             "https://example.com/with\nnewline",
@@ -1211,7 +1183,10 @@ mod tests {
             "\\\\192.0.2.1\\share\\run.bat",
         ];
         for url in unsafe_urls {
-            assert!(!is_safe_external_url(url), "expected unsafe URL to be blocked: {url:?}");
+            assert!(
+                sanitize_external_url(url).is_none(),
+                "expected unsafe URL to be blocked: {url:?}"
+            );
         }
     }
 }

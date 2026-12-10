@@ -623,7 +623,6 @@ impl VersyxDeskWorkbench {
 
         let check_updates_on_launch =
             cfg.updates.check_on_launch && !updater::startup_update_check_disabled();
-        let install_eligibility = updater::current_install_eligibility();
 
         Self::start_background_loops(cx);
 
@@ -687,7 +686,7 @@ impl VersyxDeskWorkbench {
             update_state: UpdateUiState::Idle,
             update_etag: None,
             update_cached_release: None,
-            install_eligibility,
+            install_eligibility: InstallEligibility::UnsupportedPlatform,
             update_download_abort: None,
             update_check_generation: 0,
             update_download_generation: 0,
@@ -850,6 +849,21 @@ impl VersyxDeskWorkbench {
         }
 
         wb.trigger_discovery(cx);
+
+        // Probe install eligibility off the UI thread so startup never performs synchronous
+        // temp-file write probes on the foreground thread.
+        let weak_elig = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let eligibility = cx
+                .background_executor()
+                .spawn(async move { updater::current_install_eligibility() })
+                .await;
+            let _ = weak_elig.update(cx, |this, cx| {
+                this.install_eligibility = eligibility;
+                cx.notify();
+            });
+        })
+        .detach();
 
         // Quiet background update check ~1.5s after launch (never pops modals, error toasts, or downloads).
         if check_updates_on_launch {
@@ -1697,14 +1711,14 @@ impl VersyxDeskWorkbench {
     /// Restores keyboard focus to the live desktop viewport when the last overlay closes.
     pub fn dismiss_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut dismissed = false;
-        if self.dvr_zoom_open {
-            self.dvr_zoom_open = false;
-            dismissed = true;
-        } else if self.update_modal_open {
+        if self.update_modal_open {
             if !matches!(self.update_state, UpdateUiState::Installing { .. }) {
                 self.update_modal_open = false;
                 dismissed = true;
             }
+        } else if self.dvr_zoom_open {
+            self.dvr_zoom_open = false;
+            dismissed = true;
         } else if self.host_modal_open {
             self.host_modal_open = false;
             self.host_modal_error = None;
@@ -3499,6 +3513,19 @@ impl VersyxDeskWorkbench {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let same_file = match (
+                        std::fs::canonicalize(&staged.staged_path),
+                        std::fs::canonicalize(&copy_dest),
+                    ) {
+                        (Ok(src), Ok(dst)) => src == dst,
+                        _ => staged.staged_path == copy_dest,
+                    };
+                    if same_file {
+                        return Err(
+                            "Choose a destination path different from the internal staged update file"
+                                .to_string(),
+                        );
+                    }
                     updater::verify_staged_update(&staged)?;
                     std::fs::copy(&staged.staged_path, &copy_dest).map_err(|e| {
                         format!(

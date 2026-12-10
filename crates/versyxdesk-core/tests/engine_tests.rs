@@ -2881,13 +2881,13 @@ fn updater_sha256sums_parser_and_url_allowlist() {
     let conflict = format!("{h_client}  VersyxDesk.exe\n{h_server}  VersyxDesk.exe\n");
     assert_eq!(parse_sha256sums(&conflict, "VersyxDesk.exe"), None);
 
-    // Allowlisted HTTPS GitHub hosts
+    // Allowlisted HTTPS GitHub hosts (default port 443 only)
     for allowed in [
         "https://api.github.com/repos/versyxdigital/versyxdesk/releases/latest",
         "https://github.com/versyxdigital/versyxdesk/releases/download/v0.1.3/VersyxDesk.exe",
         "https://objects.githubusercontent.com/github-production-release-asset-123/VersyxDesk.exe",
         "https://release-assets.githubusercontent.com/assets/VersyxDesk.exe",
-        "https://cdn.githubusercontent.com/some/path",
+        "https://github-releases.githubusercontent.com/assets/VersyxDesk.exe",
     ] {
         let u = Url::parse(allowed).unwrap();
         assert!(
@@ -2896,11 +2896,18 @@ fn updater_sha256sums_parser_and_url_allowlist() {
         );
     }
 
-    // Disallowed schemes, userinfo, and lookalike hosts
+    // Disallowed schemes, non-443 HTTPS ports, trailing dots, user-content hosts, userinfo, and lookalikes
     for denied in [
         "http://api.github.com/repos/versyxdigital/versyxdesk/releases/latest",
         "http://github.com/versyxdigital/versyxdesk/releases",
         "http://objects.githubusercontent.com/asset.exe",
+        "https://api.github.com:8443/repos/versyxdigital/versyxdesk/releases/latest",
+        "https://github.com:8080/versyxdigital/versyxdesk/releases",
+        "https://github.com./versyxdigital/versyxdesk/releases",
+        "https://api.github.com.../repos/versyxdigital/versyxdesk/releases/latest",
+        "https://raw.githubusercontent.com/user/repo/main/VersyxDesk.exe",
+        "https://gist.githubusercontent.com/user/123/raw/VersyxDesk.exe",
+        "https://cdn.githubusercontent.com/some/path",
         "https://github.com.evil.com/VersyxDesk.exe",
         "https://evilgithub.com/VersyxDesk.exe",
         "https://evilgithubusercontent.com/VersyxDesk.exe",
@@ -2944,8 +2951,9 @@ async fn updater_mock_github_server_end_to_end() {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
     use versyxdesk_core::updater::{
-        DownloadProgress, DownloadStage, MAX_RELEASE_BODY_BYTES, UpdateCheckOutcome, UpdateTarget,
-        check_for_update_with_endpoint, download_and_verify_update_to_dir, verify_staged_update,
+        DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, MAX_CHECKSUMS_BYTES,
+        MAX_RELEASE_BODY_BYTES, UpdateCheckOutcome, UpdateTarget, check_for_update_with_endpoint,
+        download_and_verify_update_to_dir, verify_staged_update,
     };
 
     #[derive(Clone)]
@@ -3250,6 +3258,35 @@ async fn updater_mock_github_server_end_to_end() {
             }),
         )
         .route(
+            "/assets/SHA256SUMS-oversized.txt",
+            get(|| async { "a".repeat(MAX_CHECKSUMS_BYTES + 1024) }),
+        )
+        .route(
+            "/latest-cdn-html-url",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v9.9.9",
+                    "name": "VersyxDesk v9.9.9",
+                    "body": "Notes",
+                    "html_url": "https://objects.githubusercontent.com/not-a-release-page",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "VersyxDesk.exe",
+                            "size": st.pe_bytes.len(),
+                            "browser_download_url": format!("{}/assets/redirect-exe", st.base_url)
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "size": 128,
+                            "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url)
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
             "/assets/slow-exe",
             get(|State(st): State<MockState>| async move {
                 let notify = st.slow_started.clone();
@@ -3454,18 +3491,42 @@ async fn updater_mock_github_server_end_to_end() {
     .await
     .unwrap();
 
+    let has_any_part_file = |dir: &std::path::Path| -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".part"))
+    };
+
     assert_eq!(staged.version, "9.9.9");
     assert_eq!(staged.sha256_hex, pe_sha);
     assert_eq!(staged.size_bytes, pe_payload.len() as u64);
     assert!(staged.staged_path.is_file());
     assert!(
-        !staged
-            .staged_path
-            .with_file_name("VersyxDesk.exe.part")
-            .exists(),
+        !has_any_part_file(staged.staged_path.parent().unwrap()),
         ".part file must not remain after successful promotion"
     );
     verify_staged_update(&staged).unwrap();
+
+    // 7a. Non-github.com HTTPS html_url falls back to DEFAULT_RELEASES_PAGE_URL
+    let cdn_html_res = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-cdn-html-url"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    match cdn_html_res.outcome {
+        UpdateCheckOutcome::UpdateAvailable(r) => {
+            assert_eq!(r.html_url, DEFAULT_RELEASES_PAGE_URL);
+        }
+        other => panic!("expected UpdateAvailable, got {other:?}"),
+    }
 
     {
         let recorded = stages.lock().unwrap();
@@ -3497,8 +3558,27 @@ async fn updater_mock_github_server_end_to_end() {
         "expected checksum mismatch error, got: {sha_err}"
     );
     let bad_sha_dir = tmp_data.join("updates").join("v9.9.10");
-    assert!(!bad_sha_dir.join("VersyxDesk.exe.part").exists());
+    assert!(!has_any_part_file(&bad_sha_dir));
     assert!(!bad_sha_dir.join("VersyxDesk.exe").exists());
+
+    // 8b. Oversized SHA256SUMS.txt (> 64 KB cap) is rejected
+    let mut oversized_sums_release = release.clone();
+    oversized_sums_release.version = "9.9.14".to_string();
+    oversized_sums_release.checksums_download_url =
+        format!("{base_url}/assets/SHA256SUMS-oversized.txt");
+    let oversized_err = download_and_verify_update_to_dir(
+        &oversized_sums_release,
+        UpdateTarget::Client,
+        &tmp_data,
+        true,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        oversized_err.contains("exceeds maximum allowed size"),
+        "expected size cap error for oversized SHA256SUMS.txt, got: {oversized_err}"
+    );
 
     // 9. Non-PE payload fails PE magic check even when SHA-256 matches, AND removes `.part`
     let mut non_pe_release = release.clone();
@@ -3519,7 +3599,7 @@ async fn updater_mock_github_server_end_to_end() {
         "expected PE MZ error, got: {pe_err}"
     );
     let non_pe_dir = tmp_data.join("updates").join("v9.9.11");
-    assert!(!non_pe_dir.join("VersyxDesk.exe.part").exists());
+    assert!(!has_any_part_file(&non_pe_dir));
     assert!(!non_pe_dir.join("VersyxDesk.exe").exists());
 
     // 10. Disallowed redirect during binary download fails AND leaves no `.part`
@@ -3535,15 +3615,9 @@ async fn updater_mock_github_server_end_to_end() {
     )
     .await;
     assert!(redir_err.is_err());
-    assert!(
-        !tmp_data
-            .join("updates")
-            .join("v9.9.12")
-            .join("VersyxDesk.exe.part")
-            .exists()
-    );
+    assert!(!has_any_part_file(&tmp_data.join("updates").join("v9.9.12")));
 
-    // 11. Aborting an in-flight download task cleans up `.part` via RAII drop guard
+    // 11. Aborting an in-flight download task cleans up unique `.part` via RAII drop guard
     let mut slow_release = release.clone();
     slow_release.version = "9.9.13".to_string();
     slow_release.asset_download_url = format!("{base_url}/assets/slow-exe");
@@ -3564,8 +3638,8 @@ async fn updater_mock_github_server_end_to_end() {
     let _ = dl_task.await;
     let slow_dir = tmp_data.join("updates").join("v9.9.13");
     assert!(
-        !slow_dir.join("VersyxDesk.exe.part").exists(),
-        "RAII guard must remove .part file on task abort"
+        !has_any_part_file(&slow_dir),
+        "RAII guard must remove unique .part file on task abort"
     );
 
     server_task.abort();
@@ -3635,19 +3709,40 @@ fn updater_eligibility_swap_cleanup_and_staging_pruning() {
     assert!(!cleanup_old_executable(&current_exe, false));
     assert_eq!(std::fs::read(&current_exe).unwrap(), b"MZ-v0.1.3-staged");
 
-    // 4. Stale staging directory pruning
+    // 4. Stale staging directory pruning (including orphaned `.part` inside retained version subdirs)
     let data_dir = tmp.join("data");
     let updates_dir = data_dir.join("updates");
     std::fs::create_dir_all(updates_dir.join("v0.1.1")).unwrap();
     std::fs::create_dir_all(updates_dir.join("v0.1.2")).unwrap();
     std::fs::create_dir_all(updates_dir.join("v0.2.0")).unwrap();
     std::fs::write(updates_dir.join("stray.part"), b"partial").unwrap();
+    std::fs::write(
+        updates_dir.join("v0.2.0").join("VersyxDesk.exe.abc123.part"),
+        b"crashed-partial",
+    )
+    .unwrap();
+    std::fs::write(
+        updates_dir.join("v0.2.0").join("VersyxDesk.exe"),
+        b"MZ-verified-staged",
+    )
+    .unwrap();
 
     prune_stale_staging_dirs(&data_dir, false, "0.1.2");
     assert!(!updates_dir.join("v0.1.1").exists());
     assert!(!updates_dir.join("v0.1.2").exists());
     assert!(!updates_dir.join("stray.part").exists());
     assert!(updates_dir.join("v0.2.0").exists());
+    assert!(
+        !updates_dir
+            .join("v0.2.0")
+            .join("VersyxDesk.exe.abc123.part")
+            .exists(),
+        "orphaned .part inside retained version dir must be pruned"
+    );
+    assert!(
+        updates_dir.join("v0.2.0").join("VersyxDesk.exe").is_file(),
+        "verified staged binary in newer version dir must be preserved"
+    );
 
     prune_stale_staging_dirs(&data_dir, true, "0.1.2");
     assert!(!updates_dir.join("v0.2.0").exists());

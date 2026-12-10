@@ -339,10 +339,54 @@ fn is_truthy_env_value(raw: &str) -> bool {
     )
 }
 
+/// Validates and canonicalizes an external browser URL (`http://` or `https://` only).
+///
+/// Rejects raw quotes (`"`), backslashes (`\`), whitespace, control characters, empty/invalid
+/// ports, userinfo (`user@host`), and missing/dot-only hosts so untrusted links in Markdown
+/// or release metadata cannot inject shell arguments or invoke arbitrary protocol handlers.
+pub fn sanitize_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c == '"' || c == '\\' || c.is_ascii_control() || c.is_control() || c.is_whitespace()
+        })
+    {
+        return None;
+    }
+
+    // Reject empty port suffixes like `https://example.com:` or `https://[::1]:/path`
+    // that WHATWG URL parsers otherwise normalize away.
+    let (_, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.ends_with(':') {
+        return None;
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_str = parsed.host_str()?;
+    if host_str.is_empty() || host_str.bytes().all(|b| b == b'.') || parsed.host().is_none() {
+        return None;
+    }
+
+    let canonical = parsed.as_str();
+    if canonical.chars().any(|c| {
+        c == '"' || c == '\\' || c.is_ascii_control() || c.is_control() || c.is_whitespace()
+    }) {
+        return None;
+    }
+    Some(canonical.to_string())
+}
+
 /// Validates an update metadata, checksum, or binary download URL against our strict
-/// HTTPS + GitHub host allowlist. Loopback HTTP (`127.0.0.1` / `localhost`) is permitted
-/// strictly when `allow_loopback_http` is `true` (explicit `VERSYXDESK_UPDATE_URL` override
-/// or isolated tests).
+/// HTTPS + pinned GitHub host allowlist (default port 443 only, no trailing dots, no userinfo).
+/// Loopback HTTP (`127.0.0.1` / `localhost`) is permitted strictly when `allow_loopback_http`
+/// is `true` (explicit `VERSYXDESK_UPDATE_URL` override or isolated tests).
 pub fn is_allowed_update_url(url: &Url, allow_loopback_http: bool) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
@@ -351,13 +395,13 @@ pub fn is_allowed_update_url(url: &Url, allow_loopback_http: bool) -> bool {
     let Some(host_raw) = url.host_str() else {
         return false;
     };
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
+    if host_raw.is_empty() || host_raw.ends_with('.') {
         return false;
     }
+    let host = host_raw.to_ascii_lowercase();
 
     match url.scheme() {
-        "https" => is_allowed_github_host(&host),
+        "https" => url.port().is_none() && is_allowed_github_host(&host),
         "http" => allow_loopback_http && is_loopback_host(&host),
         _ => false,
     }
@@ -368,32 +412,27 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
-    if matches!(
+    matches!(
         host,
         "api.github.com"
             | "github.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
-    ) {
-        return true;
-    }
+            | "github-releases.githubusercontent.com"
+    )
+}
 
-    // Strict dot-boundary check for subdomains of `.githubusercontent.com`.
-    if let Some(prefix) = host.strip_suffix(".githubusercontent.com") {
-        return !prefix.is_empty()
-            && !prefix.starts_with('.')
-            && !prefix.ends_with('.')
-            && prefix.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
+fn is_allowed_release_html_url(url: &Url, allow_loopback_http: bool) -> bool {
+    if !is_allowed_update_url(url, allow_loopback_http) {
+        return false;
     }
-
-    false
+    match url.scheme() {
+        "https" => url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("github.com")),
+        "http" => allow_loopback_http,
+        _ => false,
+    }
 }
 
 fn default_latest_release_url() -> String {
@@ -414,7 +453,7 @@ fn resolve_update_endpoint_from_env() -> Result<(String, bool), String> {
             let allow_loopback = parsed.scheme() == "http"
                 && parsed
                     .host_str()
-                    .is_some_and(|h| is_loopback_host(&h.trim_end_matches('.').to_ascii_lowercase()));
+                    .is_some_and(|h| !h.ends_with('.') && is_loopback_host(&h.to_ascii_lowercase()));
             Ok((parsed.to_string(), allow_loopback))
         }
         _ => Ok((default_latest_release_url(), false)),
@@ -427,20 +466,37 @@ fn env_allows_loopback_http() -> bool {
         .unwrap_or(false)
 }
 
+fn validate_redirect_hop(
+    previous: &[Url],
+    next: &Url,
+    allow_loopback_http: bool,
+) -> Result<(), String> {
+    if previous.len() >= MAX_REDIRECTS {
+        return Err("Too many redirects while contacting update server".to_string());
+    }
+    if previous.iter().any(|u| u.scheme() == "https") && next.scheme() != "https" {
+        return Err(format!(
+            "Blocked HTTPS-to-{} redirect downgrade (host={})",
+            next.scheme(),
+            next.host_str().unwrap_or("<unknown>")
+        ));
+    }
+    if !is_allowed_update_url(next, allow_loopback_http) {
+        return Err(format!(
+            "Blocked redirect to disallowed update URL (scheme={}, host={})",
+            next.scheme(),
+            next.host_str().unwrap_or("<unknown>")
+        ));
+    }
+    Ok(())
+}
+
 fn build_http_client(allow_loopback_http: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
     let policy = redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            return attempt.error("Too many redirects while contacting update server");
+        match validate_redirect_hop(attempt.previous(), attempt.url(), allow_loopback_http) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
         }
-        if !is_allowed_update_url(attempt.url(), allow_loopback_http) {
-            let msg = format!(
-                "Blocked redirect to disallowed update URL (scheme={}, host={})",
-                attempt.url().scheme(),
-                attempt.url().host_str().unwrap_or("<unknown>")
-            );
-            return attempt.error(msg);
-        }
-        attempt.follow()
     });
 
     let mut builder = reqwest::Client::builder()
@@ -761,7 +817,7 @@ pub async fn check_for_update_with_endpoint(
         .as_deref()
         .map(str::trim)
         .and_then(|u| Url::parse(u).ok())
-        .filter(|u| is_allowed_update_url(u, allow_loopback_http))
+        .filter(|u| is_allowed_release_html_url(u, allow_loopback_http))
         .map(|u| u.to_string())
         .unwrap_or_else(|| DEFAULT_RELEASES_PAGE_URL.to_string());
 
@@ -865,6 +921,49 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_symlink_or_reparse_point(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(format!(
+                    "Refusing to follow symlink or reparse point: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Failed inspecting path metadata for {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn apply_owner_acl_or_warn(path: &Path) {
+    if let Err(err) = restrict_path_to_owner(path) {
+        tracing::warn!(
+            path = %path.display(),
+            "Failed restricting update path ACL to owner: {err}"
+        );
+    }
+}
+
 /// Owns the `.part` file handle and deletes the incomplete `.part` file automatically on error,
 /// panic, or async task cancellation/abort. Closing the file handle before `remove_file` ensures
 /// deterministic cleanup on Windows without `ERROR_SHARING_VIOLATION`.
@@ -876,12 +975,13 @@ struct PartFileGuard {
 
 impl PartFileGuard {
     fn create(path: PathBuf) -> Result<Self, String> {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
-        let file = fs::File::create(&path)
+        reject_symlink_or_reparse_point(&path)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
             .map_err(|e| format!("Failed creating staging file {}: {e}", path.display()))?;
-        let _ = restrict_path_to_owner(&path);
+        apply_owner_acl_or_warn(&path);
         Ok(Self {
             path,
             file: Some(file),
@@ -1012,21 +1112,46 @@ where
     let expected_digest = hex_to_32_bytes(&expected_hex)
         .ok_or_else(|| format!("Invalid SHA-256 hex digest for {asset_name}"))?;
 
-    // 2. Prepare owner-only staging directory: <data_dir>/updates/v<version>/
+    // 2. Prepare owner-only staging directory off the async runtime: <data_dir>/updates/v<version>/
     let updates_root = data_dir.join("updates");
-    fs::create_dir_all(&updates_root)
-        .map_err(|e| format!("Failed creating updates directory {}: {e}", updates_root.display()))?;
-    let _ = restrict_path_to_owner(&updates_root);
-
     let staging_dir = updates_root.join(format!("v{ver}"));
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Failed creating staging directory {}: {e}", staging_dir.display()))?;
-    let _ = restrict_path_to_owner(&staging_dir);
-
     let final_path = staging_dir.join(asset_name);
-    let part_path = staging_dir.join(format!("{asset_name}.part"));
+    let part_path = staging_dir.join(format!(
+        "{asset_name}.{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
 
-    // 3. Stream binary into `.part` file with RAII cleanup guard and 256 MB cap.
+    let prep_updates_root = updates_root.clone();
+    let prep_staging_dir = staging_dir.clone();
+    let prep_final_path = final_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        reject_symlink_or_reparse_point(&prep_updates_root)?;
+        fs::create_dir_all(&prep_updates_root).map_err(|e| {
+            format!(
+                "Failed creating updates directory {}: {e}",
+                prep_updates_root.display()
+            )
+        })?;
+        reject_symlink_or_reparse_point(&prep_updates_root)?;
+        apply_owner_acl_or_warn(&prep_updates_root);
+
+        reject_symlink_or_reparse_point(&prep_staging_dir)?;
+        fs::create_dir_all(&prep_staging_dir).map_err(|e| {
+            format!(
+                "Failed creating staging directory {}: {e}",
+                prep_staging_dir.display()
+            )
+        })?;
+        reject_symlink_or_reparse_point(&prep_staging_dir)?;
+        apply_owner_acl_or_warn(&prep_staging_dir);
+
+        reject_symlink_or_reparse_point(&prep_final_path)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed preparing update staging directory: {e}"))??;
+
+    // 3. Stream binary into unique `.part` file with RAII cleanup guard and 256 MB cap.
     let mut binary_resp = client
         .get(binary_url)
         .header(USER_AGENT, ua)
@@ -1059,7 +1184,10 @@ where
         stage: DownloadStage::DownloadingBinary,
     });
 
-    let mut part_guard = PartFileGuard::create(part_path.clone())?;
+    let part_path_for_create = part_path.clone();
+    let mut part_guard = tokio::task::spawn_blocking(move || PartFileGuard::create(part_path_for_create))
+        .await
+        .map_err(|e| format!("Failed creating update staging file: {e}"))??;
     let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
     let mut last_reported_bytes: u64 = 0;
@@ -1130,16 +1258,25 @@ where
         ));
     }
 
-    // 5. Flush, close handle, and atomically rename `.part` -> `<asset_name>`.
-    part_guard.flush_and_close()?;
-    fs::rename(&part_path, &final_path).map_err(|e| {
-        format!(
-            "Failed finalizing verified update at {}: {e}",
-            final_path.display()
-        )
-    })?;
-    part_guard.disarm();
-    let _ = restrict_path_to_owner(&final_path);
+    // 5. Offload blocking flush, rename, and ACL restriction off the async runtime.
+    let finalize_part_path = part_path.clone();
+    let finalize_final_path = final_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        part_guard.flush_and_close()?;
+        reject_symlink_or_reparse_point(&finalize_part_path)?;
+        reject_symlink_or_reparse_point(&finalize_final_path)?;
+        fs::rename(&finalize_part_path, &finalize_final_path).map_err(|e| {
+            format!(
+                "Failed finalizing verified update at {}: {e}",
+                finalize_final_path.display()
+            )
+        })?;
+        part_guard.disarm();
+        apply_owner_acl_or_warn(&finalize_final_path);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Failed finalizing verified update: {e}"))??;
 
     on_progress(DownloadProgress {
         downloaded_bytes,
@@ -1265,6 +1402,7 @@ pub fn verify_staged_update(staged: &StagedUpdate) -> Result<(), String> {
 }
 
 fn verify_file_pe_and_sha256(path: &Path, expected_sha256_hex: &str) -> Result<(), String> {
+    reject_symlink_or_reparse_point(path)?;
     let expected_digest = hex_to_32_bytes(expected_sha256_hex.trim())
         .ok_or_else(|| "Invalid expected SHA-256 digest".to_string())?;
 
@@ -1318,6 +1456,9 @@ fn copy_and_sync_file(
     dst: &Path,
     expected_sha256_hex: Option<&str>,
 ) -> Result<(), String> {
+    reject_symlink_or_reparse_point(src)?;
+    reject_symlink_or_reparse_point(dst)?;
+
     let expected_digest = match expected_sha256_hex {
         Some(hex) => Some(
             hex_to_32_bytes(hex.trim())
@@ -1326,14 +1467,40 @@ fn copy_and_sync_file(
         None => None,
     };
 
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(format!(
+                    "Refusing to overwrite symlink or reparse point: {}",
+                    dst.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "Replacement path is not a regular file: {}",
+                    dst.display()
+                ));
+            }
+            fs::remove_file(dst).map_err(|e| {
+                format!("Failed removing stale replacement file {}: {e}", dst.display())
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting replacement path {}: {e}",
+                dst.display()
+            ));
+        }
     }
 
     let copy_res = (|| -> Result<(), String> {
         let mut reader = fs::File::open(src)
             .map_err(|e| format!("Failed opening staged binary {}: {e}", src.display()))?;
-        let mut writer = fs::File::create(dst)
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
             .map_err(|e| format!("Failed creating replacement file {}: {e}", dst.display()))?;
 
         let mut hasher = Sha256::new();
@@ -1426,6 +1593,8 @@ where
     if current_exe == staged_exe {
         return Err("Current executable and staged executable paths must differ".to_string());
     }
+    reject_symlink_or_reparse_point(current_exe)?;
+    reject_symlink_or_reparse_point(staged_exe)?;
     if !current_exe.is_file() {
         return Err(format!(
             "Current executable does not exist: {}",
@@ -1441,19 +1610,38 @@ where
 
     let new_path = new_executable_path(current_exe);
     let old_path = old_executable_path(current_exe);
+    reject_symlink_or_reparse_point(&new_path)?;
+    reject_symlink_or_reparse_point(&old_path)?;
 
     // 1. Copy staged binary onto the same volume as `<exe>.new` and flush to disk.
     copy_and_sync_file(staged_exe, &new_path, expected_sha256_hex)?;
 
-    // 2. Remove any stale `<exe>.old` before moving the active executable aside.
-    if old_path.exists()
-        && let Err(e) = fs::remove_file(&old_path)
-    {
-        let _ = fs::remove_file(&new_path);
-        return Err(format!(
-            "Failed removing stale backup executable {}: {e}",
-            old_path.display()
-        ));
+    // 2. Remove any stale regular `<exe>.old` before moving the active executable aside.
+    match fs::symlink_metadata(&old_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                let _ = fs::remove_file(&new_path);
+                return Err(format!(
+                    "Refusing to remove symlink or reparse point at backup path {}",
+                    old_path.display()
+                ));
+            }
+            if let Err(e) = fs::remove_file(&old_path) {
+                let _ = fs::remove_file(&new_path);
+                return Err(format!(
+                    "Failed removing stale backup executable {}: {e}",
+                    old_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&new_path);
+            return Err(format!(
+                "Failed inspecting backup executable {}: {e}",
+                old_path.display()
+            ));
+        }
     }
 
     // 3. Rename running `<exe>` -> `<exe>.old`.
@@ -1600,7 +1788,14 @@ fn wait_for_process_exit(_pid: u32, _timeout_ms: u32) {}
 /// Returns `true` if the `.old` file existed and was deleted.
 pub fn cleanup_old_executable(exe_path: &Path, retry: bool) -> bool {
     let old_path = old_executable_path(exe_path);
-    if !old_path.is_file() {
+    let Ok(meta) = fs::symlink_metadata(&old_path) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        tracing::warn!(
+            path = %old_path.display(),
+            "Skipping cleanup of non-regular or symlinked .old path"
+        );
         return false;
     }
 
@@ -1621,9 +1816,15 @@ pub fn cleanup_old_executable(exe_path: &Path, retry: bool) -> bool {
 ///
 /// When `prune_all` is `true` (post-update handoff), removes all staged version directories.
 /// Otherwise removes directories whose SemVer is `<= current_version` as well as leftover `.part`
-/// files inside `<data_dir>/updates/`.
+/// files inside `<data_dir>/updates/` and inside retained `updates/v*/` subdirectories.
 pub fn prune_stale_staging_dirs(data_dir: &Path, prune_all: bool, current_version: &str) {
     let updates_root = data_dir.join("updates");
+    let Ok(root_meta) = fs::symlink_metadata(&updates_root) else {
+        return;
+    };
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(&updates_root) else {
         return;
     };
@@ -1631,10 +1832,16 @@ pub fn prune_stale_staging_dirs(data_dir: &Path, prune_all: bool, current_versio
 
     for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) {
+            continue;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if path.is_dir() {
+        if meta.is_dir() {
             let should_remove = if prune_all {
                 true
             } else if let (Some(curr), Some(folder_ver)) = (&current_ver, SemVer::parse(&name_str)) {
@@ -1645,8 +1852,21 @@ pub fn prune_stale_staging_dirs(data_dir: &Path, prune_all: bool, current_versio
 
             if should_remove {
                 let _ = fs::remove_dir_all(&path);
+            } else if let Ok(sub_entries) = fs::read_dir(&path) {
+                // Prune any crashed/orphaned `.part` files inside retained version staging folders.
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    let sub_name = sub.file_name();
+                    if sub_name.to_string_lossy().ends_with(".part")
+                        && let Ok(sub_meta) = fs::symlink_metadata(&sub_path)
+                        && !is_symlink_or_reparse_point(&sub_meta)
+                        && sub_meta.is_file()
+                    {
+                        let _ = fs::remove_file(&sub_path);
+                    }
+                }
             }
-        } else if path.is_file() && name_str.ends_with(".part") {
+        } else if meta.is_file() && name_str.ends_with(".part") {
             let _ = fs::remove_file(&path);
         }
     }
@@ -1660,7 +1880,10 @@ pub fn prune_stale_staging_dirs(data_dir: &Path, prune_all: bool, current_versio
 /// 2. Deletes **only** `<current_exe>.old` derived strictly from `std::env::current_exe()` (never
 ///    accepting an arbitrary deletion path from CLI flags).
 /// 3. Prunes stale staging folders in `<data_dir>/updates/`.
-pub fn handle_startup_update_handoff() {
+///
+/// Returns `true` when this launch was triggered by an in-place update relaunch
+/// (`--post-update-wait-pid` was supplied).
+pub fn handle_startup_update_handoff() -> bool {
     let wait_pid = parse_post_update_wait_pid(std::env::args());
     let is_post_update = wait_pid.is_some();
 
@@ -1677,6 +1900,8 @@ pub fn handle_startup_update_handoff() {
         is_post_update,
         env!("CARGO_PKG_VERSION"),
     );
+
+    is_post_update
 }
 
 #[cfg(test)]
@@ -1767,6 +1992,120 @@ mod tests {
         fs::write(&standalone_exe, b"MZ").unwrap();
         assert!(!is_cargo_checkout_exe(&standalone_exe));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_respects_multibyte_char_boundaries() {
+        // 'é' (2 bytes), '—' (3 bytes), '🚀' (4 bytes)
+        let s = "aé—🚀z";
+        assert_eq!(s.len(), 1 + 2 + 3 + 4 + 1);
+        assert_eq!(truncate_utf8_bytes(s, 0), "");
+        assert_eq!(truncate_utf8_bytes(s, 1), "a");
+        assert_eq!(truncate_utf8_bytes(s, 2), "a"); // mid-'é'
+        assert_eq!(truncate_utf8_bytes(s, 3), "aé");
+        assert_eq!(truncate_utf8_bytes(s, 5), "aé"); // mid-'—'
+        assert_eq!(truncate_utf8_bytes(s, 6), "aé—");
+        assert_eq!(truncate_utf8_bytes(s, 9), "aé—"); // mid-'🚀'
+        assert_eq!(truncate_utf8_bytes(s, 10), "aé—🚀");
+        assert_eq!(truncate_utf8_bytes(s, 64), s);
+    }
+
+    #[test]
+    fn validate_redirect_hop_blocks_https_to_http_downgrade_even_in_loopback_mode() {
+        let https_prev = vec![Url::parse("https://api.github.com/repos/versyxdigital/versyxdesk/releases/latest").unwrap()];
+        let http_loopback = Url::parse("http://127.0.0.1:4680/VersyxDesk.exe").unwrap();
+        let err = validate_redirect_hop(&https_prev, &http_loopback, true).unwrap_err();
+        assert!(
+            err.contains("downgrade"),
+            "expected HTTPS-to-HTTP downgrade error, got: {err}"
+        );
+
+        let https_cdn = Url::parse("https://objects.githubusercontent.com/asset/VersyxDesk.exe").unwrap();
+        assert!(validate_redirect_hop(&https_prev, &https_cdn, false).is_ok());
+
+        let https_raw = Url::parse("https://raw.githubusercontent.com/user/repo/main/a.exe").unwrap();
+        assert!(validate_redirect_hop(&https_prev, &https_raw, false).is_err());
+
+        let https_non443 = Url::parse("https://objects.githubusercontent.com:8443/asset.exe").unwrap();
+        assert!(validate_redirect_hop(&https_prev, &https_non443, false).is_err());
+    }
+
+    #[test]
+    fn sanitize_external_url_rejects_injection_and_canonicalizes_valid_urls() {
+        assert_eq!(
+            sanitize_external_url("  HTTPS://GitHub.com/versyxdigital/versyxdesk/releases  ").as_deref(),
+            Some("https://github.com/versyxdigital/versyxdesk/releases")
+        );
+        assert_eq!(
+            sanitize_external_url("http://127.0.0.1:4680/api/health").as_deref(),
+            Some("http://127.0.0.1:4680/api/health")
+        );
+        assert_eq!(
+            sanitize_external_url("https://[::1]:8443/status").as_deref(),
+            Some("https://[::1]:8443/status")
+        );
+
+        for bad in [
+            "",
+            "https://example.com/\"--flag",
+            "https://example.com/a\\b",
+            "https://github.com@evil.com/releases",
+            "https://user:pass@github.com/",
+            "https://example.com:",
+            "https://example.com:/path",
+            "https://[::1]:",
+            "https://[::1]:/path",
+            "https://example.com:99999/path",
+            "https://[not-ipv6]/path",
+            "https://.../path",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "ms-msdt:/id%20PCWDiagnostic",
+        ] {
+            assert!(
+                sanitize_external_url(bad).is_none(),
+                "expected sanitize_external_url to reject: {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reparse_point_junction_is_rejected_by_updater_guards() {
+        use std::os::windows::process::CommandExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-reparse-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let real_dir = tmp.join("real");
+        let junction_dir = tmp.join("junction");
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J should succeed on Windows without admin");
+
+        let err = reject_symlink_or_reparse_point(&junction_dir).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("reparse") || err.to_ascii_lowercase().contains("symlink"),
+            "unexpected error for junction: {err}"
+        );
+        assert!(reject_symlink_or_reparse_point(&real_dir).is_ok());
+
+        let _ = fs::remove_dir(&junction_dir);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

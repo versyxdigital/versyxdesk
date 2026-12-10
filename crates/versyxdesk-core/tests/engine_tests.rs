@@ -2153,3 +2153,202 @@ async fn direct_native_tls_end_to_end_live_session() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, encode_dirty_tile_from_bgra,
+        load_or_generate_host_cert, read_native_message, verify_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    // Regression test for cancel-safety: streams 12 large (>150 KB, multi-TLS-record) 1280x720
+    // frames while the client simultaneously floods 250 outbound mouse/wheel/key events.
+    // Previously `read_native_message` inside `tokio::select!` was cancelled mid-frame and threw
+    // "Invalid native packet length: 0".
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-native-flood-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-FLOOD-TEST-8842".to_string();
+
+    let (w, h) = (1280u32, 720u32);
+    // Build a high-entropy 1280x720 BGRA frame so JPEG output is ~200+ KB (spanning 12+ TLS records!)
+    let mut noisy_bgra = vec![0u8; (w * h * 4) as usize];
+    let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
+    for chunk in noisy_bgra.as_chunks_mut::<4>().0 {
+        lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        chunk[0] = (lcg >> 24) as u8;
+        chunk[1] = (lcg >> 32) as u8;
+        chunk[2] = (lcg >> 40) as u8;
+        chunk[3] = 255;
+    }
+    let big_tile =
+        encode_dirty_tile_from_bgra(&noisy_bgra, (w * 4) as usize, w, h, 0, 0, w, h, 85).unwrap();
+    assert!(
+        big_tile.payload.len() > 100_000,
+        "Expected large multi-TLS-record tile > 100 KB, got {} bytes",
+        big_tile.payload.len()
+    );
+
+    let mouse_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_mouse_count = mouse_count.clone();
+    let server_secret = secret.clone();
+    let server_tile = big_tile.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let _ = tcp.set_nodelay(true);
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let nonce = [0x7Au8; 32];
+
+        write_native_message(
+            &mut writer,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: "FloodHost".into(),
+                nonce,
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: w,
+                    height: h,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: w,
+                height: h,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let auth = match read_native_message(&mut reader).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("Expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_auth_hmac(&server_secret, &nonce, &auth.hmac_sha256));
+        write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let reader_handle = tokio::spawn(async move {
+            while let Ok(msg) = read_native_message(&mut reader).await {
+                if matches!(msg, NativeMessage::MouseEvent { .. }) {
+                    server_mouse_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+
+        for seq in 1..=12u64 {
+            write_native_message(
+                &mut writer,
+                &NativeMessage::FrameUpdate(NativeFrameUpdate {
+                    seq,
+                    width: w,
+                    height: h,
+                    monitor_index: 0,
+                    moves: vec![],
+                    tiles: vec![server_tile.clone()],
+                }),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+        }
+        // Keep connection open briefly so client finishes draining frames and mouse flood
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        reader_handle.abort();
+    });
+
+    let host = HostConfig {
+        id: "flood-e2e".into(),
+        name: "FloodHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(w),
+        height: Some(h),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let (handle, mut ev_rx) = connect_direct_native(host);
+
+    // Immediately blast 250 concurrent mouse moves/wheels from a separate task while large frames stream in!
+    let flood_handle = handle.clone();
+    let flood_task = tokio::spawn(async move {
+        for i in 0..250i32 {
+            flood_handle.send_mouse(i * 4 % 1280, (i * 3) % 720, 0);
+            if i % 10 == 0 {
+                flood_handle.send_wheel(640, 360, 0, 120, 0);
+            }
+            if i % 25 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
+    });
+
+    let mut frames_received = 0usize;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && frames_received < 12 {
+        match tokio::time::timeout(std::time::Duration::from_secs(3), ev_rx.recv()).await {
+            Ok(Some(DirectNativeEvent::Ready { .. })) => {}
+            Ok(Some(DirectNativeEvent::Frame(f))) => {
+                assert_eq!((f.width, f.height), (w, h));
+                frames_received += 1;
+            }
+            Ok(Some(DirectNativeEvent::Error(e))) => {
+                panic!("Native stream corrupted under concurrent mouse flood: {e}");
+            }
+            Ok(Some(DirectNativeEvent::Closed)) | Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(_) => break,
+        }
+    }
+
+    let _ = flood_task.await;
+    assert_eq!(frames_received, 12, "Expected all 12 large frames cleanly decoded");
+    assert!(
+        mouse_count.load(std::sync::atomic::Ordering::Relaxed) >= 200,
+        "Expected >= 200 concurrent mouse events delivered cleanly"
+    );
+
+    handle.close();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

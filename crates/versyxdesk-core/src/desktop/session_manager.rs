@@ -681,7 +681,12 @@ impl DesktopSession {
 
     fn connect_direct_native_transport(self: &Arc<Self>) {
         let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (handle, mut ev_rx) = connect_direct_native(self.host.clone());
+        // Always pull latest saved credentials/hostname/port so editing a host + clicking Reconnect works immediately!
+        let latest_host = CONFIG_STORE
+            .get_host(&self.host.id)
+            .filter(|h| h.protocol == HostProtocol::Native)
+            .unwrap_or_else(|| self.host.clone());
+        let (handle, mut ev_rx) = connect_direct_native(latest_host);
         *self.transport_handle.lock().unwrap() = Some(TransportHandle::Native(handle));
 
         let weak = Arc::downgrade(self);
@@ -836,7 +841,11 @@ impl DesktopSession {
 
     fn connect_direct_vnc_transport(self: &Arc<Self>) {
         let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (handle, mut ev_rx) = connect_direct_vnc(self.host.clone());
+        let latest_host = CONFIG_STORE
+            .get_host(&self.host.id)
+            .filter(|h| h.protocol == HostProtocol::Vnc)
+            .unwrap_or_else(|| self.host.clone());
+        let (handle, mut ev_rx) = connect_direct_vnc(latest_host);
         *self.transport_handle.lock().unwrap() = Some(TransportHandle::Vnc(handle));
 
         let weak = Arc::downgrade(self);
@@ -915,7 +924,10 @@ impl DesktopSession {
 
     fn connect_direct_rdp_transport(self: &Arc<Self>) {
         let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut rdp_host = self.host.clone();
+        let mut rdp_host = CONFIG_STORE
+            .get_host(&self.host.id)
+            .filter(|h| h.protocol == HostProtocol::Rdp)
+            .unwrap_or_else(|| self.host.clone());
         let (w, h) = self.dimensions();
         rdp_host.width = Some(w);
         rdp_host.height = Some(h);

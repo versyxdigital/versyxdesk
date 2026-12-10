@@ -7,10 +7,12 @@ use crate::clipboard::HostClipboardSync;
 use crate::input::{InputInjector, enable_per_monitor_dpi_awareness};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -278,6 +280,85 @@ struct SharedHostState {
     active_clients: AtomicU64,
 }
 
+/// Non-blocking log writer that writes to `<data_dir>/host.log` AND sends to a dedicated
+/// background stdout thread via `try_send`. This guarantees Windows Console Quick-Edit text
+/// selection (e.g. highlighting the Access Token to copy it) can NEVER freeze Tokio or DXGI!
+#[derive(Clone)]
+struct NonBlockingHostLogMakeWriter {
+    file: Arc<Mutex<Option<fs::File>>>,
+    stdout_tx: std_mpsc::SyncSender<Vec<u8>>,
+}
+
+struct NonBlockingHostLogWriter {
+    file: Arc<Mutex<Option<fs::File>>>,
+    stdout_tx: std_mpsc::SyncSender<Vec<u8>>,
+}
+
+impl Write for NonBlockingHostLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut guard) = self.file.lock()
+            && let Some(ref mut f) = *guard
+        {
+            let _ = f.write_all(buf);
+        }
+        let _ = self.stdout_tx.try_send(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut guard) = self.file.lock()
+            && let Some(ref mut f) = *guard
+        {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingHostLogMakeWriter {
+    type Writer = NonBlockingHostLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        NonBlockingHostLogWriter {
+            file: self.file.clone(),
+            stdout_tx: self.stdout_tx.clone(),
+        }
+    }
+}
+
+fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
+    let _ = fs::create_dir_all(data_dir);
+    let log_path = data_dir.join("host.log");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+    let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(512);
+    std::thread::spawn(move || {
+        let stdout = std::io::stdout();
+        while let Ok(chunk) = rx.recv() {
+            let mut lock = stdout.lock();
+            let _ = lock.write_all(&chunk);
+            let _ = lock.flush();
+        }
+    });
+    let make_writer = NonBlockingHostLogMakeWriter {
+        file: Arc::new(Mutex::new(file)),
+        stdout_tx: tx,
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(make_writer)
+        .init();
+    log_path
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     enable_per_monitor_dpi_awareness();
@@ -288,15 +369,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
-
     let data_dir = resolve_host_data_dir();
+    let log_path = init_non_blocking_logging(&data_dir);
     let cfg = load_or_create_host_config(&data_dir, &cli)?;
     let transfers_dir = default_transfers_dir(&data_dir, &cfg);
     let host_name = detect_machine_name();
@@ -323,7 +397,7 @@ async fn main() -> anyhow::Result<()> {
     println!("  TLS SHA-256    : {cert_fp}");
     println!("  Target FPS     : {} fps  (TLS 1.3 + GPU Dirty-Rects)", cfg.fps);
     println!("  Transfers Dir  : {}", transfers_dir.display());
-    println!("  Config Dir     : {}", data_dir.display());
+    println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
     println!("  Monitors ({})   :", monitors.len());
     for m in &monitors {
         println!(
@@ -517,64 +591,76 @@ async fn handle_client(
         }
     });
 
-    // Main loop: Inbound client messages (mouse, key, clipboard, monitor select, file upload, ping)
-    let mut read_err: Option<String> = None;
-    let mut read_shutdown = shutdown_rx.clone();
-    loop {
-        tokio::select! {
-            _ = read_shutdown.changed() => {
-                if *read_shutdown.borrow() {
-                    break;
-                }
-            }
-            msg_res = read_native_message(&mut reader) => {
-                match msg_res {
-                    Ok(NativeMessage::MouseEvent {
+    // Task D: Dedicated cancel-safe inbound reader (never cancelled mid-packet!)
+    let reader_shared = shared.clone();
+    let reader_mon_idx = active_monitor_idx.clone();
+    let reader_mon_info = active_monitor_info.clone();
+    let reader_keyframe = keyframe_flag.clone();
+    let reader_tx = tx.clone();
+    let reader_shutdown_tx = shutdown_tx.clone();
+    let reader_task = tokio::spawn(async move {
+        let last_err: Option<String> = loop {
+            match read_native_message(&mut reader).await {
+                Ok(NativeMessage::MouseEvent {
+                    x,
+                    y,
+                    button_mask,
+                    wheel_delta_y,
+                    wheel_delta_x,
+                }) => {
+                    let mon = reader_mon_info.lock().unwrap().clone();
+                    reader_shared.input.lock().unwrap().inject_mouse(
+                        &mon,
                         x,
                         y,
                         button_mask,
                         wheel_delta_y,
                         wheel_delta_x,
-                    }) => {
-                        let mon = active_monitor_info.lock().unwrap().clone();
-                        shared.input.lock().unwrap().inject_mouse(
-                            &mon,
-                            x,
-                            y,
-                            button_mask,
-                            wheel_delta_y,
-                            wheel_delta_x,
-                        );
-                    }
-                    Ok(NativeMessage::KeyEvent { keysym, pressed }) => {
-                        shared.input.lock().unwrap().inject_key(keysym, pressed);
-                    }
-                    Ok(NativeMessage::ClipboardSet(text)) => {
-                        shared.clipboard.set_from_remote(&text);
-                    }
-                    Ok(NativeMessage::SelectMonitor(monitor_index)) => {
-                        active_monitor_idx.store(monitor_index, Ordering::SeqCst);
-                        keyframe_flag.store(true, Ordering::SeqCst);
-                    }
-                    Ok(NativeMessage::RequestKeyframe) => {
-                        keyframe_flag.store(true, Ordering::SeqCst);
-                    }
-                    Ok(NativeMessage::FileUpload { filename, data }) => {
-                        let ack = save_incoming_file(&shared.transfers_dir, &filename, &data);
-                        let _ = tx.send(NativeMessage::FileTransferAck(ack)).await;
-                    }
-                    Ok(NativeMessage::Ping(seq)) => {
-                        let _ = tx.try_send(NativeMessage::Pong(seq));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        read_err = Some(err);
-                        break;
-                    }
+                    );
                 }
+                Ok(NativeMessage::KeyEvent { keysym, pressed }) => {
+                    reader_shared.input.lock().unwrap().inject_key(keysym, pressed);
+                }
+                Ok(NativeMessage::ClipboardSet(text)) => {
+                    reader_shared.clipboard.set_from_remote(&text);
+                }
+                Ok(NativeMessage::SelectMonitor(monitor_index)) => {
+                    reader_mon_idx.store(monitor_index, Ordering::SeqCst);
+                    reader_keyframe.store(true, Ordering::SeqCst);
+                }
+                Ok(NativeMessage::RequestKeyframe) => {
+                    reader_keyframe.store(true, Ordering::SeqCst);
+                }
+                Ok(NativeMessage::FileUpload { filename, data }) => {
+                    let ack = save_incoming_file(&reader_shared.transfers_dir, &filename, &data);
+                    let _ = reader_tx.send(NativeMessage::FileTransferAck(ack)).await;
+                }
+                Ok(NativeMessage::Ping(seq)) => {
+                    let _ = reader_tx.try_send(NativeMessage::Pong(seq));
+                }
+                Ok(_) => {}
+                Err(err) => break Some(err),
             }
+        };
+        let _ = reader_shutdown_tx.send(true);
+        last_err
+    });
+
+    tokio::pin!(reader_task);
+    tokio::pin!(writer_task);
+
+    let read_err = tokio::select! {
+        res = &mut reader_task => {
+            let _ = shutdown_tx.send(true);
+            writer_task.abort();
+            res.ok().flatten()
         }
-    }
+        _ = &mut writer_task => {
+            let _ = shutdown_tx.send(true);
+            reader_task.abort();
+            None
+        }
+    };
 
     // Clean teardown: stop capture/clipboard/writer and release any held keys or mouse buttons!
     let _ = shutdown_tx.send(true);
@@ -582,7 +668,6 @@ async fn handle_client(
     shared.input.lock().unwrap().release_all();
     let _ = capture_task.await;
     clip_task.abort();
-    let _ = writer_task.await;
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]");
 
@@ -671,6 +756,7 @@ fn run_capture_thread(
 
     let mut capturer = DesktopCapturer::open(&current_mon);
     let mut last_dxgi_retry = std::time::Instant::now();
+    let mut dxgi_disabled_for_format = false;
     let mut frame_seq: u64 = 0;
     let mut paused_notice_sent = false;
 
@@ -683,6 +769,7 @@ fn run_capture_thread(
             current_idx = current_mon.info.index;
             active_monitor_idx.store(current_idx, Ordering::SeqCst);
             *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+            dxgi_disabled_for_format = false;
             capturer = DesktopCapturer::open(&current_mon);
             keyframe_flag.store(true, Ordering::SeqCst);
             paused_notice_sent = false;
@@ -699,7 +786,10 @@ fn run_capture_thread(
         }
 
         // Periodically try upgrading GDI fallback back to DXGI (e.g. after UAC/lock screen clears)
-        if capturer.backend_name() == "GDI" && last_dxgi_retry.elapsed() >= Duration::from_secs(5) {
+        if !dxgi_disabled_for_format
+            && capturer.backend_name() == "GDI"
+            && last_dxgi_retry.elapsed() >= Duration::from_secs(5)
+        {
             last_dxgi_retry = std::time::Instant::now();
             monitors = enumerate_monitors();
             current_mon = pick_monitor(&monitors, current_idx);
@@ -749,6 +839,12 @@ fn run_capture_thread(
                 }
             }
             Ok(None) => {}
+            Err(CaptureError::FallbackToGdi(reason)) => {
+                tracing::warn!("{reason}");
+                dxgi_disabled_for_format = true;
+                capturer = DesktopCapturer::open_gdi(&current_mon);
+                keyframe_flag.store(true, Ordering::SeqCst);
+            }
             Err(CaptureError::ReinitRequired(reason)) => {
                 if !paused_notice_sent {
                     tracing::warn!(

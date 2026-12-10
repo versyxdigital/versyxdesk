@@ -1137,9 +1137,10 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn launch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Avoid dropping GPU texture / reconnect flicker when clicking the already-active host
+        // Avoid dropping GPU texture / reconnect flicker when clicking an already-active live host
         if let Some(ref active) = self.active_session
             && active.host.id == host_id
+            && (active.get_info().connected || active.is_connecting())
         {
             self.close_topbar_popovers();
             window.focus(&self.viewport_focus);
@@ -1147,14 +1148,32 @@ impl VersyxDeskWorkbench {
             return;
         }
         let _tokio_guard = self.tokio_rt.enter();
+        let latest_host = CONFIG_STORE.get_host(host_id);
         let existing = SESSION_MANAGER
             .list_sessions()
             .into_iter()
             .find(|s| s.host_id == host_id);
-        let session_res = if let Some(ex) = existing {
-            SESSION_MANAGER
-                .get_session(&ex.id)
-                .ok_or_else(|| "Existing session vanished".to_string())
+        let reusable = existing.and_then(|ex| {
+            let sess = SESSION_MANAGER.get_session(&ex.id)?;
+            let config_matches = latest_host
+                .as_ref()
+                .map(|lh| {
+                    sess.host.protocol == lh.protocol
+                        && sess.host.hostname == lh.hostname
+                        && sess.host.port == lh.port
+                })
+                .unwrap_or(true);
+            let alive = ex.connected || sess.is_connecting();
+            if config_matches && alive {
+                Some(sess)
+            } else {
+                // Dispose stale/disconnected or protocol-changed session so Connect uses fresh settings!
+                SESSION_MANAGER.delete_session(&ex.id);
+                None
+            }
+        });
+        let session_res = if let Some(sess) = reusable {
+            Ok(sess)
         } else {
             SESSION_MANAGER.create_session(host_id, None, None)
         };
@@ -1893,6 +1912,30 @@ impl VersyxDeskWorkbench {
             color_depth: Some(24),
             tags: None,
         });
+
+        // Dispose any stale or protocol/port-changed sessions for the edited host so the next
+        // Connect/Reconnect immediately uses the updated protocol, IP, port, and access token!
+        for ex in SESSION_MANAGER
+            .list_sessions()
+            .into_iter()
+            .filter(|s| s.host_id == saved.id)
+        {
+            if let Some(sess) = SESSION_MANAGER.get_session(&ex.id) {
+                let changed_endpoint = sess.host.protocol != saved.protocol
+                    || sess.host.hostname != saved.hostname
+                    || sess.host.port != saved.port
+                    || !ex.connected;
+                if changed_endpoint {
+                    if self.active_session_id.as_deref() == Some(ex.id.as_str()) {
+                        self.active_session = None;
+                        self.active_session_id = None;
+                        self.frame_watcher_task = None;
+                        self.event_rx = None;
+                    }
+                    SESSION_MANAGER.delete_session(&ex.id);
+                }
+            }
+        }
 
         self.host_modal_open = false;
         self.host_modal_error = None;

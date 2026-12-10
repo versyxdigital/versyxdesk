@@ -241,92 +241,128 @@ async fn run_direct_native_loop(
         })
         .await;
 
-    let mut keepalive = tokio::time::interval(Duration::from_secs(5));
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Dedicated writer task (never shares select! with read_native_message so large multi-chunk
+    // TLS frames can NEVER be cancelled mid-packet by keepalives or mouse input!).
+    let mut writer_shutdown = shutdown_rx.clone();
+    let writer_task = tokio::spawn(async move {
+        let first_tick = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut keepalive = tokio::time::interval_at(first_tick, Duration::from_secs(5));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+        loop {
+            tokio::select! {
+                _ = writer_shutdown.changed() => {
+                    if *writer_shutdown.borrow() {
+                        break;
+                    }
                 }
-            }
-            _ = keepalive.tick() => {
-                let ts = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                if write_native_message(&mut writer, &NativeMessage::Ping(ts)).await.is_err() {
-                    break;
+                _ = keepalive.tick() => {
+                    let ts = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    write_native_message(&mut writer, &NativeMessage::Ping(ts)).await?;
                 }
-            }
-            maybe_out = out_rx.recv() => {
-                let Some(cmd) = maybe_out else {
-                    break;
-                };
-                let wire_msg = match cmd {
-                    NativeOutbound::Mouse { x, y, button_mask, wheel_delta_y, wheel_delta_x } => {
-                        NativeMessage::MouseEvent { x, y, button_mask, wheel_delta_y, wheel_delta_x }
-                    }
-                    NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
-                    NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
-                    NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
-                    NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
-                    NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
-                    NativeOutbound::Close => break,
-                };
-                write_native_message(&mut writer, &wire_msg).await?;
-            }
-            inbound = read_native_message(&mut reader) => {
-                let msg = match inbound {
-                    Ok(m) => m,
-                    Err(err) => {
-                        if *shutdown_rx.borrow() {
-                            break;
+                maybe_out = out_rx.recv() => {
+                    let Some(cmd) = maybe_out else {
+                        break;
+                    };
+                    let wire_msg = match cmd {
+                        NativeOutbound::Mouse { x, y, button_mask, wheel_delta_y, wheel_delta_x } => {
+                            NativeMessage::MouseEvent { x, y, button_mask, wheel_delta_y, wheel_delta_x }
                         }
-                        return Err(err);
-                    }
-                };
-                match msg {
-                    NativeMessage::FrameUpdate(update) => {
-                        apply_frame_update_to_rgba(&mut rgba_buf, &mut cur_w, &mut cur_h, &update)?;
-                        frame_seq += 1;
-                        let frame = Arc::new(RgbaFrame {
-                            width: cur_w,
-                            height: cur_h,
-                            data: Arc::new(rgba_buf.clone()),
-                            seq: frame_seq,
-                        });
-                        if ev_tx.try_send(DirectNativeEvent::Frame(frame)).is_err() {
-                            // Drop stale frame if consumer is temporarily saturated; framebuffer retains latest state
-                        }
-                    }
-                    NativeMessage::MonitorsChanged(mc) => {
-                        let _ = ev_tx
-                            .send(DirectNativeEvent::MonitorsChanged {
-                                monitors: mc.monitors,
-                                active_monitor: mc.active_monitor,
-                                width: mc.width,
-                                height: mc.height,
-                            })
-                            .await;
-                    }
-                    NativeMessage::ClipboardUpdate(text) => {
-                        let _ = ev_tx.send(DirectNativeEvent::Clipboard(text)).await;
-                    }
-                    NativeMessage::FileTransferAck(ack) => {
-                        let _ = ev_tx
-                            .send(DirectNativeEvent::FileTransferAck {
-                                filename: ack.filename,
-                                ok: ack.ok,
-                                saved_path: ack.saved_path,
-                                error: ack.error,
-                            })
-                            .await;
-                    }
-                    NativeMessage::Pong(_) => {}
-                    _ => {}
+                        NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
+                        NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
+                        NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
+                        NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
+                        NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
+                        NativeOutbound::Close => break,
+                    };
+                    write_native_message(&mut writer, &wire_msg).await?;
                 }
             }
         }
-    }
+        Ok::<(), String>(())
+    });
 
-    Ok(())
+    // Dedicated cancel-safe reader task: ONLY calls read_native_message in a tight loop.
+    let reader_ev_tx = ev_tx.clone();
+    let reader_shutdown = shutdown_rx.clone();
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let msg = match read_native_message(&mut reader).await {
+                Ok(m) => m,
+                Err(err) => {
+                    if *reader_shutdown.borrow() {
+                        return Ok::<(), String>(());
+                    }
+                    return Err(err);
+                }
+            };
+            match msg {
+                NativeMessage::FrameUpdate(update) => {
+                    apply_frame_update_to_rgba(&mut rgba_buf, &mut cur_w, &mut cur_h, &update)?;
+                    frame_seq += 1;
+                    let frame = Arc::new(RgbaFrame {
+                        width: cur_w,
+                        height: cur_h,
+                        data: Arc::new(rgba_buf.clone()),
+                        seq: frame_seq,
+                    });
+                    if reader_ev_tx.try_send(DirectNativeEvent::Frame(frame)).is_err() {
+                        // Drop stale frame if consumer is temporarily saturated; framebuffer retains latest state
+                    }
+                }
+                NativeMessage::MonitorsChanged(mc) => {
+                    let _ = reader_ev_tx
+                        .send(DirectNativeEvent::MonitorsChanged {
+                            monitors: mc.monitors,
+                            active_monitor: mc.active_monitor,
+                            width: mc.width,
+                            height: mc.height,
+                        })
+                        .await;
+                }
+                NativeMessage::ClipboardUpdate(text) => {
+                    let _ = reader_ev_tx.send(DirectNativeEvent::Clipboard(text)).await;
+                }
+                NativeMessage::FileTransferAck(ack) => {
+                    let _ = reader_ev_tx
+                        .send(DirectNativeEvent::FileTransferAck {
+                            filename: ack.filename,
+                            ok: ack.ok,
+                            saved_path: ack.saved_path,
+                            error: ack.error,
+                        })
+                        .await;
+                }
+                NativeMessage::Pong(_) => {}
+                _ => {}
+            }
+        }
+    });
+
+    tokio::pin!(writer_task);
+    tokio::pin!(reader_task);
+
+    let outcome = tokio::select! {
+        res = &mut reader_task => {
+            writer_task.abort();
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Ok(()),
+            }
+        }
+        res = &mut writer_task => {
+            reader_task.abort();
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Ok(()),
+            }
+        }
+        _ = shutdown_rx.changed() => {
+            writer_task.abort();
+            reader_task.abort();
+            Ok(())
+        }
+    };
+
+    outcome
 }

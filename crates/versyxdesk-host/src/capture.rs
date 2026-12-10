@@ -45,12 +45,14 @@ pub struct EnumeratedMonitor {
 #[derive(Debug)]
 pub enum CaptureError {
     ReinitRequired(String),
+    FallbackToGdi(String),
 }
 
 impl std::fmt::Display for CaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaptureError::ReinitRequired(s) => write!(f, "Capture reinit required: {s}"),
+            CaptureError::FallbackToGdi(s) => write!(f, "Switching to GDI capture: {s}"),
         }
     }
 }
@@ -169,6 +171,10 @@ impl DesktopCapturer {
         Self::open_inner(target, true)
     }
 
+    pub fn open_gdi(target: &EnumeratedMonitor) -> Self {
+        DesktopCapturer::Gdi(GdiCapturer::new(target.info.clone()))
+    }
+
     pub fn open_quiet(target: &EnumeratedMonitor) -> Self {
         Self::open_inner(target, false)
     }
@@ -263,6 +269,7 @@ pub struct DxgiCapturer {
     last_bgra: Vec<u8>,
     has_captured_once: bool,
     need_keyframe: bool,
+    empty_present_skips: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -338,6 +345,7 @@ impl DxgiCapturer {
                 last_bgra: Vec::new(),
                 has_captured_once: false,
                 need_keyframe: true,
+                empty_present_skips: 0,
             })
         }
     }
@@ -519,14 +527,59 @@ impl DxgiCapturer {
             }
         }
 
-        // Skip pure cursor-shape/position updates when no pixels changed
-        if !send_keyframe && frame_info.LastPresentTime == 0 && dirty_rects.is_empty() && move_rects.is_empty() {
-            return Ok(None);
+        // Skip pure cursor-shape/position updates when no pixels changed.
+        // Also skip uninitialized initial DXGI frames where LastPresentTime == 0 so we don't transmit an all-black frame.
+        if frame_info.LastPresentTime == 0 && dirty_rects.is_empty() && move_rects.is_empty() {
+            if !send_keyframe {
+                return Ok(None);
+            }
+            if !self.has_captured_once {
+                drop(_release_guard);
+                self.empty_present_skips = self.empty_present_skips.saturating_add(1);
+                if self.empty_present_skips >= 3
+                    && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+                    && let Some(tile) =
+                        encode_dirty_tile_from_bgra(&bgra, (w * 4) as usize, w, h, 0, 0, w, h, quality)
+                {
+                    self.last_bgra = bgra;
+                    self.has_captured_once = true;
+                    // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
+                    return Ok(Some((
+                        NativeFrameUpdate {
+                            seq,
+                            width: w,
+                            height: h,
+                            monitor_index: self.monitor.index,
+                            moves: Vec::new(),
+                            tiles: vec![tile],
+                        },
+                        true,
+                    )));
+                }
+                return Ok(None);
+            }
         }
 
         let desktop_tex: ID3D11Texture2D = resource
             .cast()
             .map_err(|e| CaptureError::ReinitRequired(format!("Cast ID3D11Texture2D failed: {e}")))?;
+
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            desktop_tex.GetDesc(&mut tex_desc);
+        }
+        if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(CaptureError::FallbackToGdi(format!(
+                "DXGI output surface format {:?} is non-BGRA8 (e.g. HDR); using tone-mapped GDI capture",
+                tex_desc.Format
+            )));
+        }
+        if tex_desc.Width != w || tex_desc.Height != h {
+            return Err(CaptureError::ReinitRequired(format!(
+                "DXGI desktop size changed ({}×{} -> {}×{})",
+                w, h, tex_desc.Width, tex_desc.Height
+            )));
+        }
 
         unsafe {
             self.context.CopyResource(&self.staging, &desktop_tex);

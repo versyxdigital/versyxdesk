@@ -325,19 +325,14 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
             MAX_NATIVE_PACKET_BYTES
         ));
     }
-    let mut header = [0u8; 5];
-    header[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
-    header[4] = tag;
+    let mut frame = Vec::with_capacity(4 + total_len);
+    frame.extend_from_slice(&(total_len as u32).to_be_bytes());
+    frame.push(tag);
+    frame.extend_from_slice(&payload);
     writer
-        .write_all(&header)
+        .write_all(&frame)
         .await
-        .map_err(|e| format!("Native write header failed: {e}"))?;
-    if !payload.is_empty() {
-        writer
-            .write_all(&payload)
-            .await
-            .map_err(|e| format!("Native write payload failed: {e}"))?;
-    }
+        .map_err(|e| format!("Native write failed: {e}"))?;
     writer
         .flush()
         .await

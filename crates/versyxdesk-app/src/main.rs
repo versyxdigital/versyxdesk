@@ -4,6 +4,7 @@ mod color_picker;
 mod host_modal;
 mod launcher;
 mod markdown;
+mod mermaid;
 mod sidebar;
 mod state;
 mod theme;

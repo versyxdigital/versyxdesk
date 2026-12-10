@@ -822,7 +822,7 @@ pub fn render_agent_tab(
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_dim())
                                 .child(if has_session {
-                                    "Esc stops autonomous run"
+                                    "Ctrl+Enter to send · Esc stops"
                                 } else {
                                     "No active session"
                                 }),
@@ -857,23 +857,31 @@ pub fn render_agent_tab(
                                 .px(px(12.))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if has_session {
-                                    theme::accent_solid()
+                                    theme::btn_primary_bg()
                                 } else {
                                     theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if has_session {
+                                    theme::btn_primary_border()
+                                } else {
+                                    theme::border_subtle()
                                 })
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if has_session {
-                                    theme::accent_fg()
+                                    theme::text_white()
                                 } else {
                                     theme::text_dim()
                                 })
                                 .when(has_session, |b| {
-                                    b.cursor_pointer()
-                                        .hover(|s| s.bg(theme::accent_solid_hover()))
+                                    b.cursor_pointer().hover(|s| {
+                                        s.bg(theme::btn_primary_hover())
+                                            .border_color(theme::btn_primary_border_hover())
+                                    })
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if this.active_session.is_none() {

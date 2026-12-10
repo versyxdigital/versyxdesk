@@ -165,7 +165,21 @@ pub fn accent_border() -> Hsla {
     rgba(0xffffff44).into()
 }
 
-// Elevated Dark-Chrome Button (sleek inline primary action without glaring solid-white blobs)
+// Primary Action Button — cohesive dark-chrome surface (no glaring white blobs)
+pub fn btn_primary_bg() -> Hsla {
+    rgba(0x282828ff).into()
+}
+pub fn btn_primary_hover() -> Hsla {
+    rgba(0x333333ff).into()
+}
+pub fn btn_primary_border() -> Hsla {
+    rgba(0x3d3d3dff).into()
+}
+pub fn btn_primary_border_hover() -> Hsla {
+    rgba(0x525252ff).into()
+}
+
+// Elevated Dark-Chrome Button (inline secondary/elevated actions)
 pub fn btn_elevated_bg() -> Hsla {
     rgba(0x232323ff).into()
 }

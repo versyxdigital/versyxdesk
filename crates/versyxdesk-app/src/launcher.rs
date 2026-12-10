@@ -732,15 +732,20 @@ pub fn render_launcher(
                                                     .h(px(34.))
                                                     .px(px(14.))
                                                     .rounded(px(theme::RADIUS_SM))
-                                                    .bg(theme::accent_solid())
+                                                    .bg(theme::btn_primary_bg())
+                                                    .border_1()
+                                                    .border_color(theme::btn_primary_border())
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .text_size(px(theme::TEXT_SM))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::accent_fg())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_white())
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::accent_solid_hover()))
+                                                    .hover(|s| {
+                                                        s.bg(theme::btn_primary_hover())
+                                                            .border_color(theme::btn_primary_border_hover())
+                                                    })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.launch_host(&sb_id, window, cx);
                                                     }))
@@ -852,7 +857,10 @@ pub fn render_launcher(
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_XS))
                                                 .text_color(theme::text_dim())
-                                                .child("VersyxDesk · Versyx Digital · versyx.digital"),
+                                                .child(format!(
+                                                    "VersyxDesk · Versyx Digital · v{}",
+                                                    env!("CARGO_PKG_VERSION")
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -1073,15 +1081,20 @@ fn render_host_card(
                         .h(px(30.))
                         .px(px(12.))
                         .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::accent_solid())
+                        .bg(theme::btn_primary_bg())
+                        .border_1()
+                        .border_color(theme::btn_primary_border())
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(theme::TEXT_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::accent_fg())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::accent_solid_hover()))
+                        .hover(|s| {
+                            s.bg(theme::btn_primary_hover())
+                                .border_color(theme::btn_primary_border_hover())
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.launch_host(&hid_connect, window, cx);
                         }))

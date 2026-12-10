@@ -658,25 +658,32 @@ fn render_openai_sub_card(
                             .bg(if oai.oauth_connected || oauth_pending {
                                 theme::btn_elevated_bg()
                             } else {
-                                theme::accent_solid()
+                                theme::btn_primary_bg()
+                            })
+                            .border_1()
+                            .border_color(if oai.oauth_connected || oauth_pending {
+                                theme::border_subtle()
+                            } else {
+                                theme::btn_primary_border()
                             })
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(6.))
                             .text_size(px(theme::TEXT_SM))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if oai.oauth_connected || oauth_pending {
-                                theme::text_primary()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if oauth_pending {
+                                theme::text_muted()
                             } else {
-                                theme::accent_fg()
+                                theme::text_white()
                             })
                             .when(!oauth_pending, |b| {
                                 b.cursor_pointer().hover(|s| {
                                     if oai.oauth_connected {
                                         s.bg(theme::btn_elevated_hover())
                                     } else {
-                                        s.bg(theme::accent_solid_hover())
+                                        s.bg(theme::btn_primary_hover())
+                                            .border_color(theme::btn_primary_border_hover())
                                     }
                                 })
                             })
@@ -1979,16 +1986,21 @@ fn provider_card_footer(
                 .flex_1()
                 .h(px(32.))
                 .rounded(px(theme::RADIUS_SM))
-                .bg(theme::accent_solid())
+                .bg(theme::btn_primary_bg())
+                .border_1()
+                .border_color(theme::btn_primary_border())
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
                 .text_size(px(theme::TEXT_SM))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::accent_fg())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_white())
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::accent_solid_hover()))
+                .hover(|s| {
+                    s.bg(theme::btn_primary_hover())
+                        .border_color(theme::btn_primary_border_hover())
+                })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.save_provider_settings(window, cx);
                 }))

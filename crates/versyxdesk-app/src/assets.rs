@@ -1,0 +1,129 @@
+use gpui::{AssetSource, Result, SharedString};
+use gpui_component::IconNamed;
+use std::borrow::Cow;
+
+const CIRCLE_HELP_SVG: &[u8] = include_bytes!("../assets/icons/circle-help.svg");
+const REFRESH_CW_SVG: &[u8] = include_bytes!("../assets/icons/refresh-cw.svg");
+const DOWNLOAD_SVG: &[u8] = include_bytes!("../assets/icons/download.svg");
+
+const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
+    ("icons/circle-help.svg", CIRCLE_HELP_SVG),
+    ("icons/refresh-cw.svg", REFRESH_CW_SVG),
+    ("icons/download.svg", DOWNLOAD_SVG),
+];
+
+/// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
+/// and delegating all other paths to `gpui_component_assets::Assets`.
+pub struct VersyxAssets;
+
+impl AssetSource for VersyxAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if let Some((_, bytes)) = CUSTOM_ASSETS.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        gpui_component_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = gpui_component_assets::Assets.list(path)?;
+        for (asset_path, _) in CUSTOM_ASSETS {
+            if asset_path.starts_with(path)
+                && !items.iter().any(|existing| existing.as_ref() == *asset_path)
+            {
+                items.push(SharedString::from(*asset_path));
+            }
+        }
+        Ok(items)
+    }
+}
+
+/// Custom Lucide SVG icons bundled directly in `versyxdesk-app`.
+#[allow(dead_code)] // Remove once topbar/update_modal reference all variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersyxIcon {
+    CircleHelp,
+    RefreshCw,
+    Download,
+}
+
+impl IconNamed for VersyxIcon {
+    fn path(self) -> SharedString {
+        match self {
+            Self::CircleHelp => "icons/circle-help.svg".into(),
+            Self::RefreshCw => "icons/refresh-cw.svg".into(),
+            Self::Download => "icons/download.svg".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_versyx_icons_resolve_valid_svg_bytes() {
+        let icons = [
+            (VersyxIcon::CircleHelp, "icons/circle-help.svg"),
+            (VersyxIcon::RefreshCw, "icons/refresh-cw.svg"),
+            (VersyxIcon::Download, "icons/download.svg"),
+        ];
+
+        for (icon, expected_path) in icons {
+            let path = icon.path();
+            assert_eq!(path.as_ref(), expected_path);
+
+            let bytes = VersyxAssets
+                .load(path.as_ref())
+                .expect("asset load should succeed")
+                .expect("custom icon asset should exist");
+            assert!(!bytes.is_empty(), "icon {expected_path} should be non-empty");
+
+            let svg = std::str::from_utf8(&bytes).expect("SVG must be valid UTF-8");
+            assert!(svg.contains("<svg"), "icon {expected_path} should contain <svg");
+            assert!(
+                svg.contains("viewBox=\"0 0 24 24\""),
+                "icon {expected_path} should use 24x24 Lucide viewBox"
+            );
+            assert!(
+                svg.contains("stroke=\"currentColor\""),
+                "icon {expected_path} should use currentColor stroke"
+            );
+            assert!(svg.contains("</svg>"), "icon {expected_path} should close </svg>");
+        }
+    }
+
+    #[test]
+    fn versyx_assets_delegates_fallback_and_combines_list() {
+        let info_bytes = VersyxAssets
+            .load("icons/info.svg")
+            .expect("fallback asset load should succeed")
+            .expect("gpui-component info.svg should exist");
+        let info_svg = std::str::from_utf8(&info_bytes).expect("fallback SVG must be UTF-8");
+        assert!(info_svg.contains("<svg"));
+
+        assert!(
+            VersyxAssets
+                .load("")
+                .expect("empty path should return Ok(None)")
+                .is_none()
+        );
+        assert!(VersyxAssets.load("icons/nonexistent-versyx-icon.svg").is_err());
+
+        let listed = VersyxAssets
+            .list("icons/")
+            .expect("listing icons/ should succeed");
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/circle-help.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/refresh-cw.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/download.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/info.svg"));
+
+        let filtered = VersyxAssets
+            .list("icons/circle-help")
+            .expect("filtered list should succeed");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].as_ref(), "icons/circle-help.svg");
+    }
+}

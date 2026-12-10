@@ -14,6 +14,66 @@ use markdown::mdast::{self, AlignKind, Node};
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// Returns `true` only for well-formed `http://` or `https://` URLs with a non-empty host
+/// and no whitespace or control characters, preventing arbitrary protocol handlers
+/// (`file://`, `javascript:`, `ms-msdt:`, etc.) from being launched via `cx.open_url`.
+pub(crate) fn is_safe_external_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, suffix)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6_host.is_empty() {
+            return false;
+        }
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() || host.bytes().all(|b| b == b'.') {
+        return false;
+    }
+    if let Some(port) = port
+        && !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkdownVariant {
     /// Full assistant response typography with generous breathing room.
@@ -227,7 +287,12 @@ impl InlineBuilder {
             InteractiveText::new(id, styled)
                 .on_click(ranges, move |ix, _, cx| {
                     if let Some(url) = urls.get(ix) {
-                        cx.open_url(url);
+                        let trimmed = url.trim();
+                        if is_safe_external_url(trimmed) {
+                            cx.open_url(trimmed);
+                        } else {
+                            tracing::warn!(url = %trimmed, "Blocked unsafe markdown link URL");
+                        }
                     }
                 })
                 .into_any_element()
@@ -1095,5 +1160,58 @@ mod tests {
         assert!(matches!(root.children[0], Node::Paragraph(_)));
         assert!(matches!(root.children[1], Node::List(_)));
         assert!(matches!(root.children[2], Node::Table(_)));
+    }
+
+    #[test]
+    fn external_url_guard_allows_only_safe_http_and_https_urls() {
+        let safe = [
+            "https://github.com/versyxdigital/versyxdesk/releases/tag/v0.1.3",
+            "http://example.com",
+            "HTTPS://VERSYX.DIGITAL/docs?ref=release&lang=en#install",
+            "  https://versyx.digital/versyxdesk  ",
+            "http://127.0.0.1:4680/api/health",
+            "https://[::1]:8443/status",
+        ];
+        for url in safe {
+            assert!(is_safe_external_url(url), "expected safe URL: {url:?}");
+        }
+
+        let unsafe_urls = [
+            "",
+            "   ",
+            "https://",
+            "http://",
+            "https:///path/only",
+            "https://?query=only",
+            "https://#frag",
+            "https://:443/path",
+            "https://user@/path",
+            "https://[]/path",
+            "https://[unclosed/path",
+            "https://example.com:notaport/path",
+            "https://.../path",
+            "https://example.com/with space",
+            "https://example.com/with\ttab",
+            "https://example.com/with\nnewline",
+            "https://example.com/\x07bell",
+            "\x00https://example.com",
+            "file:///C:/Windows/System32/cmd.exe",
+            "FILE://localhost/c$/windows/win.ini",
+            "javascript:alert(1)",
+            "javascript://comment%0aalert(1)",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "ms-msdt://exploit",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/file.zip",
+            "smb://192.0.2.1/share/payload.exe",
+            "mailto:security@versyx.digital",
+            "//example.com/protocol-relative",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\192.0.2.1\\share\\run.bat",
+        ];
+        for url in unsafe_urls {
+            assert!(!is_safe_external_url(url), "expected unsafe URL to be blocked: {url:?}");
+        }
     }
 }

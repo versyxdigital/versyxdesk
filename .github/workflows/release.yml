@@ -135,14 +135,25 @@ jobs:
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText($notesFile, $body, $utf8NoBom)
 
+          # Create as a draft while uploading all 4 assets, then publish atomically so
+          # existing clients never observe a release before assets and SHA256SUMS.txt attach.
           gh release create $tag `
             dist/VersyxDesk.exe `
             dist/VersyxDesk-Host.exe `
             dist/VersyxDesk-Server.exe `
             dist/SHA256SUMS.txt `
+            --draft `
             --target "${{ github.sha }}" `
             --title "VersyxDesk $tag" `
             --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create draft release $tag (exit code $LASTEXITCODE)"
+          }
+
+          gh release edit $tag --draft=false
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish release $tag (exit code $LASTEXITCODE)"
+          }
 
           @(
             "## Published VersyxDesk $tag",

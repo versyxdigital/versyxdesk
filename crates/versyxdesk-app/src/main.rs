@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod color_picker;
 mod host_modal;
 mod launcher;
@@ -197,7 +198,7 @@ fn main() -> anyhow::Result<()> {
     let _tokio_guard = tokio_rt.enter();
 
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(assets::VersyxAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             theme::register_versyx_fonts(cx);

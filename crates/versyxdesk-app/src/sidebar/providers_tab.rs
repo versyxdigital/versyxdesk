@@ -120,10 +120,10 @@ pub fn render_providers_tab(
                                     .w_full()
                                     .min_w_0()
                                     .px(px(10.))
-                                    .py(px(9.))
-                                    .rounded(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(theme::RADIUS_MD))
                                     .bg(if selected {
-                                        theme::bg_tab_active()
+                                        theme::bg_selected()
                                     } else {
                                         theme::bg_card()
                                     })
@@ -131,7 +131,7 @@ pub fn render_providers_tab(
                                     .border_color(if selected {
                                         theme::border_strong()
                                     } else {
-                                        theme::border_hairline()
+                                        theme::border_subtle()
                                     })
                                     .flex()
                                     .flex_col()
@@ -211,7 +211,7 @@ pub fn render_providers_tab(
                         div()
                             .px(px(10.))
                             .py(px(8.))
-                            .rounded_lg()
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(bg)
                             .border_1()
                             .border_color(border)
@@ -288,7 +288,7 @@ fn render_anthropic_card(
         });
 
     div()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -310,19 +310,13 @@ fn render_anthropic_card(
                 )
                 .child(
                     div()
-                        .px(px(7.))
+                        .px(px(6.))
                         .py(px(2.))
-                        .rounded_md()
+                        .rounded(px(theme::RADIUS_XS))
                         .bg(if anth.has_api_key {
                             theme::signal_live_bg()
                         } else {
                             theme::amber_bg()
-                        })
-                        .border_1()
-                        .border_color(if anth.has_api_key {
-                            theme::signal_live_border()
-                        } else {
-                            theme::amber_border()
                         })
                         .font_family(theme::MONO_FONT)
                         .text_size(px(theme::TEXT_2XS))
@@ -425,7 +419,7 @@ fn render_openai_sub_card(
     };
 
     div()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -453,19 +447,13 @@ fn render_openai_sub_card(
                         .when(!is_sub, |hdr| {
                             hdr.child(
                                 div()
-                                    .px(px(7.))
+                                    .px(px(6.))
                                     .py(px(2.))
-                                    .rounded_md()
+                                    .rounded(px(theme::RADIUS_XS))
                                     .bg(if oai.has_api_key {
                                         theme::signal_live_bg()
                                     } else {
                                         theme::amber_bg()
-                                    })
-                                    .border_1()
-                                    .border_color(if oai.has_api_key {
-                                        theme::signal_live_border()
-                                    } else {
-                                        theme::amber_border()
                                     })
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
@@ -486,10 +474,8 @@ fn render_openai_sub_card(
                                 div()
                                     .px(px(6.))
                                     .py(px(2.))
-                                    .rounded_md()
+                                    .rounded(px(theme::RADIUS_XS))
                                     .bg(theme::signal_live_bg())
-                                    .border_1()
-                                    .border_color(theme::signal_live_border())
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -499,18 +485,16 @@ fn render_openai_sub_card(
                         }),
                 ),
         )
-        // 2-col segmented switcher: ChatGPT Sub (OAuth) | OpenAI API Key
+        // 2-col flat segmented switcher: ChatGPT Sub (OAuth) | OpenAI API Key
         .child(
             div()
                 .w_full()
-                .p(px(3.))
-                .rounded_lg()
+                .p(px(2.))
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg_input())
-                .border_1()
-                .border_color(theme::border_subtle())
                 .grid()
                 .grid_cols(2)
-                .gap(px(4.))
+                .gap(px(2.))
                 .child(seg_btn(
                     ("oai-mode", 0),
                     "ChatGPT Sub (OAuth)",
@@ -543,9 +527,9 @@ fn render_openai_sub_card(
                     .gap(px(9.))
                     .child(
                         div()
-                            .px(px(11.))
-                            .py(px(9.))
-                            .rounded_lg()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(theme::bg_input())
                             .border_1()
                             .border_color(if oai.oauth_connected {
@@ -602,12 +586,10 @@ fn render_openai_sub_card(
                                                 |row, plan| {
                                                     row.child(
                                                         div()
-                                                            .px(px(6.))
+                                                            .px(px(5.))
                                                             .py(px(1.))
-                                                            .rounded(px(4.))
-                                                            .bg(theme::bg_pill())
-                                                            .border_1()
-                                                            .border_color(theme::border_hairline())
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(theme::bg_selected())
                                                             .font_family(theme::MONO_FONT)
                                                             .text_size(px(theme::TEXT_2XS))
                                                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -641,9 +623,9 @@ fn render_openai_sub_card(
                                     div()
                                         .id("oai-disconnect")
                                         .flex_none()
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded_md()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::rose_300())
@@ -665,22 +647,16 @@ fn render_openai_sub_card(
                                 )
                             }),
                     )
-                    // Full-width sleek rounded-lg ChatGPT OAuth CTA (elevated when already signed in)
+                    // Full-width sleek ChatGPT OAuth CTA (elevated when already signed in)
                     .child({
                         let oauth_pending = wb.oauth_status.state == "pending";
                         div()
                             .id("oai-browser-login")
                             .w_full()
-                            .h(px(34.))
-                            .rounded_lg()
+                            .h(px(32.))
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(if oai.oauth_connected || oauth_pending {
                                 theme::btn_elevated_bg()
-                            } else {
-                                theme::accent_solid()
-                            })
-                            .border_1()
-                            .border_color(if oai.oauth_connected || oauth_pending {
-                                theme::btn_elevated_border()
                             } else {
                                 theme::accent_solid()
                             })
@@ -699,7 +675,6 @@ fn render_openai_sub_card(
                                 b.cursor_pointer().hover(|s| {
                                     if oai.oauth_connected {
                                         s.bg(theme::btn_elevated_hover())
-                                            .border_color(theme::btn_elevated_border_hover())
                                     } else {
                                         s.bg(theme::accent_solid_hover())
                                     }
@@ -754,11 +729,9 @@ fn render_openai_sub_card(
                             .child(
                                 div()
                                     .id("oai-device-start")
-                                    .h(px(32.))
-                                    .rounded_lg()
+                                    .h(px(30.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_pill())
-                                    .border_1()
-                                    .border_color(theme::border_hairline())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -768,8 +741,7 @@ fn render_openai_sub_card(
                                     .cursor_pointer()
                                     .hover(|s| {
                                         s.bg(theme::bg_pill_hover())
-                                            .border_color(theme::border_strong())
-                                            .text_color(theme::text_primary())
+                                            .text_color(theme::text_white())
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let rt = this.tokio_rt.clone();
@@ -802,18 +774,12 @@ fn render_openai_sub_card(
                             .child(
                                 div()
                                     .id("oai-import-codex")
-                                    .h(px(32.))
-                                    .rounded_lg()
+                                    .h(px(30.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .bg(if oai.codex_cli_auth_found {
                                         theme::signal_live_bg()
                                     } else {
                                         theme::bg_pill()
-                                    })
-                                    .border_1()
-                                    .border_color(if oai.codex_cli_auth_found {
-                                        theme::signal_live_border()
-                                    } else {
-                                        theme::border_hairline()
                                     })
                                     .flex()
                                     .items_center()
@@ -827,8 +793,12 @@ fn render_openai_sub_card(
                                     })
                                     .cursor_pointer()
                                     .hover(|s| {
-                                        s.bg(theme::bg_pill_hover())
-                                            .border_color(theme::border_strong())
+                                        if oai.codex_cli_auth_found {
+                                            s.bg(rgba(0x22c55e2e))
+                                        } else {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_white())
+                                        }
                                     })
                                     .on_click(cx.listener(|_this, _, _, cx| {
                                         let weak = cx.entity().downgrade();
@@ -879,7 +849,7 @@ fn render_openai_sub_card(
                         col.child(
                             div()
                                 .p(px(10.))
-                                .rounded_lg()
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(theme::bg_input())
                                 .border_1()
                                 .border_color(theme::border_strong())
@@ -901,20 +871,15 @@ fn render_openai_sub_card(
                                     div()
                                         .id("oai-device-poll")
                                         .flex_none()
-                                        .px(px(11.))
+                                        .px(px(10.))
                                         .py(px(5.))
-                                        .rounded_md()
+                                        .rounded(px(theme::RADIUS_SM))
                                         .bg(theme::btn_elevated_bg())
-                                        .border_1()
-                                        .border_color(theme::btn_elevated_border())
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme::text_white())
                                         .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(theme::btn_elevated_hover())
-                                                .border_color(theme::btn_elevated_border_hover())
-                                        })
+                                        .hover(|s| s.bg(theme::btn_elevated_hover()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let rt = this.tokio_rt.clone();
                                             let da = da_id.clone();
@@ -1068,7 +1033,7 @@ fn render_local_harness_card(
     let timeout_summary = format_timeout_summary(effective_timeout_ms);
 
     div()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -1091,14 +1056,14 @@ fn render_local_harness_card(
                 .child(
                     div()
                         .id("cli-rescan-btn")
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded_md()
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(theme::RADIUS_SM))
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.trigger_discovery(cx);
                         }))
@@ -1125,26 +1090,26 @@ fn render_local_harness_card(
                     div()
                         .id(("harness-row", ix))
                         .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded_lg()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(theme::RADIUS_SM))
                         .bg(if active {
-                            theme::bg_tab_active()
+                            theme::bg_selected()
                         } else {
                             theme::bg_input()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            theme::border_strong()
-                        } else {
-                            theme::border_subtle()
                         })
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(theme::border_strong()))
+                        .hover(|s| {
+                            if active {
+                                s
+                            } else {
+                                s.bg(theme::bg_card_hover())
+                            }
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.harness_preset_draft = preset;
                             cx.notify();
@@ -1179,10 +1144,8 @@ fn render_local_harness_card(
                                                     .flex_none()
                                                     .px(px(5.))
                                                     .py(px(1.))
-                                                    .rounded(px(4.))
+                                                    .rounded(px(theme::RADIUS_XS))
                                                     .bg(theme::bg_pill())
-                                                    .border_1()
-                                                    .border_color(theme::border_hairline())
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(theme::TEXT_2XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -1204,19 +1167,13 @@ fn render_local_harness_card(
                         .child(
                             div()
                                 .flex_none()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
                                 .bg(if h.found {
                                     theme::signal_live_bg()
                                 } else {
                                     theme::bg_white_03()
-                                })
-                                .border_1()
-                                .border_color(if h.found {
-                                    theme::signal_live_border()
-                                } else {
-                                    theme::border_subtle()
                                 })
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
@@ -1233,26 +1190,26 @@ fn render_local_harness_card(
                     div()
                         .id("harness-row-custom")
                         .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded_lg()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(theme::RADIUS_SM))
                         .bg(if is_custom {
-                            theme::bg_tab_active()
+                            theme::bg_selected()
                         } else {
                             theme::bg_input()
-                        })
-                        .border_1()
-                        .border_color(if is_custom {
-                            theme::border_strong()
-                        } else {
-                            theme::border_subtle()
                         })
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(theme::border_strong()))
+                        .hover(|s| {
+                            if is_custom {
+                                s
+                            } else {
+                                s.bg(theme::bg_card_hover())
+                            }
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.harness_preset_draft = HarnessPreset::Custom;
                             cx.notify();
@@ -1290,12 +1247,10 @@ fn render_local_harness_card(
                         .child(
                             div()
                                 .flex_none()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
                                 .bg(theme::bg_pill())
-                                .border_1()
-                                .border_color(theme::border_hairline())
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_secondary())
@@ -1306,14 +1261,12 @@ fn render_local_harness_card(
         .child(
             div()
                 .w_full()
-                .p(px(3.))
-                .rounded_lg()
+                .p(px(2.))
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg_input())
-                .border_1()
-                .border_color(theme::border_subtle())
                 .grid()
                 .grid_cols(2)
-                .gap(px(4.))
+                .gap(px(2.))
                 .child(seg_btn(
                     ("hmode", 0),
                     "MCP Native Tools",
@@ -1358,10 +1311,8 @@ fn render_local_harness_card(
         })
         .child(
             div()
-                .rounded_lg()
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg_input())
-                .border_1()
-                .border_color(theme::border_subtle())
                 .p(px(10.))
                 .flex()
                 .flex_col()
@@ -1391,33 +1342,23 @@ fn render_local_harness_card(
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap(px(5.))
+                        .gap(px(3.))
                         .children(HARNESS_TIMEOUT_PRESETS.iter().enumerate().map(|(ix, tp)| {
                             let ms = tp.timeout_ms;
                             let active = effective_timeout_ms == ms;
                             div()
                                 .id(("htp", ix))
-                                .px(px(9.))
+                                .px(px(8.))
                                 .py(px(4.))
-                                .rounded_md()
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(if active {
-                                    theme::btn_elevated_bg()
+                                    theme::bg_selected()
                                 } else {
-                                    theme::bg_pill()
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    theme::btn_elevated_border()
-                                } else {
-                                    theme::border_subtle()
+                                    rgba(0x00000000).into()
                                 })
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
-                                .font_weight(if active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::MEDIUM
-                                })
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(if active {
                                     theme::text_white()
                                 } else {
@@ -1426,10 +1367,10 @@ fn render_local_harness_card(
                                 .cursor_pointer()
                                 .hover(|s| {
                                     if active {
-                                        s.bg(theme::btn_elevated_hover())
+                                        s
                                     } else {
-                                        s.bg(theme::bg_pill_hover())
-                                            .text_color(theme::text_primary())
+                                        s.bg(theme::bg_hover())
+                                            .text_color(theme::text_white())
                                     }
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1489,7 +1430,7 @@ fn render_ollama_card(
     let cur_model = wb.provider_inputs.ollama_model.read(cx).value().to_string();
 
     div()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -1516,19 +1457,13 @@ fn render_ollama_card(
                         .gap(px(6.))
                         .child(
                             div()
-                                .px(px(7.))
-                                .py(px(3.))
-                                .rounded(px(4.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
                                 .bg(if ol_online {
                                     theme::signal_live_bg()
                                 } else {
                                     theme::rose_bg()
-                                })
-                                .border_1()
-                                .border_color(if ol_online {
-                                    theme::signal_live_border()
-                                } else {
-                                    theme::rose_border()
                                 })
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
@@ -1543,14 +1478,14 @@ fn render_ollama_card(
                         .child(
                             div()
                                 .id("ol-refresh-btn")
-                                .px(px(8.))
+                                .px(px(7.))
                                 .py(px(3.))
-                                .rounded_md()
+                                .rounded(px(theme::RADIUS_SM))
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_muted())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_discovery(cx);
                                 }))
@@ -1599,10 +1534,8 @@ fn render_ollama_card(
                         div()
                             .px(px(10.))
                             .py(px(10.))
-                            .rounded_lg()
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(theme::bg_input())
-                            .border_1()
-                            .border_color(theme::border_subtle())
                             .text_size(px(theme::TEXT_XS))
                             .text_color(theme::text_dim())
                             .child(if ol_online {
@@ -1619,26 +1552,26 @@ fn render_ollama_card(
                     div()
                         .id(("ol-model-card", ix))
                         .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded_lg()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .rounded(px(theme::RADIUS_SM))
                         .bg(if active {
-                            theme::bg_tab_active()
+                            theme::bg_selected()
                         } else {
                             theme::bg_input()
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            theme::border_strong()
-                        } else {
-                            theme::border_subtle()
                         })
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(theme::border_strong()))
+                        .hover(|s| {
+                            if active {
+                                s
+                            } else {
+                                s.bg(theme::bg_card_hover())
+                            }
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.provider_inputs
                                 .ollama_model
@@ -1731,12 +1664,10 @@ fn render_ollama_card(
                     div()
                         .id("ol-pull-btn")
                         .flex_none()
-                        .h(px(34.))
-                        .px(px(14.))
-                        .rounded_lg()
+                        .h(px(32.))
+                        .px(px(13.))
+                        .rounded(px(theme::RADIUS_SM))
                         .bg(theme::btn_elevated_bg())
-                        .border_1()
-                        .border_color(theme::btn_elevated_border())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1748,10 +1679,7 @@ fn render_ollama_card(
                             theme::text_white()
                         })
                         .when(!wb.ollama_pulling, |b| {
-                            b.cursor_pointer().hover(|s| {
-                                s.bg(theme::btn_elevated_hover())
-                                    .border_color(theme::btn_elevated_border_hover())
-                            })
+                            b.cursor_pointer().hover(|s| s.bg(theme::btn_elevated_hover()))
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if this.ollama_pulling {
@@ -1890,9 +1818,9 @@ fn render_model_dropdown(
         div()
             .id((id_prefix, 901usize))
             .w_full()
-            .h(px(34.))
-            .px(px(10.))
-            .rounded(px(8.))
+            .h(px(32.))
+            .px(px(9.))
+            .rounded(px(theme::RADIUS_SM))
             .bg(theme::bg_input())
             .border_1()
             .border_color(if is_open {
@@ -2014,7 +1942,7 @@ fn render_model_dropdown(
                 .w_full()
                 .max_h(px(220.))
                 .min_h(px(0.))
-                .rounded(px(8.))
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg_input())
                 .border_1()
                 .border_color(theme::border_strong())
@@ -2044,13 +1972,13 @@ fn provider_card_footer(
         .pt(px(2.))
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .child(
             div()
                 .id("prov-save-use")
                 .flex_1()
-                .h(px(34.))
-                .rounded_lg()
+                .h(px(32.))
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::accent_solid())
                 .flex()
                 .items_center()
@@ -2070,12 +1998,10 @@ fn provider_card_footer(
             div()
                 .id("prov-test-btn")
                 .flex_none()
-                .h(px(34.))
-                .px(px(14.))
-                .rounded_lg()
+                .h(px(32.))
+                .px(px(13.))
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg_pill())
-                .border_1()
-                .border_color(theme::border_hairline())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2089,7 +2015,7 @@ fn provider_card_footer(
                 .when(!testing, |b| {
                     b.cursor_pointer().hover(|s| {
                         s.bg(theme::bg_pill_hover())
-                            .border_color(theme::border_strong())
+                            .text_color(theme::text_white())
                     })
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2108,17 +2034,11 @@ fn seg_btn(
     div()
         .id(id)
         .min_w_0()
-        .h(px(30.))
+        .h(px(28.))
         .px(px(6.))
-        .rounded_md()
+        .rounded(px(theme::RADIUS_SM))
         .bg(if active {
-            theme::bg_tab_active()
-        } else {
-            rgba(0x00000000).into()
-        })
-        .border_1()
-        .border_color(if active {
-            theme::border_strong()
+            theme::bg_selected()
         } else {
             rgba(0x00000000).into()
         })
@@ -2128,7 +2048,7 @@ fn seg_btn(
         .cursor_pointer()
         .hover(|s| {
             if !active {
-                s.bg(theme::bg_white_03())
+                s.bg(theme::bg_hover())
             } else {
                 s
             }
@@ -2138,11 +2058,7 @@ fn seg_btn(
             div()
                 .truncate()
                 .text_size(px(theme::TEXT_XS))
-                .font_weight(if active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if active {
                     theme::text_white()
                 } else {
@@ -2156,7 +2072,7 @@ fn cap_badge(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoEl
     div()
         .px(px(5.))
         .py(px(1.))
-        .rounded(px(4.))
+        .rounded(px(theme::RADIUS_XS))
         .bg(bg)
         .font_family(theme::MONO_FONT)
         .text_size(px(theme::TEXT_2XS))

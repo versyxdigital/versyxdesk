@@ -143,9 +143,9 @@ impl Render for VersyxDeskWorkbench {
                         .child(
                             div()
                                 .max_w(px(560.))
-                                .px(px(14.))
-                                .py(px(7.))
-                                .rounded_lg()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(bg)
                                 .border_1()
                                 .border_color(border)

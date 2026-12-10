@@ -131,9 +131,9 @@ impl Render for HoverCoordsView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if let Some((hx, hy)) = self.coords {
             div()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded_md()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(crate::theme::RADIUS_SM))
                 .bg(rgba(0x0e0e0ee8))
                 .border_1()
                 .border_color(crate::theme::border_hairline())

@@ -9,7 +9,6 @@ use versyxdesk_core::types::SessionInfo;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    rgba,
 };
 use gpui_component::{Icon, IconName};
 
@@ -42,19 +41,18 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // Top 4-tab segmented bar
+        // Top 4-tab flush underline bar (Zed / JetBrains secondary navigation)
         .child(
             div()
                 .w_full()
+                .h(px(36.))
                 .flex_none()
                 .bg(theme::bg_tabbar())
                 .border_b_1()
                 .border_color(theme::border_hairline())
-                .px(px(8.))
-                .py(px(7.))
+                .px(px(4.))
                 .flex()
                 .items_center()
-                .gap(px(4.))
                 .child(sidebar_tab_btn(
                     0,
                     "Agent",
@@ -117,27 +115,15 @@ fn sidebar_tab_btn(
     let active = tab == current;
     div()
         .id(("sb-tab", ix))
+        .relative()
         .flex_1()
+        .h_full()
         .min_w_0()
-        .overflow_hidden()
-        .py(px(6.))
         .px(px(4.))
-        .rounded_lg()
-        .bg(if active {
-            theme::bg_tab_active()
-        } else {
-            rgba(0x00000000).into()
-        })
-        .border_1()
-        .border_color(if active {
-            theme::border_strong()
-        } else {
-            rgba(0x00000000).into()
-        })
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(4.))
+        .gap(px(5.))
         .cursor_pointer()
         .hover(|s| {
             if !active {
@@ -154,7 +140,7 @@ fn sidebar_tab_btn(
         }))
         .child(
             Icon::new(icon)
-                .size(px(13.))
+                .size(px(12.5))
                 .flex_none()
                 .text_color(if active {
                     theme::text_white()
@@ -185,13 +171,28 @@ fn sidebar_tab_btn(
                     .flex_none()
                     .px(px(5.))
                     .py(px(1.))
-                    .rounded_md()
-                    .bg(theme::bg_pill_hover())
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::bg_selected())
                     .font_family(theme::MONO_FONT)
-                    .text_size(px(theme::TEXT_2XS))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text_primary())
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if active {
+                        theme::text_white()
+                    } else {
+                        theme::text_secondary()
+                    })
                     .child(count.to_string()),
+            )
+        })
+        .when(active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(6.))
+                    .right(px(6.))
+                    .h(px(2.))
+                    .bg(theme::text_white()),
             )
         })
 }

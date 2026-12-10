@@ -908,7 +908,7 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
     div()
         .w_full()
         .min_w_0()
-        .rounded(px(8.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(theme::bg_input())
         .border_1()
         .border_color(theme::border_subtle())
@@ -932,7 +932,7 @@ pub fn render_copy_response_button(
         .id(button_id)
         .h(px(24.))
         .px(px(if copied { 7. } else { 5. }))
-        .rounded_md()
+        .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
         .gap(px(5.))
@@ -943,7 +943,7 @@ pub fn render_copy_response_button(
             theme::text_dim()
         })
         .hover(|s| {
-            s.bg(theme::bg_white_06())
+            s.bg(theme::bg_hover())
                 .text_color(theme::text_primary())
         })
         .tooltip(move |window, cx| {

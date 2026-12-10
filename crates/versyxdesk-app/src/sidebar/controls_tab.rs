@@ -81,19 +81,14 @@ pub fn render_controls_tab(
                                     .w_full()
                                     .min_w_0()
                                     .px(px(9.))
-                                    .py(px(7.))
-                                    .rounded_lg()
+                                    .py(px(6.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_input())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
                                     .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(theme::bg_card_hover())
-                                            .border_color(theme::border_strong())
-                                    })
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.active_session.is_none() {
                                             this.show_toast(
@@ -177,12 +172,9 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id("ctrl-paste-btn")
-                                                    .h(px(28.))
-                                                    .px(px(10.))
-                                                    .rounded_md()
-                                                    .bg(theme::bg_pill())
-                                                    .border_1()
-                                                    .border_color(theme::border_hairline())
+                                                    .h(px(26.))
+                                                    .px(px(9.))
+                                                    .rounded(px(theme::RADIUS_SM))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -195,9 +187,8 @@ pub fn render_controls_tab(
                                                     })
                                                     .cursor_pointer()
                                                     .hover(|s| {
-                                                        s.bg(theme::bg_pill_hover())
-                                                            .border_color(theme::border_strong())
-                                                            .text_color(theme::text_primary())
+                                                        s.bg(theme::bg_hover())
+                                                            .text_color(theme::text_white())
                                                     })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(true, window, cx);
@@ -207,19 +198,13 @@ pub fn render_controls_tab(
                                             .child(
                                                 div()
                                                     .id("ctrl-type-btn")
-                                                    .h(px(28.))
-                                                    .px(px(11.))
-                                                    .rounded_md()
+                                                    .h(px(26.))
+                                                    .px(px(10.))
+                                                    .rounded(px(theme::RADIUS_SM))
                                                     .bg(if has_session {
                                                         theme::btn_elevated_bg()
                                                     } else {
                                                         theme::bg_pill()
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if has_session {
-                                                        theme::btn_elevated_border()
-                                                    } else {
-                                                        theme::border_subtle()
                                                     })
                                                     .flex()
                                                     .items_center()
@@ -232,10 +217,7 @@ pub fn render_controls_tab(
                                                         theme::text_dim()
                                                     })
                                                     .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(theme::btn_elevated_hover())
-                                                            .border_color(theme::btn_elevated_border_hover())
-                                                    })
+                                                    .hover(|s| s.bg(theme::btn_elevated_hover()))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(false, window, cx);
                                                     }))
@@ -268,7 +250,7 @@ pub fn render_controls_tab(
                             this.stage_dropped_files(paths.paths(), cx);
                         }))
                         .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
-                            style.rounded(px(12.)).border_1().border_color(theme::signal_live())
+                            style.rounded(px(theme::RADIUS_MD)).border_1().border_color(theme::signal_live())
                         })
                         .child(section_card(
                             if is_native_session {
@@ -280,9 +262,9 @@ pub fn render_controls_tab(
                                 div()
                                     .id("ctrl-upload")
                                     .flex_none()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded_md()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .text_size(px(theme::TEXT_XS))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if has_session {
@@ -291,7 +273,7 @@ pub fn render_controls_tab(
                                         theme::text_dim()
                                     })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_and_upload_file(cx);
                                     }))
@@ -307,10 +289,8 @@ pub fn render_controls_tab(
                                         div()
                                             .px(px(8.))
                                             .py(px(6.))
-                                            .rounded_md()
-                                            .bg(theme::bg_elevated())
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -385,7 +365,7 @@ pub fn render_controls_tab(
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_dim())
                                             .child(if has_session {
-                                                "Drop files here or onto the desktop, or click + Upload (max 25 MB)."
+                                                "Drop files here or on the desktop, or click + Upload (25 MB max)."
                                             } else {
                                                 "Connect to a session to transfer or stage files."
                                             }),
@@ -400,10 +380,8 @@ pub fn render_controls_tab(
                                     div()
                                         .px(px(8.))
                                         .py(px(6.))
-                                        .rounded_md()
+                                        .rounded(px(theme::RADIUS_SM))
                                         .bg(theme::bg_input())
-                                        .border_1()
-                                        .border_color(theme::border_subtle())
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -548,12 +526,10 @@ pub fn render_controls_tab(
                                         div()
                                             .id("ctrl-add-region")
                                             .flex_none()
-                                            .h(px(32.))
-                                            .px(px(11.))
-                                            .rounded_md()
+                                            .h(px(30.))
+                                            .px(px(10.))
+                                            .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::btn_elevated_bg())
-                                            .border_1()
-                                            .border_color(theme::btn_elevated_border())
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -565,10 +541,7 @@ pub fn render_controls_tab(
                                                 theme::text_dim()
                                             })
                                             .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(theme::btn_elevated_hover())
-                                                    .border_color(theme::btn_elevated_border_hover())
-                                            })
+                                            .hover(|s| s.bg(theme::btn_elevated_hover()))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_saved_region(window, cx);
                                             }))
@@ -584,10 +557,8 @@ pub fn render_controls_tab(
                                 div()
                                     .px(px(8.))
                                     .py(px(5.))
-                                    .rounded_md()
+                                    .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_input())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -674,7 +645,7 @@ pub fn render_controls_tab(
                 // ---------------- 5. AGENT GUARDRAILS ----------------
                 .child(
                     div()
-                        .rounded(px(12.))
+                        .rounded(px(theme::RADIUS_MD))
                         .bg(theme::bg_guardrail_card())
                         .border_1()
                         .border_color(theme::amber_border())
@@ -719,17 +690,11 @@ pub fn render_controls_tab(
                                             .id(("gr-preset", ix))
                                             .px(px(8.))
                                             .py(px(4.))
-                                            .rounded_md()
+                                            .rounded(px(theme::RADIUS_SM))
                                             .bg(if active {
                                                 theme::amber_bg()
                                             } else {
                                                 theme::bg_input()
-                                            })
-                                            .border_1()
-                                            .border_color(if active {
-                                                theme::amber_border()
-                                            } else {
-                                                theme::border_subtle()
                                             })
                                             .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -744,7 +709,7 @@ pub fn render_controls_tab(
                                                     s.bg(gpui::rgba(0xf59e0b33))
                                                 } else {
                                                     s.bg(theme::bg_card_hover())
-                                                        .border_color(theme::border_strong())
+                                                        .text_color(theme::text_primary())
                                                 }
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -765,10 +730,8 @@ pub fn render_controls_tab(
                                             .id(("gr-custom-hk", ix))
                                             .px(px(8.))
                                             .py(px(4.))
-                                            .rounded_md()
+                                            .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::amber_bg())
-                                            .border_1()
-                                            .border_color(theme::amber_border())
                                             .flex()
                                             .items_center()
                                             .gap(px(5.))
@@ -806,12 +769,10 @@ pub fn render_controls_tab(
                                     div()
                                         .id("gr-add-hk")
                                         .flex_none()
-                                        .h(px(34.))
-                                        .px(px(12.))
-                                        .rounded_lg()
+                                        .h(px(32.))
+                                        .px(px(11.))
+                                        .rounded(px(theme::RADIUS_SM))
                                         .bg(theme::amber_bg())
-                                        .border_1()
-                                        .border_color(theme::amber_border())
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -857,12 +818,10 @@ pub fn render_controls_tab(
                                             div()
                                                 .id("gr-add-zone")
                                                 .flex_none()
-                                                .h(px(32.))
-                                                .px(px(11.))
-                                                .rounded_md()
+                                                .h(px(30.))
+                                                .px(px(10.))
+                                                .rounded(px(theme::RADIUS_SM))
                                                 .bg(theme::amber_bg())
-                                                .border_1()
-                                                .border_color(theme::amber_border())
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -882,7 +841,7 @@ pub fn render_controls_tab(
                                         div()
                                             .px(px(8.))
                                             .py(px(5.))
-                                            .rounded_md()
+                                            .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::bg_input())
                                             .flex()
                                             .items_center()
@@ -962,9 +921,9 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-replay")
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded_md()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if has_session && has_recorded && !wb.replaying_actions {
@@ -974,7 +933,7 @@ pub fn render_controls_tab(
                                         })
                                         .when(has_session && has_recorded && !wb.replaying_actions, |b| {
                                             b.cursor_pointer().hover(|s| {
-                                                s.bg(theme::bg_white_06()).text_color(theme::text_white())
+                                                s.bg(theme::bg_hover()).text_color(theme::text_white())
                                             })
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -989,9 +948,9 @@ pub fn render_controls_tab(
                                 .child(
                                     div()
                                         .id("ctrl-rec-clear")
-                                        .px(px(8.))
-                                        .py(px(4.))
-                                        .rounded_md()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if has_recorded {
@@ -1001,7 +960,7 @@ pub fn render_controls_tab(
                                         })
                                         .when(has_recorded, |b| {
                                             b.cursor_pointer().hover(|s| {
-                                                s.bg(theme::bg_white_06()).text_color(theme::text_white())
+                                                s.bg(theme::bg_hover()).text_color(theme::text_white())
                                             })
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1032,7 +991,7 @@ pub fn render_controls_tab(
                                     .truncate()
                                     .px(px(8.))
                                     .py(px(5.))
-                                    .rounded_md()
+                                    .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_input())
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_XS))
@@ -1072,7 +1031,7 @@ fn section_card(
     div()
         .w_full()
         .min_w_0()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -1113,10 +1072,8 @@ fn copy_snippet_row(
     div()
         .px(px(9.))
         .py(px(6.))
-        .rounded_lg()
+        .rounded(px(theme::RADIUS_SM))
         .bg(theme::bg_input())
-        .border_1()
-        .border_color(theme::border_subtle())
         .flex()
         .items_center()
         .justify_between()
@@ -1146,9 +1103,9 @@ fn copy_snippet_row(
             div()
                 .id(("copy-snip", ix))
                 .flex_none()
-                .px(px(8.))
-                .py(px(4.))
-                .rounded_md()
+                .px(px(7.))
+                .py(px(3.))
+                .rounded(px(theme::RADIUS_SM))
                 .text_size(px(theme::TEXT_XS))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if copied {
@@ -1157,7 +1114,7 @@ fn copy_snippet_row(
                     theme::text_muted()
                 })
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.copy_to_local(tag, &val_copy, cx);
                 }))

@@ -114,36 +114,27 @@ pub fn render_agent_tab(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // ---------------- TOP FIXED: PROVIDER QUICK CARD + MCP GATE ----------------
+        // ---------------- TOP FIXED: FLAT PROVIDER BAR + MCP GATE ----------------
         .child(
             div()
                 .w_full()
                 .flex_none()
-                .p(px(12.))
                 .border_b_1()
                 .border_color(theme::border_hairline())
                 .flex()
                 .flex_col()
-                .gap(px(8.))
                 .child(
                     div()
                         .id("ag-switch-provider")
                         .w_full()
-                        .rounded(px(10.))
-                        .bg(theme::bg_card())
-                        .border_1()
-                        .border_color(theme::border_hairline())
-                        .px(px(10.))
+                        .px(px(12.))
                         .py(px(8.))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(theme::bg_card_hover())
-                                .border_color(theme::border_strong())
-                        })
+                        .hover(|s| s.bg(theme::bg_white_03()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.providers_subtab = match active_provider {
                                 ProviderId::Anthropic => crate::theme::ProvidersSubTab::Anthropic,
@@ -165,43 +156,31 @@ pub fn render_agent_tab(
                                 .min_w_0()
                                 .child(
                                     Icon::new(IconName::Bot)
-                                        .size(px(14.))
+                                        .size(px(13.5))
                                         .flex_none()
-                                        .text_color(theme::text_primary()),
+                                        .text_color(theme::text_secondary()),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.))
+                                        .gap(px(2.))
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .px(px(6.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(theme::bg_pill())
-                                                        .border_1()
-                                                        .border_color(theme::border_hairline())
-                                                        .font_family(theme::MONO_FONT)
-                                                        .text_size(px(theme::TEXT_2XS))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(theme::text_primary())
-                                                        .child(prov_label),
-                                                ),
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(prov_label),
                                         )
                                         .child(
                                             div()
                                                 .w_full()
                                                 .truncate()
                                                 .font_family(theme::MONO_FONT)
-                                                .text_size(px(theme::TEXT_XS))
-                                                .text_color(theme::text_secondary())
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_muted())
                                                 .child(prov_model),
                                         ),
                                 ),
@@ -209,6 +188,9 @@ pub fn render_agent_tab(
                         .child(
                             div()
                                 .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_SM))
                                 .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme::text_muted())
@@ -218,11 +200,9 @@ pub fn render_agent_tab(
                 .when(has_session, |col| {
                     col.child(
                         div()
-                            .rounded_lg()
-                            .bg(theme::bg_card())
-                            .border_1()
+                            .border_t_1()
                             .border_color(theme::border_subtle())
-                            .px(px(8.))
+                            .px(px(12.))
                             .py(px(6.))
                             .flex()
                             .items_center()
@@ -232,10 +212,10 @@ pub fn render_agent_tab(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
+                                    .gap(px(6.))
                                     .child(
                                         Icon::new(IconName::TriangleAlert)
-                                            .size(px(13.))
+                                            .size(px(12.5))
                                             .text_color(if current_mcp_gate == McpApprovalMode::Auto {
                                                 theme::signal_live()
                                             } else {
@@ -255,11 +235,6 @@ pub fn render_agent_tab(
                                     .flex()
                                     .items_center()
                                     .gap(px(2.))
-                                    .p(px(2.))
-                                    .rounded_md()
-                                    .bg(theme::bg_input())
-                                    .border_1()
-                                    .border_color(theme::border_hairline())
                                     .children([
                                         mcp_gate_pill(
                                             0,
@@ -330,7 +305,7 @@ pub fn render_agent_tab(
 
                                     col.child(
                                         div()
-                                            .rounded(px(12.))
+                                            .rounded(px(theme::RADIUS_MD))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(if awaiting_count > 0 {
@@ -346,7 +321,7 @@ pub fn render_agent_tab(
                                                 div()
                                                     .id("mcp-stream-toggle")
                                                     .w_full()
-                                                    .rounded_md()
+                                                    .rounded(px(theme::RADIUS_SM))
                                                     .px(px(2.))
                                                     .py(px(1.))
                                                     .flex()
@@ -422,7 +397,7 @@ pub fn render_agent_tab(
                                                     let aid_ok = rec.id.clone();
                                                     let aid_no = rec.id.clone();
                                                     div()
-                                                        .rounded_lg()
+                                                        .rounded(px(theme::RADIUS_SM))
                                                         .bg(theme::bg_input())
                                                         .border_1()
                                                         .border_color(if is_wait {
@@ -505,10 +480,8 @@ pub fn render_agent_tab(
                                                                             .id(("mcp-ok", ix))
                                                                             .px(px(9.))
                                                                             .py(px(3.))
-                                                                            .rounded_md()
+                                                                            .rounded(px(theme::RADIUS_SM))
                                                                             .bg(theme::signal_live_bg())
-                                                                            .border_1()
-                                                                            .border_color(theme::signal_live_border())
                                                                             .text_size(px(theme::TEXT_XS))
                                                                             .font_weight(
                                                                                 gpui::FontWeight::SEMIBOLD,
@@ -542,12 +515,8 @@ pub fn render_agent_tab(
                                                                             .id(("mcp-no", ix))
                                                                             .px(px(9.))
                                                                             .py(px(3.))
-                                                                            .rounded_md()
+                                                                            .rounded(px(theme::RADIUS_SM))
                                                                             .bg(theme::rose_bg())
-                                                                            .border_1()
-                                                                            .border_color(
-                                                                                theme::rose_border(),
-                                                                            )
                                                                             .text_size(px(theme::TEXT_XS))
                                                                             .font_weight(
                                                                                 gpui::FontWeight::MEDIUM,
@@ -589,11 +558,11 @@ pub fn render_agent_tab(
                                 .when(all_runs.is_empty(), |col| {
                                     col.child(
                                         div()
-                                            .rounded(px(14.))
+                                            .rounded(px(theme::RADIUS_MD))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(theme::border_hairline())
-                                            .p(px(14.))
+                                            .p(px(12.))
                                             .flex()
                                             .flex_col()
                                             .gap(px(10.))
@@ -604,17 +573,15 @@ pub fn render_agent_tab(
                                                     .gap_2()
                                                     .child(
                                                         div()
-                                                            .size(px(30.))
-                                                            .rounded_lg()
+                                                            .size(px(28.))
+                                                            .rounded(px(theme::RADIUS_SM))
                                                             .bg(theme::bg_pill())
-                                                            .border_1()
-                                                            .border_color(theme::border_hairline())
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
                                                             .child(
                                                                 Icon::new(IconName::Bot)
-                                                                    .size(px(15.))
+                                                                    .size(px(14.))
                                                                     .text_color(theme::text_primary()),
                                                             ),
                                                     )
@@ -652,15 +619,12 @@ pub fn render_agent_tab(
                                                                 div()
                                                                     .id(("ag-recipe", ix))
                                                                     .px(px(10.))
-                                                                    .py(px(8.))
-                                                                    .rounded_lg()
+                                                                    .py(px(7.))
+                                                                    .rounded(px(theme::RADIUS_SM))
                                                                     .bg(theme::bg_input())
-                                                                    .border_1()
-                                                                    .border_color(theme::border_subtle())
                                                                     .cursor_pointer()
                                                                     .hover(|s| {
                                                                         s.bg(theme::bg_card_hover())
-                                                                            .border_color(theme::border_strong())
                                                                     })
                                                                     .on_click(cx.listener(
                                                                         move |this, _, window, cx| {
@@ -744,11 +708,6 @@ pub fn render_agent_tab(
                                 .flex()
                                 .items_center()
                                 .gap(px(2.))
-                                .p(px(2.))
-                                .rounded_lg()
-                                .bg(theme::bg_input())
-                                .border_1()
-                                .border_color(theme::border_subtle())
                                 .children([
                                     autonomy_pill(
                                         0,
@@ -777,62 +736,64 @@ pub fn render_agent_tab(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(px(2.))
                                 .child(
                                     div()
                                         .id("ag-grid-vision")
                                         .px(px(7.))
-                                        .py(px(4.))
-                                        .rounded_md()
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
                                         .bg(if wb.agent_grid_overlay {
-                                            theme::bg_tab_active()
+                                            theme::bg_selected()
                                         } else {
-                                            theme::bg_pill()
+                                            rgba(0x00000000).into()
                                         })
-                                        .border_1()
-                                        .border_color(if wb.agent_grid_overlay {
-                                            theme::border_strong()
-                                        } else {
-                                            theme::border_subtle()
-                                        })
-                                        .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if wb.agent_grid_overlay {
                                             theme::text_white()
                                         } else {
-                                            theme::text_dim()
+                                            theme::text_muted()
                                         })
                                         .cursor_pointer()
                                         .hover(|s| {
-                                            s.bg(theme::bg_pill_hover())
-                                                .text_color(theme::text_primary())
+                                            if wb.agent_grid_overlay {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.agent_grid_overlay = !this.agent_grid_overlay;
                                             cx.notify();
                                         }))
                                         .child(if wb.agent_grid_overlay {
-                                            "Grid ON"
+                                            "Grid On"
                                         } else {
-                                            "Grid OFF"
+                                            "Grid Off"
                                         }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(1.))
+                                        .h(px(12.))
+                                        .mx(px(2.))
+                                        .bg(theme::toolbar_divider()),
                                 )
                                 .child(
                                     div()
                                         .id("ag-max-steps")
                                         .px(px(7.))
-                                        .py(px(4.))
-                                        .rounded_md()
-                                        .bg(theme::bg_pill())
-                                        .border_1()
-                                        .border_color(theme::border_subtle())
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
                                         .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_muted())
                                         .cursor_pointer()
                                         .hover(|s| {
-                                            s.bg(theme::bg_pill_hover())
-                                                .text_color(theme::text_primary())
+                                            s.bg(theme::bg_hover())
+                                                .text_color(theme::text_white())
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.agent_max_steps = match this.agent_max_steps {
@@ -870,12 +831,10 @@ pub fn render_agent_tab(
                             div()
                                 .id("ag-stop-btn")
                                 .flex_none()
-                                .h(px(32.))
-                                .px(px(13.))
-                                .rounded_lg()
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(theme::rose_bg())
-                                .border_1()
-                                .border_color(theme::rose_border())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -894,19 +853,13 @@ pub fn render_agent_tab(
                             div()
                                 .id("ag-run-btn")
                                 .flex_none()
-                                .h(px(32.))
-                                .px(px(13.))
-                                .rounded_lg()
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(if has_session {
                                     theme::accent_solid()
                                 } else {
                                     theme::bg_pill()
-                                })
-                                .border_1()
-                                .border_color(if has_session {
-                                    theme::accent_solid()
-                                } else {
-                                    theme::border_subtle()
                                 })
                                 .flex()
                                 .items_center()
@@ -1090,7 +1043,7 @@ fn render_run_card(
     };
 
     div()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_hairline())
@@ -1103,7 +1056,7 @@ fn render_run_card(
             div()
                 .id(("run-hdr", run_key))
                 .w_full()
-                .rounded_md()
+                .rounded(px(theme::RADIUS_SM))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::bg_white_03()))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1159,9 +1112,9 @@ fn render_run_card(
                         .child(
                             div()
                                 .flex_none()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded_md()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
                                 .bg(status_bg)
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
@@ -1194,10 +1147,8 @@ fn render_run_card(
                         div()
                             .id(("run-steps-toggle", run_key))
                             .w_full()
-                            .rounded_lg()
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(theme::bg_input())
-                            .border_1()
-                            .border_color(theme::border_subtle())
                             .px(px(9.))
                             .py(px(6.))
                             .flex()
@@ -1205,10 +1156,7 @@ fn render_run_card(
                             .justify_between()
                             .gap_2()
                             .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(theme::bg_card_hover())
-                                    .border_color(theme::border_hairline())
-                            })
+                            .hover(|s| s.bg(theme::bg_card_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = !steps_open;
                                 this.steps_expanded_overrides
@@ -1326,7 +1274,7 @@ fn render_run_card(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .rounded_lg()
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(theme::rose_bg())
                                 .border_1()
                                 .border_color(theme::rose_border())
@@ -1417,7 +1365,7 @@ fn render_step_box(
     div()
         .w_full()
         .min_w_0()
-        .rounded_lg()
+        .rounded(px(theme::RADIUS_SM))
         .bg(theme::bg_input())
         .border_1()
         .border_color(if is_awaiting {
@@ -1600,10 +1548,8 @@ fn render_step_box(
                             .id(("step-ok", step_hash))
                             .flex_1()
                             .py(px(5.))
-                            .rounded_md()
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(theme::signal_live_bg())
-                            .border_1()
-                            .border_color(theme::signal_live_border())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1624,10 +1570,8 @@ fn render_step_box(
                             .id(("step-no", step_hash))
                             .flex_1()
                             .py(px(5.))
-                            .rounded_md()
+                            .rounded(px(theme::RADIUS_SM))
                             .bg(theme::rose_bg())
-                            .border_1()
-                            .border_color(theme::rose_border())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1658,40 +1602,25 @@ fn mcp_gate_pill(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
-    let (bg, border, col) = match mode {
-        McpApprovalMode::Auto => (
-            theme::signal_live_bg(),
-            theme::signal_live_border(),
-            theme::signal_live_text(),
-        ),
+    let (bg, col) = match mode {
+        McpApprovalMode::Auto => (theme::signal_live_bg(), theme::signal_live_text()),
         McpApprovalMode::ConfirmSubmit | McpApprovalMode::ConfirmAll => {
-            (theme::amber_bg(), theme::amber_border(), theme::amber_300())
+            (theme::amber_bg(), theme::amber_300())
         }
     };
     div()
         .id(("mcp-gate", ix))
         .px(px(7.))
-        .py(px(2.))
-        .rounded(px(4.))
+        .py(px(3.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(if active { bg } else { rgba(0x00000000).into() })
-        .border_1()
-        .border_color(if active {
-            border
-        } else {
-            rgba(0x00000000).into()
-        })
-        .font_family(theme::MONO_FONT)
-        .text_size(px(theme::TEXT_2XS))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
+        .text_size(px(theme::TEXT_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active { col } else { theme::text_muted() })
         .cursor_pointer()
         .hover(|s| {
             if !active {
-                s.bg(theme::bg_white_03()).text_color(theme::text_primary())
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
             } else {
                 s
             }
@@ -1713,42 +1642,24 @@ fn autonomy_pill(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
-    let (bg, border, col) = match mode {
-        AutonomyMode::Autonomous => (
-            theme::signal_live_bg(),
-            theme::signal_live_border(),
-            theme::signal_live_text(),
-        ),
-        AutonomyMode::Confirm => (theme::amber_bg(), theme::amber_border(), theme::amber_300()),
-        AutonomyMode::Ask => (
-            theme::bg_tab_active(),
-            theme::border_strong(),
-            theme::text_primary(),
-        ),
+    let (bg, col) = match mode {
+        AutonomyMode::Autonomous => (theme::signal_live_bg(), theme::signal_live_text()),
+        AutonomyMode::Confirm => (theme::amber_bg(), theme::amber_300()),
+        AutonomyMode::Ask => (theme::bg_selected(), theme::text_white()),
     };
     div()
         .id(("ag-mode", ix))
-        .px(px(9.))
-        .py(px(4.))
-        .rounded_md()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(if active { bg } else { rgba(0x00000000).into() })
-        .border_1()
-        .border_color(if active {
-            border
-        } else {
-            rgba(0x00000000).into()
-        })
         .text_size(px(theme::TEXT_XS))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
-        .text_color(if active { col } else { theme::text_dim() })
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active { col } else { theme::text_muted() })
         .cursor_pointer()
         .hover(|s| {
             if !active {
-                s.bg(theme::bg_white_03()).text_color(theme::text_primary())
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
             } else {
                 s
             }

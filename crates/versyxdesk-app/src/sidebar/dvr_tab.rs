@@ -80,9 +80,9 @@ pub fn render_dvr_tab(
                         div()
                             .id("dvr-clear")
                             .flex_none()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded_md()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(theme::RADIUS_SM))
                             .text_size(px(theme::TEXT_XS))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme::rose_300())
@@ -131,7 +131,7 @@ pub fn render_dvr_tab(
                                 .when(total == 0, |col| {
                                     col.child(
                                         div()
-                                            .rounded(px(14.))
+                                            .rounded(px(theme::RADIUS_MD))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -168,7 +168,7 @@ pub fn render_dvr_tab(
                                     let preview_opt = wb.dvr_preview_image.clone();
                                     col.child(
                                         div()
-                                            .rounded(px(14.))
+                                            .rounded(px(theme::RADIUS_MD))
                                             .bg(theme::bg_card())
                                             .border_1()
                                             .border_color(theme::border_hairline())
@@ -246,12 +246,10 @@ pub fn render_dvr_tab(
                                                             .child(
                                                                 div()
                                                                     .flex_none()
-                                                                    .px(px(6.))
-                                                                    .py(px(2.))
-                                                                    .rounded_md()
-                                                                    .bg(theme::bg_pill())
-                                                                    .border_1()
-                                                                    .border_color(theme::border_hairline())
+                                                                    .px(px(5.))
+                                                                    .py(px(1.))
+                                                                    .rounded(px(theme::RADIUS_XS))
+                                                                    .bg(theme::bg_selected())
                                                                     .font_family(theme::MONO_FONT)
                                                                     .text_size(px(theme::TEXT_2XS))
                                                                     .text_color(theme::text_secondary())
@@ -291,12 +289,9 @@ pub fn render_dvr_tab(
                                                                 div()
                                                                     .id("dvr-prev")
                                                                     .flex_none()
-                                                                    .px(px(10.))
-                                                                    .py(px(6.))
-                                                                    .rounded_lg()
-                                                                    .bg(theme::bg_pill())
-                                                                    .border_1()
-                                                                    .border_color(theme::border_hairline())
+                                                                    .px(px(9.))
+                                                                    .py(px(5.))
+                                                                    .rounded(px(theme::RADIUS_SM))
                                                                     .text_size(px(theme::TEXT_XS))
                                                                     .text_color(if can_prev {
                                                                         theme::text_secondary()
@@ -305,9 +300,8 @@ pub fn render_dvr_tab(
                                                                     })
                                                                     .when(can_prev, |b| {
                                                                         b.cursor_pointer().hover(|s| {
-                                                                            s.bg(theme::bg_pill_hover())
-                                                                                .border_color(theme::border_strong())
-                                                                                .text_color(theme::text_primary())
+                                                                            s.bg(theme::bg_hover())
+                                                                                .text_color(theme::text_white())
                                                                         })
                                                                     })
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -325,22 +319,14 @@ pub fn render_dvr_tab(
                                                                 div()
                                                                     .id("dvr-play")
                                                                     .flex_1()
-                                                                    .py(px(6.))
-                                                                    .rounded_lg()
+                                                                    .py(px(5.))
+                                                                    .rounded(px(theme::RADIUS_SM))
                                                                     .bg(if wb.dvr_playing {
                                                                         theme::amber_bg()
                                                                     } else if can_play {
                                                                         theme::btn_elevated_bg()
                                                                     } else {
                                                                         theme::bg_pill()
-                                                                    })
-                                                                    .border_1()
-                                                                    .border_color(if wb.dvr_playing {
-                                                                        theme::amber_border()
-                                                                    } else if can_play {
-                                                                        theme::btn_elevated_border()
-                                                                    } else {
-                                                                        theme::border_subtle()
                                                                     })
                                                                     .text_center()
                                                                     .text_size(px(theme::TEXT_XS))
@@ -358,7 +344,6 @@ pub fn render_dvr_tab(
                                                                                 s.bg(rgba(0xf59e0b36))
                                                                             } else {
                                                                                 s.bg(theme::btn_elevated_hover())
-                                                                                    .border_color(theme::btn_elevated_border_hover())
                                                                             }
                                                                         })
                                                                     })
@@ -385,12 +370,9 @@ pub fn render_dvr_tab(
                                                                 div()
                                                                     .id("dvr-next")
                                                                     .flex_none()
-                                                                    .px(px(10.))
-                                                                    .py(px(6.))
-                                                                    .rounded_lg()
-                                                                    .bg(theme::bg_pill())
-                                                                    .border_1()
-                                                                    .border_color(theme::border_hairline())
+                                                                    .px(px(9.))
+                                                                    .py(px(5.))
+                                                                    .rounded(px(theme::RADIUS_SM))
                                                                     .text_size(px(theme::TEXT_XS))
                                                                     .text_color(if can_next {
                                                                         theme::text_secondary()
@@ -399,9 +381,8 @@ pub fn render_dvr_tab(
                                                                     })
                                                                     .when(can_next, |b| {
                                                                         b.cursor_pointer().hover(|s| {
-                                                                            s.bg(theme::bg_pill_hover())
-                                                                                .border_color(theme::border_strong())
-                                                                                .text_color(theme::text_primary())
+                                                                            s.bg(theme::bg_hover())
+                                                                                .text_color(theme::text_white())
                                                                         })
                                                                     })
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -439,26 +420,26 @@ pub fn render_dvr_tab(
                                                     let selected = sel_idx == Some(ix);
                                                     div()
                                                         .id(("dvr-row", ix))
-                                                        .px(px(10.))
-                                                        .py(px(7.))
-                                                        .rounded_lg()
+                                                        .px(px(9.))
+                                                        .py(px(6.))
+                                                        .rounded(px(theme::RADIUS_SM))
                                                         .bg(if selected {
-                                                            theme::bg_tab_active()
+                                                            theme::bg_selected()
                                                         } else {
-                                                            theme::bg_card()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if selected {
-                                                            theme::border_strong()
-                                                        } else {
-                                                            theme::border_subtle()
+                                                            rgba(0x00000000).into()
                                                         })
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
                                                         .gap_2()
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(theme::bg_card_hover()))
+                                                        .hover(|s| {
+                                                            if selected {
+                                                                s
+                                                            } else {
+                                                                s.bg(theme::bg_hover())
+                                                            }
+                                                        })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.dvr_playing = false;
                                                             this.dvr_selected_index = Some(ix);
@@ -573,7 +554,7 @@ pub fn render_dvr_zoom_modal(
                     .flex_1()
                     .min_h(px(0.))
                     .max_w(px(1200.))
-                    .rounded(px(14.))
+                    .rounded(px(theme::RADIUS_MD))
                     .bg(rgba(0x060606ff))
                     .border_1()
                     .border_color(theme::border_hairline())

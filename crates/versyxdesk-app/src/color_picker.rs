@@ -217,7 +217,7 @@ pub fn render_grid_popover(
         .right(px(140.))
         .w(px(420.))
         .max_w_full()
-        .rounded(px(12.))
+        .rounded(px(theme::RADIUS_MD))
         .bg(theme::bg_topbar())
         .border_1()
         .border_color(theme::border_hairline())
@@ -261,12 +261,10 @@ pub fn render_grid_popover(
                         )
                         .child(
                             div()
-                                .px(px(6.))
+                                .px(px(5.))
                                 .py(px(1.))
-                                .rounded(px(4.))
+                                .rounded(px(theme::RADIUS_XS))
                                 .bg(theme::bg_input())
-                                .border_1()
-                                .border_color(theme::border_subtle())
                                 .font_family(theme::MONO_FONT)
                                 .text_size(px(theme::TEXT_2XS))
                                 .text_color(theme::text_muted())
@@ -277,19 +275,14 @@ pub fn render_grid_popover(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        // Segmented On | Off switch matching Human/Co-Pilot/Auto & FIT/FILL/1:1
+                        .gap(px(6.))
+                        // Flat borderless On | Off switch matching Fit/Fill/1:1 & Human/Co-Pilot/Auto
                         .child(
                             div()
-                                .h(px(28.))
+                                .h(px(26.))
                                 .flex()
                                 .items_center()
                                 .gap(px(2.))
-                                .p(px(2.))
-                                .rounded_lg()
-                                .bg(theme::bg_input())
-                                .border_1()
-                                .border_color(theme::border_hairline())
                                 .child(grid_toggle_pill(true, "On", wb.show_grid, cx))
                                 .child(grid_toggle_pill(false, "Off", wb.show_grid, cx)),
                         )
@@ -297,9 +290,9 @@ pub fn render_grid_popover(
                             div()
                                 .id("grid-pop-close")
                                 .p(px(4.))
-                                .rounded_md()
+                                .rounded(px(theme::RADIUS_SM))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_white_06()))
+                                .hover(|s| s.bg(theme::bg_hover()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.grid_popover_open = false;
                                     this.grid_mode_dropdown_open = false;
@@ -333,7 +326,7 @@ pub fn render_grid_popover(
                         .flex_none()
                         .w(px(SPECTRUM_W))
                         .h(px(SPECTRUM_H))
-                        .rounded(px(8.))
+                        .rounded(px(theme::RADIUS_SM))
                         .border_1()
                         .border_color(theme::border_hairline())
                         .overflow_hidden()
@@ -362,7 +355,7 @@ pub fn render_grid_popover(
                                 move |bounds, _, window, _cx| {
                                     let _ = window.paint_image(
                                         bounds,
-                                        Corners::all(px(7.)),
+                                        Corners::all(px(3.)),
                                         spec_img.clone(),
                                         0,
                                         false,
@@ -400,7 +393,7 @@ pub fn render_grid_popover(
                         .flex_none()
                         .w(px(24.))
                         .h(px(SPECTRUM_H))
-                        .rounded(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
                         .bg(active_swatch)
                         .border_1()
                         .border_color(theme::border_hairline()),
@@ -503,14 +496,14 @@ pub fn render_grid_popover(
                             theme::styled_compact_input(&wb.grid_hex_input)
                                 .font_family(theme::MONO_FONT),
                         )
-                        // RGB / HSV mode selector dropdown trigger (32px)
+                        // RGB / HSV mode selector dropdown trigger (30px)
                         .child(
                             div()
                                 .id("grid-mode-select")
                                 .w_full()
-                                .h(px(32.))
+                                .h(px(30.))
                                 .px(px(9.))
-                                .rounded(px(7.))
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(theme::bg_pill())
                                 .border_1()
                                 .border_color(if mode_dropdown_open {
@@ -556,10 +549,10 @@ pub fn render_grid_popover(
                                 div()
                                     .id("grid-mode-menu")
                                     .absolute()
-                                    .top(px(74.))
+                                    .top(px(70.))
                                     .left_0()
                                     .right_0()
-                                    .rounded(px(8.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::border_strong())
@@ -605,7 +598,7 @@ pub fn render_grid_popover(
                                 div()
                                     .id(("grid-swatch", ix))
                                     .size(px(18.))
-                                    .rounded(px(5.))
+                                    .rounded(px(theme::RADIUS_XS))
                                     .bg(rgb_to_hsla(sr, sg, sb, 0xff))
                                     .border_1()
                                     .border_color(if is_cur {
@@ -632,41 +625,23 @@ fn grid_toggle_pill(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = current_on == target_on;
-    let (bg, border, col) = if target_on {
-        (
-            theme::signal_live_bg(),
-            theme::signal_live_border(),
-            theme::signal_live_text(),
-        )
+    let (bg, col) = if target_on {
+        (theme::signal_live_bg(), theme::signal_live_text())
     } else {
-        (
-            theme::bg_tab_active(),
-            theme::border_strong(),
-            theme::text_white(),
-        )
+        (theme::bg_selected(), theme::text_white())
     };
     div()
         .id(("grid-sw", usize::from(target_on)))
         .h_full()
-        .px(px(10.))
-        .rounded_md()
+        .px(px(9.))
+        .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(theme::TEXT_XS))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
+        .font_weight(gpui::FontWeight::MEDIUM)
         .bg(if active {
             bg
-        } else {
-            rgba(0x00000000).into()
-        })
-        .border_1()
-        .border_color(if active {
-            border
         } else {
             rgba(0x00000000).into()
         })
@@ -674,7 +649,7 @@ fn grid_toggle_pill(
         .cursor_pointer()
         .hover(|s| {
             if !active {
-                s.text_color(theme::text_primary()).bg(theme::bg_white_03())
+                s.text_color(theme::text_white()).bg(theme::bg_hover())
             } else {
                 s
             }
@@ -723,9 +698,9 @@ fn mode_menu_item(
         .w_full()
         .px(px(8.))
         .py(px(5.))
-        .rounded(px(5.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(if active {
-            theme::bg_tab_active()
+            theme::bg_selected()
         } else {
             rgba(0x00000000).into()
         })

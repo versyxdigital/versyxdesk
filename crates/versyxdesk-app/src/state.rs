@@ -24,14 +24,15 @@ use versyxdesk_core::types::{
     TransferredFileInfo, TypeMethod,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Corners, Entity, FocusHandle, IntoElement, KeyDownEvent,
-    KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement as _, Pixels, Render,
-    RenderImage, Styled as _, Task, Window, canvas, div, px, rgba,
+    App, AppContext as _, Bounds, Context, Corners, Entity, FocusHandle, Focusable as _,
+    IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    ParentElement as _, Pixels, Render, RenderImage, ScrollHandle, Styled as _, Task, Window,
+    canvas, div, px, rgba,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::ResizableState;
 use serde_json::json;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -131,9 +132,9 @@ impl Render for HoverCoordsView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if let Some((hx, hy)) = self.coords {
             div()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded_md()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(crate::theme::RADIUS_SM))
                 .bg(rgba(0x0e0e0ee8))
                 .border_1()
                 .border_color(crate::theme::border_hairline())
@@ -330,6 +331,10 @@ pub struct VersyxDeskWorkbench {
     pub steps_expanded_overrides: HashMap<String, bool>,
     /// Per-step override for expanding/collapsing an individual step box (`"run_id:step_id" -> expanded`).
     pub step_detail_overrides: HashMap<String, bool>,
+    /// Independent horizontal scroll handles for markdown tables, code blocks, and Mermaid diagrams.
+    pub md_scroll_handles: RefCell<HashMap<usize, ScrollHandle>>,
+    /// Mermaid block IDs currently toggled to show raw Mermaid source instead of rendered diagram.
+    pub mermaid_source_blocks: HashSet<usize>,
 
     // DVR state (lazy off-thread decode when DVR tab is visible)
     pub dvr_selected_index: Option<usize>,
@@ -656,6 +661,8 @@ impl VersyxDeskWorkbench {
             collapsed_runs: HashSet::new(),
             steps_expanded_overrides: HashMap::new(),
             step_detail_overrides: HashMap::new(),
+            md_scroll_handles: RefCell::new(HashMap::new()),
+            mermaid_source_blocks: HashSet::new(),
             dvr_selected_index: None,
             dvr_playing: false,
             dvr_last_tick: Instant::now(),
@@ -701,18 +708,46 @@ impl VersyxDeskWorkbench {
         })
         .detach();
 
-        // Global Escape interceptor: dismisses any active modal/popover OR stops an active
-        // autonomous agent run from anywhere in the window (including sidebar inputs).
-        let wb_weak_esc = cx.entity().downgrade();
+        // Global keystroke interceptor:
+        // 1. Escape dismisses any active modal/popover OR stops an active autonomous agent run.
+        // 2. Ctrl+Enter while focused in the AI Agent chat textbox submits the prompt cleanly
+        //    without inserting a stray newline.
+        let wb_weak_keys = cx.entity().downgrade();
         cx.intercept_keystrokes(move |evt, window, cx| {
-            if evt.keystroke.key.eq_ignore_ascii_case("escape")
+            let key = evt.keystroke.key.as_str();
+            if key.eq_ignore_ascii_case("escape")
                 && let Ok(handled) =
-                    wb_weak_esc.update(cx, |this, cx| this.handle_global_escape(window, cx))
+                    wb_weak_keys.update(cx, |this, cx| this.handle_global_escape(window, cx))
+                && handled
+            {
+                cx.stop_propagation();
+            } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+                && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary())
+                && !evt.keystroke.modifiers.alt
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if !this.agent_goal_input.read(cx).focus_handle(cx).is_focused(window) {
+                        return false;
+                    }
+                    this.submit_agent_goal_shortcut(window, cx);
+                    true
+                })
                 && handled
             {
                 cx.stop_propagation();
             }
         })
+        .detach();
+
+        // Fallback subscription for gpui-component's secondary-enter action (Ctrl+Enter on Windows)
+        cx.subscribe_in(
+            &wb.agent_goal_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary: true } = ev {
+                    this.submit_agent_goal_shortcut(window, cx);
+                }
+            },
+        )
         .detach();
 
         // Release held remote modifiers & keys whenever focus leaves the remote canvas
@@ -1172,6 +1207,14 @@ impl VersyxDeskWorkbench {
             .as_ref()
             .map(|(t, exp)| t == tag && Instant::now() < *exp)
             .unwrap_or(false)
+    }
+
+    pub fn md_scroll_handle(&self, key: usize) -> ScrollHandle {
+        let mut map = self.md_scroll_handles.borrow_mut();
+        if map.len() > 256 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.entry(key).or_default().clone()
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, kind: &str, cx: &mut Context<Self>) {
@@ -2201,6 +2244,27 @@ impl VersyxDeskWorkbench {
     pub fn start_agent_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let goal = self.agent_goal_input.read(cx).value().to_string();
         self.start_agent_run_with_goal(goal, self.agent_autonomy_mode, Some(window), cx);
+    }
+
+    pub fn submit_agent_goal_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_running = self
+            .active_run
+            .as_ref()
+            .map(|r| {
+                matches!(
+                    r.status,
+                    AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+                )
+            })
+            .unwrap_or(false);
+        if is_running {
+            return;
+        }
+        if self.active_session.is_none() {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        }
+        self.start_agent_run(window, cx);
     }
 
     pub fn inject_text(&mut self, as_paste: bool, window: &mut Window, cx: &mut Context<Self>) {

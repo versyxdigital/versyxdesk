@@ -6,6 +6,7 @@ use gpui::{
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, TextRun,
     UnderlineStyle, div, prelude::FluentBuilder as _, px, rgba,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarShow};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use markdown::ParseOptions;
@@ -688,14 +689,51 @@ fn render_list_item(
         .into_any_element()
 }
 
+/// Wraps wide horizontal content (Markdown tables, code blocks, Mermaid diagrams) in an
+/// auto-height, independently horizontally scrollable frame with an always-visible scrollbar
+/// whenever content exceeds the sidebar width.
+pub(crate) fn scrollable_x_container(
+    wb: &VersyxDeskWorkbench,
+    scroll_key: usize,
+    pad_for_scrollbar: bool,
+    content: impl IntoElement,
+) -> AnyElement {
+    let handle = wb.md_scroll_handle(scroll_key);
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .id(("md-xscroll", scroll_key))
+                .w_full()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .track_scroll(&handle)
+                .when(pad_for_scrollbar, |d| d.pb(px(12.)))
+                .child(content),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    Scrollbar::horizontal(&handle)
+                        .id(("md-xsb", scroll_key))
+                        .scrollbar_show(ScrollbarShow::Always),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_code_block(
     code: &mdast::Code,
     rctx: &mut RenderCtx<'_>,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> AnyElement {
     let block_id = rctx.next_id();
-    let copy_tag = format!("md-code:{block_id}");
-    let copied = rctx.wb.is_copied(&copy_tag);
     let lang = code
         .lang
         .as_deref()
@@ -703,14 +741,23 @@ fn render_code_block(
         .filter(|s| !s.is_empty())
         .unwrap_or("code")
         .to_string();
+
+    if lang.eq_ignore_ascii_case("mermaid") {
+        return crate::mermaid::render_mermaid_block(rctx.wb, block_id, &code.value, cx);
+    }
+
+    let copy_tag = format!("md-code:{block_id}");
+    let copied = rctx.wb.is_copied(&copy_tag);
     let raw_code = code.value.clone();
     let copy_code = raw_code.clone();
     let copy_tag_click = copy_tag.clone();
+    let longest_line = raw_code.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    let needs_x_scroll = longest_line > 42;
 
     div()
         .w_full()
         .min_w_0()
-        .rounded(px(8.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(rgba(0x070707ff))
         .border_1()
         .border_color(theme::border_hairline())
@@ -741,7 +788,7 @@ fn render_code_block(
                         .id(("md-copy-code", block_id))
                         .px(px(6.))
                         .py(px(2.))
-                        .rounded(px(4.))
+                        .rounded(px(theme::RADIUS_SM))
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -753,7 +800,7 @@ fn render_code_block(
                         })
                         .cursor_pointer()
                         .hover(|s| {
-                            s.bg(theme::bg_white_06())
+                            s.bg(theme::bg_hover())
                                 .text_color(theme::text_primary())
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -775,21 +822,26 @@ fn render_code_block(
                         .child(if copied { "Copied" } else { "Copy" }),
                 ),
         )
-        .child(
+        .child(scrollable_x_container(
+            rctx.wb,
+            block_id,
+            needs_x_scroll,
             div()
-                .w_full()
-                .min_w_0()
+                .min_w_full()
+                .flex_none()
                 .p(px(10.))
                 .font_family(theme::MONO_FONT)
                 .text_size(px(theme::TEXT_XS))
                 .line_height(px(18.))
                 .text_color(theme::text_primary())
+                .whitespace_nowrap()
                 .child(raw_code),
-        )
+        ))
         .into_any_element()
 }
 
 fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
+    let table_id = rctx.next_id();
     let mut rows_data: Vec<&mdast::TableRow> = Vec::with_capacity(table.children.len());
     for child in &table.children {
         if let Node::TableRow(r) = child {
@@ -809,8 +861,9 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
         return div().into_any_element();
     }
 
-    // Compute balanced column weights from observed text widths so compact columns
-    // (like "NTFS" or "Free") don't crowd out wider ones (like "C: (system)").
+    // Compute readable minimum pixel width per column from header/cell text length so
+    // narrow tables fill 100% cleanly and wide tables scroll smoothly horizontally without
+    // crushing columns into unreadable narrow slivers.
     let mut col_max_len = vec![4usize; col_count];
     for row in &rows_data {
         for (ix, cell) in row.children.iter().enumerate() {
@@ -820,10 +873,11 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
             }
         }
     }
-    let col_weights: Vec<f32> = col_max_len
+    let col_widths: Vec<f32> = col_max_len
         .into_iter()
-        .map(|l| (l as f32).clamp(6.0, 26.0))
+        .map(|l| ((l as f32) * 7.6 + 24.0).clamp(74.0, 220.0))
         .collect();
+    let table_min_w: f32 = col_widths.iter().sum();
 
     let total_rows = rows_data.len();
     let mut rendered_rows = Vec::with_capacity(total_rows);
@@ -834,7 +888,7 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
         let zebra = !is_header && row_ix % 2 == 0;
 
         let mut cells = Vec::with_capacity(col_count);
-        for (col_ix, &weight) in col_weights.iter().enumerate() {
+        for (col_ix, &col_w) in col_widths.iter().enumerate() {
             let align = table
                 .align
                 .get(col_ix)
@@ -861,13 +915,14 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
 
             cells.push(
                 div()
-                    .flex_basis(px(0.))
+                    .w(px(col_w))
+                    .min_w(px(col_w))
                     .flex_grow()
                     .map(|mut d| {
-                        d.style().flex_grow = Some(weight);
+                        d.style().flex_grow = Some(col_w);
                         d
                     })
-                    .min_w_0()
+                    .flex_shrink_0()
                     .px(px(9.))
                     .py(px(if is_header { 7. } else { 6.5 }))
                     .flex()
@@ -889,7 +944,6 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
         rendered_rows.push(
             div()
                 .w_full()
-                .min_w_0()
                 .flex()
                 .flex_row()
                 .when(is_header, |d| {
@@ -905,17 +959,28 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
         );
     }
 
+    let table_inner = div()
+        .min_w_full()
+        .w(px(table_min_w))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .children(rendered_rows);
+
     div()
         .w_full()
         .min_w_0()
-        .rounded(px(8.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(theme::bg_input())
         .border_1()
         .border_color(theme::border_subtle())
         .overflow_hidden()
-        .flex()
-        .flex_col()
-        .children(rendered_rows)
+        .child(scrollable_x_container(
+            rctx.wb,
+            table_id,
+            table_min_w > 300.0,
+            table_inner,
+        ))
         .into_any_element()
 }
 
@@ -932,7 +997,7 @@ pub fn render_copy_response_button(
         .id(button_id)
         .h(px(24.))
         .px(px(if copied { 7. } else { 5. }))
-        .rounded_md()
+        .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
         .gap(px(5.))
@@ -943,7 +1008,7 @@ pub fn render_copy_response_button(
             theme::text_dim()
         })
         .hover(|s| {
-            s.bg(theme::bg_white_06())
+            s.bg(theme::bg_hover())
                 .text_color(theme::text_primary())
         })
         .tooltip(move |window, cx| {

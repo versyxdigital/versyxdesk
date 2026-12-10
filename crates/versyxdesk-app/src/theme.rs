@@ -112,12 +112,31 @@ pub fn bg_modal() -> Hsla {
     rgba(0x0e0e0eff).into()
 }
 
+pub const RADIUS_XS: f32 = 3.0; // Micro badges, inline tags, swatches
+pub const RADIUS_SM: f32 = 4.0; // Buttons, toolbar actions, selected switches, inputs, menu rows
+pub const RADIUS_MD: f32 = 6.0; // Cards, popovers, panels, dialogs
+
 pub fn bg_white_03() -> Hsla {
     rgba(0xffffff09).into()
 }
 
 pub fn bg_white_06() -> Hsla {
     rgba(0xffffff14).into()
+}
+
+/// Subtle transparent hover wash for borderless flat toolbar/ghost buttons.
+pub fn bg_hover() -> Hsla {
+    rgba(0xffffff10).into()
+}
+
+/// Selected-state fill for active toolbar/segmented items (no border required).
+pub fn bg_selected() -> Hsla {
+    rgba(0x282828ff).into()
+}
+
+/// Crisp hairline vertical separator between command bar groups.
+pub fn toolbar_divider() -> Hsla {
+    rgba(0xffffff1c).into()
 }
 
 pub fn border_hairline() -> Hsla {
@@ -146,18 +165,26 @@ pub fn accent_border() -> Hsla {
     rgba(0xffffff44).into()
 }
 
-// Elevated Dark-Chrome Button (sleek inline primary action without glaring solid-white blobs)
+// Primary Action Button — cohesive dark-chrome surface (no glaring white blobs)
+pub fn btn_primary_bg() -> Hsla {
+    rgba(0x282828ff).into()
+}
+pub fn btn_primary_hover() -> Hsla {
+    rgba(0x333333ff).into()
+}
+pub fn btn_primary_border() -> Hsla {
+    rgba(0x3d3d3dff).into()
+}
+pub fn btn_primary_border_hover() -> Hsla {
+    rgba(0x525252ff).into()
+}
+
+// Elevated Dark-Chrome Button (inline secondary/elevated actions)
 pub fn btn_elevated_bg() -> Hsla {
     rgba(0x232323ff).into()
 }
 pub fn btn_elevated_hover() -> Hsla {
     rgba(0x2d2d2dff).into()
-}
-pub fn btn_elevated_border() -> Hsla {
-    rgba(0x474747ff).into()
-}
-pub fn btn_elevated_border_hover() -> Hsla {
-    rgba(0x636363ff).into()
 }
 
 // Native Windows 11 close button hover crimson
@@ -188,6 +215,13 @@ pub fn amber_300() -> Hsla {
 }
 pub fn amber_200() -> Hsla {
     rgba(0xfde68aff).into()
+}
+/// Refined muted warm amber foreground for borderless special actions (e.g., CAD).
+pub fn amber_fg_muted() -> Hsla {
+    rgba(0xd9a85cff).into()
+}
+pub fn amber_hover_bg() -> Hsla {
+    rgba(0xd9a85c1a).into()
 }
 pub fn amber_bg() -> Hsla {
     rgba(0xf59e0b22).into()
@@ -260,8 +294,8 @@ pub fn apply_versyx_theme(window: &mut Window, cx: &mut App) {
     theme.font_size = px(TEXT_SM);
     theme.mono_font_family = MONO_FONT.into();
     theme.mono_font_size = px(TEXT_XS);
-    theme.radius = px(8.);
-    theme.radius_lg = px(14.);
+    theme.radius = px(RADIUS_SM);
+    theme.radius_lg = px(RADIUS_MD);
 
     let c = &mut theme.colors;
     c.background = bg_input();
@@ -385,11 +419,11 @@ pub fn render_versyx_mark(size_px: f32) -> impl IntoElement {
 /// Crisp Versyx single-line input (uses `gpui::Styled::h` so height isn't shadowed by multi-line `Input::h`,
 /// preserves gpui-component focus ring, and clips horizontal overflow cleanly).
 pub fn styled_input(state: &Entity<InputState>) -> Input {
-    <Input as gpui::Styled>::h(Input::new(state), px(34.))
+    <Input as gpui::Styled>::h(Input::new(state), px(32.))
         .min_w_0()
-        .px(px(10.))
-        .py(px(5.))
-        .rounded(px(8.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(bg_input())
         .overflow_hidden()
         .text_size(px(TEXT_SM))
@@ -402,11 +436,11 @@ pub fn styled_secret_input(state: &Entity<InputState>) -> Input {
 
 /// Compact numeric/coordinate input (x, y, w, h).
 pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
-    <Input as gpui::Styled>::h(Input::new(state), px(32.))
+    <Input as gpui::Styled>::h(Input::new(state), px(30.))
         .min_w_0()
         .px(px(7.))
-        .py(px(4.))
-        .rounded(px(7.))
+        .py(px(3.))
+        .rounded(px(RADIUS_SM))
         .bg(bg_input())
         .overflow_hidden()
         .text_size(px(TEXT_XS))
@@ -429,7 +463,7 @@ pub fn styled_textarea(
         .w_full()
         .h(px(height))
         .py(px(7.))
-        .rounded(px(8.))
+        .rounded(px(RADIUS_SM))
         .bg(bg_input())
         .border_1()
         .border_color(if focused {

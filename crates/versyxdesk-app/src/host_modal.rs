@@ -67,7 +67,7 @@ pub fn render_host_modal(
                     .w(px(580.))
                     .max_w_full()
                     .max_h_full()
-                    .rounded(px(16.))
+                    .rounded(px(theme::RADIUS_MD))
                     .bg(theme::bg_modal())
                     .border_1()
                     .border_color(theme::border_hairline())
@@ -81,8 +81,8 @@ pub fn render_host_modal(
                     .child(
                         div()
                             .flex_none()
-                            .px(px(20.))
-                            .py(px(16.))
+                            .px(px(18.))
+                            .py(px(14.))
                             .border_b_1()
                             .border_color(theme::border_hairline())
                             .flex()
@@ -95,15 +95,15 @@ pub fn render_host_modal(
                                     .gap_3()
                                     .child(
                                         div()
-                                            .size(px(34.))
-                                            .rounded(px(10.))
+                                            .size(px(32.))
+                                            .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::bg_app())
                                             .border_1()
                                             .border_color(theme::border_hairline())
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(theme::render_versyx_mark(22.)),
+                                            .child(theme::render_versyx_mark(20.)),
                                     )
                                     .child(
                                         div()
@@ -132,9 +132,9 @@ pub fn render_host_modal(
                                 div()
                                     .id("hm-close")
                                     .p(px(5.))
-                                    .rounded_lg()
+                                    .rounded(px(theme::RADIUS_SM))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_white_06()))
+                                    .hover(|s| s.bg(theme::bg_hover()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.host_modal_open = false;
                                         this.host_modal_error = None;
@@ -176,7 +176,7 @@ pub fn render_host_modal(
                                                     div()
                                                         .px(px(10.))
                                                         .py(px(8.))
-                                                        .rounded_lg()
+                                                        .rounded(px(theme::RADIUS_SM))
                                                         .bg(theme::rose_bg())
                                                         .border_1()
                                                         .border_color(theme::rose_border())
@@ -232,9 +232,9 @@ pub fn render_host_modal(
                                             .when(is_native, |col| {
                                                 col.child(
                                                     div()
-                                                        .px(px(11.))
+                                                        .px(px(10.))
                                                         .py(px(8.))
-                                                        .rounded_lg()
+                                                        .rounded(px(theme::RADIUS_SM))
                                                         .bg(theme::signal_live_bg())
                                                         .border_1()
                                                         .border_color(theme::signal_live_border())
@@ -375,17 +375,18 @@ pub fn render_host_modal(
                                                                         |(ix, (lbl, w, h))| {
                                                                             div()
                                                                                 .id(("hm-res", ix))
-                                                                                .px(px(9.))
+                                                                                .px(px(8.))
                                                                                 .py(px(4.))
-                                                                                .rounded_md()
+                                                                                .rounded(px(theme::RADIUS_SM))
                                                                                 .bg(theme::bg_pill())
-                                                                                .border_1()
-                                                                                .border_color(theme::border_hairline())
                                                                                 .font_family(theme::MONO_FONT)
                                                                                 .text_size(px(theme::TEXT_XS))
                                                                                 .text_color(theme::text_secondary())
                                                                                 .cursor_pointer()
-                                                                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                                                                .hover(|s| {
+                                                                                    s.bg(theme::bg_pill_hover())
+                                                                                        .text_color(theme::text_white())
+                                                                                })
                                                                                 .on_click(cx.listener(
                                                                                     move |this, _, window, cx| {
                                                                                         this.host_modal_inputs
@@ -525,9 +526,9 @@ pub fn render_host_modal(
                             .child(
                                 div()
                                     .id("hm-cancel")
-                                    .h(px(34.))
-                                    .px(px(14.))
-                                    .rounded_lg()
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(theme::RADIUS_SM))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -535,7 +536,7 @@ pub fn render_host_modal(
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
+                                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.host_modal_open = false;
                                         this.host_modal_error = None;
@@ -549,18 +550,23 @@ pub fn render_host_modal(
                             .child(
                                 div()
                                     .id("hm-save")
-                                    .h(px(34.))
-                                    .px(px(16.))
-                                    .rounded_lg()
-                                    .bg(theme::accent_solid())
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::btn_primary_bg())
+                                    .border_1()
+                                    .border_color(theme::btn_primary_border())
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(theme::TEXT_SM))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_fg())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::accent_solid_hover()))
+                                    .hover(|s| {
+                                        s.bg(theme::btn_primary_hover())
+                                            .border_color(theme::btn_primary_border_hover())
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_host_modal(window, cx);
                                     }))
@@ -605,28 +611,18 @@ fn protocol_pill(
     div()
         .id(("hm-proto", ix))
         .flex_1()
-        .h(px(34.))
-        .rounded_lg()
+        .h(px(32.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(if active {
-            theme::btn_elevated_bg()
+            theme::bg_selected()
         } else {
             theme::bg_input()
-        })
-        .border_1()
-        .border_color(if active {
-            theme::btn_elevated_border()
-        } else {
-            theme::border_hairline()
         })
         .flex()
         .items_center()
         .justify_center()
         .text_size(px(theme::TEXT_SM))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
             theme::text_white()
         } else {
@@ -635,7 +631,7 @@ fn protocol_pill(
         .cursor_pointer()
         .hover(|s| {
             if !active {
-                s.bg(theme::bg_pill()).text_color(theme::text_primary())
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
             } else {
                 s
             }
@@ -685,27 +681,17 @@ fn security_pill(
     let active = sec == current;
     div()
         .id(("hm-sec", ix))
-        .px(px(12.))
-        .py(px(5.))
-        .rounded_md()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(theme::RADIUS_SM))
         .bg(if active {
-            theme::btn_elevated_bg()
+            theme::bg_selected()
         } else {
             theme::bg_input()
         })
-        .border_1()
-        .border_color(if active {
-            theme::btn_elevated_border()
-        } else {
-            theme::border_hairline()
-        })
         .font_family(theme::MONO_FONT)
         .text_size(px(theme::TEXT_XS))
-        .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
-            gpui::FontWeight::MEDIUM
-        })
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(if active {
             theme::text_white()
         } else {
@@ -714,7 +700,7 @@ fn security_pill(
         .cursor_pointer()
         .hover(|s| {
             if !active {
-                s.bg(theme::bg_pill()).text_color(theme::text_primary())
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
             } else {
                 s
             }

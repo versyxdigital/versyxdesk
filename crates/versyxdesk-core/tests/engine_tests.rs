@@ -2759,3 +2759,986 @@ fn host_cert_metadata_and_owner_only_acl_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn updater_semver_parsing_and_ordering() {
+    use versyxdesk_core::updater::{SemVer, UpdateTarget};
+
+    assert_eq!(UpdateTarget::Client.asset_name(), "VersyxDesk.exe");
+    assert_eq!(UpdateTarget::Host.asset_name(), "VersyxDesk-Host.exe");
+    assert_eq!(UpdateTarget::Server.asset_name(), "VersyxDesk-Server.exe");
+
+    // Prefix & build metadata normalization
+    let v_plain = SemVer::parse("0.1.3").unwrap();
+    let v_prefixed = SemVer::parse("v0.1.3").unwrap();
+    let v_upper = SemVer::parse("V0.1.3+20261210.sha5114f85").unwrap();
+    assert_eq!(v_plain, v_prefixed);
+    assert_eq!(v_plain, v_upper);
+    assert_eq!(v_upper.to_string(), "0.1.3");
+    assert!(!v_plain.is_prerelease());
+
+    // Multi-digit numeric comparison (0.10.0 > 0.2.0)
+    assert!(SemVer::parse("0.10.0").unwrap() > SemVer::parse("0.2.0").unwrap());
+    assert!(SemVer::parse("1.2.10").unwrap() > SemVer::parse("1.2.2").unwrap());
+
+    // Full SemVer 2.0.0 pre-release precedence chain
+    let ordered = [
+        "0.1.3-1",
+        "0.1.3-alpha",
+        "0.1.3-alpha.1",
+        "0.1.3-alpha.beta",
+        "0.1.3-beta",
+        "0.1.3-beta.2",
+        "0.1.3-beta.11",
+        "0.1.3-rc.1",
+        "0.1.3",
+        "0.1.4",
+    ];
+    let parsed: Vec<SemVer> = ordered
+        .iter()
+        .map(|s| SemVer::parse(s).unwrap_or_else(|| panic!("expected valid semver: {s}")))
+        .collect();
+    for pair in parsed.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "expected {} < {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(SemVer::parse("0.1.3-rc.1").unwrap().is_prerelease());
+
+    // Malformed version strings rejected
+    for bad in [
+        "",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3+foo..bar",
+        "1.2.3-01",
+        "1.2.3-alpha..1",
+        "v 1.2.3",
+        "vv1.2.3",
+        "abc.def.ghi",
+    ] {
+        assert!(
+            SemVer::parse(bad).is_none(),
+            "expected malformed semver to be rejected: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn updater_sha256sums_parser_and_url_allowlist() {
+    use url::Url;
+    use versyxdesk_core::updater::{is_allowed_update_url, parse_sha256sums};
+
+    let h_client = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let h_host = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+    let h_server = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    // CRLF + UTF-8 BOM + uppercase hex + optional GNU `*` binary marker
+    let sums = format!(
+        "\u{FEFF}# VersyxDesk release checksums\r\n\
+         {h_client}  VersyxDesk.exe\r\n\
+         {h_host} *VersyxDesk-Host.exe\r\n\
+         {h_server}\tVersyxDesk-Server.exe\n"
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "VersyxDesk.exe").as_deref(),
+        Some(h_client)
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "VersyxDesk-Host.exe").as_deref(),
+        Some(h_host.to_ascii_lowercase().as_str())
+    );
+    assert_eq!(
+        parse_sha256sums(&sums, "VersyxDesk-Server.exe").as_deref(),
+        Some(h_server)
+    );
+    assert_eq!(parse_sha256sums(&sums, "Missing.exe"), None);
+
+    // Invalid hash lengths & non-hex characters rejected
+    assert_eq!(
+        parse_sha256sums(&format!("{}  VersyxDesk.exe\n", "a".repeat(63)), "VersyxDesk.exe"),
+        None
+    );
+    assert_eq!(
+        parse_sha256sums(&format!("{}  VersyxDesk.exe\n", "a".repeat(65)), "VersyxDesk.exe"),
+        None
+    );
+    assert_eq!(
+        parse_sha256sums(&format!("{}  VersyxDesk.exe\n", "g".repeat(64)), "VersyxDesk.exe"),
+        None
+    );
+
+    // Conflicting duplicate digests for the same target fail closed
+    let conflict = format!("{h_client}  VersyxDesk.exe\n{h_server}  VersyxDesk.exe\n");
+    assert_eq!(parse_sha256sums(&conflict, "VersyxDesk.exe"), None);
+
+    // Allowlisted HTTPS GitHub hosts
+    for allowed in [
+        "https://api.github.com/repos/versyxdigital/versyxdesk/releases/latest",
+        "https://github.com/versyxdigital/versyxdesk/releases/download/v0.1.3/VersyxDesk.exe",
+        "https://objects.githubusercontent.com/github-production-release-asset-123/VersyxDesk.exe",
+        "https://release-assets.githubusercontent.com/assets/VersyxDesk.exe",
+        "https://cdn.githubusercontent.com/some/path",
+    ] {
+        let u = Url::parse(allowed).unwrap();
+        assert!(
+            is_allowed_update_url(&u, false),
+            "expected URL to be allowed: {allowed}"
+        );
+    }
+
+    // Disallowed schemes, userinfo, and lookalike hosts
+    for denied in [
+        "http://api.github.com/repos/versyxdigital/versyxdesk/releases/latest",
+        "http://github.com/versyxdigital/versyxdesk/releases",
+        "http://objects.githubusercontent.com/asset.exe",
+        "https://github.com.evil.com/VersyxDesk.exe",
+        "https://evilgithub.com/VersyxDesk.exe",
+        "https://evilgithubusercontent.com/VersyxDesk.exe",
+        "https://githubusercontent.com/VersyxDesk.exe",
+        "https://api.github.com@evil.com/VersyxDesk.exe",
+        "https://user:pass@github.com/VersyxDesk.exe",
+        "https://evil.example/VersyxDesk.exe",
+        "file:///C:/Windows/System32/calc.exe",
+        "http://localhost.evil.com/latest",
+    ] {
+        let u = Url::parse(denied).unwrap();
+        assert!(
+            !is_allowed_update_url(&u, false),
+            "expected URL to be denied (prod): {denied}"
+        );
+        assert!(
+            !is_allowed_update_url(&u, true),
+            "expected URL to be denied (even with loopback): {denied}"
+        );
+    }
+
+    // Loopback HTTP allowed ONLY when explicitly enabled
+    for loopback in ["http://127.0.0.1:4567/latest", "http://localhost:4567/latest"] {
+        let u = Url::parse(loopback).unwrap();
+        assert!(!is_allowed_update_url(&u, false));
+        assert!(is_allowed_update_url(&u, true));
+    }
+}
+
+#[tokio::test]
+async fn updater_mock_github_server_end_to_end() {
+    use axum::{
+        Router,
+        body::Body,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        response::{IntoResponse, Response},
+        routing::get,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use versyxdesk_core::updater::{
+        DownloadProgress, DownloadStage, MAX_RELEASE_BODY_BYTES, UpdateCheckOutcome, UpdateTarget,
+        check_for_update_with_endpoint, download_and_verify_update_to_dir, verify_staged_update,
+    };
+
+    #[derive(Clone)]
+    struct MockState {
+        base_url: String,
+        pe_bytes: Arc<Vec<u8>>,
+        pe_sha256: String,
+        non_pe_bytes: Arc<Vec<u8>>,
+        non_pe_sha256: String,
+        slow_started: Arc<tokio::sync::Notify>,
+    }
+
+    let mut pe_payload = b"MZ\x90\x00VersyxDeskMockPE".to_vec();
+    pe_payload.extend(vec![0xABu8; 80 * 1024]); // >64 KB to exercise progress reporting
+    let pe_sha = {
+        let mut h = Sha256::new();
+        h.update(&pe_payload);
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+
+    let non_pe_payload = b"PK\x03\x04not-a-windows-pe-binary".to_vec();
+    let non_pe_sha = {
+        let mut h = Sha256::new();
+        h.update(&non_pe_payload);
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+
+    let state = MockState {
+        base_url: base_url.clone(),
+        pe_bytes: Arc::new(pe_payload.clone()),
+        pe_sha256: pe_sha.clone(),
+        non_pe_bytes: Arc::new(non_pe_payload),
+        non_pe_sha256: non_pe_sha,
+        slow_started: slow_started.clone(),
+    };
+
+    let app = Router::new()
+        .route(
+            "/latest-uptodate",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v0.1.2",
+                    "name": "VersyxDesk v0.1.2",
+                    "body": "Current release",
+                    "html_url": format!("{}/releases/v0.1.2", st.base_url),
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "VersyxDesk.exe",
+                            "size": st.pe_bytes.len(),
+                            "browser_download_url": format!("{}/assets/redirect-exe", st.base_url)
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "size": 128,
+                            "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url)
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/latest-available",
+            get(|State(st): State<MockState>, headers: HeaderMap| async move {
+                // Verify required GitHub API headers
+                let accept = headers
+                    .get(header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let api_ver = headers
+                    .get("x-github-api-version")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let ua = headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if accept != "application/vnd.github+json"
+                    || api_ver != "2022-11-28"
+                    || !ua.starts_with("VersyxDesk/")
+                {
+                    return (StatusCode::BAD_REQUEST, "missing required GitHub headers").into_response();
+                }
+
+                if headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("\"etag-v9.9.9\"")
+                {
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, "\"etag-v9.9.9\"")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+
+                let huge_body = format!("## Highlights\n\n{}", "A".repeat(MAX_RELEASE_BODY_BYTES + 4096));
+                let payload = json!({
+                    "tag_name": "v9.9.9",
+                    "name": "VersyxDesk v9.9.9",
+                    "body": huge_body,
+                    "html_url": format!("{}/releases/v9.9.9", st.base_url),
+                    "published_at": "2026-12-10T12:00:00Z",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "VersyxDesk.exe",
+                            "size": st.pe_bytes.len(),
+                            "browser_download_url": format!("{}/assets/redirect-exe", st.base_url)
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "size": 128,
+                            "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url)
+                        }
+                    ]
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ETAG, "\"etag-v9.9.9\"")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/latest-missing-sums",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v9.9.9",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "VersyxDesk.exe",
+                            "size": st.pe_bytes.len(),
+                            "browser_download_url": format!("{}/assets/redirect-exe", st.base_url)
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/latest-missing-exe",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v9.9.9",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "size": 128,
+                            "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url)
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/latest-draft",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v9.9.9",
+                    "draft": true,
+                    "prerelease": false,
+                    "assets": [
+                        { "name": "VersyxDesk.exe", "size": 100, "browser_download_url": format!("{}/assets/redirect-exe", st.base_url) },
+                        { "name": "SHA256SUMS.txt", "size": 100, "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url) }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/latest-prerelease",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v9.9.9-rc.1",
+                    "draft": false,
+                    "prerelease": true,
+                    "assets": [
+                        { "name": "VersyxDesk.exe", "size": 100, "browser_download_url": format!("{}/assets/redirect-exe", st.base_url) },
+                        { "name": "SHA256SUMS.txt", "size": 100, "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url) }
+                    ]
+                }))
+            }),
+        )
+        .route("/latest-404", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/latest-ratelimit",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header("x-ratelimit-remaining", "0")
+                    .body(Body::from("rate limit exceeded"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/latest-429",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::RETRY_AFTER, "42")
+                    .body(Body::from("slow down"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/latest-bad-redirect",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "https://github.com.evil.com/latest")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/latest-disallowed-asset-host",
+            get(|State(st): State<MockState>| async move {
+                axum::Json(json!({
+                    "tag_name": "v9.9.9",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": "VersyxDesk.exe",
+                            "size": 100,
+                            "browser_download_url": "https://github.com.evil.com/VersyxDesk.exe"
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "size": 100,
+                            "browser_download_url": format!("{}/assets/SHA256SUMS.txt", st.base_url)
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/assets/redirect-exe",
+            get(|State(st): State<MockState>| async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, format!("{}/cdn/VersyxDesk.exe", st.base_url))
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/cdn/VersyxDesk.exe",
+            get(|State(st): State<MockState>| async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, st.pe_bytes.len().to_string())
+                    .body(Body::from((*st.pe_bytes).clone()))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/assets/SHA256SUMS.txt",
+            get(|State(st): State<MockState>| async move {
+                format!("{}  VersyxDesk.exe\r\n", st.pe_sha256)
+            }),
+        )
+        .route(
+            "/assets/SHA256SUMS-mismatch.txt",
+            get(|| async { format!("{}  VersyxDesk.exe\n", "0".repeat(64)) }),
+        )
+        .route(
+            "/assets/not-a-pe.exe",
+            get(|State(st): State<MockState>| async move { (*st.non_pe_bytes).clone() }),
+        )
+        .route(
+            "/assets/SHA256SUMS-notpe.txt",
+            get(|State(st): State<MockState>| async move {
+                format!("{}  VersyxDesk.exe\n", st.non_pe_sha256)
+            }),
+        )
+        .route(
+            "/assets/bad-redirect-exe",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "https://github.com.evil.com/VersyxDesk.exe")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/assets/slow-exe",
+            get(|State(st): State<MockState>| async move {
+                let notify = st.slow_started.clone();
+                let stream = async_stream_chunks(notify);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, "1048576")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }),
+        )
+        .with_state(state);
+
+    fn async_stream_chunks(
+        notify: Arc<tokio::sync::Notify>,
+    ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+        futures_util::stream::unfold((0u8, notify), |(step, notify)| async move {
+            match step {
+                0 => {
+                    notify.notify_waiters();
+                    Some((Ok(bytes::Bytes::from_static(b"MZ-partial-payload")), (1, notify)))
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    None
+                }
+            }
+        })
+    }
+
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. UpToDate when latest matches current
+    let up_to_date = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-uptodate"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        up_to_date.outcome,
+        UpdateCheckOutcome::UpToDate {
+            latest_version: Some(ref v),
+            ..
+        } if v == "0.1.2"
+    ));
+
+    // 2. UpdateAvailable when newer tag has both VersyxDesk.exe and SHA256SUMS.txt
+    let avail = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-available"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(avail.etag.as_deref(), Some("\"etag-v9.9.9\""));
+    let release = match avail.outcome {
+        UpdateCheckOutcome::UpdateAvailable(r) => r,
+        other => panic!("expected UpdateAvailable, got {other:?}"),
+    };
+    assert_eq!(release.version, "9.9.9");
+    assert_eq!(release.asset_name, "VersyxDesk.exe");
+    assert!(
+        release.body.len() <= MAX_RELEASE_BODY_BYTES,
+        "release body must be capped at 64 KB (got {})",
+        release.body.len()
+    );
+
+    // 3. Conditional ETag -> 304 Not Modified reuses cached release cleanly
+    let cached_304 = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-available"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        avail.etag.as_deref(),
+        Some(&release),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached_304.etag.as_deref(), Some("\"etag-v9.9.9\""));
+    assert_eq!(
+        cached_304.outcome,
+        UpdateCheckOutcome::UpdateAvailable(release.clone())
+    );
+
+    // 3b. 304 Not Modified when client is already on cached version returns UpToDate
+    let cached_304_caught_up = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-available"),
+        true,
+        UpdateTarget::Client,
+        "9.9.9",
+        avail.etag.as_deref(),
+        Some(&release),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        cached_304_caught_up.outcome,
+        UpdateCheckOutcome::UpToDate { .. }
+    ));
+
+    // 4. Incomplete releases (missing SHA256SUMS.txt or VersyxDesk.exe), drafts, prereleases, 404 -> UpToDate
+    for path in [
+        "/latest-missing-sums",
+        "/latest-missing-exe",
+        "/latest-draft",
+        "/latest-prerelease",
+        "/latest-404",
+    ] {
+        let res = check_for_update_with_endpoint(
+            &format!("{base_url}{path}"),
+            true,
+            UpdateTarget::Client,
+            "0.1.2",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(res.outcome, UpdateCheckOutcome::UpToDate { .. }),
+            "expected UpToDate for {path}, got {:?}",
+            res.outcome
+        );
+    }
+
+    // 5. Rate-limit (403 / 429) produces clear human-readable errors
+    let err_403 = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-ratelimit"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_403.to_ascii_lowercase().contains("rate limit"),
+        "expected rate limit message for 403, got: {err_403}"
+    );
+    let err_429 = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-429"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_429.to_ascii_lowercase().contains("rate limit") && err_429.contains("42"),
+        "expected rate limit + retry-after for 429, got: {err_429}"
+    );
+
+    // 6. Disallowed redirect & disallowed asset host fail closed
+    let bad_redir = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-bad-redirect"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await;
+    assert!(bad_redir.is_err(), "redirect to evil host must be blocked");
+
+    let bad_asset = check_for_update_with_endpoint(
+        &format!("{base_url}/latest-disallowed-asset-host"),
+        true,
+        UpdateTarget::Client,
+        "0.1.2",
+        None,
+        None,
+    )
+    .await;
+    assert!(bad_asset.is_err(), "asset on evil host must be rejected");
+
+    // 7. Full streaming download + redirect + PE MZ + constant-time SHA-256 verification
+    let tmp_data = std::env::temp_dir().join(format!("versyxdesk-upd-e2e-{}", uuid::Uuid::new_v4()));
+    let stages: Arc<Mutex<Vec<DownloadStage>>> = Arc::new(Mutex::new(Vec::new()));
+    let stages_cb = stages.clone();
+    let staged = download_and_verify_update_to_dir(
+        &release,
+        UpdateTarget::Client,
+        &tmp_data,
+        true,
+        move |p: DownloadProgress| {
+            stages_cb.lock().unwrap().push(p.stage);
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(staged.version, "9.9.9");
+    assert_eq!(staged.sha256_hex, pe_sha);
+    assert_eq!(staged.size_bytes, pe_payload.len() as u64);
+    assert!(staged.staged_path.is_file());
+    assert!(
+        !staged
+            .staged_path
+            .with_file_name("VersyxDesk.exe.part")
+            .exists(),
+        ".part file must not remain after successful promotion"
+    );
+    verify_staged_update(&staged).unwrap();
+
+    {
+        let recorded = stages.lock().unwrap();
+        assert!(recorded.contains(&DownloadStage::FetchingChecksums));
+        assert!(recorded.contains(&DownloadStage::DownloadingBinary));
+        assert!(recorded.contains(&DownloadStage::VerifyingChecksum));
+        assert_eq!(recorded.last(), Some(&DownloadStage::ReadyToInstall));
+    }
+
+    // 7b. TOCTOU defense: modifying staged file causes verify_staged_update to fail
+    std::fs::write(&staged.staged_path, b"MZ-tampered-bytes").unwrap();
+    assert!(verify_staged_update(&staged).is_err());
+
+    // 8. SHA-256 mismatch fails AND removes `.part`
+    let mut bad_sha_release = release.clone();
+    bad_sha_release.version = "9.9.10".to_string();
+    bad_sha_release.checksums_download_url = format!("{base_url}/assets/SHA256SUMS-mismatch.txt");
+    let sha_err = download_and_verify_update_to_dir(
+        &bad_sha_release,
+        UpdateTarget::Client,
+        &tmp_data,
+        true,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        sha_err.to_ascii_lowercase().contains("checksum mismatch"),
+        "expected checksum mismatch error, got: {sha_err}"
+    );
+    let bad_sha_dir = tmp_data.join("updates").join("v9.9.10");
+    assert!(!bad_sha_dir.join("VersyxDesk.exe.part").exists());
+    assert!(!bad_sha_dir.join("VersyxDesk.exe").exists());
+
+    // 9. Non-PE payload fails PE magic check even when SHA-256 matches, AND removes `.part`
+    let mut non_pe_release = release.clone();
+    non_pe_release.version = "9.9.11".to_string();
+    non_pe_release.asset_download_url = format!("{base_url}/assets/not-a-pe.exe");
+    non_pe_release.checksums_download_url = format!("{base_url}/assets/SHA256SUMS-notpe.txt");
+    let pe_err = download_and_verify_update_to_dir(
+        &non_pe_release,
+        UpdateTarget::Client,
+        &tmp_data,
+        true,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        pe_err.contains("MZ"),
+        "expected PE MZ error, got: {pe_err}"
+    );
+    let non_pe_dir = tmp_data.join("updates").join("v9.9.11");
+    assert!(!non_pe_dir.join("VersyxDesk.exe.part").exists());
+    assert!(!non_pe_dir.join("VersyxDesk.exe").exists());
+
+    // 10. Disallowed redirect during binary download fails AND leaves no `.part`
+    let mut bad_redir_release = release.clone();
+    bad_redir_release.version = "9.9.12".to_string();
+    bad_redir_release.asset_download_url = format!("{base_url}/assets/bad-redirect-exe");
+    let redir_err = download_and_verify_update_to_dir(
+        &bad_redir_release,
+        UpdateTarget::Client,
+        &tmp_data,
+        true,
+        |_| {},
+    )
+    .await;
+    assert!(redir_err.is_err());
+    assert!(
+        !tmp_data
+            .join("updates")
+            .join("v9.9.12")
+            .join("VersyxDesk.exe.part")
+            .exists()
+    );
+
+    // 11. Aborting an in-flight download task cleans up `.part` via RAII drop guard
+    let mut slow_release = release.clone();
+    slow_release.version = "9.9.13".to_string();
+    slow_release.asset_download_url = format!("{base_url}/assets/slow-exe");
+    let tmp_data_abort = tmp_data.clone();
+    let dl_task = tokio::spawn(async move {
+        download_and_verify_update_to_dir(
+            &slow_release,
+            UpdateTarget::Client,
+            &tmp_data_abort,
+            true,
+            |_| {},
+        )
+        .await
+    });
+    slow_started.notified().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    dl_task.abort();
+    let _ = dl_task.await;
+    let slow_dir = tmp_data.join("updates").join("v9.9.13");
+    assert!(
+        !slow_dir.join("VersyxDesk.exe.part").exists(),
+        "RAII guard must remove .part file on task abort"
+    );
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_data);
+}
+
+#[test]
+fn updater_eligibility_swap_cleanup_and_staging_pruning() {
+    use versyxdesk_core::updater::{
+        InstallEligibility, check_install_eligibility, cleanup_old_executable,
+        old_executable_path, prune_stale_staging_dirs, swap_executable_files,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("versyxdesk-swap-e2e-{}", uuid::Uuid::new_v4()));
+    let app_dir = tmp.join("app");
+    let stage_dir = tmp.join("staging");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::create_dir_all(&stage_dir).unwrap();
+
+    let current_exe = app_dir.join("VersyxDesk.exe");
+    let staged_exe = stage_dir.join("VersyxDesk.exe");
+    std::fs::write(&current_exe, b"MZ-v0.1.2-current").unwrap();
+    std::fs::write(&staged_exe, b"MZ-v0.1.3-staged").unwrap();
+
+    // 1. Install eligibility: writable standalone folder is Supported & leaves zero probe files
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(
+            check_install_eligibility(&current_exe),
+            InstallEligibility::Supported {
+                exe_path: current_exe.clone()
+            }
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&app_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("write-probe"))
+            .collect();
+        assert!(leftovers.is_empty(), "write probe must leave no junk files");
+
+        // Cargo checkout detection
+        let repo_exe = tmp
+            .join("checkout")
+            .join("target")
+            .join("release")
+            .join("versyxdesk.exe");
+        std::fs::create_dir_all(repo_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(tmp.join("checkout").join("crates")).unwrap();
+        std::fs::write(tmp.join("checkout").join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(&repo_exe, b"MZ").unwrap();
+        assert_eq!(
+            check_install_eligibility(&repo_exe),
+            InstallEligibility::CargoCheckout { exe_path: repo_exe }
+        );
+    }
+
+    // 2. Rename-swap moves current -> .old and staged -> current cleanly
+    let old_path = swap_executable_files(&current_exe, &staged_exe).unwrap();
+    assert_eq!(old_path, old_executable_path(&current_exe));
+    assert_eq!(std::fs::read(&current_exe).unwrap(), b"MZ-v0.1.3-staged");
+    assert_eq!(std::fs::read(&old_path).unwrap(), b"MZ-v0.1.2-current");
+    assert!(!app_dir.join("VersyxDesk.exe.new").exists());
+
+    // 3. Cleanup removes only `<exe>.old`
+    assert!(cleanup_old_executable(&current_exe, false));
+    assert!(!old_path.exists());
+    assert!(!cleanup_old_executable(&current_exe, false));
+    assert_eq!(std::fs::read(&current_exe).unwrap(), b"MZ-v0.1.3-staged");
+
+    // 4. Stale staging directory pruning
+    let data_dir = tmp.join("data");
+    let updates_dir = data_dir.join("updates");
+    std::fs::create_dir_all(updates_dir.join("v0.1.1")).unwrap();
+    std::fs::create_dir_all(updates_dir.join("v0.1.2")).unwrap();
+    std::fs::create_dir_all(updates_dir.join("v0.2.0")).unwrap();
+    std::fs::write(updates_dir.join("stray.part"), b"partial").unwrap();
+
+    prune_stale_staging_dirs(&data_dir, false, "0.1.2");
+    assert!(!updates_dir.join("v0.1.1").exists());
+    assert!(!updates_dir.join("v0.1.2").exists());
+    assert!(!updates_dir.join("stray.part").exists());
+    assert!(updates_dir.join("v0.2.0").exists());
+
+    prune_stale_staging_dirs(&data_dir, true, "0.1.2");
+    assert!(!updates_dir.join("v0.2.0").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn config_store_update_preferences_backwards_compat_and_roundtrip() {
+    use versyxdesk_core::types::UpdatePreferences;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-upd-prefs-cfg-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Legacy config.json completely lacking `updates` key
+    let default_store_tmp = ConfigStore::new_at(tmp_dir.join("seed"));
+    let mut raw_val = serde_json::to_value(default_store_tmp.get_config()).unwrap();
+    raw_val.as_object_mut().unwrap().remove("updates");
+    std::fs::write(
+        tmp_dir.join("config.json"),
+        serde_json::to_string_pretty(&raw_val).unwrap(),
+    )
+    .unwrap();
+
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        store.get_update_preferences(),
+        UpdatePreferences {
+            check_on_launch: true,
+            skipped_version: None,
+        }
+    );
+    assert_eq!(
+        store.get_sanitized_config().updates,
+        UpdatePreferences {
+            check_on_launch: true,
+            skipped_version: None,
+        }
+    );
+
+    // 2. Persist skipped version (strips leading `v` and trims), survives reload
+    let saved = store.set_skipped_update_version(Some(" v0.2.0 ".to_string()));
+    assert_eq!(saved.skipped_version.as_deref(), Some("0.2.0"));
+    assert!(saved.check_on_launch);
+
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        reloaded.get_update_preferences().skipped_version.as_deref(),
+        Some("0.2.0")
+    );
+    assert_eq!(
+        reloaded
+            .get_sanitized_config()
+            .updates
+            .skipped_version
+            .as_deref(),
+        Some("0.2.0")
+    );
+
+    // 3. Clearing skipped version & toggling check_on_launch persists atomically
+    reloaded.set_skipped_update_version(None);
+    reloaded.set_check_updates_on_launch(false);
+
+    let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        reloaded2.get_update_preferences(),
+        UpdatePreferences {
+            check_on_launch: false,
+            skipped_version: None,
+        }
+    );
+
+    // 4. Partial `"updates": {}` object still defaults `check_on_launch` to `true`
+    let partial_dir = tmp_dir.join("partial");
+    std::fs::create_dir_all(&partial_dir).unwrap();
+    std::fs::write(
+        partial_dir.join("config.json"),
+        json!({ "updates": {} }).to_string(),
+    )
+    .unwrap();
+    let partial_store = ConfigStore::new_at(partial_dir);
+    assert_eq!(
+        partial_store.get_update_preferences(),
+        UpdatePreferences {
+            check_on_launch: true,
+            skipped_version: None,
+        }
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

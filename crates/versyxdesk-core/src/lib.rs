@@ -4,6 +4,7 @@ pub mod mcp;
 pub mod server;
 pub mod store;
 pub mod types;
+pub mod updater;
 
 pub fn core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

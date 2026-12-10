@@ -64,6 +64,7 @@ Pure-Rust engine with **zero GUI dependencies**. Compiles both as a library (emb
 | `mcp::mod` | Streamable HTTP JSON-RPC 2.0 MCP server (`POST /mcp`) implementing 16 desktop tools with `x-versyxdesk-session` targeting. |
 | `server::*` | Embedded Axum HTTP/WS server (`/api/*`, `/ws/stream`, `/ws/events`, `/mcp`) guarded by `security_guard_middleware`. |
 | `store::config` | Atomic persistent JSON config store, secret masking for API responses, per-host saved regions & guardrails, Ollama URL normalization, and owner-only NTFS ACL locking. |
+| `updater` | Pure-Rust GitHub Releases update engine: SemVer 2.0.0 comparator, strict HTTPS/GitHub redirect allowlist, streaming download with mandatory `SHA256SUMS.txt` + PE `MZ` verification, install eligibility checks, and scriptless Windows rename-swap + startup handoff. |
 
 ### `crates/versyxdesk-host`
 Standalone Windows streaming host (`versyxdesk-host.exe`) designed for zero-configuration installation on Windows 10/11 Home and Pro:
@@ -119,6 +120,8 @@ Both client and host directories are locked down on creation with owner-only NTF
 | `VERSYXDESK_API_TOKEN` | `app`, `server` | *(unset)* | Require `Authorization: Bearer <token>` on `/api/*`, `/mcp`, `/ws/*` (recommended if binding non-loopback) |
 | `VERSYXDESK_ALLOWED_HOSTS` | `app`, `server` | *(unset)* | Comma-separated extra allowed `Host` / `Origin` hostnames beyond loopback |
 | `VERSYXDESK_WEB_DIST` | `server` | *(unset)* | Optional directory containing static web assets to serve |
+| `VERSYXDESK_UPDATE_URL` | `app`, `core` | Official GitHub Releases API | Override the release metadata endpoint (strictly restricted to HTTPS GitHub hosts or loopback `http://127.0.0.1` / `http://localhost` for isolated local testing) |
+| `VERSYXDESK_DISABLE_STARTUP_UPDATE_CHECK` | `app`, `core` | *(unset)* | Set to `1` / `true` / `yes` / `on` to disable the silent background update check on launch |
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | `core` | `""` / official API | Initial Anthropic provider seed on fresh config |
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` | `core` | `""` / official API | Initial OpenAI provider seed on fresh config |
 | `OLLAMA_HOST` | `core` | `http://127.0.0.1:11434` | Initial Ollama endpoint (normalized automatically) |

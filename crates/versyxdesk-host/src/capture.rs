@@ -311,8 +311,7 @@ fn coalesce_dirty_rects(
         let mut best_pair = (0usize, 1usize);
         let mut best_waste = u64::MAX;
         let mut best_union = (0u32, 0u32, 0u32, 0u32);
-        for i in 0..rects.len() {
-            let (ax, ay, aw, ah) = rects[i];
+        for (i, &(ax, ay, aw, ah)) in rects.iter().enumerate() {
             let ax2 = ax.saturating_add(aw);
             let ay2 = ay.saturating_add(ah);
             let area_a = (aw as u64) * (ah as u64);

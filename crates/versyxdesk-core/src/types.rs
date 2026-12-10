@@ -463,6 +463,8 @@ pub struct TransferredFileInfo {
     pub size: u64,
     pub updated_at: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

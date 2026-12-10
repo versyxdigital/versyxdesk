@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build EXEs & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read workspace version & check release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toml = Get-Content -Path Cargo.toml -Raw
+          if ($toml -match '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+            $version = $Matches[1].Trim()
+          } else {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          $tag = "v$version"
+
+          $existingTag = git ls-remote --tags origin "refs/tags/$tag"
+          $alreadyReleased = -not [string]::IsNullOrWhiteSpace($existingTag)
+
+          Write-Output "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "already_released=$($alreadyReleased.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Workspace version: $version (tag: $tag, already_released: $alreadyReleased)"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win64
+
+      - name: Build release executables
+        shell: pwsh
+        run: cargo build --locked --release --workspace
+
+      - name: Package release binaries & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $PWD 'dist'
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $artifacts = @(
+            @{ Src = 'target\release\versyxdesk.exe';        Dst = 'VersyxDesk.exe' },
+            @{ Src = 'target\release\versyxdesk-host.exe';   Dst = 'VersyxDesk-Host.exe' },
+            @{ Src = 'target\release\versyxdesk-server.exe'; Dst = 'VersyxDesk-Server.exe' }
+          )
+
+          $checksumLines = @()
+          foreach ($a in $artifacts) {
+            if (-not (Test-Path $a.Src)) {
+              throw "Expected release binary missing: $($a.Src)"
+            }
+            $dstPath = Join-Path $dist $a.Dst
+            Copy-Item -Path $a.Src -Destination $dstPath -Force
+            $hash = (Get-FileHash -Path $dstPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sizeMb = [math]::Round((Get-Item $dstPath).Length / 1MB, 2)
+            $checksumLines += "$hash  $($a.Dst)"
+            Write-Host "Packaged $($a.Dst) ($sizeMb MB) SHA256=$hash"
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), $checksumLines, $utf8NoBom)
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: versyxdesk-windows-x64-${{ steps.meta.outputs.tag }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.already_released == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+
+          $headerLines = @(
+            '### Quick Install (Windows 10 / 11 x64)',
+            '',
+            '- **Host PC (PC you want to control):** Download **`VersyxDesk-Host.exe`**, place it in a permanent folder, and double-click to start. Allow **Private networks** when Windows Firewall prompts.',
+            '- **Client PC (PC you connect from):** Download **`VersyxDesk.exe`**, launch it, click **Add Windows PC -> Versyx Native**, and enter your host IP, port `4685`, and the Access Token shown by the host.',
+            '- **Headless API / MCP Server (optional):** `VersyxDesk-Server.exe` runs the local HTTP/MCP engine without the desktop UI.',
+            '',
+            'Verify download integrity against `SHA256SUMS.txt`.'
+          )
+          $body = $headerLines -join "`n"
+
+          $autoNotes = ''
+          try {
+            $autoNotes = (gh api "repos/${{ github.repository }}/releases/generate-notes" `
+              -f "tag_name=$tag" `
+              -f "target_commitish=${{ github.sha }}" `
+              --jq '.body') -join "`n"
+          } catch {
+            Write-Host "Note: auto-generated notes skipped ($($_.Exception.Message))"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($autoNotes)) {
+            $body = "$body`n`n---`n`n$autoNotes"
+          }
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($notesFile, $body, $utf8NoBom)
+
+          gh release create $tag `
+            dist/VersyxDesk.exe `
+            dist/VersyxDesk-Host.exe `
+            dist/VersyxDesk-Server.exe `
+            dist/SHA256SUMS.txt `
+            --target "${{ github.sha }}" `
+            --title "VersyxDesk $tag" `
+            --notes-file $notesFile
+
+          @(
+            "## Published VersyxDesk $tag",
+            '',
+            "- Version: ``$version``",
+            "- Commit: ``${{ github.sha }}``",
+            '- Assets: `VersyxDesk.exe`, `VersyxDesk-Host.exe`, `VersyxDesk-Server.exe`, `SHA256SUMS.txt`'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Skip duplicate release notice
+        if: steps.meta.outputs.already_released == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          Write-Host "Release $tag already exists. Release binaries were built and uploaded as workflow artifacts."
+          @(
+            "## Build Succeeded (Release $tag Already Published)",
+            '',
+            'The release executables were compiled and uploaded as workflow artifacts.',
+            'Bump `version` under `[workspace.package]` in `Cargo.toml` before merging to `main` to publish a new GitHub Release.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

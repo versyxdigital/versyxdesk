@@ -1,49 +1,163 @@
-# VersyxDesk
+<p align="center">
+  <img src="docs/assets/logo.png" alt="VersyxDesk Logo" width="96" height="96" />
+</p>
 
-Native pure-Rust remote desktop & AI workbench by **Versyx Digital** (`https://versyx.digital/branding.html`), built as a 3-crate Cargo workspace (`versyxdesk-core` + `versyxdesk-host` + `versyxdesk-app`).
+<h1 align="center">VersyxDesk</h1>
 
-## Architecture
+<p align="center">
+  <strong>Fast, private Windows remote desktop — with an optional AI Co-Pilot built right in.</strong>
+</p>
 
-- **`crates/versyxdesk-core`**: Zero-GUI-dependency Rust remote desktop & AI automation engine (`axum`, `tokio`, `image`, `reqwest`, `ironrdp`, `rustls`):
-  - **Versyx Native**: Encrypted TLS 1.3 + HMAC-SHA256 native streaming client (`desktop::direct_native` + `desktop::native_proto`, default port `4685`) with GPU `MoveRect`s, hybrid LZ4/JPEG dirty tiles, live multi-monitor switching, smooth wheel scrolling, clipboard sync, and direct file push.
-  - **Direct RDP**: Native pure-Rust RDP client (`desktop::direct_rdp`) built on IronRDP + Windows SChannel TLS + CredSSP/NLA + DisplayControl + Cliprdr clipboard sync + Unicode/scancode input + PDU coalescing.
-  - **Direct VNC**: Native pure-Rust RFB 3.3/3.7/3.8 client (`desktop::direct_vnc`) with VNCAuth DES, Tight Security 16, Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw, ExtendedDesktopSize, and clipboard sync.
-  - **Windows 11 Sandbox**: Built-in interactive Windows 11 Simulator (`SandboxDesktopSession`) for offline demos, testing, and AI agent development.
-  - **Display & Vision Primitives**: Pure-Rust RGBA framebuffer compositor (`DesktopFramebuffer`), length-prefixed frame instruction codec (`InstructionParser`), Windows X11 keysyms (`shift_enter` / `enter`, Shift-aware typing), caret-filtered visual diff & change watcher (`wait_for_visual_change`).
-  - **Safety & Telemetry**: Order/alias-independent host guardrails (default `win+l` + protected click/drag zones), 120-frame JPEG DVR timeline, 25 MB file transfer staging with path-traversal protection, named regions, and 1–8 step action sequences.
-  - **AI Providers**: `Anthropic`, `OpenAI Sub` (PKCE / Device Code / `~/.codex/auth.json` / API Key), `Local Ollama` (`/api/show` capability probing), and `Local Harness` (Windows `.exe`/`.cmd`/`.bat` CLI runner with MCP Native mode & configurable timeout).
-  - **Embedded Server**: Streamable HTTP JSON-RPC 2.0 `/mcp` server (`versyxdesk`, 16 desktop tools, `x-versyxdesk-session` header), full REST `/api/*` API, and `/ws/stream` + `/ws/events` WebSockets.
-  - **Headless Binary**: Optional standalone `versyxdesk-server` binary (default `127.0.0.1:4680`).
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-111111?style=flat-square&logo=windows" alt="Windows 10/11" />
+  <img src="https://img.shields.io/badge/Encryption-TLS%201.3%20Mutual%20Auth-16a34a?style=flat-square" alt="TLS 1.3 Mutual Auth" />
+  <img src="https://img.shields.io/badge/Setup-Zero%20Dependencies-111111?style=flat-square" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/By-Versyx%20Digital-111111?style=flat-square" alt="Versyx Digital" />
+</p>
 
-- **`crates/versyxdesk-host`**: Lightweight standalone Windows streaming host agent (`versyxdesk-host.exe`, default port `4685`) for Windows Home & Pro with zero VNC/RDP server setup:
-  - 60 FPS DXGI Desktop Duplication with GPU dirty-rect/move-rect streaming and automatic GDI fallback.
-  - Encrypted TLS 1.3 transport with auto-generated self-signed ECDSA certificate + constant-time HMAC-SHA256 access token auth.
-  - Virtual-desktop multi-monitor `SendInput` mouse/wheel/keyboard injection, bidirectional clipboard sync, live monitor switching, and direct file upload into `Desktop\VersyxDesk Transfers`.
+<br />
 
-- **`crates/versyxdesk-app`**: Native Windows desktop workbench (`versyxdesk.exe`) built with **GPUI** (`=0.2.2`) + **gpui-component** (`=0.5.1`), embedding `versyxdesk-core` in-process and running the embedded HTTP/WS/MCP server on a background `tokio` runtime:
-  - Integrated native Windows 11 dark titlebar (icon-only Versyx mark, Aero Snap / Snap Layouts, native caption controls) with official Versyx Digital monochrome palette and bundled Geist / Geist Mono typography.
-  - Isolated 60 FPS `DesktopFrameView` RGBA→BGRA `RenderImage` compositor with explicit `window.drop_image(...)` GPU texture cleanup.
-  - Pixel-exact `FIT` / `FILL` / `1:1` coordinate mapping, coordinate grid overlay, live AI cursor reticle & HUD toast, floating Co-Pilot / MCP approval banner, and native OS file drag-and-drop onto the viewport.
-  - Mission Control host/session launcher, native clipboard sync (`arboard`), file picker (`rfd`), custom GFM Markdown renderer with collapsible traces & one-click response copy, visual DVR scrubber, Controls/Regions/Guardrails deck, and Providers configuration.
+<p align="center">
+  <img src="docs/assets/workbench-live.png" alt="VersyxDesk live remote desktop workbench" width="100%" />
+</p>
 
-## Quick Start
+---
+
+## What is VersyxDesk?
+
+**VersyxDesk** lets you view and control your Windows PCs over your local network or Tailscale with **two lightweight standalone `.exe` files** — no VNC server to configure, no Windows Pro RDP license required, no browser tabs, and no third-party relay servers sitting between your machines.
+
+When you want a hand, switch on the **AI sidebar** to work alongside your preferred AI model or local coding agent — with approval gates, protected screen zones, and one-key `Esc` takeover keeping you in full control.
+
+---
+
+## Key Features
+
+- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, multi-monitor switching, bidirectional clipboard sync, and drag-and-drop file transfer.
+- **Direct RDP & VNC Included** — Already using Windows Remote Desktop or a VNC server? Connect directly from the same launcher without extra bridges or middleware.
+- **Human + AI Co-Pilot Modes** — Switch instantly between **Human**, **Co-Pilot** (approve sensitive actions before they run), **Auto**, and **Watch** modes. Press **`Esc`** at any time to stop an AI run immediately.
+- **Bring Your Own AI** — Works with **Anthropic Claude**, **OpenAI / ChatGPT**, **Local Ollama**, your installed CLI agents (**Claude Code**, **OpenAI Codex**, **OpenCode**, etc.), or any external **MCP** tool.
+- **Precision Viewport Tools** — Pixel-exact **FIT / FILL / 1:1** display modes, a live customizable **Coordinate Grid & Color Picker**, **Windows Key Deck** (`Win`, `Win+R`, `Ctrl+Alt+Del`, Task Manager, etc.), **Instant Paste**, and **Session DVR** visual replay.
+- **Built-In Windows 11 Sandbox** — Click **Launch Sandbox** on the home screen to try every feature and test AI workflows offline with zero setup.
+
+---
+
+## Screenshots
+
+### Mission Control
+Manage saved Windows PCs across Versyx Native, RDP, and VNC — or launch the built-in Windows 11 Sandbox in one click.
+
+<p align="center">
+  <img src="docs/assets/mission-control.png" alt="VersyxDesk Mission Control launcher" width="100%" />
+</p>
+
+### Live Coordinate Grid & Color Picker
+Toggle the native-resolution coordinate grid on or off and dial in any color live against light or dark windows.
+
+<p align="center">
+  <img src="docs/assets/grid-color-picker.png" alt="VersyxDesk coordinate grid and HSV color picker" width="100%" />
+</p>
+
+### Controls, Key Deck & Guardrails
+Send Windows shortcuts in one click, paste multi-line text directly, drop files straight onto the remote PC, and configure safety guardrails.
+
+<p align="center">
+  <img src="docs/assets/controls-guardrails.png" alt="VersyxDesk Controls sidebar with Windows Key Deck and file transfer" width="100%" />
+</p>
+
+---
+
+## Security & Privacy
+
+VersyxDesk connects **directly peer-to-peer** between your machines — your screen, keystrokes, clipboard, and files never pass through a cloud relay.
+
+| Layer | How VersyxDesk Protects You |
+| :--- | :--- |
+| **Strict TLS 1.3 Encryption** | Every Versyx Native session is encrypted end-to-end with TLS 1.3 (legacy TLS 1.2 and plaintext fallbacks are rejected). |
+| **Zero-Config MITM Protection** | Both the client and host cryptographically bind their shared Access Token (`VXD-…`) directly to the live TLS certificate and per-session random nonces. No manual certificate copying or fingerprint pasting is needed — yet an active man-in-the-middle proxy cannot intercept or impersonate your PC. |
+| **Brute-Force Lockout** | Repeated invalid Access Token attempts automatically lock out the offending IP, and host details (machine name, monitors, resolutions) are never disclosed until authentication succeeds. |
+| **Owner-Only Local Storage** | Your Access Token, TLS private key, and saved client settings are stored in `%LOCALAPPDATA%` with locked-down Windows NTFS permissions restricted strictly to your Windows account (blocking other local users and sandboxed tools). |
+| **AI Guardrails & Local-Only API** | Dangerous shortcuts like `Win+L` are blocked for AI agents by default, you can define **Protected Zones** AI cannot click or drag across, and the local MCP/HTTP control server only accepts verified localhost requests (blocking DNS rebinding and cross-site browser attacks). |
+
+---
+
+## Quick Setup (Under 2 Minutes)
+
+### Option 1: Versyx Native *(Recommended — works on Windows Home & Pro)*
+
+No VNC server or Windows Pro license needed.
+
+1. **On the PC you want to control (Host PC):**
+   - Put **`VersyxDesk-Host.exe`** in a permanent folder (for example `%LOCALAPPDATA%\Programs\VersyxDesk\`) and double-click it.
+   - When Windows Firewall prompts on first launch, check **Private networks** *(leave Public networks unchecked)* and click **Allow access**.
+     > **Tip:** Make sure your home Wi-Fi/Ethernet is set to **Private** in Windows *Settings → Network & internet*.
+   - Note the **IP address**, **Port (`4685`)**, and **Access Token (`VXD-…`)** printed in the window.
+
+2. **On the PC you're connecting from (Client PC):**
+   - Put **`VersyxDesk.exe`** anywhere permanent and double-click it.
+   - Click **Add Windows PC**, choose **Versyx Native**, enter the **Host IP**, **Port `4685`**, and **Access Token**, then click **Save & Connect**.
+
+> **Connecting from away from home?**
+> Install [Tailscale](https://tailscale.com) on both PCs rather than port-forwarding port `4685` on your router. You can bind the host exclusively to your Tailscale IP once with:
+> ```powershell
+> VersyxDesk-Host.exe --bind <your-tailscale-ip>
+> ```
+> That setting is saved automatically in `%LOCALAPPDATA%\VersyxDesk-Host\host.json` for future launches.
+
+### Option 2: Connect to Existing RDP or VNC
+
+1. Launch **`VersyxDesk.exe`**.
+2. Click **Add Windows PC**, pick **Direct RDP** (port `3389`) or **Direct VNC** (port `5900`), enter your PC's IP and credentials, and click **Connect**.
+
+### Option 3: Try Offline in 1 Click
+
+Launch **`VersyxDesk.exe`** and click **Launch Sandbox** on the home screen to explore the full interface, coordinate grid, key deck, clipboard, DVR replay, and AI sidebar with no remote PC required.
+
+---
+
+## Using AI Agents & MCP
+
+- **Built-in AI Sidebar:** Open the **Providers** tab to connect **Anthropic Claude**, **OpenAI / ChatGPT**, **Local Ollama**, or any installed local CLI agent (**Claude Code**, **Codex**, **OpenCode**, etc.).
+- **Co-Pilot Safety:** Use the **MCP Gate** switch (`Auto` / `Submits` / `All`) in the Agent tab to review and approve clicks, commands, or form submissions before they execute.
+- **External MCP Clients:** While `VersyxDesk.exe` is running, external MCP-compatible tools on the same PC can connect to the built-in Streamable HTTP MCP endpoint at `http://127.0.0.1:4680/mcp`.
+
+---
+
+## Good to Know
+
+- **Where files are stored:**
+  - Client config & staged transfers live in `%LOCALAPPDATA%\VersyxDesk\`.
+  - Host config, TLS certificate/key, and rolling log live in `%LOCALAPPDATA%\VersyxDesk-Host\`.
+  - Incoming files dragged onto a Versyx Native session are saved to `Desktop\VersyxDesk Transfers` on the host PC.
+- **Keep the Host PC unlocked:** Because `VersyxDesk-Host.exe` runs as a standard signed-in Windows user app (not a `SYSTEM` Windows Service), the host PC should remain signed in and unlocked; Windows Lock Screen and UAC secure-desktop prompts are not streamed.
+
+---
+
+<details>
+<summary><strong>Building from Source (Developers)</strong></summary>
+
+Requires [Rust](https://rustup.rs) (MSVC toolchain on Windows 10/11).
 
 ```powershell
-# Run full workspace unit & integration tests
+# Run full test suite
 cargo test --workspace
 
-# Run Clippy linter across all targets
+# Run strict linter across all targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build release binaries
-cargo build --release
-
-# Launch native Windows streaming host on a target PC (default 0.0.0.0:4685)
-cargo run --release -p versyxdesk-host --bin versyxdesk-host
-
-# Launch native GPUI desktop workbench (binds embedded HTTP/MCP to 127.0.0.1:4680 by default)
-cargo run --release -p versyxdesk-app --bin versyxdesk
-
-# Or launch headless server only
-cargo run --release -p versyxdesk-core --bin versyxdesk-server -- --port 4680
+# Build optimized release binaries
+cargo build --release --workspace
 ```
+
+Release executables are written to `target\release\`:
+- `versyxdesk.exe` — Native Windows desktop client (GPUI) with embedded local HTTP/MCP server (`127.0.0.1:4680`)
+- `versyxdesk-host.exe` — Lightweight Windows DXGI streaming host (`0.0.0.0:4685`)
+- `versyxdesk-server.exe` — Optional headless REST/MCP server binary
+
+</details>
+
+---
+
+<p align="center">
+  Built by <strong>Versyx Digital</strong> · Licensed under the Apache-2.0 License
+</p>

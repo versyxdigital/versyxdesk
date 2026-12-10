@@ -144,7 +144,15 @@ pub fn render_agent_tab(
                             s.bg(theme::bg_card_hover())
                                 .border_color(theme::border_strong())
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.providers_subtab = match active_provider {
+                                ProviderId::Anthropic => crate::theme::ProvidersSubTab::Anthropic,
+                                ProviderId::OpenAISub => crate::theme::ProvidersSubTab::OpenAISub,
+                                ProviderId::LocalHarness => {
+                                    crate::theme::ProvidersSubTab::LocalHarness
+                                }
+                                ProviderId::Ollama => crate::theme::ProvidersSubTab::Ollama,
+                            };
                             this.sidebar_tab = SidebarTab::Providers;
                             cx.notify();
                         }))
@@ -189,6 +197,7 @@ pub fn render_agent_tab(
                                         )
                                         .child(
                                             div()
+                                                .w_full()
                                                 .truncate()
                                                 .font_family(theme::MONO_FONT)
                                                 .text_size(px(theme::TEXT_XS))

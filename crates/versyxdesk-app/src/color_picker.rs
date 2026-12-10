@@ -300,10 +300,13 @@ pub fn render_grid_popover(
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_white_06()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.grid_popover_open = false;
                                     this.grid_mode_dropdown_open = false;
                                     this.grid_dragging = GridColorDrag::None;
+                                    if this.active_session.is_some() {
+                                        window.focus(&this.viewport_focus);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(
@@ -347,6 +350,7 @@ pub fn render_grid_popover(
                         .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, window, cx| {
                             if this.grid_dragging == GridColorDrag::Spectrum {
                                 this.update_grid_from_spectrum_point(evt.position, window, cx);
+                                cx.stop_propagation();
                             }
                         }))
                         .child(
@@ -424,6 +428,7 @@ pub fn render_grid_popover(
                         .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, window, cx| {
                             if this.grid_dragging == GridColorDrag::ValueSlider {
                                 this.update_grid_from_slider_point(evt.position, window, cx);
+                                cx.stop_propagation();
                             }
                         }))
                         .child(

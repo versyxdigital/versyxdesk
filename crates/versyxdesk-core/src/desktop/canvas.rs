@@ -49,41 +49,60 @@ impl RgbaCanvas {
         if sa == 0 {
             return;
         }
-        let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         if sa == 255 {
             self.data[idx..idx + 4].copy_from_slice(&src);
             return;
         }
-        let sa_f = sa as f32 / 255.0;
-        let da_f = self.data[idx + 3] as f32 / 255.0;
-        let out_a = sa_f + da_f * (1.0 - sa_f);
-        if out_a <= 0.0001 {
+        let da = self.data[idx + 3];
+        if da == 255 {
+            // Fast integer Porter-Duff over opaque destination (common case)
+            let sa_u = sa as u16;
+            let inv = 255 - sa_u;
+            self.data[idx] = ((src[0] as u16 * sa_u + self.data[idx] as u16 * inv + 127) / 255) as u8;
+            self.data[idx + 1] = ((src[1] as u16 * sa_u + self.data[idx + 1] as u16 * inv + 127) / 255) as u8;
+            self.data[idx + 2] = ((src[2] as u16 * sa_u + self.data[idx + 2] as u16 * inv + 127) / 255) as u8;
+            self.data[idx + 3] = 255;
+            return;
+        }
+        if da == 0 {
+            self.data[idx..idx + 4].copy_from_slice(&src);
+            return;
+        }
+        // General fixed-point Porter-Duff source-over
+        let sa_u = sa as u32;
+        let da_u = da as u32;
+        let inv_sa = 255 - sa_u;
+        let da_scaled = (da_u * inv_sa + 127) / 255;
+        let out_a = sa_u + da_scaled;
+        if out_a == 0 {
             self.data[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
             return;
         }
+        let half = out_a / 2;
         for (c, &s_val) in src.iter().enumerate().take(3) {
-            let sc = s_val as f32 / 255.0;
-            let dc = self.data[idx + c] as f32 / 255.0;
-            let out_c = (sc * sa_f + dc * da_f * (1.0 - sa_f)) / out_a;
-            self.data[idx + c] = (out_c.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let num = s_val as u32 * sa_u + self.data[idx + c] as u32 * da_scaled + half;
+            self.data[idx + c] = (num / out_a).min(255) as u8;
         }
-        self.data[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.data[idx + 3] = out_a.min(255) as u8;
     }
 
     pub fn clear_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
         if w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(0).min(self.width as i32);
-        let y0 = y.max(0).min(self.height as i32);
-        let x1 = (x + w).max(0).min(self.width as i32);
-        let y1 = (y + h).max(0).min(self.height as i32);
+        let max_w = self.width.min(i32::MAX as u32) as i32;
+        let max_h = self.height.min(i32::MAX as u32) as i32;
+        let x0 = x.clamp(0, max_w);
+        let y0 = y.clamp(0, max_h);
+        let x1 = x.saturating_add(w).clamp(0, max_w);
+        let y1 = y.saturating_add(h).clamp(0, max_h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
         for py in y0..y1 {
-            let row_start = ((py as u32 * self.width + x0 as u32) * 4) as usize;
-            let row_end = ((py as u32 * self.width + x1 as u32) * 4) as usize;
+            let row_start = ((py as usize) * (self.width as usize) + (x0 as usize)) * 4;
+            let row_end = ((py as usize) * (self.width as usize) + (x1 as usize)) * 4;
             self.data[row_start..row_end].fill(0);
         }
     }
@@ -92,17 +111,19 @@ impl RgbaCanvas {
         if w <= 0 || h <= 0 || color[3] == 0 {
             return;
         }
-        let x0 = x.max(0).min(self.width as i32);
-        let y0 = y.max(0).min(self.height as i32);
-        let x1 = (x + w).max(0).min(self.width as i32);
-        let y1 = (y + h).max(0).min(self.height as i32);
+        let max_w = self.width.min(i32::MAX as u32) as i32;
+        let max_h = self.height.min(i32::MAX as u32) as i32;
+        let x0 = x.clamp(0, max_w);
+        let y0 = y.clamp(0, max_h);
+        let x1 = x.saturating_add(w).clamp(0, max_w);
+        let y1 = y.saturating_add(h).clamp(0, max_h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
         if color[3] == 255 {
             for py in y0..y1 {
-                let row_start = ((py as u32 * self.width + x0 as u32) * 4) as usize;
-                let row_end = ((py as u32 * self.width + x1 as u32) * 4) as usize;
+                let row_start = ((py as usize) * (self.width as usize) + (x0 as usize)) * 4;
+                let row_end = ((py as usize) * (self.width as usize) + (x1 as usize)) * 4;
                 for px in self.data[row_start..row_end].as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&color);
                 }
@@ -306,8 +327,17 @@ impl RgbaCanvas {
         if src_w == 0 || src_h == 0 || self.width == 0 || self.height == 0 {
             return;
         }
-        let sx_start = (-dst_x).max(0) as u32;
-        let sy_start = (-dst_y).max(0) as u32;
+        let Some(src_expected) = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if src.len() < src_expected {
+            return;
+        }
+        let sx_start = dst_x.saturating_neg().max(0) as u32;
+        let sy_start = dst_y.saturating_neg().max(0) as u32;
         let dx_start = dst_x.max(0) as u32;
         let dy_start = dst_y.max(0) as u32;
         if sx_start >= src_w || sy_start >= src_h || dx_start >= self.width || dy_start >= self.height
@@ -316,13 +346,13 @@ impl RgbaCanvas {
         }
         let copy_w = (src_w - sx_start).min(self.width - dx_start);
         let copy_h = (src_h - sy_start).min(self.height - dy_start);
-        let row_bytes = (copy_w * 4) as usize;
+        let row_bytes = (copy_w as usize) * 4;
 
         if clear_src_first {
             // COMP_SRC: direct row memcpy (no per-pixel blending overhead)
             for row in 0..copy_h {
-                let s_off = (((sy_start + row) * src_w + sx_start) * 4) as usize;
-                let d_off = (((dy_start + row) * self.width + dx_start) * 4) as usize;
+                let s_off = (((sy_start + row) as usize) * (src_w as usize) + (sx_start as usize)) * 4;
+                let d_off = (((dy_start + row) as usize) * (self.width as usize) + (dx_start as usize)) * 4;
                 self.data[d_off..d_off + row_bytes]
                     .copy_from_slice(&src[s_off..s_off + row_bytes]);
             }
@@ -330,8 +360,8 @@ impl RgbaCanvas {
         }
 
         for row in 0..copy_h {
-            let s_off = (((sy_start + row) * src_w + sx_start) * 4) as usize;
-            let d_off = (((dy_start + row) * self.width + dx_start) * 4) as usize;
+            let s_off = (((sy_start + row) as usize) * (src_w as usize) + (sx_start as usize)) * 4;
+            let d_off = (((dy_start + row) as usize) * (self.width as usize) + (dx_start as usize)) * 4;
             let s_row = &src[s_off..s_off + row_bytes];
             let d_row = &mut self.data[d_off..d_off + row_bytes];
 
@@ -386,27 +416,35 @@ impl RgbaCanvas {
         let mut ch = h;
 
         if sx < 0 {
-            dx -= sx;
-            cw += sx;
+            dx = dx.saturating_sub(sx);
+            cw = cw.saturating_add(sx);
             sx = 0;
         }
         if sy < 0 {
-            dy -= sy;
-            ch += sy;
+            dy = dy.saturating_sub(sy);
+            ch = ch.saturating_add(sy);
             sy = 0;
         }
         if dx < 0 {
-            sx -= dx;
-            cw += dx;
+            sx = sx.saturating_sub(dx);
+            cw = cw.saturating_add(dx);
             dx = 0;
         }
         if dy < 0 {
-            sy -= dy;
-            ch += dy;
+            sy = sy.saturating_sub(dy);
+            ch = ch.saturating_add(dy);
             dy = 0;
         }
-        cw = cw.min(src.width as i32 - sx).min(self.width as i32 - dx);
-        ch = ch.min(src.height as i32 - sy).min(self.height as i32 - dy);
+        let src_w_i = src.width.min(i32::MAX as u32) as i32;
+        let src_h_i = src.height.min(i32::MAX as u32) as i32;
+        let dst_w_i = self.width.min(i32::MAX as u32) as i32;
+        let dst_h_i = self.height.min(i32::MAX as u32) as i32;
+        cw = cw
+            .min(src_w_i.saturating_sub(sx))
+            .min(dst_w_i.saturating_sub(dx));
+        ch = ch
+            .min(src_h_i.saturating_sub(sy))
+            .min(dst_h_i.saturating_sub(dy));
         if cw <= 0 || ch <= 0 {
             return;
         }
@@ -417,12 +455,12 @@ impl RgbaCanvas {
         let sy_u = sy as u32;
         let dx_u = dx as u32;
         let dy_u = dy as u32;
-        let row_bytes = (copy_w * 4) as usize;
+        let row_bytes = (copy_w as usize) * 4;
 
         if clear_dst_first {
             for row in 0..copy_h {
-                let s_off = (((sy_u + row) * src.width + sx_u) * 4) as usize;
-                let d_off = (((dy_u + row) * self.width + dx_u) * 4) as usize;
+                let s_off = (((sy_u + row) as usize) * (src.width as usize) + (sx_u as usize)) * 4;
+                let d_off = (((dy_u + row) as usize) * (self.width as usize) + (dx_u as usize)) * 4;
                 self.data[d_off..d_off + row_bytes]
                     .copy_from_slice(&src.data[s_off..s_off + row_bytes]);
             }
@@ -430,8 +468,8 @@ impl RgbaCanvas {
         }
 
         for row in 0..copy_h {
-            let s_off = (((sy_u + row) * src.width + sx_u) * 4) as usize;
-            let d_off = (((dy_u + row) * self.width + dx_u) * 4) as usize;
+            let s_off = (((sy_u + row) as usize) * (src.width as usize) + (sx_u as usize)) * 4;
+            let d_off = (((dy_u + row) as usize) * (self.width as usize) + (dx_u as usize)) * 4;
             let s_row = &src.data[s_off..s_off + row_bytes];
             let d_row = &mut self.data[d_off..d_off + row_bytes];
             if s_row.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {

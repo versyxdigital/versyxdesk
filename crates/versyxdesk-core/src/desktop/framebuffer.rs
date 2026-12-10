@@ -26,6 +26,11 @@ struct LayerSurface {
     pending_rects: Vec<PendingRect>,
 }
 
+const MAX_LAYERS: usize = 64;
+const MAX_PENDING_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_RECTS: usize = 4096;
+const MAX_LAYER_DIM: u32 = 4096;
+
 #[derive(Debug)]
 struct PendingImageStream {
     layer: i32,
@@ -33,6 +38,7 @@ struct PendingImageStream {
     x: i32,
     y: i32,
     chunks: Vec<Vec<u8>>,
+    total_bytes: usize,
 }
 
 pub struct DesktopFramebuffer {
@@ -115,8 +121,11 @@ impl DesktopFramebuffer {
         if self.layers.contains_key(&layer_id) {
             return;
         }
-        let w = width.unwrap_or(self.width).max(1);
-        let h = height.unwrap_or(self.height).max(1);
+        if layer_id != 0 && self.layers.len() >= MAX_LAYERS {
+            return;
+        }
+        let w = width.unwrap_or(self.width).clamp(1, MAX_LAYER_DIM);
+        let h = height.unwrap_or(self.height).clamp(1, MAX_LAYER_DIM);
         let canvas = if layer_id == 0 {
             RgbaCanvas::new_filled(w, h, [0, 0, 0, 255])
         } else {
@@ -132,8 +141,11 @@ impl DesktopFramebuffer {
     }
 
     fn resize_layer(&mut self, layer_id: i32, next_w: u32, next_h: u32) {
-        let w = next_w.clamp(1, 4096);
-        let h = next_h.clamp(1, 4096);
+        if layer_id != 0 && !self.layers.contains_key(&layer_id) && self.layers.len() >= MAX_LAYERS {
+            return;
+        }
+        let w = next_w.clamp(1, MAX_LAYER_DIM);
+        let h = next_h.clamp(1, MAX_LAYER_DIM);
         if let Some(existing) = self.layers.get(&layer_id)
             && existing.canvas.width == w && existing.canvas.height == h {
                 return;
@@ -197,6 +209,7 @@ impl DesktopFramebuffer {
                             x,
                             y,
                             chunks: Vec::new(),
+                            total_bytes: 0,
                         },
                     );
                 }
@@ -206,7 +219,12 @@ impl DesktopFramebuffer {
                 if let (Some(pending), Some(b64)) = (self.image_streams.get_mut(&stream_idx), instr.args.get(1))
                     && let Ok(decoded) = STANDARD.decode(b64).or_else(|_| STANDARD_NO_PAD.decode(b64.trim()))
                 {
-                    pending.chunks.push(decoded);
+                    if pending.total_bytes.saturating_add(decoded.len()) <= MAX_PENDING_IMAGE_BYTES {
+                        pending.total_bytes += decoded.len();
+                        pending.chunks.push(decoded);
+                    } else {
+                        self.image_streams.remove(&stream_idx);
+                    }
                 }
             }
             "end" => {
@@ -274,7 +292,9 @@ impl DesktopFramebuffer {
                 let h = instr.args.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 if w > 0 && h > 0 {
                     self.ensure_layer(layer, None, None);
-                    if let Some(surface) = self.layers.get_mut(&layer) {
+                    if let Some(surface) = self.layers.get_mut(&layer)
+                        && surface.pending_rects.len() < MAX_PENDING_RECTS
+                    {
                         surface.pending_rects.push(PendingRect { x, y, w, h });
                     }
                 }
@@ -318,13 +338,15 @@ impl DesktopFramebuffer {
                 let dst_y = instr.args.get(8).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
 
                 if src_w > 0 && src_h > 0 {
+                    let clamped_w = src_w.min(MAX_LAYER_DIM as i32);
+                    let clamped_h = src_h.min(MAX_LAYER_DIM as i32);
                     let clear_first = mask == 0x0c;
                     if src_layer == dst_layer {
                         if let Some(src_surface) = self.layers.get(&src_layer) {
-                            let mut snapshot = RgbaCanvas::new(src_w as u32, src_h as u32);
-                            snapshot.blit_from(&src_surface.canvas, src_x, src_y, src_w, src_h, 0, 0, true);
+                            let mut snapshot = RgbaCanvas::new(clamped_w as u32, clamped_h as u32);
+                            snapshot.blit_from(&src_surface.canvas, src_x, src_y, clamped_w, clamped_h, 0, 0, true);
                             if let Some(dst_surface) = self.layers.get_mut(&dst_layer) {
-                                dst_surface.canvas.blit_from(&snapshot, 0, 0, src_w, src_h, dst_x, dst_y, clear_first);
+                                dst_surface.canvas.blit_from(&snapshot, 0, 0, clamped_w, clamped_h, dst_x, dst_y, clear_first);
                             }
                         }
                     } else if self.layers.contains_key(&src_layer) {
@@ -337,8 +359,8 @@ impl DesktopFramebuffer {
                                 &src_surface.canvas,
                                 src_x,
                                 src_y,
-                                src_w,
-                                src_h,
+                                clamped_w,
+                                clamped_h,
                                 dst_x,
                                 dst_y,
                                 clear_first,

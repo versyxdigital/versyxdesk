@@ -137,11 +137,11 @@ pub fn render_viewport(
     let awaiting_agent = wb
         .active_run
         .as_ref()
-        .filter(|r| r.status == AgentRunStatus::AwaitingApproval);
+        .filter(|r| r.session_id == info.id && r.status == AgentRunStatus::AwaitingApproval);
     let running_agent = wb
         .active_run
         .as_ref()
-        .filter(|r| r.status == AgentRunStatus::Running);
+        .filter(|r| r.session_id == info.id && r.status == AgentRunStatus::Running);
     let pending_mcp = wb
         .mcp_activities
         .iter()
@@ -210,11 +210,14 @@ pub fn render_viewport(
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |= VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
-                if let (Some(cb), Some(s)) = (cb_down_l.get(), &this.active_session)
+                if let Some(cb) = cb_down_l.get()
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
-                    s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    this.update_hover_coords_now(rx, ry, cx);
+                    if let Some(ref s) = this.active_session {
+                        s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    }
                 }
             }),
         )
@@ -224,11 +227,14 @@ pub fn render_viewport(
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |=
                     VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
-                if let (Some(cb), Some(s)) = (cb_down_m.get(), &this.active_session)
+                if let Some(cb) = cb_down_m.get()
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
-                    s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    this.update_hover_coords_now(rx, ry, cx);
+                    if let Some(ref s) = this.active_session {
+                        s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    }
                 }
             }),
         )
@@ -238,11 +244,14 @@ pub fn render_viewport(
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |=
                     VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
-                if let (Some(cb), Some(s)) = (cb_down_r.get(), &this.active_session)
+                if let Some(cb) = cb_down_r.get()
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
-                    s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    this.update_hover_coords_now(rx, ry, cx);
+                    if let Some(ref s) = this.active_session {
+                        s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
+                    }
                 }
             }),
         )
@@ -291,7 +300,8 @@ pub fn render_viewport(
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                 if this.pressed_mouse_mask & bit != 0 {
                     this.pressed_mouse_mask &= !bit;
-                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session) {
+                    if let Some(ref s) = this.active_session {
+                        let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
                 }
@@ -303,7 +313,8 @@ pub fn render_viewport(
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                 if this.pressed_mouse_mask & bit != 0 {
                     this.pressed_mouse_mask &= !bit;
-                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session) {
+                    if let Some(ref s) = this.active_session {
+                        let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
                 }
@@ -315,7 +326,8 @@ pub fn render_viewport(
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                 if this.pressed_mouse_mask & bit != 0 {
                     this.pressed_mouse_mask &= !bit;
-                    if let (Some((rx, ry)), Some(s)) = (this.hover_coords, &this.active_session) {
+                    if let Some(ref s) = this.active_session {
+                        let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                     }
                 }
@@ -429,7 +441,13 @@ pub fn render_viewport(
             .inset_0(),
         );
 
-        let step = if tf.scale_x >= 0.55 { 100u32 } else { 200u32 };
+        let step = if tf.scale_x >= 0.55 {
+            100u32
+        } else if tf.scale_x >= 0.28 {
+            200u32
+        } else {
+            400u32
+        };
         let mut x_lbl = step;
         while x_lbl < remote_w {
             let left_px = x_lbl as f32 * tf.scale_x + 3.0;
@@ -516,11 +534,8 @@ pub fn render_viewport(
 
         let flip_left = cx_px > (tf.draw_w - 150.0).max(160.0);
         let top_clamped = (cy_px - 14.0).clamp(4.0, (tf.draw_h - 32.0).max(4.0));
-        let left_clamped = if flip_left {
-            (cx_px - 144.0).max(4.0)
-        } else {
-            (cx_px - 14.0).clamp(4.0, (tf.draw_w - 32.0).max(4.0))
-        };
+        let left_clamped = (cx_px - 14.0).clamp(4.0, (tf.draw_w - 32.0).max(4.0));
+        let right_clamped = (tf.draw_w - cx_px - 14.0).clamp(4.0, (tf.draw_w - 32.0).max(4.0));
 
         let reticle_dot = div()
             .size(px(28.))
@@ -550,19 +565,26 @@ pub fn render_viewport(
                 .child(label_text)
         });
 
-        let reticle_row = {
-            let base = div()
+        let reticle_row = if flip_left {
+            div()
+                .absolute()
+                .right(px(right_clamped))
+                .top(px(top_clamped))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children(reticle_lbl)
+                .child(reticle_dot)
+        } else {
+            div()
                 .absolute()
                 .left(px(left_clamped))
                 .top(px(top_clamped))
                 .flex()
                 .items_center()
-                .gap(px(6.));
-            if flip_left {
-                base.children(reticle_lbl).child(reticle_dot)
-            } else {
-                base.child(reticle_dot).children(reticle_lbl)
-            }
+                .gap(px(6.))
+                .child(reticle_dot)
+                .children(reticle_lbl)
         };
         frame_box = frame_box.child(reticle_row);
     }
@@ -620,6 +642,8 @@ pub fn render_viewport(
         .key_context("RemoteViewport")
         .relative()
         .size_full()
+        .flex()
+        .flex_col()
         .bg(theme::bg_stage())
         .overflow_hidden()
         .track_focus(&wb.viewport_focus)
@@ -629,8 +653,8 @@ pub fn render_viewport(
         .on_action(cx.listener(|this, _: &ViewportShiftTab, _, cx| {
             this.handle_viewport_tab(true, cx);
         }))
-        .on_key_down(cx.listener(|this, evt, _, cx| {
-            this.handle_viewport_key_down(evt, cx);
+        .on_key_down(cx.listener(|this, evt, window, cx| {
+            this.handle_viewport_key_down(evt, window, cx);
         }))
         .on_key_up(cx.listener(|this, evt, _, cx| {
             this.handle_viewport_key_up(evt, cx);
@@ -834,8 +858,8 @@ pub fn render_viewport(
                                             .text_color(theme::accent_fg())
                                             .cursor_pointer()
                                             .hover(|s| s.bg(theme::accent_solid_hover()))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.reconnect_active_session(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reconnect_active_session(window, cx);
                                             }))
                                             .child("Reconnect"),
                                     )
@@ -897,21 +921,7 @@ pub fn render_viewport(
                                 .child(focus_text),
                         ),
                 )
-                .when_some(wb.hover_coords, |row, (hx, hy)| {
-                    row.child(
-                        div()
-                            .px(px(9.))
-                            .py(px(4.))
-                            .rounded_md()
-                            .bg(rgba(0x0e0e0ee8))
-                            .border_1()
-                            .border_color(theme::border_hairline())
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(theme::TEXT_XS))
-                            .text_color(theme::text_muted())
-                            .child(format!("({hx}, {hy})")),
-                    )
-                }),
+                .child(wb.hover_coords_view.clone()),
         )
         // ---------------- PRIORITY SINGLE BOTTOM-RIGHT/CENTER ACTION BANNER ----------------
         // Priority order: Co-Pilot Approval > External MCP Approval > AI Active (eliminates stacking

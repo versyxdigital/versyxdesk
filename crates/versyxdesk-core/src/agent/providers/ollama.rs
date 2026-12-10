@@ -145,7 +145,18 @@ pub struct OllamaDiscoveryResult {
 
 pub async fn fetch_ollama_models(base_url_override: Option<&str>) -> OllamaDiscoveryResult {
     let cfg = CONFIG_STORE.get_config().providers.ollama;
-    let base_url = normalize_ollama_base_url(Some(base_url_override.unwrap_or(&cfg.base_url)));
+    let normalized = normalize_ollama_base_url(Some(base_url_override.unwrap_or(&cfg.base_url)));
+    let base_url = match crate::agent::validate_outbound_provider_url(&normalized) {
+        Ok(u) => u,
+        Err(err) => {
+            return OllamaDiscoveryResult {
+                reachable: false,
+                base_url: normalized,
+                models: vec![],
+                error: Some(err),
+            };
+        }
+    };
 
     let resp = match crate::agent::SHARED_HTTP
         .get(format!("{base_url}/api/tags"))
@@ -388,7 +399,8 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
 
 pub async fn pull_ollama_model(model: &str, base_url_override: Option<&str>) -> Result<Value, String> {
     let cfg = CONFIG_STORE.get_config().providers.ollama;
-    let base_url = normalize_ollama_base_url(Some(base_url_override.unwrap_or(&cfg.base_url)));
+    let normalized = normalize_ollama_base_url(Some(base_url_override.unwrap_or(&cfg.base_url)));
+    let base_url = crate::agent::validate_outbound_provider_url(&normalized)?;
     let resp = crate::agent::SHARED_HTTP
         .post(format!("{base_url}/api/pull"))
         .timeout(Duration::from_secs(600))
@@ -417,8 +429,12 @@ pub async fn pull_ollama_model(model: &str, base_url_override: Option<&str>) -> 
         }
         Ok(())
     };
+    const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024;
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Ollama pull stream error: {e}"))?;
+        if raw_buf.len().saturating_add(chunk.len()) > MAX_NDJSON_LINE_BYTES {
+            return Err("Ollama pull stream exceeded 1 MiB line buffer limit.".into());
+        }
         raw_buf.extend_from_slice(&chunk);
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();

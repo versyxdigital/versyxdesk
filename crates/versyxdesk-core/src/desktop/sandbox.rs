@@ -371,6 +371,9 @@ impl SandboxDesktopSession {
             }
             "clipboard" => {
                 let stream_idx = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                if self.incoming_clipboard.len() >= 16 && !self.incoming_clipboard.contains_key(&stream_idx) {
+                    self.incoming_clipboard.clear();
+                }
                 self.incoming_clipboard.insert(stream_idx, Vec::new());
                 self.send_to_client(encode_instruction_owned(
                     "ack",
@@ -378,15 +381,21 @@ impl SandboxDesktopSession {
                 ));
             }
             "blob" => {
+                const MAX_SANDBOX_CLIPBOARD_BYTES: usize = 1024 * 1024;
                 let stream_idx = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 if let (Some(buf), Some(b64)) = (self.incoming_clipboard.get_mut(&stream_idx), instr.args.get(1))
-                    && let Ok(bytes) = STANDARD.decode(b64) {
+                    && let Ok(bytes) = STANDARD.decode(b64)
+                {
+                    if buf.len().saturating_add(bytes.len()) <= MAX_SANDBOX_CLIPBOARD_BYTES {
                         buf.extend_from_slice(&bytes);
                         self.send_to_client(encode_instruction_owned(
                             "ack",
                             [stream_idx.to_string(), "OK".to_string(), "0".to_string()],
                         ));
+                    } else {
+                        self.incoming_clipboard.remove(&stream_idx);
                     }
+                }
             }
             "end" => {
                 let stream_idx = instr.args.first().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);

@@ -604,7 +604,13 @@ pub async fn execute_mcp_tool(
                 .and_then(|v| v.as_str())
                 .unwrap_or("list");
             let res = session
-                .track_mcp_call(name, &format!("Regions: {action}"), &summary, None, false, || async {
+                .track_mcp_call(
+                    name,
+                    &format!("Regions: {action}"),
+                    &summary,
+                    None,
+                    action != "list",
+                    || async {
                     match action {
                         "list" => {
                             let regions = CONFIG_STORE
@@ -713,6 +719,12 @@ pub async fn execute_mcp_tool(
                             let path = session
                                 .get_transferred_file_path(filename)
                                 .ok_or_else(|| format!("File not found or invalid path: {filename}"))?;
+                            let meta = tokio::fs::metadata(&path)
+                                .await
+                                .map_err(|e| format!("Failed reading file metadata: {e}"))?;
+                            if meta.len() > 25 * 1024 * 1024 {
+                                return Err("File exceeds maximum transfer read size of 25 MB.".into());
+                            }
                             let bytes = tokio::fs::read(&path)
                                 .await
                                 .map_err(|e| format!("Failed reading file: {e}"))?;

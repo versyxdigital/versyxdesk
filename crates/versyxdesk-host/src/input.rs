@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::types::MonitorInfo;
 
@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+const MAX_ACTIVE_KEYS: usize = 64;
+
 pub fn enable_per_monitor_dpi_awareness() {
     #[cfg(target_os = "windows")]
     unsafe {
@@ -26,18 +28,46 @@ pub fn enable_per_monitor_dpi_awareness() {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum InjectedKeyMode {
+    Scancode(bool, u8),
+    Unicode(char),
+}
+
+fn is_modifier_keysym(keysym: u32) -> bool {
+    matches!(
+        keysym,
+        0xFFE1 | 0xFFE2 | 0xFFE3 | 0xFFE4 | 0xFFE9 | 0xFFEA | 0xFE03 | 0xFFEB | 0xFFEC
+    )
+}
+
 #[derive(Default)]
 pub struct InputInjector {
     held_buttons: u8,
-    held_keys: HashSet<u32>,
-    held_ctrl: bool,
-    held_alt: bool,
-    held_win: bool,
+    active_keys: HashMap<u32, InjectedKeyMode>,
 }
 
 impl InputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn has_ctrl(&self) -> bool {
+        self.active_keys.contains_key(&0xFFE3) || self.active_keys.contains_key(&0xFFE4)
+    }
+
+    fn has_alt(&self) -> bool {
+        self.active_keys.contains_key(&0xFFE9)
+            || self.active_keys.contains_key(&0xFFEA)
+            || self.active_keys.contains_key(&0xFE03)
+    }
+
+    fn has_win(&self) -> bool {
+        self.active_keys.contains_key(&0xFFEB) || self.active_keys.contains_key(&0xFFEC)
+    }
+
+    fn has_shift(&self) -> bool {
+        self.active_keys.contains_key(&0xFFE1) || self.active_keys.contains_key(&0xFFE2)
     }
 
     pub fn inject_mouse(
@@ -62,24 +92,25 @@ impl InputInjector {
 
             let max_x = monitor.width.saturating_sub(1) as i32;
             let max_y = monitor.height.saturating_sub(1) as i32;
-            let gx = monitor.x + x.clamp(0, max_x);
-            let gy = monitor.y + y.clamp(0, max_y);
+            let gx = monitor.x.saturating_add(x.clamp(0, max_x));
+            let gy = monitor.y.saturating_add(y.clamp(0, max_y));
 
-            let denom_x = (vw - 1).max(1) as i64;
-            let denom_y = (vh - 1).max(1) as i64;
-            let abs_x = (((gx - vx) as i64 * 65535 + denom_x / 2) / denom_x).clamp(0, 65535) as i32;
-            let abs_y = (((gy - vy) as i64 * 65535 + denom_y / 2) / denom_y).clamp(0, 65535) as i32;
+            // Exact pixel-center inverse of Win32 virtual desktop mapping: floor(abs * vw / 65536) == gx - vx
+            let abs_x = ((((gx - vx) as i64) * 65536 + 32768) / (vw as i64)).clamp(0, 65535) as i32;
+            let abs_y = ((((gy - vy) as i64) * 65536 + 32768) / (vh as i64)).clamp(0, 65535) as i32;
 
             let next_mask = button_mask & 0x07;
             let changed = self.held_buttons ^ next_mask;
 
-            let mut inputs: Vec<INPUT> = Vec::with_capacity(6);
-            inputs.push(make_mouse_input(
+            let mut inputs = [INPUT::default(); 6];
+            let mut count = 0usize;
+            inputs[count] = make_mouse_input(
                 abs_x,
                 abs_y,
                 0,
                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            ));
+            );
+            count += 1;
 
             if (changed & 0x01) != 0 {
                 let flag = if (next_mask & 0x01) != 0 {
@@ -87,12 +118,13 @@ impl InputInjector {
                 } else {
                     MOUSEEVENTF_LEFTUP
                 };
-                inputs.push(make_mouse_input(
+                inputs[count] = make_mouse_input(
                     abs_x,
                     abs_y,
                     0,
                     flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ));
+                );
+                count += 1;
             }
             if (changed & 0x02) != 0 {
                 let flag = if (next_mask & 0x02) != 0 {
@@ -100,12 +132,13 @@ impl InputInjector {
                 } else {
                     MOUSEEVENTF_MIDDLEUP
                 };
-                inputs.push(make_mouse_input(
+                inputs[count] = make_mouse_input(
                     abs_x,
                     abs_y,
                     0,
                     flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ));
+                );
+                count += 1;
             }
             if (changed & 0x04) != 0 {
                 let flag = if (next_mask & 0x04) != 0 {
@@ -113,33 +146,36 @@ impl InputInjector {
                 } else {
                     MOUSEEVENTF_RIGHTUP
                 };
-                inputs.push(make_mouse_input(
+                inputs[count] = make_mouse_input(
                     abs_x,
                     abs_y,
                     0,
                     flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ));
+                );
+                count += 1;
             }
 
             if wheel_delta_y != 0 {
-                inputs.push(make_mouse_input(
+                inputs[count] = make_mouse_input(
                     0,
                     0,
                     wheel_delta_y as i32 as u32,
                     MOUSEEVENTF_WHEEL,
-                ));
+                );
+                count += 1;
             }
             if wheel_delta_x != 0 {
-                inputs.push(make_mouse_input(
+                inputs[count] = make_mouse_input(
                     0,
                     0,
                     wheel_delta_x as i32 as u32,
                     MOUSEEVENTF_HWHEEL,
-                ));
+                );
+                count += 1;
             }
 
             self.held_buttons = next_mask;
-            send_win32_inputs(&inputs);
+            send_win32_inputs(&inputs[..count]);
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -149,131 +185,144 @@ impl InputInjector {
     }
 
     pub fn inject_key(&mut self, keysym: u32, pressed: bool) {
-        match keysym {
-            0xFFE3 | 0xFFE4 => self.held_ctrl = pressed,
-            0xFFE9 | 0xFFEA | 0xFE03 => self.held_alt = pressed,
-            0xFFEB | 0xFFEC => self.held_win = pressed,
-            _ => {}
-        }
-
-        if pressed {
-            self.held_keys.insert(keysym);
-        } else {
-            self.held_keys.remove(&keysym);
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let modifier_chord = self.held_ctrl || self.held_alt || self.held_win;
-
-            // Use hardware scancodes for modifiers, special/nav/function keys, and Ctrl/Alt/Win chords.
+        let mode = if pressed {
+            // Compute injection mode BEFORE inserting so we know current modifier chord accurately.
+            let modifier_chord = self.has_ctrl() || self.has_alt() || self.has_win();
             let is_special = (0xFE00..=0xFFFF).contains(&keysym);
-            if (is_special || modifier_chord)
+            let is_shift_space = keysym == 0x0020 && self.has_shift();
+
+            let chosen = if (is_special || modifier_chord || is_shift_space)
                 && let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym)
             {
-                let mut flags = KEYEVENTF_SCANCODE;
-                if extended {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
-                }
-                if !pressed {
-                    flags |= KEYEVENTF_KEYUP;
-                }
-                let input = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: scancode as u16,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                };
-                send_win32_inputs(&[input]);
-                return;
-            }
+                Some(InjectedKeyMode::Scancode(extended, scancode))
+            } else if let Some(ch) = keysym_to_printable_char(keysym) {
+                Some(InjectedKeyMode::Unicode(ch))
+            } else {
+                keysym_to_rdp_scancode(keysym).map(|(ext, sc)| InjectedKeyMode::Scancode(ext, sc))
+            };
 
-            // Use layout-independent Unicode injection for printable characters (preserves UK/US/Intl punctuation).
-            if let Some(ch) = keysym_to_printable_char(keysym) {
-                let mut utf16 = [0u16; 2];
-                let encoded = ch.encode_utf16(&mut utf16);
-                let mut flags = KEYEVENTF_UNICODE;
-                if !pressed {
-                    flags |= KEYEVENTF_KEYUP;
-                }
-                let inputs: Vec<INPUT> = encoded
-                    .iter()
-                    .map(|&unit| INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: flags,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    })
-                    .collect();
-                send_win32_inputs(&inputs);
-                return;
+            if let Some(m) = chosen
+                && (self.active_keys.contains_key(&keysym) || self.active_keys.len() < MAX_ACTIVE_KEYS)
+            {
+                self.active_keys.insert(keysym, m);
             }
+            chosen
+        } else if let Some(recorded) = self.active_keys.remove(&keysym) {
+            // Release using the EXACT mode (Scancode vs Unicode) used on press, even if
+            // Ctrl/Alt/Win/Shift was released first.
+            Some(recorded)
+        } else {
+            // Unpaired key-up fallback
+            let is_special = (0xFE00..=0xFFFF).contains(&keysym);
+            if is_special
+                && let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym)
+            {
+                Some(InjectedKeyMode::Scancode(extended, scancode))
+            } else if let Some(ch) = keysym_to_printable_char(keysym) {
+                Some(InjectedKeyMode::Unicode(ch))
+            } else {
+                keysym_to_rdp_scancode(keysym).map(|(ext, sc)| InjectedKeyMode::Scancode(ext, sc))
+            }
+        };
 
-            // Final fallback to scancode mapping if available.
-            if let Some((extended, scancode)) = keysym_to_rdp_scancode(keysym) {
-                let mut flags = KEYEVENTF_SCANCODE;
-                if extended {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
-                }
-                if !pressed {
-                    flags |= KEYEVENTF_KEYUP;
-                }
-                let input = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: scancode as u16,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                };
-                send_win32_inputs(&[input]);
-            }
+        if let Some(m) = mode {
+            send_key_mode(m, pressed);
         }
     }
 
-    /// Release all held mouse buttons and keys so disconnect never leaves stuck modifiers.
+    /// Release all held mouse buttons and keys (non-modifiers first, then modifiers) so
+    /// disconnect or host shutdown never leaves stuck keys on Windows.
     pub fn release_all(&mut self) {
         #[cfg(target_os = "windows")]
         {
             if self.held_buttons != 0 {
-                let mut inputs = Vec::new();
+                let mut inputs = [INPUT::default(); 3];
+                let mut count = 0usize;
                 if (self.held_buttons & 0x01) != 0 {
-                    inputs.push(make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
+                    inputs[count] = make_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP);
+                    count += 1;
                 }
                 if (self.held_buttons & 0x02) != 0 {
-                    inputs.push(make_mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP));
+                    inputs[count] = make_mouse_input(0, 0, 0, MOUSEEVENTF_MIDDLEUP);
+                    count += 1;
                 }
                 if (self.held_buttons & 0x04) != 0 {
-                    inputs.push(make_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP));
+                    inputs[count] = make_mouse_input(0, 0, 0, MOUSEEVENTF_RIGHTUP);
+                    count += 1;
                 }
-                send_win32_inputs(&inputs);
+                send_win32_inputs(&inputs[..count]);
                 self.held_buttons = 0;
             }
         }
 
-        let keys: Vec<u32> = self.held_keys.drain().collect();
-        for ks in keys {
-            self.inject_key(ks, false);
+        let drained: Vec<(u32, InjectedKeyMode)> = self.active_keys.drain().collect();
+        for &(ks, mode) in &drained {
+            if !is_modifier_keysym(ks) {
+                send_key_mode(mode, false);
+            }
         }
-        self.held_ctrl = false;
-        self.held_alt = false;
-        self.held_win = false;
+        for &(ks, mode) in &drained {
+            if is_modifier_keysym(ks) {
+                send_key_mode(mode, false);
+            }
+        }
+    }
+}
+
+fn send_key_mode(mode: InjectedKeyMode, pressed: bool) {
+    #[cfg(target_os = "windows")]
+    match mode {
+        InjectedKeyMode::Scancode(extended, scancode) => {
+            let mut flags = KEYEVENTF_SCANCODE;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: scancode as u16,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            send_win32_inputs(&[input]);
+        }
+        InjectedKeyMode::Unicode(ch) => {
+            let mut utf16 = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut utf16);
+            let mut flags = KEYEVENTF_UNICODE;
+            if !pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let mut inputs = [INPUT::default(); 2];
+            for (slot, &unit) in inputs.iter_mut().zip(encoded.iter()) {
+                *slot = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+            }
+            send_win32_inputs(&inputs[..encoded.len()]);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (mode, pressed);
     }
 }
 

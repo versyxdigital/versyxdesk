@@ -35,11 +35,21 @@ impl HostClipboardSync {
 
     /// Writes text sent by a remote client to the local Windows clipboard without echoing it back.
     pub fn set_from_remote(&self, text: &str) {
+        const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+        let bounded: &str = if text.len() > MAX_CLIPBOARD_BYTES {
+            let mut end = MAX_CLIPBOARD_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
         let mut st = self.inner.lock().unwrap();
         if let Ok(mut cb) = arboard::Clipboard::new()
-            && cb.set_text(text.to_string()).is_ok()
+            && cb.set_text(bounded.to_string()).is_ok()
         {
-            st.last_text = Some(text.to_string());
+            st.last_text = Some(bounded.to_string());
             st.last_seq = current_clipboard_seq();
         }
     }

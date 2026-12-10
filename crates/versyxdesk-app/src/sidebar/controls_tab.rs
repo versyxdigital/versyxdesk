@@ -25,6 +25,11 @@ pub fn render_controls_tab(
     let saved_regions = &wb.active_host_regions;
     let guardrails = &wb.active_host_guardrails;
     let has_session = wb.active_session.is_some();
+    let is_native_session = wb
+        .active_session
+        .as_ref()
+        .map(|s| s.host.protocol == versyxdesk_core::types::HostProtocol::Native)
+        .unwrap_or(false);
     let has_recorded = !wb.recorded_actions.is_empty();
 
     // Custom blocked hotkeys not covered by the 3 standard presets (now viewable & removable!)
@@ -240,10 +245,14 @@ pub fn render_controls_tab(
                             ),
                     ),
                 )
-                // ---------------- 3. FILE TRANSFER (VERSYXDESK DRIVE) ----------------
+                // ---------------- 3. FILE TRANSFER ----------------
                 .child(
                     section_card(
-                        "File Transfer (VersyxDesk Drive)",
+                        if is_native_session {
+                            "File Transfer (Direct to PC)"
+                        } else {
+                            "File Transfer (Local Staging)"
+                        },
                         Some(
                             div()
                                 .id("ctrl-upload")
@@ -275,10 +284,12 @@ pub fn render_controls_tab(
                                     div()
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::text_dim())
-                                        .child(if has_session {
-                                            "Drop files onto the viewport or click + Upload (max 25 MB)."
+                                        .child(if is_native_session {
+                                            "Drop files onto the viewport or click + Upload — delivered directly to Desktop\\VersyxDesk Transfers (max 25 MB)."
+                                        } else if has_session {
+                                            "Drop files onto the viewport or click + Upload to stage locally for MCP / desktop_files (max 25 MB)."
                                         } else {
-                                            "Connect to a session to stage files."
+                                            "Connect to a session to transfer or stage files."
                                         }),
                                 )
                             })

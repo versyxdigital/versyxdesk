@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use tokio::sync::oneshot;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -52,19 +53,144 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _req| {
-            let Ok(s) = origin.to_str() else {
-                return false;
-            };
-            let Ok(url) = url::Url::parse(s) else {
-                return false;
-            };
-            matches!(url.scheme(), "http" | "https")
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            is_allowed_browser_origin(origin)
         }))
         .allow_methods(Any)
         .allow_headers(Any);
 
-    app.layer(cors)
+    app.layer(axum::middleware::from_fn(security_guard_middleware))
+        .layer(cors)
+}
+
+fn is_loopback_host_header(raw_host: &str) -> bool {
+    let h = raw_host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    let host_only = if h.starts_with('[') {
+        h.split(']').next().map(|s| format!("{s}]")).unwrap_or(h.clone())
+    } else {
+        h.split(':').next().unwrap_or("").to_string()
+    };
+    if matches!(host_only.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("VERSYXDESK_ALLOWED_HOSTS") {
+        for allowed in extra.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            if !allowed.is_empty() && (host_only == allowed || h == allowed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_allowed_browser_origin(origin: &HeaderValue) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(s) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("VERSYXDESK_ALLOWED_HOSTS") {
+        let lower = host.to_ascii_lowercase();
+        for allowed in extra.split(',').map(|a| a.trim().to_ascii_lowercase()) {
+            if !allowed.is_empty() && lower == allowed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Guards HTTP, MCP, and WebSocket endpoints against DNS rebinding, cross-site WebSocket
+/// hijacking (CSWSH), cross-site simple-POST CSRF, and optional bearer-token enforcement.
+async fn security_guard_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // 1. DNS Rebinding protection: verify Host header is loopback or explicitly allowlisted.
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let ok = host_val
+            .to_str()
+            .map(is_loopback_host_header)
+            .unwrap_or(false);
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Forbidden Host header (DNS rebinding protection)." })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Cross-site Origin check for state-changing HTTP methods & WebSocket upgrades.
+    let is_ws = req.uri().path().starts_with("/ws/");
+    let is_mutating = matches!(
+        *req.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::DELETE
+            | axum::http::Method::PATCH
+    );
+    if (is_ws || is_mutating)
+        && let Some(origin) = req.headers().get(header::ORIGIN)
+        && !is_allowed_browser_origin(origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-origin request blocked by VersyxDesk security policy." })),
+        )
+            .into_response();
+    }
+
+    // 3. Optional bearer token auth when VERSYXDESK_API_TOKEN is configured (recommended for non-loopback).
+    if let Ok(expected_token) = std::env::var("VERSYXDESK_API_TOKEN")
+        && !expected_token.is_empty()
+    {
+        let path = req.uri().path();
+        let needs_auth = path.starts_with("/api/") || path == "/mcp" || path.starts_with("/ws/");
+        if needs_auth && path != "/api/health" {
+            let provided = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+                .map(str::to_string)
+                .or_else(|| {
+                    req.uri().query().and_then(|q| {
+                        url::form_urlencoded::parse(q.as_bytes())
+                            .find(|(k, _)| k == "token")
+                            .map(|(_, v)| v.into_owned())
+                    })
+                });
+            let valid = provided
+                .as_deref()
+                .map(|p| {
+                    p.len() == expected_token.len()
+                        && bool::from(p.as_bytes().ct_eq(expected_token.as_bytes()))
+                })
+                .unwrap_or(false);
+            if !valid {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "Missing or invalid API bearer token." })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn nocache_pwa_middleware(
@@ -85,7 +211,7 @@ async fn nocache_pwa_middleware(
 }
 
 async fn health_handler() -> impl IntoResponse {
-    let active_sessions = SESSION_MANAGER.list_sessions().len();
+    let active_sessions = SESSION_MANAGER.session_count();
     let active_agent_run = AGENT_RUNNER.get_active_run().map(|run| {
         json!({
             "runId": run.run_id,
@@ -203,6 +329,21 @@ async fn mcp_post_handler(
     let query_session = q.session_id.as_deref();
 
     if let Some(arr) = body.as_array() {
+        const MAX_MCP_BATCH_LEN: usize = 32;
+        if arr.len() > MAX_MCP_BATCH_LEN {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("JSON-RPC batch exceeds maximum of {MAX_MCP_BATCH_LEN} requests.")
+                    }
+                })),
+            )
+                .into_response();
+        }
         let mut responses = Vec::new();
         for item in arr {
             if let Some(resp) = handle_mcp_json_rpc(item, header_session, query_session).await {
@@ -235,7 +376,9 @@ async fn ws_stream_handler(
         return (StatusCode::NOT_FOUND, "Session not found").into_response();
     };
 
-    ws.protocols(["versyxdesk"])
+    ws.max_message_size(2 * 1024 * 1024)
+        .max_frame_size(512 * 1024)
+        .protocols(["versyxdesk"])
         .on_upgrade(move |socket| handle_stream_ws(socket, session))
         .into_response()
 }
@@ -255,7 +398,7 @@ async fn handle_stream_ws(socket: WebSocket, session: std::sync::Arc<DesktopSess
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Text(txt) => {
-                if in_tx.send(txt.to_string()).is_err() {
+                if in_tx.send(txt.to_string()).await.is_err() {
                     break;
                 }
             }
@@ -275,7 +418,9 @@ async fn ws_events_handler(
         return (StatusCode::NOT_FOUND, "Session not found").into_response();
     };
 
-    ws.on_upgrade(move |socket| handle_events_ws(socket, session))
+    ws.max_message_size(2 * 1024 * 1024)
+        .max_frame_size(512 * 1024)
+        .on_upgrade(move |socket| handle_events_ws(socket, session))
         .into_response()
 }
 

@@ -41,15 +41,23 @@ pub fn render_host_modal(
             .p_6()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.host_modal_open = false;
+                    this.host_modal_error = None;
+                    if this.active_session.is_some() {
+                        window.focus(&this.viewport_focus);
+                    }
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.host_modal_open = false;
+                    this.host_modal_error = None;
+                    if this.active_session.is_some() {
+                        window.focus(&this.viewport_focus);
+                    }
                     cx.notify();
                 }),
             )
@@ -127,8 +135,12 @@ pub fn render_host_modal(
                                     .rounded_lg()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_white_06()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.host_modal_open = false;
+                                        this.host_modal_error = None;
+                                        if this.active_session.is_some() {
+                                            window.focus(&this.viewport_focus);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
@@ -524,9 +536,12 @@ pub fn render_host_modal(
                                     .text_color(theme::text_secondary())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_white_06()).text_color(theme::text_white()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.host_modal_open = false;
                                         this.host_modal_error = None;
+                                        if this.active_session.is_some() {
+                                            window.focus(&this.viewport_focus);
+                                        }
                                         cx.notify();
                                     }))
                                     .child("Cancel"),
@@ -546,8 +561,8 @@ pub fn render_host_modal(
                                     .text_color(theme::accent_fg())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::accent_solid_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_host_modal(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_host_modal(window, cx);
                                     }))
                                     .child(if is_edit {
                                         "Save Changes"
@@ -641,16 +656,20 @@ fn protocol_pill(
                     .port
                     .update(cx, |s, cx| s.set_value(default_port.to_string(), window, cx));
             }
-            if this.host_modal_edit_id.is_none() {
-                let placeholder = if proto == HostProtocol::Native {
-                    "VXD-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)"
+            let placeholder = if this.host_modal_edit_id.is_some() {
+                if proto == HostProtocol::Native {
+                    "Leave blank to keep saved access token"
                 } else {
-                    "Password"
-                };
-                this.host_modal_inputs
-                    .password
-                    .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
-            }
+                    "Leave blank to keep saved password"
+                }
+            } else if proto == HostProtocol::Native {
+                "VXD-XXXX-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)"
+            } else {
+                "Password"
+            };
+            this.host_modal_inputs
+                .password
+                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
             cx.notify();
         }))
         .child(label)

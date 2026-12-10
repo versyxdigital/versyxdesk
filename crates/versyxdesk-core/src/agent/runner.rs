@@ -29,7 +29,7 @@ pub struct AgentRunner {
     server_port: AtomicU16,
     active_run: Mutex<Option<AgentRunState>>,
     history: Mutex<Vec<AgentRunState>>,
-    abort_tx: Mutex<Option<watch::Sender<bool>>>,
+    abort_tx: Mutex<Option<(String, watch::Sender<bool>)>>,
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 }
 
@@ -72,7 +72,7 @@ impl AgentRunner {
     }
 
     pub fn stop_run(&self) -> Option<AgentRunState> {
-        if let Some(tx) = self.abort_tx.lock().unwrap().take() {
+        if let Some((_, tx)) = self.abort_tx.lock().unwrap().take() {
             let _ = tx.send(true);
         }
         for (_, tx) in self.pending_approvals.lock().unwrap().drain() {
@@ -153,7 +153,7 @@ impl AgentRunner {
                         .into(),
                 );
             }
-            *self.abort_tx.lock().unwrap() = Some(abort_tx);
+            *self.abort_tx.lock().unwrap() = Some((run_state.run_id.clone(), abort_tx));
             *active = Some(run_state.clone());
         }
 
@@ -172,7 +172,15 @@ impl AgentRunner {
     }
 
     fn sync_run(&self, session: &DesktopSession, run: &AgentRunState) {
-        *self.active_run.lock().unwrap() = Some(run.clone());
+        let mut active = self.active_run.lock().unwrap();
+        // Guard against a stopped Run #1 overwriting a newly started Run #2
+        if let Some(ref current) = *active
+            && current.run_id != run.run_id
+        {
+            return;
+        }
+        *active = Some(run.clone());
+        drop(active);
         session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: run.clone() });
     }
 
@@ -182,7 +190,14 @@ impl AgentRunner {
         } else {
             run.steps.push(step.clone());
         }
-        *self.active_run.lock().unwrap() = Some(run.clone());
+        let mut active = self.active_run.lock().unwrap();
+        if let Some(ref current) = *active
+            && current.run_id != run.run_id
+        {
+            return;
+        }
+        *active = Some(run.clone());
+        drop(active);
         session.broadcast_event(SessionStreamEvent::AgentStepUpdate {
             run_id: run.run_id.clone(),
             step,
@@ -639,10 +654,28 @@ impl AgentRunner {
         switched_mode: bool,
         prev_mode: ControlMode,
     ) {
-        if switched_mode && session.get_info().control_mode == ControlMode::Autonomous {
+        let is_still_current = self
+            .active_run
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.run_id == run.run_id)
+            .unwrap_or(true);
+        if is_still_current
+            && switched_mode
+            && session.get_info().control_mode == ControlMode::Autonomous
+        {
             session.set_control_mode(prev_mode);
         }
-        *self.abort_tx.lock().unwrap() = None;
+        {
+            let mut abort_guard = self.abort_tx.lock().unwrap();
+            if abort_guard
+                .as_ref()
+                .is_some_and(|(id, _)| id == &run.run_id)
+            {
+                *abort_guard = None;
+            }
+        }
         self.sync_run(session, run);
         self.push_history_stripped(run);
     }
@@ -661,11 +694,14 @@ impl Drop for RunCleanupGuard {
         if self.finished {
             return;
         }
-        if self.switched_mode && self.session.get_info().control_mode == ControlMode::Autonomous {
-            self.session.set_control_mode(self.prev_mode);
-        }
-        if let Ok(mut abort_guard) = AGENT_RUNNER.abort_tx.lock() {
+        let mut is_current = false;
+        if let Ok(mut abort_guard) = AGENT_RUNNER.abort_tx.lock()
+            && abort_guard
+                .as_ref()
+                .is_some_and(|(id, _)| id == &self.run_id)
+        {
             *abort_guard = None;
+            is_current = true;
         }
         if let Ok(mut active_guard) = AGENT_RUNNER.active_run.lock()
             && let Some(ref mut run) = *active_guard
@@ -675,6 +711,7 @@ impl Drop for RunCleanupGuard {
                 AgentRunStatus::Running | AgentRunStatus::AwaitingApproval | AgentRunStatus::Paused
             )
         {
+            is_current = true;
             run.status = AgentRunStatus::Error;
             run.ended_at = Some(Utc::now().to_rfc3339());
             run.pending_approval_step_id = None;
@@ -686,6 +723,12 @@ impl Drop for RunCleanupGuard {
             AGENT_RUNNER.push_history_stripped(&snapshot);
             self.session
                 .broadcast_event(SessionStreamEvent::AgentRunUpdate { run: snapshot });
+        }
+        if is_current
+            && self.switched_mode
+            && self.session.get_info().control_mode == ControlMode::Autonomous
+        {
+            self.session.set_control_mode(self.prev_mode);
         }
     }
 }

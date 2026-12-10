@@ -622,6 +622,15 @@ async fn upload_file(
         );
     }
 
+    if !content_type.starts_with("application/json") {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({
+                "error": "Expected Content-Type: application/json or multipart/form-data"
+            })),
+        );
+    }
+
     let bytes = match axum::body::to_bytes(req.into_body(), 36 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
@@ -692,6 +701,23 @@ async fn download_file(
     } else {
         safe_disp
     };
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.len() > 25 * 1024 * 1024 => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "File exceeds maximum transfer size of 25 MB." })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "File not found" })),
+            )
+                .into_response();
+        }
+        Ok(_) => {}
+    }
     match tokio::fs::read(&path).await {
         Ok(bytes) => (
             StatusCode::OK,

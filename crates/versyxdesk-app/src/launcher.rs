@@ -207,12 +207,14 @@ pub fn render_launcher(
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap(px(2.))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -221,6 +223,7 @@ pub fn render_launcher(
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .font_family(theme::MONO_FONT)
                                                                         .text_size(px(theme::TEXT_XS))
@@ -305,12 +308,14 @@ pub fn render_launcher(
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap(px(2.))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -319,6 +324,7 @@ pub fn render_launcher(
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .font_family(theme::MONO_FONT)
                                                                         .text_size(px(theme::TEXT_XS))
@@ -394,12 +400,14 @@ pub fn render_launcher(
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap(px(2.))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -408,12 +416,17 @@ pub fn render_launcher(
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .font_family(theme::MONO_FONT)
                                                                         .text_size(px(theme::TEXT_XS))
                                                                         .text_color(theme::text_muted())
                                                                         .child(if installed_harnesses.is_empty() {
-                                                                            "Scanning PATH…".to_string()
+                                                                            if wb.harnesses_scanned {
+                                                                                "None installed".to_string()
+                                                                            } else {
+                                                                                "Scanning PATH…".to_string()
+                                                                            }
                                                                         } else {
                                                                             installed_harnesses.join(", ")
                                                                         }),
@@ -554,6 +567,7 @@ pub fn render_launcher(
                                                                         )
                                                                         .child(
                                                                             div()
+                                                                                .w_full()
                                                                                 .truncate()
                                                                                 .font_family(theme::MONO_FONT)
                                                                                 .text_size(px(theme::TEXT_XS))
@@ -963,12 +977,14 @@ fn render_host_card(
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .flex()
                                 .flex_col()
                                 .min_w_0()
                                 .gap(px(2.))
                                 .child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .text_size(px(theme::TEXT_BASE))
                                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -977,6 +993,7 @@ fn render_host_card(
                                 )
                                 .child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_XS))
@@ -1026,8 +1043,8 @@ fn render_host_card(
                                 })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::rose_bg()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_delete_host(&hid_del, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_delete_host(&hid_del, window, cx);
                                 }))
                                 .child(if confirming_del {
                                     div()

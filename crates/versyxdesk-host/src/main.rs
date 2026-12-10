@@ -7,25 +7,36 @@ use crate::clipboard::HostClipboardSync;
 use crate::input::{InputInjector, enable_per_monitor_dpi_awareness};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AuthResultPayload, FileTransferAckPayload, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
-    NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage, ServerHelloPayload,
-    build_server_tls_config, encode_dirty_tile_from_rgba, load_or_generate_host_cert,
-    read_native_message, sanitize_native_filename, verify_auth_hmac, write_native_message,
+    AuthResultPayload, FileTransferAckPayload, MAX_PREAUTH_PACKET_BYTES, MonitorsChangedPayload,
+    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage,
+    ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message,
+    read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
+    write_native_message,
 };
 use versyxdesk_core::types::MonitorInfo;
+
+const MAX_PREAUTH_CONCURRENT: usize = 16;
+const MAX_AUTHENTICATED_CLIENTS: usize = 4;
+const AUTH_MAX_FAILURES: u32 = 5;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,20 +175,71 @@ fn resolve_host_data_dir() -> PathBuf {
 }
 
 fn generate_readable_token() -> String {
-    // Unambiguous Crockford-like alphabet (no 0/O/1/I/L)
+    // Unambiguous 31-character alphabet (no 0/O/1/I/L) with unbiased rejection sampling (80-bit entropy).
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-    let mut bytes = [0u8; 12];
-    rand::rng().fill_bytes(&mut bytes);
-    let chars: Vec<char> = bytes
-        .iter()
-        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+    const LIMIT: u8 = (256u16 - (256u16 % ALPHABET.len() as u16)) as u8; // 248 (exact multiple of 31)
+    let mut chars = [0u8; 16];
+    let mut filled = 0usize;
+    let mut rng = rand::rng();
+    let mut buf = [0u8; 32];
+    while filled < chars.len() {
+        rng.fill_bytes(&mut buf);
+        for &b in &buf {
+            if b < LIMIT {
+                chars[filled] = ALPHABET[(b as usize) % ALPHABET.len()];
+                filled += 1;
+                if filled == chars.len() {
+                    break;
+                }
+            }
+        }
+    }
+    let s = std::str::from_utf8(&chars).unwrap_or("23456789ABCDEFGH");
+    format!("VXD-{}-{}-{}-{}", &s[0..4], &s[4..8], &s[8..12], &s[12..16])
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut rand_suffix = [0u8; 6];
+    rand::rng().fill_bytes(&mut rand_suffix);
+    let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("versyxdesk"),
+        suffix_hex
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        // On Windows, `rename` may fail if target already exists; fall back to replace.
+        if target.exists() {
+            let _ = fs::remove_file(target);
+            if let Err(err2) = fs::rename(&tmp_path, target) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err2);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_client_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
         .collect();
-    format!(
-        "VXD-{}-{}-{}",
-        chars[0..4].iter().collect::<String>(),
-        chars[4..8].iter().collect::<String>(),
-        chars[8..12].iter().collect::<String>(),
-    )
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "client".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<HostAgentConfig> {
@@ -209,9 +271,22 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         cfg.token = generate_readable_token();
         dirty = true;
     }
+    if let Ok(env_token) = std::env::var("VERSYXDESK_HOST_TOKEN") {
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            cfg.token = trimmed.to_string();
+        }
+    }
     if let Some(ref token) = cli.token {
-        cfg.token = token.clone();
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--token / --password cannot be empty or whitespace-only.");
+        }
+        cfg.token = trimmed.to_string();
         dirty = true;
+    }
+    if cfg.token.trim().is_empty() {
+        anyhow::bail!("Host access token cannot be empty.");
     }
     if let Some(ref bind) = cli.bind {
         cfg.bind = bind.clone();
@@ -231,7 +306,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
     }
 
     if dirty && let Ok(json) = serde_json::to_string_pretty(&cfg) {
-        let _ = fs::write(&cfg_path, json);
+        let _ = atomic_write_file(&cfg_path, json.as_bytes());
     }
 
     Ok(cfg)
@@ -269,48 +344,98 @@ fn default_transfers_dir(data_dir: &Path, cfg: &HostAgentConfig) -> PathBuf {
     fallback
 }
 
+struct AuthAttemptState {
+    failures: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct AuthRateLimiter {
+    entries: HashMap<IpAddr, AuthAttemptState>,
+}
+
+impl AuthRateLimiter {
+    fn check_locked(&mut self, ip: IpAddr) -> Option<Duration> {
+        let now = Instant::now();
+        if let Some(st) = self.entries.get_mut(&ip)
+            && let Some(until) = st.locked_until
+        {
+            if now < until {
+                return Some(until.duration_since(now));
+            }
+            st.locked_until = None;
+            st.failures = 0;
+            st.window_start = now;
+        }
+        None
+    }
+
+    fn record_failure(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        if self.entries.len() > 256 {
+            self.entries.retain(|_, st| {
+                st.locked_until.is_some_and(|u| now < u)
+                    || now.duration_since(st.window_start) < AUTH_FAILURE_WINDOW
+            });
+        }
+        let st = self.entries.entry(ip).or_insert(AuthAttemptState {
+            failures: 0,
+            window_start: now,
+            locked_until: None,
+        });
+        if now.duration_since(st.window_start) >= AUTH_FAILURE_WINDOW {
+            st.failures = 0;
+            st.window_start = now;
+        }
+        st.failures = st.failures.saturating_add(1);
+        if st.failures >= AUTH_MAX_FAILURES {
+            st.locked_until = Some(now + AUTH_LOCKOUT_DURATION);
+            return true;
+        }
+        false
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+}
+
 struct SharedHostState {
     host_name: String,
     access_token: String,
+    cert_sha256: [u8; 32],
     fps: u32,
     default_monitor: u32,
     transfers_dir: PathBuf,
     input: Mutex<InputInjector>,
     clipboard: HostClipboardSync,
+    clipboard_tx: broadcast::Sender<String>,
     active_clients: AtomicU64,
+    preauth_sem: Arc<Semaphore>,
+    client_sem: Arc<Semaphore>,
+    auth_limiter: Mutex<AuthRateLimiter>,
 }
 
-/// Non-blocking log writer that writes to `<data_dir>/host.log` AND sends to a dedicated
-/// background stdout thread via `try_send`. This guarantees Windows Console Quick-Edit text
-/// selection (e.g. highlighting the Access Token to copy it) can NEVER freeze Tokio or DXGI!
+/// Non-blocking log writer that forwards log bytes over a bounded channel to a single dedicated
+/// background thread which handles BOTH `<data_dir>/host.log` (with 10 MiB rotation) AND stdout.
+/// This guarantees neither disk I/O nor Windows Console Quick-Edit selection can ever stall Tokio or DXGI!
 #[derive(Clone)]
 struct NonBlockingHostLogMakeWriter {
-    file: Arc<Mutex<Option<fs::File>>>,
-    stdout_tx: std_mpsc::SyncSender<Vec<u8>>,
+    log_tx: std_mpsc::SyncSender<Vec<u8>>,
 }
 
 struct NonBlockingHostLogWriter {
-    file: Arc<Mutex<Option<fs::File>>>,
-    stdout_tx: std_mpsc::SyncSender<Vec<u8>>,
+    log_tx: std_mpsc::SyncSender<Vec<u8>>,
 }
 
 impl Write for NonBlockingHostLogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut guard) = self.file.lock()
-            && let Some(ref mut f) = *guard
-        {
-            let _ = f.write_all(buf);
-        }
-        let _ = self.stdout_tx.try_send(buf.to_vec());
+        let _ = self.log_tx.try_send(buf.to_vec());
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Ok(mut guard) = self.file.lock()
-            && let Some(ref mut f) = *guard
-        {
-            let _ = f.flush();
-        }
         Ok(())
     }
 }
@@ -320,8 +445,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingHostLogMakeWrite
 
     fn make_writer(&'a self) -> Self::Writer {
         NonBlockingHostLogWriter {
-            file: self.file.clone(),
-            stdout_tx: self.stdout_tx.clone(),
+            log_tx: self.log_tx.clone(),
         }
     }
 }
@@ -329,24 +453,45 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingHostLogMakeWrite
 fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
     let _ = fs::create_dir_all(data_dir);
     let log_path = data_dir.join("host.log");
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .ok();
+    let log_path_bg = log_path.clone();
     let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(512);
     std::thread::spawn(move || {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path_bg)
+            .ok();
+        let mut written_bytes = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         let stdout = std::io::stdout();
         while let Ok(chunk) = rx.recv() {
+            if written_bytes.saturating_add(chunk.len() as u64) > MAX_LOG_FILE_BYTES {
+                drop(file.take());
+                let rotated = log_path_bg.with_extension("log.1");
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(&log_path_bg, &rotated);
+                file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path_bg)
+                    .ok();
+                written_bytes = 0;
+            }
+            if let Some(ref mut f) = file
+                && f.write_all(&chunk).is_ok()
+            {
+                written_bytes = written_bytes.saturating_add(chunk.len() as u64);
+            }
             let mut lock = stdout.lock();
             let _ = lock.write_all(&chunk);
             let _ = lock.flush();
         }
     });
-    let make_writer = NonBlockingHostLogMakeWriter {
-        file: Arc::new(Mutex::new(file)),
-        stdout_tx: tx,
-    };
+    let make_writer = NonBlockingHostLogMakeWriter { log_tx: tx };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -377,6 +522,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (cert_der, key_der, cert_fp) = load_or_generate_host_cert(&data_dir)
         .map_err(|e| anyhow::anyhow!("TLS certificate setup failed: {e}"))?;
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
     let tls_cfg = build_server_tls_config(cert_der, key_der)
         .map_err(|e| anyhow::anyhow!("TLS server config failed: {e}"))?;
     let acceptor = TlsAcceptor::from(tls_cfg);
@@ -411,16 +557,41 @@ async fn main() -> anyhow::Result<()> {
     println!("  Press Ctrl+C to stop.");
     println!();
 
+    let (clipboard_tx, _) = broadcast::channel::<String>(16);
     let shared = Arc::new(SharedHostState {
         host_name,
         access_token: cfg.token,
+        cert_sha256,
         fps: cfg.fps,
         default_monitor: cli.monitor,
         transfers_dir,
         input: Mutex::new(InputInjector::new()),
         clipboard: HostClipboardSync::new(),
+        clipboard_tx,
         active_clients: AtomicU64::new(0),
+        preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_CONCURRENT)),
+        client_sem: Arc::new(Semaphore::new(MAX_AUTHENTICATED_CLIENTS)),
+        auth_limiter: Mutex::new(AuthRateLimiter::default()),
     });
+
+    // Single shared blocking clipboard watcher so multiple clients all receive local clipboard
+    // updates without racing `poll_local_change()` and without calling Win32 OpenClipboard on Tokio.
+    let host_shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let clip_shared = shared.clone();
+        let clip_stop = host_shutdown.clone();
+        std::thread::spawn(move || {
+            while !clip_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                if clip_shared.active_clients.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                if let Some(text) = clip_shared.clipboard.poll_local_change() {
+                    let _ = clip_shared.clipboard_tx.send(text);
+                }
+            }
+        });
+    }
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -429,15 +600,24 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {
             _ = &mut ctrl_c => {
                 tracing::info!("Shutting down VersyxDesk Native Host...");
+                host_shutdown.store(true, Ordering::SeqCst);
+                if let Ok(mut inp) = shared.input.lock() {
+                    inp.release_all();
+                }
                 break;
             }
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
+                        let Ok(preauth_permit) = shared.preauth_sem.clone().try_acquire_owned() else {
+                            tracing::warn!("Dropping {peer}: pre-auth connection limit reached");
+                            drop(stream);
+                            continue;
+                        };
                         let acceptor_c = acceptor.clone();
                         let shared_c = shared.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = handle_client(stream, peer, acceptor_c, shared_c).await {
+                            if let Err(err) = handle_client(stream, peer, acceptor_c, shared_c, preauth_permit).await {
                                 tracing::warn!("Client {peer} disconnected: {err}");
                             }
                         });
@@ -458,14 +638,23 @@ async fn handle_client(
     peer: SocketAddr,
     acceptor: TlsAcceptor,
     shared: Arc<SharedHostState>,
+    preauth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), String> {
+    if let Some(remaining) = shared.auth_limiter.lock().unwrap().check_locked(peer.ip()) {
+        return Err(format!(
+            "Rate limited after repeated auth failures ({}s remaining)",
+            remaining.as_secs().max(1)
+        ));
+    }
+
     let _ = stream.set_nodelay(true);
     let tls_stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
         .await
         .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
 
-    let (mut reader, mut writer) = tokio::io::split(tls_stream);
+    let (read_half, mut writer) = tokio::io::split(tls_stream);
+    let mut reader = BufReader::with_capacity(64 * 1024, read_half);
 
     // Enumerate monitors and choose initial monitor
     let initial_monitors = enumerate_monitors();
@@ -491,35 +680,97 @@ async fn handle_client(
     )
     .await?;
 
-    // 2. Read ClientAuth & verify constant-time HMAC-SHA256
-    let auth_msg = tokio::time::timeout(Duration::from_secs(10), read_native_message(&mut reader))
-        .await
-        .map_err(|_| "Timed out waiting for ClientAuth".to_string())??;
+    // 2. Read ClientAuth with strict 8 KiB pre-auth cap & verify channel-bound V2 HMAC-SHA256
+    let auth_msg = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for ClientAuth".to_string())??;
 
     let client_auth = match auth_msg {
         NativeMessage::ClientAuth(c) => c,
         other => return Err(format!("Expected ClientAuth, got {other:?}")),
     };
+    let safe_client_name = sanitize_client_name(&client_auth.client_name);
 
-    if !verify_auth_hmac(&shared.access_token, &nonce, &client_auth.hmac_sha256) {
-        tracing::warn!("Rejected client {peer} ({}): invalid access token", client_auth.client_name);
+    if client_auth.client_nonce == [0u8; 32] {
+        tracing::warn!(
+            "Rejected client {peer} ({safe_client_name}): missing or zero client_nonce (v{NATIVE_PROTOCOL_VERSION} mutual auth required)"
+        );
+        let _ = write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: false,
+                message: format!(
+                    "VersyxDesk Native v{NATIVE_PROTOCOL_VERSION} mutual auth required. Update your VersyxDesk client."
+                ),
+                server_hmac: [0u8; 32],
+            }),
+        )
+        .await;
+        return Err("Missing or invalid client nonce".into());
+    }
+
+    if !verify_client_auth_hmac(
+        &shared.access_token,
+        &shared.cert_sha256,
+        &nonce,
+        &client_auth.client_nonce,
+        &client_auth.hmac_sha256,
+    ) {
+        let locked = shared.auth_limiter.lock().unwrap().record_failure(peer.ip());
+        tracing::warn!(
+            "Rejected client {peer} ({safe_client_name}): invalid access token{}",
+            if locked { " (IP temporarily locked out)" } else { "" }
+        );
         tokio::time::sleep(Duration::from_millis(350)).await;
         let _ = write_native_message(
             &mut writer,
             &NativeMessage::AuthResult(AuthResultPayload {
                 ok: false,
                 message: "Invalid VersyxDesk host access token/password.".into(),
+                server_hmac: [0u8; 32],
             }),
         )
         .await;
         return Err("Authentication failed".into());
     }
 
+    shared.auth_limiter.lock().unwrap().record_success(peer.ip());
+
+    // Acquire authenticated client slot before completing handshake
+    let _client_permit = match shared.client_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: false,
+                    message: format!(
+                        "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
+                    ),
+                    server_hmac: [0u8; 32],
+                }),
+            )
+            .await;
+            return Err("Max authenticated clients reached".into());
+        }
+    };
+    drop(preauth_permit);
+
+    let server_hmac = compute_server_auth_hmac(
+        &shared.access_token,
+        &shared.cert_sha256,
+        &nonce,
+        &client_auth.client_nonce,
+    );
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
             ok: true,
             message: "Authenticated".into(),
+            server_hmac,
         }),
     )
     .await?;
@@ -527,21 +778,33 @@ async fn handle_client(
     let quality = client_auth.preferred_quality.clamp(40, 95);
     let client_num = shared.active_clients.fetch_add(1, Ordering::SeqCst) + 1;
     tracing::info!(
-        "Client {peer} ({}) authenticated [active clients: {client_num}]",
-        client_auth.client_name
+        "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
     );
 
-    let (tx, mut rx) = mpsc::channel::<NativeMessage>(16);
+    // Dual priority outbound queues: high-priority control packets never stall behind video frames!
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<NativeMessage>(2);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let active_monitor_idx = Arc::new(AtomicU32::new(initial_mon.info.index));
     let active_monitor_info = Arc::new(Mutex::new(initial_mon.info.clone()));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
 
-    // Task A: Outbound TLS writer
+    // Task A: Outbound TLS writer (biased select prioritizes control messages over video frames)
     let writer_shutdown = shutdown_tx.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                opt = ctrl_rx.recv() => match opt {
+                    Some(m) => m,
+                    None => break,
+                },
+                opt = frame_rx.recv() => match opt {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             if let Err(err) = write_native_message(&mut writer, &msg).await {
                 tracing::debug!("Write error to {peer}: {err}");
                 break;
@@ -551,7 +814,8 @@ async fn handle_client(
     });
 
     // Task B: Blocking DXGI / GDI capture loop
-    let cap_tx = tx.clone();
+    let cap_frame_tx = frame_tx.clone();
+    let cap_ctrl_tx = ctrl_tx.clone();
     let cap_shutdown = shutdown_rx.clone();
     let cap_mon_idx = active_monitor_idx.clone();
     let cap_mon_info = active_monitor_info.clone();
@@ -559,7 +823,8 @@ async fn handle_client(
     let target_fps = shared.fps.clamp(5, 120);
     let capture_task = tokio::task::spawn_blocking(move || {
         run_capture_thread(
-            cap_tx,
+            cap_frame_tx,
+            cap_ctrl_tx,
             cap_shutdown,
             cap_mon_idx,
             cap_mon_info,
@@ -569,12 +834,11 @@ async fn handle_client(
         );
     });
 
-    // Task C: Local Windows clipboard watcher
-    let clip_tx = tx.clone();
+    // Task C: Per-client subscriber to the single shared local Windows clipboard broadcast
+    let clip_ctrl_tx = ctrl_tx.clone();
     let mut clip_shutdown = shutdown_rx.clone();
-    let clip_sync = shared.clipboard.clone();
+    let mut clip_rx = shared.clipboard_tx.subscribe();
     let clip_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
                 _ = clip_shutdown.changed() => {
@@ -582,9 +846,13 @@ async fn handle_client(
                         break;
                     }
                 }
-                _ = tick.tick() => {
-                    if let Some(text) = clip_sync.poll_local_change() {
-                        let _ = clip_tx.try_send(NativeMessage::ClipboardUpdate(text));
+                res = clip_rx.recv() => {
+                    match res {
+                        Ok(text) => {
+                            let _ = clip_ctrl_tx.try_send(NativeMessage::ClipboardUpdate(text));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
@@ -596,7 +864,7 @@ async fn handle_client(
     let reader_mon_idx = active_monitor_idx.clone();
     let reader_mon_info = active_monitor_info.clone();
     let reader_keyframe = keyframe_flag.clone();
-    let reader_tx = tx.clone();
+    let reader_ctrl_tx = ctrl_tx.clone();
     let reader_shutdown_tx = shutdown_tx.clone();
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
@@ -622,7 +890,8 @@ async fn handle_client(
                     reader_shared.input.lock().unwrap().inject_key(keysym, pressed);
                 }
                 Ok(NativeMessage::ClipboardSet(text)) => {
-                    reader_shared.clipboard.set_from_remote(&text);
+                    let cb = reader_shared.clipboard.clone();
+                    let _ = tokio::task::spawn_blocking(move || cb.set_from_remote(&text)).await;
                 }
                 Ok(NativeMessage::SelectMonitor(monitor_index)) => {
                     reader_mon_idx.store(monitor_index, Ordering::SeqCst);
@@ -632,11 +901,21 @@ async fn handle_client(
                     reader_keyframe.store(true, Ordering::SeqCst);
                 }
                 Ok(NativeMessage::FileUpload { filename, data }) => {
-                    let ack = save_incoming_file(&reader_shared.transfers_dir, &filename, &data);
-                    let _ = reader_tx.send(NativeMessage::FileTransferAck(ack)).await;
+                    let dir = reader_shared.transfers_dir.clone();
+                    let ack = tokio::task::spawn_blocking(move || {
+                        save_incoming_file(&dir, &filename, &data)
+                    })
+                    .await
+                    .unwrap_or_else(|e| FileTransferAckPayload {
+                        filename: "upload".into(),
+                        ok: false,
+                        saved_path: None,
+                        error: Some(format!("File save task failed: {e}")),
+                    });
+                    let _ = reader_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                 }
                 Ok(NativeMessage::Ping(seq)) => {
-                    let _ = reader_tx.try_send(NativeMessage::Pong(seq));
+                    let _ = reader_ctrl_tx.try_send(NativeMessage::Pong(seq));
                 }
                 Ok(_) => {}
                 Err(err) => break Some(err),
@@ -664,7 +943,8 @@ async fn handle_client(
 
     // Clean teardown: stop capture/clipboard/writer and release any held keys or mouse buttons!
     let _ = shutdown_tx.send(true);
-    drop(tx);
+    drop(ctrl_tx);
+    drop(frame_tx);
     shared.input.lock().unwrap().release_all();
     let _ = capture_task.await;
     clip_task.abort();
@@ -698,7 +978,28 @@ fn save_incoming_file(dir: &Path, raw_filename: &str, data: &[u8]) -> FileTransf
         };
     }
     let target = dir.join(&clean);
-    match fs::write(&target, data) {
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return FileTransferAckPayload {
+            filename: clean,
+            ok: false,
+            saved_path: None,
+            error: Some("Refusing to overwrite symlink or directory in transfers folder.".into()),
+        };
+    }
+    if let (Ok(canon_dir), Some(parent)) = (fs::canonicalize(dir), target.parent())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent != canon_dir
+    {
+        return FileTransferAckPayload {
+            filename: clean,
+            ok: false,
+            saved_path: None,
+            error: Some("Resolved transfer target outside configured transfers directory.".into()),
+        };
+    }
+    match atomic_write_file(&target, data) {
         Ok(()) => {
             tracing::info!("Saved incoming file ({} bytes) -> {}", data.len(), target.display());
             FileTransferAckPayload {
@@ -738,8 +1039,10 @@ fn pick_monitor(monitors: &[EnumeratedMonitor], requested: u32) -> EnumeratedMon
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
-    tx: mpsc::Sender<NativeMessage>,
+    frame_tx: mpsc::Sender<NativeMessage>,
+    ctrl_tx: mpsc::Sender<NativeMessage>,
     shutdown_rx: watch::Receiver<bool>,
     active_monitor_idx: Arc<AtomicU32>,
     active_monitor_info: Arc<Mutex<MonitorInfo>>,
@@ -747,7 +1050,9 @@ fn run_capture_thread(
     fps: u32,
     quality: u8,
 ) {
-    let frame_timeout_ms = (1000 / fps.max(1)).clamp(8, 50);
+    let target_fps = fps.clamp(5, 120);
+    let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
+    let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
     let mut monitors = enumerate_monitors();
     let mut current_idx = active_monitor_idx.load(Ordering::SeqCst);
     let mut current_mon = pick_monitor(&monitors, current_idx);
@@ -755,12 +1060,22 @@ fn run_capture_thread(
     *active_monitor_info.lock().unwrap() = current_mon.info.clone();
 
     let mut capturer = DesktopCapturer::open(&current_mon);
-    let mut last_dxgi_retry = std::time::Instant::now();
+    let mut last_dxgi_retry = Instant::now();
     let mut dxgi_disabled_for_format = false;
     let mut frame_seq: u64 = 0;
     let mut paused_notice_sent = false;
+    let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() {
+        // Real FPS pacer so 144Hz/240Hz displays never spin past target FPS
+        let now = Instant::now();
+        if now < next_frame_deadline && !keyframe_flag.load(Ordering::Relaxed) {
+            let wait = (next_frame_deadline - now).min(Duration::from_millis(25));
+            std::thread::sleep(wait);
+            continue;
+        }
+        next_frame_deadline = Instant::now() + frame_interval;
+
         // Check if client requested a different monitor
         let wanted_idx = active_monitor_idx.load(Ordering::SeqCst);
         if wanted_idx != current_idx {
@@ -780,7 +1095,7 @@ fn run_capture_thread(
                 width: current_mon.info.width,
                 height: current_mon.info.height,
             });
-            if tx.blocking_send(msg).is_err() {
+            if ctrl_tx.blocking_send(msg).is_err() {
                 break;
             }
         }
@@ -790,7 +1105,7 @@ fn run_capture_thread(
             && capturer.backend_name() == "GDI"
             && last_dxgi_retry.elapsed() >= Duration::from_secs(5)
         {
-            last_dxgi_retry = std::time::Instant::now();
+            last_dxgi_retry = Instant::now();
             monitors = enumerate_monitors();
             current_mon = pick_monitor(&monitors, current_idx);
             let upgraded = DesktopCapturer::open_quiet(&current_mon);
@@ -809,7 +1124,7 @@ fn run_capture_thread(
         let next_seq = frame_seq.wrapping_add(1);
 
         match capturer.capture_frame(next_seq, frame_timeout_ms, quality, force_kf) {
-            Ok(Some((payload, is_keyframe))) => {
+            Ok(Some((payload, _is_keyframe))) => {
                 if paused_notice_sent {
                     tracing::info!(
                         "Desktop capture resumed ({} {}×{})",
@@ -820,22 +1135,11 @@ fn run_capture_thread(
                     paused_notice_sent = false;
                 }
                 frame_seq = next_seq;
-                // Keep backpressure tight: if writer channel is full on an incremental frame,
-                // mark keyframe needed on next tick or wait briefly so latency never accumulates.
-                if is_keyframe {
-                    if tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
-                        break;
-                    }
-                } else {
-                    match tx.try_send(NativeMessage::FrameUpdate(payload)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Drop stale incremental delta under severe congestion and trigger clean resync next tick
-                            keyframe_flag.store(true, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(8));
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    }
+                // Natural DXGI backpressure via tight capacity-2 `frame_tx`: if the network is
+                // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
+                // waits — zero dropped deltas and zero congestion keyframe storms!
+                if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
+                    break;
                 }
             }
             Ok(None) => {}
@@ -856,7 +1160,9 @@ fn run_capture_thread(
                         current_mon.info.index,
                         current_mon.info.width,
                         current_mon.info.height,
-                    ) && tx.blocking_send(NativeMessage::FrameUpdate(placeholder)).is_err()
+                    ) && frame_tx
+                        .blocking_send(NativeMessage::FrameUpdate(placeholder))
+                        .is_err()
                     {
                         break;
                     }
@@ -880,12 +1186,14 @@ fn run_capture_thread(
                 capturer = DesktopCapturer::open_quiet(&current_mon);
                 keyframe_flag.store(true, Ordering::SeqCst);
                 if dims_changed {
-                    let _ = tx.blocking_send(NativeMessage::MonitorsChanged(MonitorsChangedPayload {
-                        monitors: monitors.iter().map(|m| m.info.clone()).collect(),
-                        active_monitor: current_idx,
-                        width: current_mon.info.width,
-                        height: current_mon.info.height,
-                    }));
+                    let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                        MonitorsChangedPayload {
+                            monitors: monitors.iter().map(|m| m.info.clone()).collect(),
+                            active_monitor: current_idx,
+                            width: current_mon.info.width,
+                            height: current_mon.info.height,
+                        },
+                    ));
                 }
             }
         }

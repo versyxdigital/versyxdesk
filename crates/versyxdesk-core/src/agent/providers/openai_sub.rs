@@ -251,7 +251,21 @@ fn html_escape(input: &str) -> String {
 async fn oauth_callback_handler(
     State(pkce): State<std::sync::Arc<PkceState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Html<String> {
+) -> (axum::http::StatusCode, Html<String>) {
+    use subtle::ConstantTimeEq;
+
+    // Validate OAuth CSRF `state` in constant time FIRST — even on `?error=` callbacks — so an
+    // untrusted local/cross-site page cannot abort an active sign-in flow or spoof error text.
+    let state = params.get("state").map(String::as_str).unwrap_or("");
+    let state_valid = state.len() == pkce.expected_state.len()
+        && bool::from(state.as_bytes().ct_eq(pkce.expected_state.as_bytes()));
+    if !state_valid {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Html("<html><body><h2>Invalid OAuth state</h2></body></html>".into()),
+        );
+    }
+
     if let Some(err) = params.get("error") {
         let desc = params.get("error_description").cloned().unwrap_or_else(|| err.clone());
         let mut rt = OAUTH_FLOW.lock().unwrap();
@@ -266,18 +280,20 @@ async fn oauth_callback_handler(
             let _ = tx.send(());
         }
         let safe_desc = html_escape(&desc);
-        return Html(format!(
-            "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Sign-in Failed</h2><p>{safe_desc}</p></body></html>"
-        ));
+        return (
+            axum::http::StatusCode::OK,
+            Html(format!(
+                "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Sign-in Failed</h2><p>{safe_desc}</p></body></html>"
+            )),
+        );
     }
 
-    let state = params.get("state").map(String::as_str).unwrap_or("");
     let code = params.get("code").map(String::as_str).unwrap_or("");
-    if state != pkce.expected_state || code.is_empty() {
+    if code.is_empty() {
         let mut rt = OAUTH_FLOW.lock().unwrap();
         rt.status = OAuthFlowStatus {
             state: "error".into(),
-            message: Some("Invalid OAuth state or missing authorization code.".into()),
+            message: Some("Missing authorization code in OAuth callback.".into()),
             authorize_url: None,
             email: None,
             plan_type: None,
@@ -285,7 +301,10 @@ async fn oauth_callback_handler(
         if let Some(tx) = pkce.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
-        return Html("<html><body><h2>Invalid OAuth callback</h2></body></html>".into());
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Html("<html><body><h2>Missing OAuth authorization code</h2></body></html>".into()),
+        );
     }
 
     match exchange_authorization_code(code, &pkce.verifier, OPENAI_REDIRECT_URI, "browser-oauth").await
@@ -308,9 +327,12 @@ async fn oauth_callback_handler(
                 .as_deref()
                 .map(|e| format!(" as {}", html_escape(e)))
                 .unwrap_or_default();
-            Html(format!(
-                "<html><body style='background:#0b1220;color:#86efac;font-family:sans-serif;padding:40px'><h2>VersyxDesk Connected</h2><p>Signed in{safe_who}. You can close this window.</p></body></html>"
-            ))
+            (
+                axum::http::StatusCode::OK,
+                Html(format!(
+                    "<html><body style='background:#0b1220;color:#86efac;font-family:sans-serif;padding:40px'><h2>VersyxDesk Connected</h2><p>Signed in{safe_who}. You can close this window.</p></body></html>"
+                )),
+            )
         }
         Err(err) => {
             let mut rt = OAUTH_FLOW.lock().unwrap();
@@ -325,9 +347,12 @@ async fn oauth_callback_handler(
                 let _ = tx.send(());
             }
             let safe_err = html_escape(&err);
-            Html(format!(
-                "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Token Exchange Failed</h2><p>{safe_err}</p></body></html>"
-            ))
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                Html(format!(
+                    "<html><body style='background:#0b1220;color:#fca5a5;font-family:sans-serif;padding:40px'><h2>Token Exchange Failed</h2><p>{safe_err}</p></body></html>"
+                )),
+            )
         }
     }
 }
@@ -1038,8 +1063,12 @@ async fn run_codex_responses_sse(
         Ok(())
     };
 
+    const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Codex SSE stream error: {e}"))?;
+        if sse_bytes.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BYTES {
+            return Err("Codex SSE stream exceeded 1 MiB line buffer limit.".into());
+        }
         sse_bytes.extend_from_slice(&chunk);
 
         while let Some(nl_pos) = sse_bytes.iter().position(|&b| b == b'\n') {

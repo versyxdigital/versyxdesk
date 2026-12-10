@@ -94,14 +94,27 @@ pub fn extract_region_sample_from_rgba(
     let img_w = frame.width.max(1);
     let img_h = frame.height.max(1);
 
+    let Some(sample_bytes) = (region.width as usize)
+        .checked_mul(region.height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return FrameSample {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    };
+
     if img_w == desktop_width && img_h == desktop_height {
-        let mut rgba = vec![0u8; (region.width * region.height * 4) as usize];
-        let row_bytes = (region.width * 4) as usize;
+        let mut rgba = vec![0u8; sample_bytes];
+        let row_bytes = (region.width as usize) * 4;
         for row in 0..region.height {
-            let src_y = (region.y + row).min(img_h - 1);
-            let src_start = ((src_y * img_w + region.x) * 4) as usize;
-            let dst_start = (row * region.width * 4) as usize;
-            if src_start + row_bytes <= frame.data.len() {
+            let src_y = region.y.saturating_add(row).min(img_h - 1);
+            let src_start = ((src_y as usize) * (img_w as usize) + (region.x as usize)) * 4;
+            let dst_start = (row as usize) * row_bytes;
+            if src_start.saturating_add(row_bytes) <= frame.data.len()
+                && dst_start.saturating_add(row_bytes) <= rgba.len()
+            {
                 rgba[dst_start..dst_start + row_bytes]
                     .copy_from_slice(&frame.data[src_start..src_start + row_bytes]);
             }
@@ -205,21 +218,37 @@ pub fn compare_frame_samples(
     let mut max_x: i64 = -1;
     let mut max_y: i64 = -1;
 
+    let row_bytes = (width as usize) * 4;
+    let stride_a = (a.width as usize) * 4;
+    let stride_b = (b.width as usize) * 4;
+
     for y in 0..height {
-        let row_offset_a = (y * a.width * 4) as usize;
-        let row_offset_b = (y * b.width * 4) as usize;
-        for x in 0..width {
-            let idx_a = row_offset_a + (x * 4) as usize;
-            let idx_b = row_offset_b + (x * 4) as usize;
-            if idx_a + 2 >= a.rgba.len() || idx_b + 2 >= b.rgba.len() {
-                continue;
-            }
-            let dr = a.rgba[idx_a].abs_diff(b.rgba[idx_b]);
-            let dg = a.rgba[idx_a + 1].abs_diff(b.rgba[idx_b + 1]);
-            let db = a.rgba[idx_a + 2].abs_diff(b.rgba[idx_b + 2]);
+        let row_start_a = (y as usize) * stride_a;
+        let row_start_b = (y as usize) * stride_b;
+        let Some(row_a) = a.rgba.get(row_start_a..row_start_a + row_bytes) else {
+            break;
+        };
+        let Some(row_b) = b.rgba.get(row_start_b..row_start_b + row_bytes) else {
+            break;
+        };
+        // Fast path: identical scanlines skip per-pixel diff completely (LLVM memcmp)
+        if row_a == row_b {
+            continue;
+        }
+        for (x_idx, (pa, pb)) in row_a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(row_b.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let dr = pa[0].abs_diff(pb[0]);
+            let dg = pa[1].abs_diff(pb[1]);
+            let db = pa[2].abs_diff(pb[2]);
             let max_delta = dr.max(dg).max(db);
 
             if max_delta >= pixel_delta_threshold {
+                let x = x_idx as u32;
                 changed_pixels += 1;
                 if x < min_x {
                     min_x = x;

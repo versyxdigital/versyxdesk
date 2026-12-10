@@ -2,7 +2,7 @@ use crate::desktop::direct_native::{DirectNativeEvent, DirectNativeHandle, conne
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::framebuffer::{
-    DesktopFramebuffer, encode_rgba_as_jpeg, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png,
+    encode_rgba_as_jpeg, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png,
     render_screenshot_from_rgba,
 };
 use crate::desktop::guardrails::check_action_guardrails;
@@ -36,6 +36,11 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 const MAX_TIMELINE_FRAMES: usize = 120;
 const MAX_TRANSFER_BYTES: usize = 25 * 1024 * 1024;
+const MAX_CONCURRENT_SESSIONS: usize = 16;
+const MAX_SESSION_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_DESKTOP_WIDTH: u32 = 7680;
+const MAX_DESKTOP_HEIGHT: u32 = 4320;
+const BROWSER_TUNNEL_CHANNEL_CAPACITY: usize = 256;
 
 fn random_hex(bytes_len: usize) -> String {
     let mut buf = vec![0u8; bytes_len];
@@ -165,13 +170,12 @@ pub struct DesktopSession {
 
     state: Mutex<SessionMutableState>,
     sandbox: Option<Arc<Mutex<SandboxDesktopSession>>>,
-    framebuffer: Arc<Mutex<DesktopFramebuffer>>,
     transport_handle: Mutex<Option<TransportHandle>>,
 
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 
-    browser_stream_tx: Mutex<Option<(u64, mpsc::UnboundedSender<String>)>>,
+    browser_stream_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     next_tunnel_id: AtomicU64,
     browser_attached_count: AtomicUsize,
     event_tx: broadcast::Sender<SessionStreamEvent>,
@@ -229,12 +233,11 @@ struct SessionMutableState {
 impl DesktopSession {
     pub fn new(host: HostConfig, width: Option<u32>, height: Option<u32>) -> Arc<Self> {
         let id = format!("sess-{}", random_hex(4));
-        let w = width.or(host.width).unwrap_or(1280).max(1);
-        let h = height.or(host.height).unwrap_or(720).max(1);
+        let w = width.or(host.width).unwrap_or(1280).clamp(1, MAX_DESKTOP_WIDTH);
+        let h = height.or(host.height).unwrap_or(720).clamp(1, MAX_DESKTOP_HEIGHT);
         let monitor_preset = host.monitor_preset.unwrap_or(MonitorPreset::Primary);
         let now = Utc::now().to_rfc3339();
 
-        let framebuffer = Arc::new(Mutex::new(DesktopFramebuffer::new(w, h)));
         let (event_tx, _) = broadcast::channel(512);
 
         let is_sandbox = host.protocol == HostProtocol::Sandbox;
@@ -250,7 +253,13 @@ impl DesktopSession {
         let initial_frame = if let Some(ref sb) = sandbox {
             sb.lock().unwrap().latest_rgba_frame()
         } else {
-            framebuffer.lock().unwrap().latest_rgba_frame()
+            // Lightweight 1x1 placeholder until the first real remote frame arrives (saves 16-66 MB per session)
+            Arc::new(RgbaFrame {
+                width: 1,
+                height: 1,
+                data: Arc::new(vec![0, 0, 0, 255]),
+                seq: 0,
+            })
         };
         let (frame_tx, _) = watch::channel(initial_frame);
 
@@ -279,7 +288,6 @@ impl DesktopSession {
                 last_timeline_capture_at: None,
             }),
             sandbox,
-            framebuffer,
             transport_handle: Mutex::new(None),
             pending_screenshots: Mutex::new(HashMap::new()),
             pending_mcp_approvals: Mutex::new(HashMap::new()),
@@ -560,7 +568,7 @@ impl DesktopSession {
 
     pub fn send_to_browser(&self, raw: &str) {
         if let Some((_, ref tx)) = *self.browser_stream_tx.lock().unwrap() {
-            let _ = tx.send(raw.to_string());
+            let _ = tx.try_send(raw.to_string());
         }
     }
 
@@ -578,7 +586,7 @@ impl DesktopSession {
                     break;
                 }
                 if let Some((_, ref tx)) = *sess.browser_stream_tx.lock().unwrap() {
-                    let _ = tx.send(encode_instruction_owned("nop", [""; 0]));
+                    let _ = tx.try_send(encode_instruction_owned("nop", [""; 0]));
                 }
             }
         });
@@ -640,8 +648,9 @@ impl DesktopSession {
                 match ev_rx.recv().await {
                     Ok(SandboxEvent::Instruction(raw)) => {
                         let Some(sess) = weak2.upgrade() else { break };
-                        if let Some((_, ref tx)) = *sess.browser_stream_tx.lock().unwrap() {
-                            let _ = tx.send(raw);
+                        let tx_opt = sess.browser_stream_tx.lock().unwrap().as_ref().map(|(_, tx)| tx.clone());
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.try_send(raw);
                         }
                     }
                     Ok(SandboxEvent::Clipboard(text)) => {
@@ -706,6 +715,8 @@ impl DesktopSession {
                         active_monitor,
                         ..
                     } => {
+                        let width = width.clamp(1, MAX_DESKTOP_WIDTH);
+                        let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
                         sess.width_atomic.store(width, Ordering::Relaxed);
                         sess.height_atomic.store(height, Ordering::Relaxed);
                         {
@@ -731,6 +742,8 @@ impl DesktopSession {
                         width,
                         height,
                     } => {
+                        let width = width.clamp(1, MAX_DESKTOP_WIDTH);
+                        let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
                         sess.width_atomic.store(width, Ordering::Relaxed);
                         sess.height_atomic.store(height, Ordering::Relaxed);
                         let label = monitors
@@ -816,8 +829,8 @@ impl DesktopSession {
     }
 
     fn ingest_direct_frame(&self, frame: Arc<RgbaFrame>) {
-        let fw = frame.width.max(1);
-        let fh = frame.height.max(1);
+        let fw = frame.width.clamp(1, MAX_DESKTOP_WIDTH);
+        let fh = frame.height.clamp(1, MAX_DESKTOP_HEIGHT);
         let prev_w = self.width_atomic.swap(fw, Ordering::Relaxed);
         let prev_h = self.height_atomic.swap(fh, Ordering::Relaxed);
         let dims_changed = prev_w != fw || prev_h != fh;
@@ -825,10 +838,6 @@ impl DesktopSession {
             let mut st = self.state.lock().unwrap();
             st.width = fw;
             st.height = fh;
-        }
-        {
-            let mut fb = self.framebuffer.lock().unwrap();
-            fb.set_direct_frame(frame.clone());
         }
         let first = !self.has_frame.swap(true, Ordering::Release);
         self.frame_tx.send_replace(frame);
@@ -1052,8 +1061,10 @@ impl DesktopSession {
             return;
         }
         let (w, h) = self.dimensions();
-        let cx = x.clamp(0, w as i32 - 1);
-        let cy = y.clamp(0, h as i32 - 1);
+        let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
+        let cx = x.clamp(0, max_x);
+        let cy = y.clamp(0, max_y);
         self.send_mouse_to_target(cx, cy, mask);
     }
 
@@ -1067,8 +1078,10 @@ impl DesktopSession {
             return;
         }
         let (w, h) = self.dimensions();
-        let cx = x.clamp(0, w as i32 - 1);
-        let cy = y.clamp(0, h as i32 - 1);
+        let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
+        let cx = x.clamp(0, max_x);
+        let cy = y.clamp(0, max_y);
         let handled = self
             .transport_handle
             .lock()
@@ -1099,15 +1112,15 @@ impl DesktopSession {
 
     pub fn attach_stream_tunnel(
         self: &Arc<Self>,
-    ) -> (mpsc::UnboundedReceiver<String>, mpsc::UnboundedSender<String>, TunnelDropGuard) {
-        let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
-        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
+    ) -> (mpsc::Receiver<String>, mpsc::Sender<String>, TunnelDropGuard) {
+        let (out_tx, out_rx) = mpsc::channel::<String>(BROWSER_TUNNEL_CHANNEL_CAPACITY);
+        let (in_tx, mut in_rx) = mpsc::channel::<String>(BROWSER_TUNNEL_CHANNEL_CAPACITY);
         let tunnel_id = self.next_tunnel_id.fetch_add(1, Ordering::Relaxed) + 1;
 
         *self.browser_stream_tx.lock().unwrap() = Some((tunnel_id, out_tx.clone()));
         self.browser_attached_count.fetch_add(1, Ordering::SeqCst);
 
-        let _ = out_tx.send(encode_instruction_owned("", [self.id.as_str()]));
+        let _ = out_tx.try_send(encode_instruction_owned("", [self.id.as_str()]));
 
         if let Some(ref sb) = self.sandbox {
             self.state.lock().unwrap().connected = true;
@@ -1119,13 +1132,19 @@ impl DesktopSession {
             sb_guard.start();
         } else {
             self.ensure_remote_connection();
-            // Single-flight coalescing JPEG frame pusher for browser /ws/stream (never holds framebuffer.lock()!)
+            // Single-flight coalescing JPEG frame pusher for browser /ws/stream with deadline pacing
             let weak_push = Arc::downgrade(self);
             let push_tx = out_tx.clone();
             let host_name = self.host.name.clone();
             let mut frame_rx = self.frame_tx.subscribe();
             tokio::spawn(async move {
-                let _ = push_tx.send(encode_instruction_owned("name", [host_name.as_str()]));
+                if push_tx
+                    .send(encode_instruction_owned("name", [host_name.as_str()]))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let mut stream_seq: i32 = 8000;
                 let mut last_dims: (u32, u32) = (0, 0);
                 let mut last_pushed_seq: u64 = 0;
@@ -1149,6 +1168,7 @@ impl DesktopSession {
 
                     let frame = frame_rx.borrow_and_update().clone();
                     if sess.has_frame.load(Ordering::Acquire) && frame.seq != last_pushed_seq {
+                        let frame_start = Instant::now();
                         last_pushed_seq = frame.seq;
                         let fw = frame.width;
                         let fh = frame.height;
@@ -1162,10 +1182,16 @@ impl DesktopSession {
                         if let Ok(Ok(jpeg)) = jpeg_res {
                             if last_dims != (fw, fh) {
                                 last_dims = (fw, fh);
-                                let _ = push_tx.send(encode_instruction_owned(
-                                    "size",
-                                    ["0".to_string(), fw.to_string(), fh.to_string()],
-                                ));
+                                if push_tx
+                                    .send(encode_instruction_owned(
+                                        "size",
+                                        ["0".to_string(), fw.to_string(), fh.to_string()],
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                             let idx = stream_seq;
                             stream_seq = stream_seq.wrapping_add(1);
@@ -1173,7 +1199,7 @@ impl DesktopSession {
                                 stream_seq = 8000;
                             }
                             for raw in encode_image_stream(idx, 0, "image/jpeg", 0, 0, &jpeg, 6048) {
-                                if push_tx.send(raw).is_err() {
+                                if push_tx.send(raw).await.is_err() {
                                     return;
                                 }
                             }
@@ -1182,13 +1208,18 @@ impl DesktopSession {
                                     "sync",
                                     [Utc::now().timestamp_millis().to_string()],
                                 ))
+                                .await
                                 .is_err()
                             {
                                 return;
                             }
                         }
-                        // Cap browser WS push rate at ~30 FPS; intermediate frames coalesce in watch channel
-                        tokio::time::sleep(Duration::from_millis(33)).await;
+                        // Deadline-based ~30 FPS pacing so slow JPEG encodes don't double-penalize latency
+                        let remaining_pace =
+                            Duration::from_millis(33).saturating_sub(frame_start.elapsed());
+                        if !remaining_pace.is_zero() {
+                            tokio::time::sleep(remaining_pace).await;
+                        }
                         if frame_rx.borrow().seq != last_pushed_seq {
                             continue;
                         }
@@ -1221,7 +1252,7 @@ impl DesktopSession {
                                 .get(1)
                                 .cloned()
                                 .unwrap_or_else(|| Utc::now().timestamp_millis().to_string());
-                            let _ = out_tx_clone.send(encode_instruction_owned("", ["ping", &ts]));
+                            let _ = out_tx_clone.try_send(encode_instruction_owned("", ["ping", &ts]));
                         }
                         continue;
                     }
@@ -1454,8 +1485,11 @@ impl DesktopSession {
         };
 
         let started_at = Instant::now();
+        let mut frame_rx = self.frame_tx.subscribe();
         let mut latest_frame = self.capture_raw_rgba().await?;
         let mut last_seq = latest_frame.seq;
+        // Mark current watch value as seen so `frame_rx.changed()` wakes on the next real frame.
+        let _ = frame_rx.borrow_and_update();
         let baseline_frame = latest_frame.clone();
         let baseline_sample = Arc::new(
             tokio::task::spawn_blocking(move || {
@@ -1470,6 +1504,7 @@ impl DesktopSession {
         let mut changed = false;
         let mut settled = false;
         let mut stable_since = Instant::now();
+        let mut last_diff_at = Instant::now();
         let mut frames_checked: u32 = 0;
         let mut peak_change_percent = 0.0_f64;
         let mut last_change_percent = 0.0_f64;
@@ -1482,7 +1517,35 @@ impl DesktopSession {
                 break;
             }
             let remaining = timeout_ms - elapsed;
-            tokio::time::sleep(Duration::from_millis(poll_interval_ms.min(remaining))).await;
+            let timer_ms = if mode == VisualWaitMode::ChangeThenSettle && changed {
+                let settle_elapsed = stable_since.elapsed().as_millis() as u64;
+                settle_ms
+                    .saturating_sub(settle_elapsed)
+                    .max(10)
+                    .min(poll_interval_ms)
+                    .min(remaining)
+            } else {
+                poll_interval_ms.min(remaining)
+            };
+
+            // Wake reactively when a new frame arrives, or on timer for settle/disconnect checks.
+            if frame_rx.borrow().seq == last_seq {
+                tokio::select! {
+                    _ = frame_rx.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(timer_ms)) => {}
+                }
+            }
+            // Under continuous 60 FPS video, pace diffs to `poll_interval_ms` after the first reactive check.
+            if frames_checked > 0 && frame_rx.borrow().seq != last_seq {
+                let since_diff = last_diff_at.elapsed().as_millis() as u64;
+                if since_diff < poll_interval_ms {
+                    let rem_now = timeout_ms.saturating_sub(started_at.elapsed().as_millis() as u64);
+                    let pace = (poll_interval_ms - since_diff).min(rem_now);
+                    if pace > 0 {
+                        tokio::time::sleep(Duration::from_millis(pace)).await;
+                    }
+                }
+            }
 
             if self.disposed.load(Ordering::Acquire) {
                 return Err("Session disposed while waiting for visual change.".into());
@@ -1499,7 +1562,7 @@ impl DesktopSession {
                 watch_region = normalize_watch(dw, dh)?;
             }
 
-            latest_frame = self.capture_raw_rgba().await?;
+            latest_frame = frame_rx.borrow_and_update().clone();
 
             // Short-circuit when the frame sequence number hasn't advanced and dimensions didn't change
             if latest_frame.seq == last_seq && !dims_changed {
@@ -1514,7 +1577,9 @@ impl DesktopSession {
                 continue;
             }
             last_seq = latest_frame.seq;
+            last_diff_at = Instant::now();
 
+            let need_prev_diff = mode == VisualWaitMode::ChangeThenSettle && changed;
             let frame_for_diff = latest_frame.clone();
             let base_ref = baseline_sample.clone();
             let prev_ref = prev_sample.clone();
@@ -1524,7 +1589,11 @@ impl DesktopSession {
                     let current =
                         extract_region_sample_from_rgba(&frame_for_diff, dw, dh, watch_region);
                     let diff_base = compare_frame_samples(&base_ref, &current, &opts_clone);
-                    let diff_prev = compare_frame_samples(&prev_ref, &current, &opts_clone);
+                    let diff_prev = if need_prev_diff {
+                        Some(compare_frame_samples(&prev_ref, &current, &opts_clone))
+                    } else {
+                        None
+                    };
                     (Arc::new(current), diff_base, diff_prev)
                 })
                 .await
@@ -1552,7 +1621,7 @@ impl DesktopSession {
                     changed = true;
                     stable_since = Instant::now();
                 }
-            } else if diff_from_prev.significant {
+            } else if diff_from_prev.as_ref().is_some_and(|d| d.significant) {
                 stable_since = Instant::now();
             } else if stable_since.elapsed().as_millis() as u64 >= settle_ms {
                 settled = true;
@@ -1917,6 +1986,49 @@ impl DesktopSession {
             st.last_activity_at = now_iso.clone();
             (st.width, st.height)
         };
+        let max_x = dw.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = dh.clamp(1, i32::MAX as u32) as i32 - 1;
+        let clamp_x = |n: i32| n.clamp(0, max_x);
+        let clamp_y = |n: i32| n.clamp(0, max_y);
+
+        // Clamp action coordinates BEFORE guardrail evaluation so out-of-bounds clicks/drags
+        // cannot bypass protected zones along screen edges.
+        let action = match action {
+            DesktopAction::MoveMouse { x, y } => DesktopAction::MoveMouse {
+                x: clamp_x(x),
+                y: clamp_y(y),
+            },
+            DesktopAction::Click { x, y, button } => DesktopAction::Click {
+                x: clamp_x(x),
+                y: clamp_y(y),
+                button,
+            },
+            DesktopAction::DoubleClick { x, y } => DesktopAction::DoubleClick {
+                x: clamp_x(x),
+                y: clamp_y(y),
+            },
+            DesktopAction::RightClick { x, y } => DesktopAction::RightClick {
+                x: clamp_x(x),
+                y: clamp_y(y),
+            },
+            DesktopAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => DesktopAction::Drag {
+                from_x: clamp_x(from_x),
+                from_y: clamp_y(from_y),
+                to_x: clamp_x(to_x),
+                to_y: clamp_y(to_y),
+            },
+            DesktopAction::Scroll { x, y, delta_y } => DesktopAction::Scroll {
+                x: clamp_x(x),
+                y: clamp_y(y),
+                delta_y,
+            },
+            other => other,
+        };
         let label = format_action_label(&action);
 
         if source != ActionSource::Human {
@@ -1932,9 +2044,6 @@ impl DesktopSession {
                 return Err(violation);
             }
         }
-
-        let clamp_x = |n: i32| n.clamp(0, dw as i32 - 1);
-        let clamp_y = |n: i32| n.clamp(0, dh as i32 - 1);
 
         match &action {
             DesktopAction::MoveMouse { x, y } => {
@@ -2478,8 +2587,9 @@ impl DesktopSession {
         let clean = sanitize_transfer_filename(raw_filename)?;
         let dir = self.get_transfers_dir();
         let target_path = dir.join(&clean);
+        ensure_safe_transfer_target(&dir, &target_path)?;
         fs::write(&target_path, content).map_err(|e| format!("Failed writing file: {e}"))?;
-        let meta = fs::metadata(&target_path).map_err(|e| format!("Stat failed: {e}"))?;
+        let meta = fs::symlink_metadata(&target_path).map_err(|e| format!("Stat failed: {e}"))?;
         if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
             let _ = handle.send_file(clean.clone(), content.to_vec());
         }
@@ -2500,10 +2610,11 @@ impl DesktopSession {
         let clean = sanitize_transfer_filename(raw_filename)?;
         let dir = self.get_transfers_dir();
         let target_path = dir.join(&clean);
+        ensure_safe_transfer_target(&dir, &target_path)?;
         tokio::fs::write(&target_path, &content)
             .await
             .map_err(|e| format!("Failed writing file: {e}"))?;
-        let meta = tokio::fs::metadata(&target_path)
+        let meta = tokio::fs::symlink_metadata(&target_path)
             .await
             .map_err(|e| format!("Stat failed: {e}"))?;
         if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
@@ -2520,25 +2631,34 @@ impl DesktopSession {
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && let Ok(meta) = fs::metadata(&path) {
-                    let modified: chrono::DateTime<Utc> = meta
-                        .modified()
-                        .unwrap_or_else(|_| std::time::SystemTime::now())
-                        .into();
-                    out.push(TransferredFileInfo {
-                        name: entry.file_name().to_string_lossy().to_string(),
-                        size: meta.len(),
-                        updated_at: modified.to_rfc3339(),
-                        path: path.to_string_lossy().to_string(),
-                    });
-                }
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let modified: chrono::DateTime<Utc> = meta
+                    .modified()
+                    .unwrap_or_else(|_| std::time::SystemTime::now())
+                    .into();
+                out.push(TransferredFileInfo {
+                    name: entry.file_name().to_string_lossy().to_string(),
+                    size: meta.len(),
+                    updated_at: modified.to_rfc3339(),
+                    path: path.to_string_lossy().to_string(),
+                });
+            }
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
     }
 
     pub fn get_transferred_file_path(&self, raw_filename: &str) -> Option<PathBuf> {
+        if raw_filename.contains('/')
+            || raw_filename.contains('\\')
+            || raw_filename.contains(':')
+            || raw_filename.contains('\0')
+        {
+            return None;
+        }
         let base = std::path::Path::new(raw_filename)
             .file_name()
             .and_then(|s| s.to_str())?;
@@ -2552,29 +2672,44 @@ impl DesktopSession {
         {
             return None;
         }
-        let full = self.get_transfers_dir().join(base);
-        if full.is_file() {
-            Some(full)
-        } else {
-            None
+        let dir = self.get_transfers_dir();
+        let full = dir.join(base);
+        let meta = fs::symlink_metadata(&full).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
         }
+        let canon_dir = fs::canonicalize(&dir).ok()?;
+        let canon_file = fs::canonicalize(&full).ok()?;
+        if !canon_file.starts_with(&canon_dir) {
+            return None;
+        }
+        Some(full)
     }
 
     pub fn set_clipboard(&self, text: &str) {
-        self.state.lock().unwrap().clipboard_text = text.to_string();
+        let bounded: &str = if text.len() > MAX_SESSION_CLIPBOARD_BYTES {
+            let mut end = MAX_SESSION_CLIPBOARD_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
+        self.state.lock().unwrap().clipboard_text = bounded.to_string();
         if let Some(ref sb) = self.sandbox {
             let mut guard = sb.lock().unwrap();
             guard.receive_from_client(&encode_instruction_owned("clipboard", ["900", "text/plain"]));
             guard.receive_from_client(&encode_instruction_owned(
                 "blob",
-                ["900", &STANDARD.encode(text.as_bytes())],
+                ["900", &STANDARD.encode(bounded.as_bytes())],
             ));
             guard.receive_from_client(&encode_instruction_owned("end", ["900"]));
         } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
-            handle.send_clipboard(text);
+            handle.send_clipboard(bounded);
         }
         self.broadcast_event(SessionStreamEvent::ClipboardUpdate {
-            text: text.to_string(),
+            text: bounded.to_string(),
         });
     }
 
@@ -2606,9 +2741,6 @@ impl DesktopSession {
                 let _ = tx.send(false);
             }
         }
-        if let Ok(mut fb) = self.framebuffer.lock() {
-            fb.dispose();
-        }
         if let Some(ref sb) = self.sandbox
             && let Ok(mut sb_guard) = sb.lock()
         {
@@ -2628,6 +2760,22 @@ impl DesktopSession {
     }
 }
 
+fn ensure_safe_transfer_target(dir: &std::path::Path, target_path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(target_path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err("Refusing to write over a symlink or directory in transfers folder.".into());
+    }
+    if let Ok(canon_dir) = fs::canonicalize(dir)
+        && let Some(parent) = target_path.parent()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent != canon_dir
+    {
+        return Err("Transfer target resolved outside transfers folder.".into());
+    }
+    Ok(())
+}
+
 fn is_windows_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
     matches!(
@@ -2645,6 +2793,9 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -2654,12 +2805,23 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
 fn sanitize_transfer_filename(raw_filename: &str) -> Result<String, String> {
     if raw_filename.ends_with('.') || raw_filename.ends_with(' ') {
         return Err("Invalid filename: trailing dots or spaces are not permitted.".into());
+    }
+    if raw_filename.contains('/')
+        || raw_filename.contains('\\')
+        || raw_filename.contains(':')
+        || raw_filename.contains('\0')
+        || raw_filename.contains("..")
+    {
+        return Err("Invalid filename: path separators, drive/ADS colons, or traversal sequences are not permitted.".into());
     }
     let file_name_part = std::path::Path::new(raw_filename)
         .file_name()
@@ -2810,6 +2972,14 @@ impl SessionManager {
         width: Option<u32>,
         height: Option<u32>,
     ) -> Result<Arc<DesktopSession>, String> {
+        {
+            let reg = self.registry.read().unwrap();
+            if reg.sessions.len() >= MAX_CONCURRENT_SESSIONS {
+                return Err(format!(
+                    "Maximum concurrent session limit ({MAX_CONCURRENT_SESSIONS}) reached. End an unused session first."
+                ));
+            }
+        }
         let host = CONFIG_STORE
             .get_host(host_id)
             .ok_or_else(|| format!("Host not found: {host_id}"))?;
@@ -2817,10 +2987,21 @@ impl SessionManager {
         let id = session.id.clone();
         {
             let mut reg = self.registry.write().unwrap();
+            if reg.sessions.len() >= MAX_CONCURRENT_SESSIONS {
+                drop(reg);
+                session.dispose();
+                return Err(format!(
+                    "Maximum concurrent session limit ({MAX_CONCURRENT_SESSIONS}) reached. End an unused session first."
+                ));
+            }
             reg.sessions.insert(id.clone(), session.clone());
             reg.latest_session_id = Some(id);
         }
         Ok(session)
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.registry.read().unwrap().sessions.len()
     }
 
     pub fn get_session(&self, id: &str) -> Option<Arc<DesktopSession>> {

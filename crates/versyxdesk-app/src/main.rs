@@ -69,9 +69,9 @@ impl Render for VersyxDeskWorkbench {
             .bg(theme::bg_app())
             .font_family(theme::UI_FONT)
             .text_color(theme::text_primary())
-            .on_key_down(cx.listener(|this, evt: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, evt: &KeyDownEvent, window, cx| {
                 if evt.keystroke.key.eq_ignore_ascii_case("escape")
-                    && this.dismiss_active_overlay(cx)
+                    && this.handle_global_escape(window, cx)
                 {
                     cx.stop_propagation();
                 }
@@ -96,9 +96,10 @@ impl Render for VersyxDeskWorkbench {
                     .overflow_hidden()
                     .child(body),
             )
-            .when_some(topbar::render_topbar_popovers(self, window, cx), |root, pop| {
-                root.child(pop)
-            })
+            .when_some(
+                topbar::render_topbar_popovers(self, active_info.as_ref(), window, cx),
+                |root, pop| root.child(pop),
+            )
             .when_some(host_modal::render_host_modal(self, window, cx), |root, modal| {
                 root.child(modal)
             })

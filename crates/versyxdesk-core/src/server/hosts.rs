@@ -118,6 +118,13 @@ async fn create_host(Json(body): Json<HostBody>) -> impl IntoResponse {
                 let trimmed = id.trim();
                 if trimmed.is_empty() {
                     input.id = None;
+                } else if !crate::store::config::is_valid_host_id(trimmed) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": "Invalid host id: must be 1-64 alphanumeric, '-' or '_' characters (no dots or path separators)."
+                        })),
+                    );
                 } else if CONFIG_STORE.get_host(trimmed).is_some() {
                     return (
                         StatusCode::CONFLICT,

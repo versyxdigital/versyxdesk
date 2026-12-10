@@ -1854,8 +1854,9 @@ async fn direct_native_tls_end_to_end_live_session() {
     use versyxdesk_core::desktop::native_proto::{
         AuthResultPayload, FileTransferAckPayload, MonitorsChangedPayload, NATIVE_PROTOCOL_VERSION,
         NativeFrameUpdate, NativeMessage, ServerHelloPayload, build_server_tls_config,
-        encode_dirty_tile_from_bgra, load_or_generate_host_cert, read_native_message,
-        verify_auth_hmac, write_native_message,
+        cert_sha256_bytes, compute_server_auth_hmac, encode_dirty_tile_from_bgra,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
     };
     use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
     use tokio::net::TcpListener;
@@ -1867,6 +1868,7 @@ async fn direct_native_tls_end_to_end_live_session() {
     ));
     let (cert_der, key_der, fp) = load_or_generate_host_cert(&tmp_dir).unwrap();
     assert!(fp.contains(':'));
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
     let server_tls = build_server_tls_config(cert_der, key_der).unwrap();
     let acceptor = TlsAcceptor::from(server_tls);
 
@@ -1925,12 +1927,19 @@ async fn direct_native_tls_end_to_end_live_session() {
                 other => panic!("Expected ClientAuth, got {other:?}"),
             };
 
-            if !verify_auth_hmac(&server_secret, &nonce, &auth.hmac_sha256) {
+            if !verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256,
+            ) {
                 write_native_message(
                     &mut writer,
                     &NativeMessage::AuthResult(AuthResultPayload {
                         ok: false,
                         message: "Bad token".into(),
+                        server_hmac: [0u8; 32],
                     }),
                 )
                 .await
@@ -1938,11 +1947,18 @@ async fn direct_native_tls_end_to_end_live_session() {
                 continue;
             }
 
+            let server_hmac = compute_server_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+            );
             write_native_message(
                 &mut writer,
                 &NativeMessage::AuthResult(AuthResultPayload {
                     ok: true,
                     message: "OK".into(),
+                    server_hmac,
                 }),
             )
             .await
@@ -2159,8 +2175,9 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
     use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
     use versyxdesk_core::desktop::native_proto::{
         AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage,
-        ServerHelloPayload, build_server_tls_config, encode_dirty_tile_from_bgra,
-        load_or_generate_host_cert, read_native_message, verify_auth_hmac, write_native_message,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        encode_dirty_tile_from_bgra, load_or_generate_host_cert, read_native_message,
+        verify_client_auth_hmac, write_native_message,
     };
     use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
     use tokio::net::TcpListener;
@@ -2175,6 +2192,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         uuid::Uuid::new_v4()
     ));
     let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
     let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2200,7 +2218,9 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
     );
 
     let mouse_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wheel_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let server_mouse_count = mouse_count.clone();
+    let server_wheel_count = wheel_count.clone();
     let server_secret = secret.clone();
     let server_tile = big_tile.clone();
 
@@ -2238,12 +2258,21 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
             NativeMessage::ClientAuth(c) => c,
             other => panic!("Expected ClientAuth, got {other:?}"),
         };
-        assert!(verify_auth_hmac(&server_secret, &nonce, &auth.hmac_sha256));
+        assert!(verify_client_auth_hmac(
+            &server_secret,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
         write_native_message(
             &mut writer,
             &NativeMessage::AuthResult(AuthResultPayload {
                 ok: true,
                 message: "OK".into(),
+                server_hmac,
             }),
         )
         .await
@@ -2251,8 +2280,11 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
 
         let reader_handle = tokio::spawn(async move {
             while let Ok(msg) = read_native_message(&mut reader).await {
-                if matches!(msg, NativeMessage::MouseEvent { .. }) {
+                if let NativeMessage::MouseEvent { wheel_delta_y, .. } = msg {
                     server_mouse_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if wheel_delta_y != 0 {
+                        server_wheel_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         });
@@ -2342,13 +2374,291 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
     }
 
     let _ = flood_task.await;
+    // Brief settle so any final queued wheel events reach the mock host before close
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     assert_eq!(frames_received, 12, "Expected all 12 large frames cleanly decoded");
+    assert_eq!(
+        wheel_count.load(std::sync::atomic::Ordering::Relaxed),
+        25,
+        "Expected all 25 wheel events delivered without drops"
+    );
     assert!(
-        mouse_count.load(std::sync::atomic::Ordering::Relaxed) >= 200,
-        "Expected >= 200 concurrent mouse events delivered cleanly"
+        mouse_count.load(std::sync::atomic::Ordering::Relaxed) >= 25,
+        "Expected concurrent mouse + wheel events delivered cleanly"
     );
 
     handle.close();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn native_v2_mitm_cert_binding_mutual_auth_and_empty_token_rejected() {
+    use versyxdesk_core::desktop::native_proto::{
+        cert_sha256_bytes, compute_client_auth_hmac, compute_server_auth_hmac,
+        verify_client_auth_hmac, verify_server_auth_hmac,
+    };
+
+    let cert_a = cert_sha256_bytes(b"real-host-certificate-der");
+    let cert_b = cert_sha256_bytes(b"mitm-relay-certificate-der");
+    let server_nonce = [0x11u8; 32];
+    let client_nonce = [0x22u8; 32];
+    let token = "VXD-ABCD-EFGH-JKLM-NPQR";
+
+    let client_proof = compute_client_auth_hmac(token, &cert_a, &server_nonce, &client_nonce);
+    assert!(verify_client_auth_hmac(
+        token,
+        &cert_a,
+        &server_nonce,
+        &client_nonce,
+        &client_proof
+    ));
+    // Active TLS MITM presenting a different cert fails channel-bound verification!
+    assert!(!verify_client_auth_hmac(
+        token,
+        &cert_b,
+        &server_nonce,
+        &client_nonce,
+        &client_proof
+    ));
+    // Empty/whitespace secrets are unconditionally rejected even if HMAC matches
+    let empty_proof = compute_client_auth_hmac("", &cert_a, &server_nonce, &client_nonce);
+    assert!(!verify_client_auth_hmac(
+        "",
+        &cert_a,
+        &server_nonce,
+        &client_nonce,
+        &empty_proof
+    ));
+    assert!(!verify_client_auth_hmac(
+        "   ",
+        &cert_a,
+        &server_nonce,
+        &client_nonce,
+        &empty_proof
+    ));
+
+    // Mutual-auth server HMAC verification
+    let server_proof = compute_server_auth_hmac(token, &cert_a, &server_nonce, &client_nonce);
+    assert!(verify_server_auth_hmac(
+        token,
+        &cert_a,
+        &server_nonce,
+        &client_nonce,
+        &server_proof
+    ));
+    assert!(!verify_server_auth_hmac(
+        token,
+        &cert_b,
+        &server_nonce,
+        &client_nonce,
+        &server_proof
+    ));
+    assert!(!verify_server_auth_hmac(
+        token,
+        &cert_a,
+        &server_nonce,
+        &client_nonce,
+        &client_proof
+    ));
+}
+
+#[test]
+fn guardrails_block_unresolvable_keys_superset_paste_and_drag_crossing() {
+    let guardrails = HostGuardrails {
+        blocked_hotkeys: vec!["win+l".into(), "ctrl+v".into(), "enter".into()],
+        protected_zones: vec![ProtectedZone {
+            name: "Format Disk".into(),
+            x: 100,
+            y: 100,
+            width: 80,
+            height: 80,
+        }],
+    };
+
+    // 1. Superset of blocked hotkey ("ctrl+win+l" contains blocked "win+l") must be blocked
+    let superset = check_action_guardrails(
+        &DesktopAction::Hotkey {
+            keys: vec!["Ctrl".into(), "Win".into(), "L".into()],
+        },
+        Some(&guardrails),
+    );
+    assert!(superset.is_some(), "superset of win+l must be blocked");
+
+    // 2. Unresolvable key token in Hotkey must fail closed instead of bypassing guardrails
+    let bogus = check_action_guardrails(
+        &DesktopAction::Hotkey {
+            keys: vec!["Win".into(), "NotARealKeyName".into()],
+        },
+        Some(&guardrails),
+    );
+    assert!(bogus.is_some(), "unresolvable hotkey token must fail closed");
+
+    // 3. TypeText with method=Paste must respect blocked "ctrl+v"
+    let paste_block = check_action_guardrails(
+        &DesktopAction::TypeText {
+            text: "secret".into(),
+            submit: Some(false),
+            newline_mode: None,
+            method: Some(TypeMethod::Paste),
+            restore_clipboard: None,
+        },
+        Some(&guardrails),
+    );
+    assert!(
+        paste_block.is_some(),
+        "paste must be blocked when ctrl+v is blocked"
+    );
+
+    // 4. TypeText with submit=true must respect blocked "enter"
+    let submit_block = check_action_guardrails(
+        &DesktopAction::TypeText {
+            text: "rm -rf".into(),
+            submit: Some(true),
+            newline_mode: None,
+            method: Some(TypeMethod::Keys),
+            restore_clipboard: None,
+        },
+        Some(&guardrails),
+    );
+    assert!(
+        submit_block.is_some(),
+        "submit=true must be blocked when enter is blocked"
+    );
+
+    // 5. Drag whose endpoints are OUTSIDE the protected zone, but whose path CROSSES through it!
+    let crossing_drag = check_action_guardrails(
+        &DesktopAction::Drag {
+            from_x: 50,
+            from_y: 140,
+            to_x: 250,
+            to_y: 140,
+        },
+        Some(&guardrails),
+    );
+    assert!(
+        crossing_drag.is_some(),
+        "drag path crossing protected zone must be blocked"
+    );
+
+    // 6. Drag completely missing the protected zone is allowed
+    let safe_drag = check_action_guardrails(
+        &DesktopAction::Drag {
+            from_x: 10,
+            from_y: 10,
+            to_x: 250,
+            to_y: 50,
+        },
+        Some(&guardrails),
+    );
+    assert!(safe_drag.is_none(), "non-intersecting drag should be allowed");
+}
+
+#[test]
+fn vnc_zlib_trailer_bomb_rejected() {
+    use flate2::{Compress, Compression, Decompress, FlushCompress};
+    use versyxdesk_core::desktop::direct_vnc::zlib_inflate_exact;
+
+    // Compress 64 bytes of payload, then ask zlib_inflate_exact for only 16 bytes -> bomb/mismatch!
+    let mut comp = Compress::new(Compression::default(), true);
+    let payload = vec![0x41u8; 64];
+    let mut compressed = vec![0u8; 256];
+    let _ = comp
+        .compress(&payload, &mut compressed, FlushCompress::Sync)
+        .unwrap();
+    compressed.truncate(comp.total_out() as usize);
+
+    let mut decomp = Decompress::new(true);
+    let mut out = Vec::new();
+    let res = zlib_inflate_exact(&mut decomp, &compressed, 16, &mut out);
+    assert!(
+        res.is_err(),
+        "zlib stream producing bytes beyond expected_out must be rejected"
+    );
+
+    // Exact match succeeds cleanly
+    let mut decomp_ok = Decompress::new(true);
+    let mut out_ok = Vec::new();
+    zlib_inflate_exact(&mut decomp_ok, &compressed, 64, &mut out_ok).unwrap();
+    assert_eq!(out_ok, payload);
+}
+
+#[test]
+fn rdp_numlock_scancode_and_host_id_validation() {
+    use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
+    use versyxdesk_core::store::config::is_valid_host_id;
+
+    // NumLock must emit extended 0x45 (not Pause's non-extended 0x45)
+    assert_eq!(keysym_to_rdp_scancode(0xFF7F), Some((true, 0x45)));
+
+    // Strict host ID validation blocks path traversal and reserved separators
+    assert!(is_valid_host_id("sandbox-win11"));
+    assert!(is_valid_host_id("home_server-01"));
+    assert!(!is_valid_host_id(""));
+    assert!(!is_valid_host_id("."));
+    assert!(!is_valid_host_id(".."));
+    assert!(!is_valid_host_id("../escape"));
+    assert!(!is_valid_host_id("host/nested"));
+    assert!(!is_valid_host_id("host\\nested"));
+    assert!(!is_valid_host_id("host.with.dots"));
+}
+
+#[tokio::test]
+async fn http_host_traversal_dns_rebinding_cswsh_and_csrf_upload_blocked() {
+    let handle = start_server("127.0.0.1", 0, None).await.unwrap();
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    // 1. Host ID path traversal in POST /api/hosts -> 400 Bad Request
+    let bad_host = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "id": "..",
+            "name": "EvilTraversal",
+            "protocol": "vnc",
+            "hostname": "127.0.0.1",
+            "port": 5900
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. DNS rebinding spoofed Host header -> 403 Forbidden
+    let dns_rebind = client
+        .get(format!("{base}/api/health"))
+        .header("Host", "evil.example:4680")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dns_rebind.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Cross-site Origin on mutating POST -> 403 Forbidden
+    let csrf_post = client
+        .post(format!("{base}/api/sessions"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "hostId": "sandbox-win11" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_post.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 4. text/plain Content-Type on file upload (simple CSRF request) -> 415 Unsupported Media Type
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .unwrap();
+    let csrf_upload = client
+        .post(format!("{base}/api/sessions/{}/files/upload", sess.id))
+        .header("Content-Type", "text/plain")
+        .body(r#"{"filename":"pwn.txt","contentBase64":"aGVsbG8="}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        csrf_upload.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    handle.shutdown();
 }

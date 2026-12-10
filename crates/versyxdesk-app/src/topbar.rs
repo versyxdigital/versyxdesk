@@ -100,10 +100,15 @@ pub fn render_topbar(
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_pill_hover()).border_color(theme::border_strong()))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             let next = !this.host_switcher_open;
                             this.close_topbar_popovers();
                             this.host_switcher_open = next;
+                            if next {
+                                this.release_held_modifiers(cx);
+                            } else if this.active_session.is_some() {
+                                window.focus(&this.viewport_focus);
+                            }
                             cx.notify();
                         }))
                         .child(div().flex_none().size(px(7.)).rounded_full().bg(
@@ -342,14 +347,17 @@ pub fn render_topbar(
                                 let next = !this.clipboard_popover_open;
                                 this.close_topbar_popovers();
                                 this.clipboard_popover_open = next;
-                                if this.clipboard_popover_open
-                                    && let Some(ref s) = this.active_session
-                                {
-                                    let clip = s.clipboard_text();
-                                    this.clipboard_input.update(cx, |st, cx| {
-                                        st.set_value(clip, window, cx);
-                                        st.focus(window, cx);
-                                    });
+                                if next {
+                                    this.release_held_modifiers(cx);
+                                    if let Some(ref s) = this.active_session {
+                                        let clip = s.clipboard_text();
+                                        this.clipboard_input.update(cx, |st, cx| {
+                                            st.set_value(clip, window, cx);
+                                            st.focus(window, cx);
+                                        });
+                                    }
+                                } else if this.active_session.is_some() {
+                                    window.focus(&this.viewport_focus);
                                 }
                                 cx.notify();
                             }))
@@ -406,7 +414,10 @@ pub fn render_topbar(
                                 this.close_topbar_popovers();
                                 this.grid_popover_open = next;
                                 if next {
+                                    this.release_held_modifiers(cx);
                                     this.sync_grid_color_inputs(true, true, window, cx);
+                                } else if this.active_session.is_some() {
+                                    window.focus(&this.viewport_focus);
                                 }
                                 cx.notify();
                             }))
@@ -493,16 +504,19 @@ pub fn render_topbar(
                                 let next = !this.display_popover_open;
                                 this.close_topbar_popovers();
                                 this.display_popover_open = next;
-                                if this.display_popover_open
-                                    && let Some(ref s) = this.active_session
-                                {
-                                    let (w, h) = s.dimensions();
-                                    this.resize_w_input.update(cx, |st, cx| {
-                                        st.set_value(w.to_string(), window, cx)
-                                    });
-                                    this.resize_h_input.update(cx, |st, cx| {
-                                        st.set_value(h.to_string(), window, cx)
-                                    });
+                                if next {
+                                    this.release_held_modifiers(cx);
+                                    if let Some(ref s) = this.active_session {
+                                        let (w, h) = s.dimensions();
+                                        this.resize_w_input.update(cx, |st, cx| {
+                                            st.set_value(w.to_string(), window, cx)
+                                        });
+                                        this.resize_h_input.update(cx, |st, cx| {
+                                            st.set_value(h.to_string(), window, cx)
+                                        });
+                                    }
+                                } else if this.active_session.is_some() {
+                                    window.focus(&this.viewport_focus);
                                 }
                                 cx.notify();
                             }))
@@ -835,6 +849,7 @@ fn hotkey_chip(
 /// Floating popovers anchored directly under the TopBar with click-away backdrop (Left & Right click).
 pub fn render_topbar_popovers(
     wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
@@ -855,15 +870,21 @@ pub fn render_topbar_popovers(
         .bottom_0()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
+                if this.active_session.is_some() {
+                    window.focus(&this.viewport_focus);
+                }
                 cx.notify();
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|this, _, _, cx| {
+            cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
+                if this.active_session.is_some() {
+                    window.focus(&this.viewport_focus);
+                }
                 cx.notify();
             }),
         )
@@ -879,6 +900,12 @@ pub fn render_topbar_popovers(
             }
         }))
         .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _cx| {
+                this.grid_dragging = GridColorDrag::None;
+            }),
+        )
+        .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|this, _, _, _cx| {
                 this.grid_dragging = GridColorDrag::None;
@@ -1023,11 +1050,13 @@ pub fn render_topbar_popovers(
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .text_size(px(theme::TEXT_SM))
                                                                         .font_weight(
@@ -1040,6 +1069,7 @@ pub fn render_topbar_popovers(
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .w_full()
                                                                         .truncate()
                                                                         .text_size(px(theme::TEXT_XS))
                                                                         .font_family(
@@ -1173,8 +1203,11 @@ pub fn render_topbar_popovers(
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_white_06()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.clipboard_popover_open = false;
+                                    if this.active_session.is_some() {
+                                        window.focus(&this.viewport_focus);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(
@@ -1270,17 +1303,13 @@ pub fn render_topbar_popovers(
             ("1600×900", 1600, 900),
             ("1920×1080", 1920, 1080),
         ];
-        let active_info = wb.active_session.as_ref().map(|s| s.get_info());
         let is_native_sess = active_info
-            .as_ref()
             .map(|i| i.protocol == HostProtocol::Native)
             .unwrap_or(false);
         let remote_monitors = active_info
-            .as_ref()
             .map(|i| i.remote_monitors.clone())
             .unwrap_or_default();
         let active_mon_idx = active_info
-            .as_ref()
             .map(|i| i.active_monitor_index)
             .unwrap_or(0);
         layer = layer.child(
@@ -1321,8 +1350,11 @@ pub fn render_topbar_popovers(
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_white_06()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.display_popover_open = false;
+                                    if this.active_session.is_some() {
+                                        window.focus(&this.viewport_focus);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(
@@ -1332,6 +1364,20 @@ pub fn render_topbar_popovers(
                                 ),
                         ),
                 )
+                .when(is_native_sess && remote_monitors.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(9.))
+                            .rounded_lg()
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_muted())
+                            .child("Awaiting monitor list from VersyxDesk-Host…"),
+                    )
+                })
                 .when(!remote_monitors.is_empty(), |col| {
                     let count = remote_monitors.len();
                     col.child(

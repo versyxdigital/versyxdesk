@@ -1,7 +1,7 @@
 use crate::types::MonitorInfo;
 use hmac::{Hmac, Mac};
 use image::codecs::jpeg::JpegEncoder;
-use image::{ColorType, ImageEncoder, ImageFormat};
+use image::{ColorType, ImageEncoder};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -12,11 +12,22 @@ use std::path::Path;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 pub const NATIVE_DEFAULT_PORT: u16 = 4685;
-pub const NATIVE_PROTOCOL_VERSION: u16 = 1;
+pub const NATIVE_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_NATIVE_PACKET_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PREAUTH_PACKET_BYTES: usize = 8 * 1024;
 pub const MAX_NATIVE_FILE_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
+pub const MAX_NATIVE_FB_WIDTH: u32 = 7680;
+pub const MAX_NATIVE_FB_HEIGHT: u32 = 4320;
+pub const MAX_NATIVE_MOVES_PER_FRAME: usize = 256;
+pub const MAX_NATIVE_TILES_PER_FRAME: usize = 1024;
+pub const MAX_NATIVE_DECODED_BYTES_PER_FRAME: usize = 128 * 1024 * 1024;
 /// Tiles up to 65,536 pixels (e.g. 256×256) use lossless LZ4 for razor-sharp text;
 /// larger motion regions use fast JPEG for silky 60fps scrolling/video over LAN & Tailscale.
 pub const LZ4_TILE_PIXEL_THRESHOLD: usize = 65_536;
@@ -105,6 +116,8 @@ pub struct ServerHelloPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ClientAuthPayload {
     pub hmac_sha256: [u8; 32],
+    #[serde(default)]
+    pub client_nonce: [u8; 32],
     pub client_name: String,
     pub preferred_quality: u8,
 }
@@ -114,6 +127,8 @@ pub struct ClientAuthPayload {
 pub struct AuthResultPayload {
     pub ok: bool,
     pub message: String,
+    #[serde(default)]
+    pub server_hmac: [u8; 32],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,7 +180,15 @@ pub enum NativeMessage {
     Ping(u64),
 }
 
-/// Computes `HMAC-SHA256(secret, "VDXP-AUTH-V1" || nonce)` for challenge-response auth.
+/// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
+pub fn cert_sha256_bytes(der: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(der);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Computes `HMAC-SHA256(secret, "VDXP-AUTH-V1" || nonce)` (legacy helper; rejects empty secrets on verify).
 pub fn compute_auth_hmac(secret: &str, nonce: &[u8; 32]) -> [u8; 32] {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
@@ -177,9 +200,82 @@ pub fn compute_auth_hmac(secret: &str, nonce: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-/// Constant-time verification of the client's HMAC-SHA256 auth proof.
+/// Constant-time verification of the V1 HMAC-SHA256 auth proof (always rejects empty/whitespace secrets).
 pub fn verify_auth_hmac(secret: &str, nonce: &[u8; 32], candidate: &[u8; 32]) -> bool {
+    if secret.trim().is_empty() {
+        return false;
+    }
     let expected = compute_auth_hmac(secret, nonce);
+    bool::from(expected.ct_eq(candidate))
+}
+
+/// Channel-bound V2 client auth proof bound to the exact peer TLS server certificate SHA-256 + both nonces.
+/// Defeats active TLS MITM relay attacks even with zero manual fingerprint configuration.
+pub fn compute_client_auth_hmac(
+    secret: &str,
+    cert_sha256: &[u8; 32],
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"VDXP-AUTH-V2");
+    mac.update(cert_sha256);
+    mac.update(server_nonce);
+    mac.update(client_nonce);
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&result);
+    out
+}
+
+/// Constant-time verification of the channel-bound V2 client proof (rejects empty/whitespace secrets).
+pub fn verify_client_auth_hmac(
+    secret: &str,
+    cert_sha256: &[u8; 32],
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+    candidate: &[u8; 32],
+) -> bool {
+    if secret.trim().is_empty() {
+        return false;
+    }
+    let expected = compute_client_auth_hmac(secret, cert_sha256, server_nonce, client_nonce);
+    bool::from(expected.ct_eq(candidate))
+}
+
+/// Mutual-auth V2 server proof returned inside `AuthResultPayload::server_hmac` so a rogue/MITM host
+/// cannot impersonate a trusted PC without possessing the shared Access Token.
+pub fn compute_server_auth_hmac(
+    secret: &str,
+    cert_sha256: &[u8; 32],
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(b"VDXP-SERVER-V2");
+    mac.update(cert_sha256);
+    mac.update(server_nonce);
+    mac.update(client_nonce);
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&result);
+    out
+}
+
+/// Constant-time client-side verification of the host's mutual-auth `server_hmac`.
+pub fn verify_server_auth_hmac(
+    secret: &str,
+    cert_sha256: &[u8; 32],
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 32],
+    candidate: &[u8; 32],
+) -> bool {
+    if secret.trim().is_empty() {
+        return false;
+    }
+    let expected = compute_server_auth_hmac(secret, cert_sha256, server_nonce, client_nonce);
     bool::from(expected.ct_eq(candidate))
 }
 
@@ -222,7 +318,7 @@ pub fn load_or_generate_host_cert(cert_dir: &Path) -> Result<(Vec<u8>, Vec<u8>, 
     Ok((cert_der, key_der, fp))
 }
 
-/// Builds a TLS 1.3/1.2 `ServerConfig` backed by `ring` from DER cert & PKCS#8 key bytes.
+/// Builds a TLS 1.3-only `ServerConfig` backed by `ring` from DER cert & PKCS#8 key bytes.
 pub fn build_server_tls_config(
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
@@ -232,7 +328,7 @@ pub fn build_server_tls_config(
     let certs = vec![CertificateDer::from(cert_der)];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
     let cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS protocol config error: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -293,7 +389,8 @@ impl ServerCertVerifier for SelfSignedCertVerifier {
     }
 }
 
-/// Builds a TLS 1.3/1.2 `ClientConfig` backed by `ring` accepting VersyxDesk self-signed host certs.
+/// Builds a TLS 1.3-only `ClientConfig` backed by `ring`. Peer authenticity is enforced via
+/// channel-bound mutual HMAC-SHA256 tied to the exact negotiated server leaf certificate SHA-256.
 pub fn build_client_tls_config() -> Arc<rustls::ClientConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -301,8 +398,8 @@ pub fn build_client_tls_config() -> Arc<rustls::ClientConfig> {
         provider: provider.clone(),
     });
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("default TLS versions")
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 version")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -340,9 +437,11 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one length-prefixed framed `NativeMessage` from an async stream.
-pub async fn read_native_message<R: AsyncRead + Unpin>(
+/// Reads one length-prefixed framed `NativeMessage` with an explicit maximum packet byte cap
+/// (use `MAX_PREAUTH_PACKET_BYTES` before authentication to block pre-auth OOM DoS).
+pub async fn read_native_message_with_limit<R: AsyncRead + Unpin>(
     reader: &mut R,
+    max_packet_bytes: usize,
 ) -> Result<NativeMessage, String> {
     let mut len_buf = [0u8; 4];
     reader
@@ -350,7 +449,8 @@ pub async fn read_native_message<R: AsyncRead + Unpin>(
         .await
         .map_err(|e| format!("Native read length failed: {e}"))?;
     let total_len = u32::from_be_bytes(len_buf) as usize;
-    if total_len == 0 || total_len > MAX_NATIVE_PACKET_BYTES {
+    let limit = max_packet_bytes.min(MAX_NATIVE_PACKET_BYTES);
+    if total_len == 0 || total_len > limit {
         return Err(format!("Invalid native packet length: {total_len}"));
     }
     let mut body = vec![0u8; total_len];
@@ -359,6 +459,13 @@ pub async fn read_native_message<R: AsyncRead + Unpin>(
         .await
         .map_err(|e| format!("Native read body failed: {e}"))?;
     decode_native_payload(body[0], &body[1..])
+}
+
+/// Reads one length-prefixed framed `NativeMessage` from an async stream.
+pub async fn read_native_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<NativeMessage, String> {
+    read_native_message_with_limit(reader, MAX_NATIVE_PACKET_BYTES).await
 }
 
 pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), String> {
@@ -477,9 +584,14 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
         TAG_MONITORS_CHANGED => Ok(NativeMessage::MonitorsChanged(
             serde_json::from_slice(data).map_err(|e| format!("Invalid MonitorsChanged: {e}"))?,
         )),
-        TAG_CLIPBOARD_UPDATE => Ok(NativeMessage::ClipboardUpdate(
-            String::from_utf8_lossy(data).into_owned(),
-        )),
+        TAG_CLIPBOARD_UPDATE => {
+            if data.len() > MAX_NATIVE_CLIPBOARD_BYTES {
+                return Err("ClipboardUpdate exceeds 1 MiB limit".into());
+            }
+            Ok(NativeMessage::ClipboardUpdate(
+                String::from_utf8_lossy(data).into_owned(),
+            ))
+        }
         TAG_FILE_TRANSFER_ACK => Ok(NativeMessage::FileTransferAck(
             serde_json::from_slice(data).map_err(|e| format!("Invalid FileTransferAck: {e}"))?,
         )),
@@ -499,9 +611,14 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 data[0..8].try_into().unwrap(),
             )))
         }
-        TAG_CLIPBOARD_SET => Ok(NativeMessage::ClipboardSet(
-            String::from_utf8_lossy(data).into_owned(),
-        )),
+        TAG_CLIPBOARD_SET => {
+            if data.len() > MAX_NATIVE_CLIPBOARD_BYTES {
+                return Err("ClipboardSet exceeds 1 MiB limit".into());
+            }
+            Ok(NativeMessage::ClipboardSet(
+                String::from_utf8_lossy(data).into_owned(),
+            ))
+        }
         TAG_SELECT_MONITOR => {
             if data.len() < 4 {
                 return Err("Truncated SelectMonitor".into());
@@ -537,11 +654,14 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 return Err("Truncated FileUpload".into());
             }
             let name_len = u16::from_be_bytes(data[0..2].try_into().unwrap()) as usize;
-            if data.len() < 2 + name_len {
+            let payload_start = 2usize
+                .checked_add(name_len)
+                .ok_or_else(|| "FileUpload filename length overflow".to_string())?;
+            if payload_start > data.len() {
                 return Err("Truncated FileUpload filename".into());
             }
-            let filename = String::from_utf8_lossy(&data[2..2 + name_len]).into_owned();
-            let file_bytes = data[2 + name_len..].to_vec();
+            let filename = String::from_utf8_lossy(&data[2..payload_start]).into_owned();
+            let file_bytes = data[payload_start..].to_vec();
             if file_bytes.len() > MAX_NATIVE_FILE_BYTES {
                 return Err("FileUpload exceeds 25 MB limit".into());
             }
@@ -561,10 +681,24 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let move_count = u16::from_be_bytes(data[20..22].try_into().unwrap()) as usize;
             let tile_count = u16::from_be_bytes(data[22..24].try_into().unwrap()) as usize;
 
+            if move_count > MAX_NATIVE_MOVES_PER_FRAME {
+                return Err(format!(
+                    "FrameUpdate move_count {move_count} exceeds max {MAX_NATIVE_MOVES_PER_FRAME}"
+                ));
+            }
+            if tile_count > MAX_NATIVE_TILES_PER_FRAME {
+                return Err(format!(
+                    "FrameUpdate tile_count {tile_count} exceeds max {MAX_NATIVE_TILES_PER_FRAME}"
+                ));
+            }
+
             let mut off = 24usize;
-            let mut moves = Vec::with_capacity(move_count.min(256));
+            let mut moves = Vec::with_capacity(move_count);
             for _ in 0..move_count {
-                if off + 24 > data.len() {
+                let next_off = off
+                    .checked_add(24)
+                    .ok_or_else(|| "MoveRect offset overflow".to_string())?;
+                if next_off > data.len() {
                     return Err("Truncated MoveRect".into());
                 }
                 moves.push(MoveRect {
@@ -575,12 +709,15 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                     w: u32::from_be_bytes(data[off + 16..off + 20].try_into().unwrap()),
                     h: u32::from_be_bytes(data[off + 20..off + 24].try_into().unwrap()),
                 });
-                off += 24;
+                off = next_off;
             }
 
-            let mut tiles = Vec::with_capacity(tile_count.min(512));
+            let mut tiles = Vec::with_capacity(tile_count);
             for _ in 0..tile_count {
-                if off + 21 > data.len() {
+                let hdr_end = off
+                    .checked_add(21)
+                    .ok_or_else(|| "DirtyTile header offset overflow".to_string())?;
+                if hdr_end > data.len() {
                     return Err("Truncated DirtyTile header".into());
                 }
                 let x = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
@@ -590,8 +727,11 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 let encoding = TileEncoding::from_u8(data[off + 16])
                     .ok_or_else(|| format!("Unknown tile encoding {}", data[off + 16]))?;
                 let len = u32::from_be_bytes(data[off + 17..off + 21].try_into().unwrap()) as usize;
-                off += 21;
-                if off + len > data.len() {
+                off = hdr_end;
+                let payload_end = off
+                    .checked_add(len)
+                    .ok_or_else(|| "DirtyTile payload offset overflow".to_string())?;
+                if payload_end > data.len() {
                     return Err("Truncated DirtyTile payload".into());
                 }
                 tiles.push(DirtyTile {
@@ -600,9 +740,9 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                     w,
                     h,
                     encoding,
-                    payload: data[off..off + len].to_vec(),
+                    payload: data[off..payload_end].to_vec(),
                 });
-                off += len;
+                off = payload_end;
             }
 
             Ok(NativeMessage::FrameUpdate(NativeFrameUpdate {
@@ -618,10 +758,23 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
     }
 }
 
+/// Reusable host-side scratch buffers avoiding per-tile multi-MB allocations at 60 FPS.
+#[derive(Default)]
+pub struct TileEncodeScratch {
+    rgb: Vec<u8>,
+    rgba: Vec<u8>,
+}
+
+/// Reusable client-side scratch buffer avoiding per-tile allocations during LZ4/JPEG decode.
+#[derive(Default)]
+pub struct FrameDecodeScratch {
+    tile_rgba: Vec<u8>,
+}
+
 /// Encodes a dirty rectangle directly from a DXGI/GDI BGRA8888 surface (with arbitrary row pitch),
-/// automatically selecting lossless LZ4 for sharp small/UI rects and fast JPEG for large motion rects.
+/// reusing `scratch` buffers to eliminate per-tile allocations at 60 FPS.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_dirty_tile_from_bgra(
+pub fn encode_dirty_tile_from_bgra_with_scratch(
     bgra: &[u8],
     row_pitch: usize,
     fb_w: u32,
@@ -631,6 +784,7 @@ pub fn encode_dirty_tile_from_bgra(
     w: u32,
     h: u32,
     jpeg_quality: u8,
+    scratch: &mut TileEncodeScratch,
 ) -> Option<DirtyTile> {
     if x >= fb_w || y >= fb_h || w == 0 || h == 0 {
         return None;
@@ -644,20 +798,31 @@ pub fn encode_dirty_tile_from_bgra(
 
     let use_jpeg = pixel_count > LZ4_TILE_PIXEL_THRESHOLD && jpeg_quality > 0 && jpeg_quality < 100;
     if use_jpeg {
-        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        let rgb_len = pixel_count.checked_mul(3)?;
+        scratch.rgb.resize(rgb_len, 0);
+        let row_rgb_bytes = (cw as usize) * 3;
         for row in 0..ch as usize {
-            let row_start = (y as usize + row) * row_pitch + (x as usize) * 4;
-            let row_end = row_start + (cw as usize) * 4;
+            let row_start = (y as usize + row).checked_mul(row_pitch)?.checked_add((x as usize) * 4)?;
+            let row_end = row_start.checked_add((cw as usize) * 4)?;
             if row_end > bgra.len() {
                 return None;
             }
-            for px4 in bgra[row_start..row_end].as_chunks::<4>().0 {
-                rgb.extend_from_slice(&[px4[2], px4[1], px4[0]]);
+            let src_pixels = bgra[row_start..row_end].as_chunks::<4>().0;
+            let dst_pixels = scratch.rgb[row * row_rgb_bytes..(row + 1) * row_rgb_bytes]
+                .as_chunks_mut::<3>()
+                .0;
+            for (dst, src) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
             }
         }
         let mut out = Vec::with_capacity((pixel_count / 4).max(1024));
         let enc = JpegEncoder::new_with_quality(Cursor::new(&mut out), jpeg_quality.clamp(40, 95));
-        if enc.write_image(&rgb, cw, ch, ColorType::Rgb8.into()).is_ok() {
+        if enc
+            .write_image(&scratch.rgb, cw, ch, ColorType::Rgb8.into())
+            .is_ok()
+        {
             return Some(DirtyTile {
                 x,
                 y,
@@ -669,19 +834,28 @@ pub fn encode_dirty_tile_from_bgra(
         }
     }
 
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let rgba_len = pixel_count.checked_mul(4)?;
+    scratch.rgba.resize(rgba_len, 0);
+    let row_rgba_bytes = (cw as usize) * 4;
     for row in 0..ch as usize {
-        let row_start = (y as usize + row) * row_pitch + (x as usize) * 4;
-        let row_end = row_start + (cw as usize) * 4;
+        let row_start = (y as usize + row).checked_mul(row_pitch)?.checked_add((x as usize) * 4)?;
+        let row_end = row_start.checked_add(row_rgba_bytes)?;
         if row_end > bgra.len() {
             return None;
         }
-        for px4 in bgra[row_start..row_end].as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[px4[2], px4[1], px4[0], 255]);
+        let src_pixels = bgra[row_start..row_end].as_chunks::<4>().0;
+        let dst_pixels = scratch.rgba[row * row_rgba_bytes..(row + 1) * row_rgba_bytes]
+            .as_chunks_mut::<4>()
+            .0;
+        for (dst, src) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
         }
     }
-    let compressed = lz4_flex::compress_prepend_size(&rgba);
-    if compressed.len() < rgba.len() {
+    let compressed = lz4_flex::compress_prepend_size(&scratch.rgba);
+    if compressed.len() < scratch.rgba.len() {
         Some(DirtyTile {
             x,
             y,
@@ -697,9 +871,37 @@ pub fn encode_dirty_tile_from_bgra(
             w: cw,
             h: ch,
             encoding: TileEncoding::RawRgba,
-            payload: rgba,
+            payload: scratch.rgba.clone(),
         })
     }
+}
+
+/// Convenience wrapper for encoding a dirty rectangle from BGRA8888 without an external scratch buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dirty_tile_from_bgra(
+    bgra: &[u8],
+    row_pitch: usize,
+    fb_w: u32,
+    fb_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    jpeg_quality: u8,
+) -> Option<DirtyTile> {
+    let mut scratch = TileEncodeScratch::default();
+    encode_dirty_tile_from_bgra_with_scratch(
+        bgra,
+        row_pitch,
+        fb_w,
+        fb_h,
+        x,
+        y,
+        w,
+        h,
+        jpeg_quality,
+        &mut scratch,
+    )
 }
 
 /// Encodes a dirty rectangle from a tightly-packed RGBA8888 framebuffer (useful for tests & non-DXGI sources).
@@ -780,15 +982,43 @@ pub fn encode_dirty_tile_from_rgba(
     }
 }
 
-/// Applies a decoded `NativeFrameUpdate` (`MoveRect`s + `DirtyTile`s) directly into a client RGBA8888 framebuffer.
-pub fn apply_frame_update_to_rgba(
+/// Applies a decoded `NativeFrameUpdate` (`MoveRect`s + `DirtyTile`s) directly into a client RGBA8888
+/// framebuffer with zero-alloc in-place `copy_within` moves, SIMD `zune-jpeg` direct RGBA decoding,
+/// and strict per-frame DoS / JPEG-bomb bounds.
+pub fn apply_frame_update_to_rgba_with_scratch(
     buf: &mut Vec<u8>,
     cur_w: &mut u32,
     cur_h: &mut u32,
     update: &NativeFrameUpdate,
+    scratch: &mut FrameDecodeScratch,
 ) -> Result<(), String> {
-    let w = update.width.clamp(1, 7680);
-    let h = update.height.clamp(1, 4320);
+    if update.width == 0
+        || update.height == 0
+        || update.width > MAX_NATIVE_FB_WIDTH
+        || update.height > MAX_NATIVE_FB_HEIGHT
+    {
+        return Err(format!(
+            "Invalid native framebuffer dimensions {}x{}",
+            update.width, update.height
+        ));
+    }
+    if update.moves.len() > MAX_NATIVE_MOVES_PER_FRAME {
+        return Err(format!(
+            "FrameUpdate move count {} exceeds limit {}",
+            update.moves.len(),
+            MAX_NATIVE_MOVES_PER_FRAME
+        ));
+    }
+    if update.tiles.len() > MAX_NATIVE_TILES_PER_FRAME {
+        return Err(format!(
+            "FrameUpdate tile count {} exceeds limit {}",
+            update.tiles.len(),
+            MAX_NATIVE_TILES_PER_FRAME
+        ));
+    }
+
+    let w = update.width;
+    let h = update.height;
     let expected_fb_bytes = (w as usize)
         .checked_mul(h as usize)
         .and_then(|p| p.checked_mul(4))
@@ -806,7 +1036,7 @@ pub fn apply_frame_update_to_rgba(
 
     let stride = (w as usize) * 4;
 
-    // 1. Apply GPU MoveRects (safe against overlapping source/destination regions)
+    // 1. Apply GPU MoveRects in-place via zero-alloc `copy_within` (overlap-safe row direction)
     for m in &update.moves {
         if m.w == 0 || m.h == 0 || m.src_x < 0 || m.src_y < 0 || m.dst_x < 0 || m.dst_y < 0 {
             continue;
@@ -820,27 +1050,33 @@ pub fn apply_frame_update_to_rgba(
         }
         let cw = m.w.min(w - sx).min(w - dx) as usize;
         let ch = m.h.min(h - sy).min(h - dy) as usize;
-        if cw == 0 || ch == 0 {
+        if cw == 0 || ch == 0 || (sx == dx && sy == dy) {
             continue;
         }
         let row_bytes = cw * 4;
-        let mut scratch = vec![0u8; row_bytes * ch];
-        for row in 0..ch {
-            let s_off = (sy as usize + row) * stride + (sx as usize) * 4;
-            scratch[row * row_bytes..(row + 1) * row_bytes]
-                .copy_from_slice(&buf[s_off..s_off + row_bytes]);
-        }
-        for row in 0..ch {
-            let d_off = (dy as usize + row) * stride + (dx as usize) * 4;
-            buf[d_off..d_off + row_bytes]
-                .copy_from_slice(&scratch[row * row_bytes..(row + 1) * row_bytes]);
+        if dy > sy {
+            for row in (0..ch).rev() {
+                let s_off = (sy as usize + row) * stride + (sx as usize) * 4;
+                let d_off = (dy as usize + row) * stride + (dx as usize) * 4;
+                buf.copy_within(s_off..s_off + row_bytes, d_off);
+            }
+        } else {
+            for row in 0..ch {
+                let s_off = (sy as usize + row) * stride + (sx as usize) * 4;
+                let d_off = (dy as usize + row) * stride + (dx as usize) * 4;
+                buf.copy_within(s_off..s_off + row_bytes, d_off);
+            }
         }
     }
 
-    // 2. Apply DirtyTiles
+    // 2. Apply DirtyTiles with cumulative decoded-byte cap & zero-copy full-width fast path
+    let mut cumulative_decoded: usize = 0;
     for tile in &update.tiles {
         if tile.x >= w || tile.y >= h || tile.w == 0 || tile.h == 0 {
             continue;
+        }
+        if tile.w > MAX_NATIVE_FB_WIDTH || tile.h > MAX_NATIVE_FB_HEIGHT {
+            return Err(format!("DirtyTile dimensions {}x{} exceed max", tile.w, tile.h));
         }
         let expected_tile_bytes = (tile.w as usize)
             .checked_mul(tile.h as usize)
@@ -849,13 +1085,22 @@ pub fn apply_frame_update_to_rgba(
         if expected_tile_bytes > 64 * 1024 * 1024 {
             return Err("DirtyTile exceeds 64 MB uncompressed safety cap".into());
         }
+        cumulative_decoded = cumulative_decoded.saturating_add(expected_tile_bytes);
+        if cumulative_decoded > MAX_NATIVE_DECODED_BYTES_PER_FRAME {
+            return Err("FrameUpdate cumulative decoded tile bytes exceeded 128 MB cap".into());
+        }
 
-        let decoded: Vec<u8> = match tile.encoding {
+        let copy_w = tile.w.min(w - tile.x) as usize;
+        let copy_h = tile.h.min(h - tile.y) as usize;
+        let full_width_direct = tile.x == 0 && tile.w == w && copy_h == tile.h as usize;
+
+        match tile.encoding {
             TileEncoding::RawRgba => {
                 if tile.payload.len() < expected_tile_bytes {
                     continue;
                 }
-                tile.payload[..expected_tile_bytes].to_vec()
+                let src = &tile.payload[..expected_tile_bytes];
+                blit_tile_rgba(buf, stride, tile.x, tile.y, tile.w, copy_w, copy_h, src);
             }
             TileEncoding::Lz4Rgba => {
                 if tile.payload.len() < 4 {
@@ -867,34 +1112,122 @@ pub fn apply_frame_update_to_rgba(
                         "LZ4 tile declared {declared} bytes > expected {expected_tile_bytes}"
                     ));
                 }
-                let raw = lz4_flex::decompress_size_prepended(&tile.payload)
-                    .map_err(|e| format!("LZ4 tile decode failed: {e}"))?;
-                if raw.len() < expected_tile_bytes {
+                if declared < expected_tile_bytes {
                     continue;
                 }
-                raw
+                if full_width_direct && declared == expected_tile_bytes {
+                    let dst_off = (tile.y as usize) * stride;
+                    let dst_end = dst_off + expected_tile_bytes;
+                    if dst_end <= buf.len() {
+                        lz4_flex::block::decompress_into(
+                            &tile.payload[4..],
+                            &mut buf[dst_off..dst_end],
+                        )
+                        .map_err(|e| format!("LZ4 tile decode failed: {e}"))?;
+                        continue;
+                    }
+                }
+                if scratch.tile_rgba.len() < declared {
+                    scratch.tile_rgba.resize(declared, 0);
+                }
+                let written = lz4_flex::block::decompress_into(
+                    &tile.payload[4..],
+                    &mut scratch.tile_rgba[..declared],
+                )
+                .map_err(|e| format!("LZ4 tile decode failed: {e}"))?;
+                if written < expected_tile_bytes {
+                    continue;
+                }
+                blit_tile_rgba(
+                    buf,
+                    stride,
+                    tile.x,
+                    tile.y,
+                    tile.w,
+                    copy_w,
+                    copy_h,
+                    &scratch.tile_rgba[..expected_tile_bytes],
+                );
             }
             TileEncoding::Jpeg => {
-                let img = image::load_from_memory_with_format(&tile.payload, ImageFormat::Jpeg)
-                    .map_err(|e| format!("JPEG tile decode failed: {e}"))?;
-                img.to_rgba8().into_raw()
-            }
-        };
-
-        let copy_w = tile.w.min(w - tile.x) as usize;
-        let copy_h = tile.h.min(h - tile.y) as usize;
-        let tile_stride = (tile.w as usize) * 4;
-        let copy_bytes = copy_w * 4;
-        for row in 0..copy_h {
-            let s_off = row * tile_stride;
-            let d_off = (tile.y as usize + row) * stride + (tile.x as usize) * 4;
-            if s_off + copy_bytes <= decoded.len() && d_off + copy_bytes <= buf.len() {
-                buf[d_off..d_off + copy_bytes].copy_from_slice(&decoded[s_off..s_off + copy_bytes]);
+                let opts = DecoderOptions::default()
+                    .jpeg_set_out_colorspace(ColorSpace::RGBA)
+                    .set_max_width(tile.w as usize)
+                    .set_max_height(tile.h as usize);
+                let mut dec = JpegDecoder::new_with_options(ZCursor::new(&tile.payload), opts);
+                dec.decode_headers()
+                    .map_err(|e| format!("JPEG tile header decode failed: {e:?}"))?;
+                let (iw, ih) = dec
+                    .dimensions()
+                    .ok_or_else(|| "JPEG tile missing dimensions".to_string())?;
+                if iw != tile.w as usize || ih != tile.h as usize {
+                    return Err(format!(
+                        "JPEG tile dimension mismatch: decoded {iw}x{ih}, header {}x{}",
+                        tile.w, tile.h
+                    ));
+                }
+                if full_width_direct {
+                    let dst_off = (tile.y as usize) * stride;
+                    let dst_end = dst_off + expected_tile_bytes;
+                    if dst_end <= buf.len() {
+                        dec.decode_into(&mut buf[dst_off..dst_end])
+                            .map_err(|e| format!("JPEG tile decode failed: {e:?}"))?;
+                        continue;
+                    }
+                }
+                if scratch.tile_rgba.len() < expected_tile_bytes {
+                    scratch.tile_rgba.resize(expected_tile_bytes, 0);
+                }
+                dec.decode_into(&mut scratch.tile_rgba[..expected_tile_bytes])
+                    .map_err(|e| format!("JPEG tile decode failed: {e:?}"))?;
+                blit_tile_rgba(
+                    buf,
+                    stride,
+                    tile.x,
+                    tile.y,
+                    tile.w,
+                    copy_w,
+                    copy_h,
+                    &scratch.tile_rgba[..expected_tile_bytes],
+                );
             }
         }
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_tile_rgba(
+    dst: &mut [u8],
+    dst_stride: usize,
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    copy_w: usize,
+    copy_h: usize,
+    src: &[u8],
+) {
+    let tile_stride = (tile_w as usize) * 4;
+    let copy_bytes = copy_w * 4;
+    for row in 0..copy_h {
+        let s_off = row * tile_stride;
+        let d_off = (tile_y as usize + row) * dst_stride + (tile_x as usize) * 4;
+        if s_off + copy_bytes <= src.len() && d_off + copy_bytes <= dst.len() {
+            dst[d_off..d_off + copy_bytes].copy_from_slice(&src[s_off..s_off + copy_bytes]);
+        }
+    }
+}
+
+/// Applies a decoded `NativeFrameUpdate` into a client RGBA8888 framebuffer (convenience wrapper).
+pub fn apply_frame_update_to_rgba(
+    buf: &mut Vec<u8>,
+    cur_w: &mut u32,
+    cur_h: &mut u32,
+    update: &NativeFrameUpdate,
+) -> Result<(), String> {
+    let mut scratch = FrameDecodeScratch::default();
+    apply_frame_update_to_rgba_with_scratch(buf, cur_w, cur_h, update, &mut scratch)
 }
 
 /// Strictly validates a filename for direct native file upload (blocks path traversal & reserved names).
@@ -925,6 +1258,7 @@ pub fn sanitize_native_filename(raw: &str) -> Result<String, String> {
         .split('.')
         .next()
         .unwrap_or("")
+        .trim()
         .to_ascii_uppercase();
     if matches!(
         stem_upper.as_str(),
@@ -941,6 +1275,9 @@ pub fn sanitize_native_filename(raw: &str) -> Result<String, String> {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -950,6 +1287,9 @@ pub fn sanitize_native_filename(raw: &str) -> Result<String, String> {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     ) {
         return Err("Reserved Windows filename.".into());
     }

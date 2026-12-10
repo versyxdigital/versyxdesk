@@ -619,6 +619,7 @@ fn render_openai_sub_card(
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .truncate()
                                             .text_size(px(theme::TEXT_XS))
                                             .text_color(theme::text_muted())
@@ -1060,7 +1061,7 @@ fn render_local_harness_card(
             if mins == 0 {
                 0
             } else {
-                (mins * 60_000).min(2_147_000_000)
+                mins.saturating_mul(60_000).min(2_147_000_000)
             }
         })
         .unwrap_or(wb.harness_timeout_ms_draft);
@@ -1192,6 +1193,7 @@ fn render_local_harness_card(
                                 )
                                 .child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_XS))
@@ -1641,10 +1643,8 @@ fn render_ollama_card(
                             this.provider_inputs
                                 .ollama_model
                                 .update(cx, |st, cx| st.set_value(mname.clone(), window, cx));
-                            let _ = CONFIG_STORE.update_provider_config(
-                                ProviderId::Ollama,
-                                serde_json::json!({ "model": mname }),
-                            );
+                            // Persist edited baseUrl / num_ctx / keep_alive along with selected model!
+                            this.persist_provider_draft(ProviderId::Ollama, window, cx);
                             let _ = CONFIG_STORE.update_agent_defaults(
                                 serde_json::json!({ "activeProvider": ProviderId::Ollama }),
                             );
@@ -1663,6 +1663,7 @@ fn render_ollama_card(
                                 .min_w_0()
                                 .child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_SM))
@@ -1957,6 +1958,7 @@ fn render_model_dropdown(
                             .gap(px(1.))
                             .child(
                                 div()
+                                    .w_full()
                                     .truncate()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_XS))
@@ -1975,6 +1977,7 @@ fn render_model_dropdown(
                             .when(m.display_name != m.id, |col| {
                                 col.child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_2XS))
@@ -2089,8 +2092,8 @@ fn provider_card_footer(
                             .border_color(theme::border_strong())
                     })
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.test_provider_connection(provider, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.test_provider_connection(provider, window, cx);
                 }))
                 .child(if testing { "Testing…" } else { "Test" }),
         )

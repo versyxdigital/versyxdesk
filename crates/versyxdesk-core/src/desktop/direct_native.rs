@@ -1,18 +1,22 @@
 use crate::desktop::native_proto::{
-    ClientAuthPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeMessage,
-    apply_frame_update_to_rgba, build_client_tls_config, compute_auth_hmac, read_native_message,
-    write_native_message,
+    ClientAuthPayload, FrameDecodeScratch, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
+    MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeMessage,
+    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
+    compute_client_auth_hmac, read_native_message, read_native_message_with_limit,
+    verify_server_auth_hmac, write_native_message,
 };
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame};
+use rand::RngCore;
 use rustls::pki_types::ServerName;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
 
-const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 32;
+const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum DirectNativeEvent {
@@ -175,12 +179,26 @@ async fn run_direct_native_loop(
     .map_err(|_| format!("TLS handshake timed out with {addr}"))?
     .map_err(|e| format!("TLS handshake failed with {addr}: {e}"))?;
 
-    let (mut reader, mut writer) = tokio::io::split(tls_stream);
+    // Extract exact negotiated TLS server certificate SHA-256 for channel-bound mutual auth
+    let server_cert_sha256 = {
+        let (_, tls_conn) = tls_stream.get_ref();
+        let leaf = tls_conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or_else(|| "VersyxDesk Native host presented no TLS certificate".to_string())?;
+        cert_sha256_bytes(leaf.as_ref())
+    };
 
-    // 1. Read ServerHello
-    let hello = match tokio::time::timeout(Duration::from_secs(10), read_native_message(&mut reader))
-        .await
-        .map_err(|_| "Timed out waiting for VersyxDesk Native ServerHello".to_string())??
+    let (raw_reader, mut writer) = tokio::io::split(tls_stream);
+    let mut reader = BufReader::with_capacity(64 * 1024, raw_reader);
+
+    // 1. Read ServerHello (strict pre-auth packet size cap)
+    let hello = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for VersyxDesk Native ServerHello".to_string())??
     {
         NativeMessage::ServerHello(h) => h,
         other => {
@@ -192,28 +210,39 @@ async fn run_direct_native_loop(
 
     if hello.version != NATIVE_PROTOCOL_VERSION {
         return Err(format!(
-            "Incompatible VersyxDesk Native protocol version {} (expected {})",
+            "Incompatible VersyxDesk Native protocol version {} (expected {}). Update VersyxDesk and VersyxDesk-Host to matching versions.",
             hello.version, NATIVE_PROTOCOL_VERSION
         ));
     }
 
-    // 2. Send HMAC-SHA256 challenge-response Auth
+    // 2. Send Channel-Bound Mutual HMAC-SHA256 Auth (bound to TLS leaf cert + both nonces)
     let secret = host.password.as_deref().unwrap_or("");
-    let proof = compute_auth_hmac(secret, &hello.nonce);
+    if secret.trim().is_empty() {
+        return Err(
+            "Access token / password is required for VersyxDesk Native connections.".into(),
+        );
+    }
+    let mut client_nonce = [0u8; 32];
+    rand::rng().fill_bytes(&mut client_nonce);
+    let proof = compute_client_auth_hmac(secret, &server_cert_sha256, &hello.nonce, &client_nonce);
     write_native_message(
         &mut writer,
         &NativeMessage::ClientAuth(ClientAuthPayload {
             hmac_sha256: proof,
+            client_nonce,
             client_name: "VersyxDesk".to_string(),
             preferred_quality: 82,
         }),
     )
     .await?;
 
-    // 3. Read AuthResult
-    let auth = match tokio::time::timeout(Duration::from_secs(10), read_native_message(&mut reader))
-        .await
-        .map_err(|_| "Timed out waiting for authentication response".to_string())??
+    // 3. Read AuthResult & verify mutual server proof
+    let auth = match tokio::time::timeout(
+        Duration::from_secs(10),
+        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES),
+    )
+    .await
+    .map_err(|_| "Timed out waiting for authentication response".to_string())??
     {
         NativeMessage::AuthResult(r) => r,
         other => return Err(format!("Expected AuthResult, got {other:?}")),
@@ -225,10 +254,36 @@ async fn run_direct_native_loop(
             auth.message
         });
     }
+    if !verify_server_auth_hmac(
+        secret,
+        &server_cert_sha256,
+        &hello.nonce,
+        &client_nonce,
+        &auth.server_hmac,
+    ) {
+        return Err(
+            "VersyxDesk Native host failed mutual TLS certificate authentication (possible MITM or mismatched host)."
+                .into(),
+        );
+    }
 
-    let mut cur_w = hello.width.max(1);
-    let mut cur_h = hello.height.max(1);
-    let mut rgba_buf = vec![0u8; (cur_w as usize) * (cur_h as usize) * 4];
+    if hello.width == 0
+        || hello.height == 0
+        || hello.width > MAX_NATIVE_FB_WIDTH
+        || hello.height > MAX_NATIVE_FB_HEIGHT
+    {
+        return Err(format!(
+            "VersyxDesk Native host reported invalid display dimensions {}x{}",
+            hello.width, hello.height
+        ));
+    }
+    let mut cur_w = hello.width;
+    let mut cur_h = hello.height;
+    let fb_bytes = (cur_w as usize)
+        .checked_mul(cur_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Native display dimensions overflow".to_string())?;
+    let mut rgba_buf = vec![0u8; fb_bytes];
     let mut frame_seq: u64 = 0;
 
     let _ = ev_tx
@@ -261,21 +316,39 @@ async fn run_direct_native_loop(
                     write_native_message(&mut writer, &NativeMessage::Ping(ts)).await?;
                 }
                 maybe_out = out_rx.recv() => {
-                    let Some(cmd) = maybe_out else {
+                    let Some(mut cmd) = maybe_out else {
                         break;
                     };
-                    let wire_msg = match cmd {
-                        NativeOutbound::Mouse { x, y, button_mask, wheel_delta_y, wheel_delta_x } => {
-                            NativeMessage::MouseEvent { x, y, button_mask, wheel_delta_y, wheel_delta_x }
+                    // Coalesce burst pure-motion mouse moves (same button_mask, zero wheel) into latest coords!
+                    let mut trailing_cmd: Option<NativeOutbound> = None;
+                    if let NativeOutbound::Mouse { button_mask: mask0, wheel_delta_y: 0, wheel_delta_x: 0, .. } = cmd {
+                        while let Ok(next_cmd) = out_rx.try_recv() {
+                            if let NativeOutbound::Mouse { button_mask: m2, wheel_delta_y: 0, wheel_delta_x: 0, .. } = next_cmd
+                                && m2 == mask0
+                            {
+                                cmd = next_cmd;
+                                continue;
+                            }
+                            trailing_cmd = Some(next_cmd);
+                            break;
                         }
-                        NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
-                        NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
-                        NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
-                        NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
-                        NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
-                        NativeOutbound::Close => break,
-                    };
-                    write_native_message(&mut writer, &wire_msg).await?;
+                    }
+                    let mut pending = [Some(cmd), trailing_cmd];
+                    for slot in &mut pending {
+                        let Some(item) = slot.take() else { continue };
+                        let wire_msg = match item {
+                            NativeOutbound::Mouse { x, y, button_mask, wheel_delta_y, wheel_delta_x } => {
+                                NativeMessage::MouseEvent { x, y, button_mask, wheel_delta_y, wheel_delta_x }
+                            }
+                            NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
+                            NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
+                            NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
+                            NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
+                            NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
+                            NativeOutbound::Close => return Ok::<(), String>(()),
+                        };
+                        write_native_message(&mut writer, &wire_msg).await?;
+                    }
                 }
             }
         }
@@ -286,6 +359,7 @@ async fn run_direct_native_loop(
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
     let reader_task = tokio::spawn(async move {
+        let mut decode_scratch = FrameDecodeScratch::default();
         loop {
             let msg = match read_native_message(&mut reader).await {
                 Ok(m) => m,
@@ -298,25 +372,34 @@ async fn run_direct_native_loop(
             };
             match msg {
                 NativeMessage::FrameUpdate(update) => {
-                    apply_frame_update_to_rgba(&mut rgba_buf, &mut cur_w, &mut cur_h, &update)?;
+                    apply_frame_update_to_rgba_with_scratch(
+                        &mut rgba_buf,
+                        &mut cur_w,
+                        &mut cur_h,
+                        &update,
+                        &mut decode_scratch,
+                    )?;
                     frame_seq += 1;
-                    let frame = Arc::new(RgbaFrame {
-                        width: cur_w,
-                        height: cur_h,
-                        data: Arc::new(rgba_buf.clone()),
-                        seq: frame_seq,
-                    });
-                    if reader_ev_tx.try_send(DirectNativeEvent::Frame(frame)).is_err() {
-                        // Drop stale frame if consumer is temporarily saturated; framebuffer retains latest state
+                    // Check channel capacity BEFORE cloning the 8-33 MB RGBA buffer!
+                    if let Ok(permit) = reader_ev_tx.try_reserve() {
+                        let frame = Arc::new(RgbaFrame {
+                            width: cur_w,
+                            height: cur_h,
+                            data: Arc::new(rgba_buf.clone()),
+                            seq: frame_seq,
+                        });
+                        permit.send(DirectNativeEvent::Frame(frame));
                     }
                 }
                 NativeMessage::MonitorsChanged(mc) => {
+                    let mw = mc.width.clamp(1, MAX_NATIVE_FB_WIDTH);
+                    let mh = mc.height.clamp(1, MAX_NATIVE_FB_HEIGHT);
                     let _ = reader_ev_tx
                         .send(DirectNativeEvent::MonitorsChanged {
                             monitors: mc.monitors,
                             active_monitor: mc.active_monitor,
-                            width: mc.width,
-                            height: mc.height,
+                            width: mw,
+                            height: mh,
                         })
                         .await;
                 }

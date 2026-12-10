@@ -30,9 +30,13 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-const RDP_EVENT_CHANNEL_CAPACITY: usize = 16;
+const RDP_EVENT_CHANNEL_CAPACITY: usize = 4;
 const RDP_FRAME_MIN_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_DRAIN_PDUS_PER_TICK: usize = 64;
+const MAX_RDP_WIDTH: u16 = 7680;
+const MAX_RDP_HEIGHT: u16 = 4320;
+const MAX_RDP_CLIPBOARD_RAW_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RDP_CLIPBOARD_UTF8_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum DirectRdpEvent {
@@ -104,7 +108,7 @@ pub fn keysym_to_rdp_scancode(keysym: u32) -> Option<(bool, u8)> {
         0x0020 => (false, 0x39), // Space
         0xFFE5 => (false, 0x3A), // Caps_Lock
         0xFF14 => (false, 0x46), // Scroll_Lock
-        0xFF7F => (false, 0x45), // Num_Lock
+        0xFF7F => (true, 0x45),  // Num_Lock (extended E0 45 on Windows AT scancode set 1)
         0xFF61 => (true, 0x37),  // PrintScreen
         0xFF67 => (true, 0x5D),  // Menu / Apps
         0xFF13 => (true, 0x46),  // Pause / Break
@@ -447,14 +451,22 @@ impl CliprdrBackend for AgentCliprdrBackend {
         if raw.is_empty() {
             return;
         }
-        let text = match requested_fmt {
+        let capped_raw = if raw.len() > MAX_RDP_CLIPBOARD_RAW_BYTES {
+            &raw[..MAX_RDP_CLIPBOARD_RAW_BYTES]
+        } else {
+            raw
+        };
+        let mut text = match requested_fmt {
             Some(ClipboardFormatId::CF_TEXT) => {
-                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                decode_windows_1252(&raw[..end]).replace("\r\n", "\n")
+                let end = capped_raw
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(capped_raw.len());
+                decode_windows_1252(&capped_raw[..end]).replace("\r\n", "\n")
             }
             _ => {
                 // CF_UNICODETEXT (UTF-16LE with null terminator)
-                let u16s: Vec<u16> = raw
+                let u16s: Vec<u16> = capped_raw
                     .as_chunks::<2>()
                     .0
                     .iter()
@@ -464,6 +476,13 @@ impl CliprdrBackend for AgentCliprdrBackend {
                 String::from_utf16_lossy(&u16s).replace("\r\n", "\n")
             }
         };
+        if text.len() > MAX_RDP_CLIPBOARD_UTF8_BYTES {
+            let mut end = MAX_RDP_CLIPBOARD_UTF8_BYTES;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
         let _ = self.cmd_tx.send(ClipCmd::EmitRemoteClipboard(text));
     }
 
@@ -657,6 +676,11 @@ async fn run_rdp_session(
 
     let mut width = conn_res.desktop_size.width;
     let mut height = conn_res.desktop_size.height;
+    if width == 0 || height == 0 || width > MAX_RDP_WIDTH || height > MAX_RDP_HEIGHT {
+        return Err(format!(
+            "RDP server reported out-of-range desktop dimensions ({width}x{height})"
+        ));
+    }
     tracing::info!("Direct RDP connected to {addr}: {width}x{height}");
 
     let activation_factory = conn_res.activation_factory;
@@ -704,22 +728,35 @@ async fn run_rdp_session(
     let mut write_buf = WriteBuf::new();
 
     'session: loop {
-        // Flush coalesced frame snapshot at <= 60Hz (immediate if >= 16ms elapsed, else arm timer)
+        // Flush coalesced frame snapshot at <= 60Hz (immediate if >= 16ms elapsed, else arm timer).
+        // Use try_reserve so a momentarily full event channel never stalls RDP PDU/input processing.
         if frame_dirty {
             let elapsed = last_frame_sent.elapsed();
             if elapsed >= RDP_FRAME_MIN_INTERVAL {
-                frame_dirty = false;
-                flush_timer_armed = false;
-                frame_seq += 1;
-                last_frame_sent = tokio::time::Instant::now();
-                let frame = Arc::new(RgbaFrame {
-                    width: u32::from(image.width()),
-                    height: u32::from(image.height()),
-                    data: Arc::new(image.data().to_vec()),
-                    seq: frame_seq,
-                });
-                if ev_tx.send(DirectRdpEvent::Frame(frame)).await.is_err() {
-                    break 'session;
+                match ev_tx.try_reserve() {
+                    Ok(permit) => {
+                        frame_dirty = false;
+                        flush_timer_armed = false;
+                        frame_seq += 1;
+                        last_frame_sent = tokio::time::Instant::now();
+                        let frame = Arc::new(RgbaFrame {
+                            width: u32::from(image.width()),
+                            height: u32::from(image.height()),
+                            data: Arc::new(image.data().to_vec()),
+                            seq: frame_seq,
+                        });
+                        permit.send(DirectRdpEvent::Frame(frame));
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => break 'session,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Retry on next tick without blocking input/shutdown
+                        if !flush_timer_armed {
+                            flush_timer
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + RDP_FRAME_MIN_INTERVAL);
+                            flush_timer_armed = true;
+                        }
+                    }
                 }
             } else if !flush_timer_armed {
                 flush_timer
@@ -823,6 +860,16 @@ async fn run_rdp_session(
                                         ));
                                     }
                                     if desktop_size.width != width || desktop_size.height != height {
+                                        if desktop_size.width == 0
+                                            || desktop_size.height == 0
+                                            || desktop_size.width > MAX_RDP_WIDTH
+                                            || desktop_size.height > MAX_RDP_HEIGHT
+                                        {
+                                            return Err(format!(
+                                                "RDP reactivation reported out-of-range desktop dimensions ({}x{})",
+                                                desktop_size.width, desktop_size.height
+                                            ));
+                                        }
                                         width = desktop_size.width;
                                         height = desktop_size.height;
                                         image = DecodedImage::new(PixelFormat::RgbA32, width, height);

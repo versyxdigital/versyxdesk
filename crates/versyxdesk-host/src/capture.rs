@@ -1,6 +1,6 @@
 use std::time::Instant;
 use versyxdesk_core::desktop::native_proto::{
-    MoveRect, NativeFrameUpdate, encode_dirty_tile_from_bgra,
+    MoveRect, NativeFrameUpdate, TileEncodeScratch, encode_dirty_tile_from_bgra_with_scratch,
 };
 use versyxdesk_core::types::MonitorInfo;
 
@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Dxgi::{
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-    SRCCOPY, SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -257,6 +257,90 @@ impl Drop for StagingUnmapGuard<'_> {
     }
 }
 
+/// Coalesces overlapping and near-adjacent dirty rectangles, and greedily merges minimum-overhead
+/// pairs if more than `max_rects` remain (avoids collapsing opposite corners into a 4K full frame).
+fn coalesce_dirty_rects(
+    mut rects: Vec<(u32, u32, u32, u32)>,
+    max_rects: usize,
+    screen_w: u32,
+    screen_h: u32,
+) -> Vec<(u32, u32, u32, u32)> {
+    rects.retain(|&(x, y, rw, rh)| rw > 0 && rh > 0 && x < screen_w && y < screen_h);
+    if rects.len() <= 1 {
+        return rects;
+    }
+
+    // Pass 1: merge overlapping or near-adjacent rects (within 16 px) if bbox waste is small
+    const MARGIN: u32 = 16;
+    let mut merged = true;
+    while merged && rects.len() > 1 {
+        merged = false;
+        'outer: for i in 0..rects.len() {
+            let (ax, ay, aw, ah) = rects[i];
+            let ax2 = ax.saturating_add(aw);
+            let ay2 = ay.saturating_add(ah);
+            let area_a = (aw as u64) * (ah as u64);
+            for (j, &(bx, by, bw, bh)) in rects.iter().enumerate().skip(i + 1) {
+                let bx2 = bx.saturating_add(bw);
+                let by2 = by.saturating_add(bh);
+                let near_x = ax <= bx2.saturating_add(MARGIN) && bx <= ax2.saturating_add(MARGIN);
+                let near_y = ay <= by2.saturating_add(MARGIN) && by <= ay2.saturating_add(MARGIN);
+                if !near_x || !near_y {
+                    continue;
+                }
+                let ux = ax.min(bx);
+                let uy = ay.min(by);
+                let ux2 = ax2.max(bx2).min(screen_w);
+                let uy2 = ay2.max(by2).min(screen_h);
+                let uw = ux2.saturating_sub(ux);
+                let uh = uy2.saturating_sub(uy);
+                let union_area = (uw as u64) * (uh as u64);
+                let sum_area = area_a + (bw as u64) * (bh as u64);
+                if union_area <= sum_area + (sum_area / 4) + 1024 {
+                    rects[i] = (ux, uy, uw, uh);
+                    rects.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    // Pass 2: if still > max_rects, greedily merge the pair adding the least extra area
+    while rects.len() > max_rects {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_waste = u64::MAX;
+        let mut best_union = (0u32, 0u32, 0u32, 0u32);
+        for i in 0..rects.len() {
+            let (ax, ay, aw, ah) = rects[i];
+            let ax2 = ax.saturating_add(aw);
+            let ay2 = ay.saturating_add(ah);
+            let area_a = (aw as u64) * (ah as u64);
+            for (j, &(bx, by, bw, bh)) in rects.iter().enumerate().skip(i + 1) {
+                let bx2 = bx.saturating_add(bw);
+                let by2 = by.saturating_add(bh);
+                let ux = ax.min(bx);
+                let uy = ay.min(by);
+                let ux2 = ax2.max(bx2).min(screen_w);
+                let uy2 = ay2.max(by2).min(screen_h);
+                let uw = ux2.saturating_sub(ux);
+                let uh = uy2.saturating_sub(uy);
+                let union_area = (uw as u64) * (uh as u64);
+                let waste = union_area.saturating_sub(area_a + (bw as u64) * (bh as u64));
+                if waste < best_waste {
+                    best_waste = waste;
+                    best_pair = (i, j);
+                    best_union = (ux, uy, uw, uh);
+                }
+            }
+        }
+        rects[best_pair.0] = best_union;
+        rects.swap_remove(best_pair.1);
+    }
+
+    rects
+}
+
 #[cfg(target_os = "windows")]
 pub struct DxgiCapturer {
     pub monitor: MonitorInfo,
@@ -266,7 +350,7 @@ pub struct DxgiCapturer {
     staging: ID3D11Texture2D,
     move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty_buf: Vec<RECT>,
-    last_bgra: Vec<u8>,
+    encode_scratch: TileEncodeScratch,
     has_captured_once: bool,
     need_keyframe: bool,
     empty_present_skips: u32,
@@ -342,7 +426,7 @@ impl DxgiCapturer {
                 staging,
                 move_buf: Vec::with_capacity(16),
                 dirty_buf: Vec::with_capacity(64),
-                last_bgra: Vec::new(),
+                encode_scratch: TileEncodeScratch::default(),
                 has_captured_once: false,
                 need_keyframe: true,
                 empty_present_skips: 0,
@@ -367,69 +451,40 @@ impl DxgiCapturer {
 
         if let Err(err) = acq {
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                // If we need an initial or requested keyframe on an idle/static desktop, deliver it immediately.
-                if force_keyframe || !self.has_captured_once {
-                    if !self.last_bgra.is_empty() {
-                        let w = self.monitor.width;
-                        let h = self.monitor.height;
-                        let Some(tile) = encode_dirty_tile_from_bgra(
-                            &self.last_bgra,
-                            (w * 4) as usize,
-                            w,
-                            h,
-                            0,
-                            0,
-                            w,
-                            h,
-                            quality,
-                        ) else {
-                            return Ok(None);
-                        };
-                        self.need_keyframe = false;
-                        return Ok(Some((
-                            NativeFrameUpdate {
-                                seq,
-                                width: w,
-                                height: h,
-                                monitor_index: self.monitor.index,
-                                moves: Vec::new(),
-                                tiles: vec![tile],
-                            },
-                            true,
-                        )));
-                    }
-                    // First frame on completely static desktop: grab one GDI snapshot so client never waits on black screen.
-                    if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
-                        let w = self.monitor.width;
-                        let h = self.monitor.height;
-                        let Some(tile) = encode_dirty_tile_from_bgra(
-                            &bgra,
-                            (w * 4) as usize,
-                            w,
-                            h,
-                            0,
-                            0,
-                            w,
-                            h,
-                            quality,
-                        ) else {
-                            return Ok(None);
-                        };
-                        self.last_bgra = bgra;
-                        self.has_captured_once = true;
-                        self.need_keyframe = false;
-                        return Ok(Some((
-                            NativeFrameUpdate {
-                                seq,
-                                width: w,
-                                height: h,
-                                monitor_index: self.monitor.index,
-                                moves: Vec::new(),
-                                tiles: vec![tile],
-                            },
-                            true,
-                        )));
-                    }
+                // If we need an initial or requested keyframe on a completely static desktop, grab
+                // a one-shot GDI snapshot so the client never waits on a black screen.
+                if (force_keyframe || !self.has_captured_once)
+                    && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+                {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                        &bgra,
+                        (w as usize) * 4,
+                        w,
+                        h,
+                        0,
+                        0,
+                        w,
+                        h,
+                        quality,
+                        &mut self.encode_scratch,
+                    ) else {
+                        return Ok(None);
+                    };
+                    self.has_captured_once = true;
+                    self.need_keyframe = false;
+                    return Ok(Some((
+                        NativeFrameUpdate {
+                            seq,
+                            width: w,
+                            height: h,
+                            monitor_index: self.monitor.index,
+                            moves: Vec::new(),
+                            tiles: vec![tile],
+                        },
+                        true,
+                    )));
                 }
                 return Ok(None);
             }
@@ -446,9 +501,9 @@ impl DxgiCapturer {
             return Ok(None);
         };
 
-        let send_keyframe = force_keyframe || self.need_keyframe || !self.has_captured_once;
+        let mut send_keyframe = force_keyframe || self.need_keyframe || !self.has_captured_once;
 
-        // Collect DXGI GPU move & dirty metadata
+        // Collect DXGI GPU move & dirty metadata (handling DXGI_ERROR_MORE_DATA with retry)
         let mut move_rects: Vec<MoveRect> = Vec::new();
         let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
         let w = self.monitor.width;
@@ -456,20 +511,37 @@ impl DxgiCapturer {
 
         if !send_keyframe && frame_info.TotalMetadataBufferSize > 0 {
             let mut move_bytes = 0u32;
-            let move_cap = (frame_info.TotalMetadataBufferSize as usize
-                / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-            .max(1);
-            self.move_buf.resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
-            let move_res = unsafe {
+            let move_item_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+            let move_cap = (frame_info.TotalMetadataBufferSize as usize / move_item_sz).max(1);
+            if self.move_buf.len() < move_cap {
+                self.move_buf
+                    .resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
+            }
+            let mut move_res = unsafe {
                 self.duplication.GetFrameMoveRects(
-                    (self.move_buf.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                    (self.move_buf.len() * move_item_sz) as u32,
                     self.move_buf.as_mut_ptr(),
                     &mut move_bytes,
                 )
             };
+            if let Err(ref e) = move_res
+                && e.code() == DXGI_ERROR_MORE_DATA
+                && move_bytes > 0
+            {
+                let needed = (move_bytes as usize).div_ceil(move_item_sz);
+                self.move_buf
+                    .resize(needed, DXGI_OUTDUPL_MOVE_RECT::default());
+                move_res = unsafe {
+                    self.duplication.GetFrameMoveRects(
+                        (self.move_buf.len() * move_item_sz) as u32,
+                        self.move_buf.as_mut_ptr(),
+                        &mut move_bytes,
+                    )
+                };
+            }
             if move_res.is_ok() {
-                let count = (move_bytes as usize) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                for mr in &self.move_buf[..count] {
+                let count = (move_bytes as usize) / move_item_sz;
+                for mr in &self.move_buf[..count.min(self.move_buf.len())] {
                     let dst_x = mr.DestinationRect.left.max(0);
                     let dst_y = mr.DestinationRect.top.max(0);
                     let dst_r = mr.DestinationRect.right.clamp(0, w as i32);
@@ -480,8 +552,8 @@ impl DxgiCapturer {
                     let src_y = mr.SourcePoint.y.max(0);
                     if rw > 0
                         && rh > 0
-                        && (src_x as u32) + rw <= w
-                        && (src_y as u32) + rh <= h
+                        && (src_x as u32).saturating_add(rw) <= w
+                        && (src_y as u32).saturating_add(rh) <= h
                     {
                         move_rects.push(MoveRect {
                             src_x,
@@ -493,37 +565,61 @@ impl DxgiCapturer {
                         });
                     }
                 }
-            } else if let Err(e) = move_res
-                && e.code() != DXGI_ERROR_MORE_DATA
-            {
-                // Ignore non-fatal metadata query errors
+            } else {
+                // Incomplete move metadata invalidates incremental diff — safely promote to keyframe
+                send_keyframe = true;
             }
 
-            let mut dirty_bytes = 0u32;
-            let dirty_cap = (frame_info.TotalMetadataBufferSize as usize
-                / std::mem::size_of::<RECT>())
-            .max(1);
-            self.dirty_buf.resize(dirty_cap, RECT::default());
-            let dirty_res = unsafe {
-                self.duplication.GetFrameDirtyRects(
-                    (self.dirty_buf.len() * std::mem::size_of::<RECT>()) as u32,
-                    self.dirty_buf.as_mut_ptr(),
-                    &mut dirty_bytes,
-                )
-            };
-            if dirty_res.is_ok() {
-                let count = (dirty_bytes as usize) / std::mem::size_of::<RECT>();
-                for r in &self.dirty_buf[..count] {
-                    let x = r.left.clamp(0, w as i32) as u32;
-                    let y = r.top.clamp(0, h as i32) as u32;
-                    let right = r.right.clamp(0, w as i32) as u32;
-                    let bottom = r.bottom.clamp(0, h as i32) as u32;
-                    let rw = right.saturating_sub(x);
-                    let rh = bottom.saturating_sub(y);
-                    if rw > 0 && rh > 0 {
-                        dirty_rects.push((x, y, rw, rh));
-                    }
+            if !send_keyframe {
+                let mut dirty_bytes = 0u32;
+                let dirty_item_sz = std::mem::size_of::<RECT>();
+                let dirty_cap =
+                    (frame_info.TotalMetadataBufferSize as usize / dirty_item_sz).max(1);
+                if self.dirty_buf.len() < dirty_cap {
+                    self.dirty_buf.resize(dirty_cap, RECT::default());
                 }
+                let mut dirty_res = unsafe {
+                    self.duplication.GetFrameDirtyRects(
+                        (self.dirty_buf.len() * dirty_item_sz) as u32,
+                        self.dirty_buf.as_mut_ptr(),
+                        &mut dirty_bytes,
+                    )
+                };
+                if let Err(ref e) = dirty_res
+                    && e.code() == DXGI_ERROR_MORE_DATA
+                    && dirty_bytes > 0
+                {
+                    let needed = (dirty_bytes as usize).div_ceil(dirty_item_sz);
+                    self.dirty_buf.resize(needed, RECT::default());
+                    dirty_res = unsafe {
+                        self.duplication.GetFrameDirtyRects(
+                            (self.dirty_buf.len() * dirty_item_sz) as u32,
+                            self.dirty_buf.as_mut_ptr(),
+                            &mut dirty_bytes,
+                        )
+                    };
+                }
+                if dirty_res.is_ok() {
+                    let count = (dirty_bytes as usize) / dirty_item_sz;
+                    for r in &self.dirty_buf[..count.min(self.dirty_buf.len())] {
+                        let x = r.left.clamp(0, w as i32) as u32;
+                        let y = r.top.clamp(0, h as i32) as u32;
+                        let right = r.right.clamp(0, w as i32) as u32;
+                        let bottom = r.bottom.clamp(0, h as i32) as u32;
+                        let rw = right.saturating_sub(x);
+                        let rh = bottom.saturating_sub(y);
+                        if rw > 0 && rh > 0 {
+                            dirty_rects.push((x, y, rw, rh));
+                        }
+                    }
+                } else {
+                    send_keyframe = true;
+                }
+            }
+
+            if send_keyframe {
+                move_rects.clear();
+                dirty_rects.clear();
             }
         }
 
@@ -538,10 +634,19 @@ impl DxgiCapturer {
                 self.empty_present_skips = self.empty_present_skips.saturating_add(1);
                 if self.empty_present_skips >= 3
                     && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
-                    && let Some(tile) =
-                        encode_dirty_tile_from_bgra(&bgra, (w * 4) as usize, w, h, 0, 0, w, h, quality)
+                    && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                        &bgra,
+                        (w as usize) * 4,
+                        w,
+                        h,
+                        0,
+                        0,
+                        w,
+                        h,
+                        quality,
+                        &mut self.encode_scratch,
+                    )
                 {
-                    self.last_bgra = bgra;
                     self.has_captured_once = true;
                     // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
                     return Ok(Some((
@@ -558,6 +663,23 @@ impl DxgiCapturer {
                 }
                 return Ok(None);
             }
+        }
+
+        // Fast-path: pure GPU move-rect frame (e.g. smooth scrolling) requires ZERO GPU->CPU readback!
+        if !send_keyframe && dirty_rects.is_empty() && !move_rects.is_empty() {
+            self.has_captured_once = true;
+            self.need_keyframe = false;
+            return Ok(Some((
+                NativeFrameUpdate {
+                    seq,
+                    width: w,
+                    height: h,
+                    monitor_index: self.monitor.index,
+                    moves: move_rects,
+                    tiles: Vec::new(),
+                },
+                false,
+            )));
         }
 
         let desktop_tex: ID3D11Texture2D = resource
@@ -581,8 +703,56 @@ impl DxgiCapturer {
             )));
         }
 
+        // Coalesce dirty rectangles BEFORE GPU readback so we can use partial CopySubresourceRegion!
+        let screen_area = (w as u64).saturating_mul(h as u64).max(1);
+        let rects_to_encode: Vec<(u32, u32, u32, u32)> = if send_keyframe || dirty_rects.is_empty() {
+            vec![(0, 0, w, h)]
+        } else {
+            let coalesced = coalesce_dirty_rects(dirty_rects, 24, w, h);
+            let total_dirty_area: u64 = coalesced
+                .iter()
+                .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+                .sum();
+            if total_dirty_area * 100 / screen_area >= 70 {
+                vec![(0, 0, w, h)]
+            } else {
+                coalesced
+            }
+        };
+
+        let copy_area: u64 = rects_to_encode
+            .iter()
+            .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+            .sum();
+        let use_partial_copy = !send_keyframe
+            && rects_to_encode.len() <= 24
+            && copy_area * 100 / screen_area < 30;
+
         unsafe {
-            self.context.CopyResource(&self.staging, &desktop_tex);
+            if use_partial_copy {
+                for &(rx, ry, rw, rh) in &rects_to_encode {
+                    let src_box = D3D11_BOX {
+                        left: rx,
+                        top: ry,
+                        front: 0,
+                        right: rx + rw,
+                        bottom: ry + rh,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        rx,
+                        ry,
+                        0,
+                        &desktop_tex,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            } else {
+                self.context.CopyResource(&self.staging, &desktop_tex);
+            }
         }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -597,38 +767,39 @@ impl DxgiCapturer {
         };
 
         let row_pitch = mapped.RowPitch as usize;
-        let total_mapped = row_pitch.saturating_mul(h as usize);
-        let bgra_slice = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
-
-        // Cache compact BGRA copy for instant RequestKeyframe responses while idle
         let compact_stride = (w as usize) * 4;
-        if self.last_bgra.len() != compact_stride * (h as usize) {
-            self.last_bgra.resize(compact_stride * (h as usize), 0);
+        if mapped.pData.is_null() || row_pitch < compact_stride {
+            return Err(CaptureError::ReinitRequired(format!(
+                "Invalid DXGI staging map (null={}, pitch={}, stride={})",
+                mapped.pData.is_null(),
+                row_pitch,
+                compact_stride
+            )));
         }
-        if send_keyframe || dirty_rects.is_empty() || dirty_rects.len() > 24 {
-            for row in 0..h as usize {
-                let src = &bgra_slice[row * row_pitch..row * row_pitch + compact_stride];
-                let dst = &mut self.last_bgra[row * compact_stride..(row + 1) * compact_stride];
-                dst.copy_from_slice(src);
-            }
-        } else {
-            for &(rx, ry, rw, rh) in &dirty_rects {
-                for row in ry..(ry + rh) {
-                    let s = (row as usize) * row_pitch + (rx as usize) * 4;
-                    let d = (row as usize) * compact_stride + (rx as usize) * 4;
-                    let len = (rw as usize) * 4;
-                    self.last_bgra[d..d + len].copy_from_slice(&bgra_slice[s..s + len]);
-                }
-            }
-        }
+        let Some(total_mapped) = row_pitch.checked_mul(h as usize) else {
+            return Err(CaptureError::ReinitRequired(
+                "DXGI mapped buffer size overflow".into(),
+            ));
+        };
+        let bgra_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
 
         self.has_captured_once = true;
         self.need_keyframe = false;
 
         if send_keyframe {
-            let Some(tile) =
-                encode_dirty_tile_from_bgra(bgra_slice, row_pitch, w, h, 0, 0, w, h, quality)
-            else {
+            let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                bgra_slice,
+                row_pitch,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                quality,
+                &mut self.encode_scratch,
+            ) else {
                 return Ok(None);
             };
             return Ok(Some((
@@ -644,37 +815,23 @@ impl DxgiCapturer {
             )));
         }
 
-        // Coalesce excessive fragmented dirty rects or >70% full-screen updates
-        let total_dirty_area: u64 = dirty_rects.iter().map(|&(_, _, rw, rh)| rw as u64 * rh as u64).sum();
-        let screen_area = (w as u64).saturating_mul(h as u64).max(1);
-        let rects_to_encode: Vec<(u32, u32, u32, u32)> = if dirty_rects.is_empty() && !move_rects.is_empty() {
-            Vec::new()
-        } else if dirty_rects.is_empty() || total_dirty_area * 100 / screen_area >= 70 {
-            vec![(0, 0, w, h)]
-        } else if dirty_rects.len() > 24 {
-            let mut min_x = w;
-            let mut min_y = h;
-            let mut max_r = 0u32;
-            let mut max_b = 0u32;
-            for &(x, y, rw, rh) in &dirty_rects {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_r = max_r.max(x + rw);
-                max_b = max_b.max(y + rh);
-            }
-            vec![(min_x, min_y, max_r.saturating_sub(min_x), max_b.saturating_sub(min_y))]
-        } else {
-            dirty_rects
-        };
-
         let mut dirty_tiles = Vec::with_capacity(rects_to_encode.len());
         for (rx, ry, rw, rh) in rects_to_encode {
             if rw == 0 || rh == 0 {
                 continue;
             }
-            if let Some(tile) =
-                encode_dirty_tile_from_bgra(bgra_slice, row_pitch, w, h, rx, ry, rw, rh, quality)
-            {
+            if let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                bgra_slice,
+                row_pitch,
+                w,
+                h,
+                rx,
+                ry,
+                rw,
+                rh,
+                quality,
+                &mut self.encode_scratch,
+            ) {
                 dirty_tiles.push(tile);
             }
         }
@@ -697,9 +854,144 @@ impl DxgiCapturer {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct PersistentGdiSurface {
+    width: u32,
+    height: u32,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits_ptr: *mut u8,
+    byte_len: usize,
+}
+
+#[cfg(target_os = "windows")]
+impl PersistentGdiSurface {
+    fn new(width: u32, height: u32) -> Result<Self, String> {
+        let w = width.clamp(1, 7680);
+        let h = height.clamp(1, 4320);
+        let byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "GDI surface dimensions overflow".to_string())?;
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err("GetDC(NULL) failed".into());
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down 32bpp BGRA DIBSection
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits_void: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(
+                Some(screen_dc),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_void,
+                None,
+                0,
+            ) {
+                Ok(bmp) if !bmp.is_invalid() && !bits_void.is_null() => bmp,
+                Ok(bmp) => {
+                    if !bmp.is_invalid() {
+                        let _ = DeleteObject(bmp.into());
+                    }
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err("CreateDIBSection returned null surface".into());
+                }
+                Err(e) => {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err(format!("CreateDIBSection failed: {e}"));
+                }
+            };
+            let old_obj = SelectObject(mem_dc, bitmap.into());
+            let _ = ReleaseDC(None, screen_dc);
+            Ok(Self {
+                width: w,
+                height: h,
+                mem_dc,
+                bitmap,
+                old_obj,
+                bits_ptr: bits_void as *mut u8,
+                byte_len,
+            })
+        }
+    }
+
+    fn capture(&mut self, mon_x: i32, mon_y: i32) -> Result<&[u8], String> {
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err("GetDC(NULL) failed".into());
+            }
+            let w = self.width as i32;
+            let h = self.height as i32;
+            let blt_res = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen_dc),
+                mon_x,
+                mon_y,
+                SRCCOPY | CAPTUREBLT,
+            )
+            .or_else(|_| {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    Some(screen_dc),
+                    mon_x,
+                    mon_y,
+                    SRCCOPY,
+                )
+            });
+            let _ = ReleaseDC(None, screen_dc);
+            if blt_res.is_err() {
+                return Err("GDI BitBlt capture failed".into());
+            }
+            Ok(std::slice::from_raw_parts(self.bits_ptr, self.byte_len))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PersistentGdiSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 pub struct GdiCapturer {
     pub monitor: MonitorInfo,
+    #[cfg(target_os = "windows")]
+    surface: Option<PersistentGdiSurface>,
     prev_bgra: Vec<u8>,
+    encode_scratch: TileEncodeScratch,
     last_capture: Option<Instant>,
 }
 
@@ -707,7 +999,10 @@ impl GdiCapturer {
     pub fn new(monitor: MonitorInfo) -> Self {
         Self {
             monitor,
+            #[cfg(target_os = "windows")]
+            surface: None,
             prev_bgra: Vec::new(),
+            encode_scratch: TileEncodeScratch::default(),
             last_capture: None,
         }
     }
@@ -728,17 +1023,50 @@ impl GdiCapturer {
         }
         self.last_capture = Some(Instant::now());
 
-        let bgra = capture_gdi_bgra(&self.monitor).map_err(CaptureError::ReinitRequired)?;
-        let w = self.monitor.width;
-        let h = self.monitor.height;
+        let w = self.monitor.width.clamp(1, 7680);
+        let h = self.monitor.height.clamp(1, 4320);
         let stride = (w as usize) * 4;
 
-        if force_keyframe || self.prev_bgra.len() != bgra.len() {
-            let Some(tile) = encode_dirty_tile_from_bgra(&bgra, stride, w, h, 0, 0, w, h, quality)
-            else {
+        #[cfg(target_os = "windows")]
+        let bgra_guard_slice: &[u8] = {
+            let need_init = self
+                .surface
+                .as_ref()
+                .map(|s| s.width != w || s.height != h)
+                .unwrap_or(true);
+            if need_init {
+                self.surface = Some(
+                    PersistentGdiSurface::new(w, h).map_err(CaptureError::ReinitRequired)?,
+                );
+            }
+            self.surface
+                .as_mut()
+                .unwrap()
+                .capture(self.monitor.x, self.monitor.y)
+                .map_err(CaptureError::ReinitRequired)?
+        };
+        #[cfg(not(target_os = "windows"))]
+        let owned_fallback = capture_gdi_bgra(&self.monitor).map_err(CaptureError::ReinitRequired)?;
+        #[cfg(not(target_os = "windows"))]
+        let bgra_guard_slice: &[u8] = &owned_fallback;
+
+        if force_keyframe || self.prev_bgra.len() != bgra_guard_slice.len() {
+            let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                bgra_guard_slice,
+                stride,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                quality,
+                &mut self.encode_scratch,
+            ) else {
                 return Ok(None);
             };
-            self.prev_bgra = bgra;
+            self.prev_bgra.resize(bgra_guard_slice.len(), 0);
+            self.prev_bgra.copy_from_slice(bgra_guard_slice);
             return Ok(Some((
                 NativeFrameUpdate {
                     seq,
@@ -752,7 +1080,8 @@ impl GdiCapturer {
             )));
         }
 
-        // Diff in 64x64 blocks and coalesce horizontal runs per band
+        // Diff in 64x64 blocks, selectively updating `prev_bgra` only for changed blocks,
+        // and coalescing horizontal runs + matching vertical strips!
         const BLOCK: u32 = 64;
         let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut by = 0u32;
@@ -766,22 +1095,28 @@ impl GdiCapturer {
                 for row in by..(by + bh) {
                     let off = (row as usize) * stride + (bx as usize) * 4;
                     let len = (bw as usize) * 4;
-                    if bgra[off..off + len] != self.prev_bgra[off..off + len] {
+                    if bgra_guard_slice[off..off + len] != self.prev_bgra[off..off + len] {
                         block_changed = true;
                         break;
                     }
                 }
                 if block_changed {
+                    for row in by..(by + bh) {
+                        let off = (row as usize) * stride + (bx as usize) * 4;
+                        let len = (bw as usize) * 4;
+                        self.prev_bgra[off..off + len]
+                            .copy_from_slice(&bgra_guard_slice[off..off + len]);
+                    }
                     if run_start.is_none() {
                         run_start = Some(bx);
                     }
                 } else if let Some(sx) = run_start.take() {
-                    dirty_rects.push((sx, by, bx - sx, bh));
+                    push_or_extend_vertical(&mut dirty_rects, sx, by, bx - sx, bh);
                 }
                 bx += bw;
             }
             if let Some(sx) = run_start {
-                dirty_rects.push((sx, by, w - sx, bh));
+                push_or_extend_vertical(&mut dirty_rects, sx, by, w - sx, bh);
             }
             by += bh;
         }
@@ -790,21 +1125,32 @@ impl GdiCapturer {
             return Ok(None);
         }
 
-        self.prev_bgra.copy_from_slice(&bgra);
-
-        let total_area: u64 = dirty_rects.iter().map(|&(_, _, rw, rh)| rw as u64 * rh as u64).sum();
+        let coalesced = coalesce_dirty_rects(dirty_rects, 24, w, h);
+        let total_area: u64 = coalesced
+            .iter()
+            .map(|&(_, _, rw, rh)| (rw as u64) * (rh as u64))
+            .sum();
         let screen_area = (w as u64).saturating_mul(h as u64).max(1);
-        let rects_to_encode = if total_area * 100 / screen_area >= 65 || dirty_rects.len() > 32 {
+        let rects_to_encode = if total_area * 100 / screen_area >= 65 {
             vec![(0, 0, w, h)]
         } else {
-            dirty_rects
+            coalesced
         };
 
         let mut dirty_tiles = Vec::with_capacity(rects_to_encode.len());
         for (rx, ry, rw, rh) in rects_to_encode {
-            if let Some(tile) =
-                encode_dirty_tile_from_bgra(&bgra, stride, w, h, rx, ry, rw, rh, quality)
-            {
+            if let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                bgra_guard_slice,
+                stride,
+                w,
+                h,
+                rx,
+                ry,
+                rw,
+                rh,
+                quality,
+                &mut self.encode_scratch,
+            ) {
                 dirty_tiles.push(tile);
             }
         }
@@ -825,6 +1171,22 @@ impl GdiCapturer {
             false,
         )))
     }
+}
+
+fn push_or_extend_vertical(
+    rects: &mut Vec<(u32, u32, u32, u32)>,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) {
+    for r in rects.iter_mut().rev() {
+        if r.0 == x && r.2 == w && r.1 + r.3 == y {
+            r.3 += h;
+            return;
+        }
+    }
+    rects.push((x, y, w, h));
 }
 
 fn capture_gdi_bgra(monitor: &MonitorInfo) -> Result<Vec<u8>, String> {

@@ -139,18 +139,18 @@ pub fn resolve_binary_path(command_or_path: &str) -> Option<PathBuf> {
         }
     }
 
-    let locator = if cfg!(windows) { "where.exe" } else { "which" };
-    let mut locate_cmd = std::process::Command::new(locator);
+    // Never fall back to `where.exe` on Windows because `where.exe` searches CWD before PATH
+    // (CWD binary hijacking). The explicit PATH walk above already checks all Windows extensions.
+    if cfg!(windows) {
+        return None;
+    }
+
+    let mut locate_cmd = std::process::Command::new("which");
     locate_cmd
         .arg(trimmed)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        locate_cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let output = locate_cmd.output().ok()?;
 
     if !output.status.success() {
@@ -256,13 +256,109 @@ fn split_extra_args(raw: &str) -> Vec<String> {
     args
 }
 
-fn build_platform_command(binary_path: &Path, args: &[String]) -> Command {
-    let is_win_batch = cfg!(windows)
+fn validate_model_name(model: &str) -> Result<Option<String>, String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'))
+    {
+        return Err(format!("Invalid harness model override \"{trimmed}\"."));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn is_windows_batch_path(binary_path: &Path) -> bool {
+    cfg!(windows)
         && binary_path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| matches!(e.to_ascii_lowercase().as_str(), "cmd" | "bat"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+}
+
+fn validate_windows_batch_args(binary_path: &Path, args: &[String]) -> Result<(), String> {
+    if !is_windows_batch_path(binary_path) {
+        return Ok(());
+    }
+    for arg in args {
+        if arg
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '\r' | '\n' | '\0'))
+        {
+            return Err(
+                "Blocked shell metacharacters in argument passed to Windows .cmd/.bat harness."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Tokenizes `custom_command_template` BEFORE substituting placeholder values so spaces/quotes
+/// inside `{goal}` or `{screenshot}` can never break argument boundaries or hijack token 0.
+fn resolve_custom_command_tokens(
+    cfg: &LocalHarnessProviderConfig,
+    replacements: &[(&str, &str)],
+) -> Result<(PathBuf, Vec<String>), String> {
+    let raw_tokens = split_extra_args(&cfg.custom_command_template);
+    let substitute = |tok: &str| -> String {
+        let mut s = tok.to_string();
+        for &(k, v) in replacements {
+            s = s.replace(k, v);
+        }
+        s
+    };
+
+    if !cfg.binary_path.trim().is_empty() {
+        let bin = resolve_configured_binary(cfg)?;
+        let args = raw_tokens.into_iter().map(|t| substitute(&t)).collect();
+        return Ok((bin, args));
+    }
+
+    let Some((first, rest)) = raw_tokens.split_first() else {
+        return Err(
+            "Custom harness requires either a Binary Override path or a non-empty Custom Command Template."
+                .to_string(),
+        );
+    };
+    if first.contains('{') || first.contains('}') {
+        return Err(
+            "Custom harness executable (token 0) cannot contain placeholder substitutions.".into(),
+        );
+    }
+    let bin = resolve_binary_path(first).ok_or_else(|| {
+        format!(
+            "Custom harness executable \"{first}\" was not found on PATH. Set Binary Override or provide a full path."
+        )
+    })?;
+    let args = rest.iter().map(|t| substitute(t)).collect();
+    Ok((bin, args))
+}
+
+fn sweep_stale_tmp_files(tmp_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(tmp_dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Ok(meta) = entry.metadata()
+            && meta.modified().is_ok_and(|m| m < cutoff)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn build_platform_command(binary_path: &Path, args: &[String]) -> Command {
+    let is_win_batch = is_windows_batch_path(binary_path);
 
     let mut cmd = if is_win_batch {
         let mut c = Command::new("cmd.exe");
@@ -466,29 +562,6 @@ async fn run_child_with_streaming(
     }
 }
 
-fn resolve_custom_command(
-    cfg: &LocalHarnessProviderConfig,
-    expanded_template: &str,
-) -> Result<(PathBuf, Vec<String>), String> {
-    let tokens = split_extra_args(expanded_template);
-    if !cfg.binary_path.trim().is_empty() {
-        let bin = resolve_configured_binary(cfg)?;
-        return Ok((bin, tokens));
-    }
-    let Some((first, rest)) = tokens.split_first() else {
-        return Err(
-            "Custom harness requires either a Binary Override path or a non-empty Custom Command Template."
-                .to_string(),
-        );
-    };
-    let bin = resolve_binary_path(first).ok_or_else(|| {
-        format!(
-            "Custom harness executable \"{first}\" was not found on PATH. Set Binary Override or provide a full path."
-        )
-    })?;
-    Ok((bin, rest.to_vec()))
-}
-
 pub async fn run_harness_step(
     ctx: &StepTurnContext,
     abort_rx: watch::Receiver<bool>,
@@ -497,6 +570,7 @@ pub async fn run_harness_step(
 
     let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
+    sweep_stale_tmp_files(&tmp_dir);
     let shot_path = tmp_dir.join(format!("shot-{}.png", uuid::Uuid::new_v4()));
     let png_bytes = STANDARD
         .decode(&ctx.screenshot_base64)
@@ -519,19 +593,24 @@ pub async fn run_harness_step(
     );
 
     let extra = split_extra_args(&cfg.extra_args);
+    let validated_model = validate_model_name(&cfg.model)?;
     let mut args = Vec::new();
     let stdin_prompt = Some(full_prompt);
 
     let bin_path = if cfg.harness == HarnessPreset::Custom
         && !cfg.custom_command_template.trim().is_empty()
     {
-        let expanded = cfg
-            .custom_command_template
-            .replace("{screenshot}", &shot_path.to_string_lossy())
-            .replace("{image}", &shot_path.to_string_lossy())
-            .replace("{model}", cfg.model.trim())
-            .replace("{goal}", &ctx.goal);
-        let (bin, tmpl_args) = resolve_custom_command(&cfg, &expanded)?;
+        let shot_str = shot_path.to_string_lossy().to_string();
+        let model_str = validated_model.as_deref().unwrap_or("");
+        let (bin, tmpl_args) = resolve_custom_command_tokens(
+            &cfg,
+            &[
+                ("{screenshot}", shot_str.as_str()),
+                ("{image}", shot_str.as_str()),
+                ("{model}", model_str),
+                ("{goal}", ctx.goal.as_str()),
+            ],
+        )?;
         args.extend(tmpl_args);
         args.extend(extra);
         bin
@@ -539,9 +618,15 @@ pub async fn run_harness_step(
         let bin = resolve_configured_binary(&cfg)?;
         match cfg.harness {
             HarnessPreset::Claude => {
-                args.extend(["-p".into(), "--output-format".into(), "text".into()]);
-                if !cfg.model.trim().is_empty() {
-                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                args.extend([
+                    "-p".into(),
+                    "--output-format".into(),
+                    "text".into(),
+                    "--tools".into(),
+                    String::new(),
+                ]);
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
             }
@@ -549,20 +634,21 @@ pub async fn run_harness_step(
                 args.extend([
                     "exec".into(),
                     "--skip-git-repo-check".into(),
-                    "--dangerously-bypass-approvals-and-sandbox".into(),
+                    "--sandbox".into(),
+                    "read-only".into(),
                     "--image".into(),
                     shot_path.to_string_lossy().to_string(),
                 ]);
-                if !cfg.model.trim().is_empty() {
-                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
                 args.push("-".into());
             }
             HarnessPreset::Opencode => {
                 args.extend(["run".into(), "--file".into(), shot_path.to_string_lossy().to_string()]);
-                if !cfg.model.trim().is_empty() {
-                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
             }
@@ -573,6 +659,7 @@ pub async fn run_harness_step(
         bin
     };
 
+    validate_windows_batch_args(&bin_path, &args)?;
     let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
     let cmd = build_platform_command(&bin_path, &args);
     let (code, stdout, stderr) =
@@ -634,6 +721,7 @@ pub async fn run_harness_mcp_task(
     .join("\n");
 
     let extra = split_extra_args(&cfg.extra_args);
+    let validated_model = validate_model_name(&cfg.model)?;
     let mut args = Vec::new();
     let mut _tmp_mcp_guard = TempPathGuard(None);
     let mut cmd_env: Vec<(&str, String)> = vec![
@@ -644,13 +732,16 @@ pub async fn run_harness_mcp_task(
     let bin_path = if cfg.harness == HarnessPreset::Custom
         && !cfg.custom_command_template.trim().is_empty()
     {
-        let expanded = cfg
-            .custom_command_template
-            .replace("{mcp_url}", &mcp_url)
-            .replace("{session_id}", session_id)
-            .replace("{model}", cfg.model.trim())
-            .replace("{goal}", goal);
-        let (bin, tmpl_args) = resolve_custom_command(&cfg, &expanded)?;
+        let model_str = validated_model.as_deref().unwrap_or("");
+        let (bin, tmpl_args) = resolve_custom_command_tokens(
+            &cfg,
+            &[
+                ("{mcp_url}", mcp_url.as_str()),
+                ("{session_id}", session_id),
+                ("{model}", model_str),
+                ("{goal}", goal),
+            ],
+        )?;
         args.extend(tmpl_args);
         args.extend(extra);
         bin
@@ -660,6 +751,7 @@ pub async fn run_harness_mcp_task(
             HarnessPreset::Claude => {
                 let tmp_dir = CONFIG_STORE.get_data_dir().join("tmp");
                 let _ = std::fs::create_dir_all(&tmp_dir);
+                sweep_stale_tmp_files(&tmp_dir);
                 let mcp_cfg_path = tmp_dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4()));
                 let mcp_cfg_json = json!({
                     "mcpServers": {
@@ -681,8 +773,8 @@ pub async fn run_harness_mcp_task(
                     "--allowedTools".into(),
                     "mcp__versyxdesk__*".into(),
                 ]);
-                if !cfg.model.trim().is_empty() {
-                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
                 _tmp_mcp_guard = TempPathGuard(Some(mcp_cfg_path));
@@ -691,22 +783,23 @@ pub async fn run_harness_mcp_task(
                 args.extend([
                     "exec".into(),
                     "--skip-git-repo-check".into(),
-                    "--dangerously-bypass-approvals-and-sandbox".into(),
+                    "--sandbox".into(),
+                    "read-only".into(),
                     "-c".into(),
                     format!("mcp_servers.versyxdesk.url=\"{mcp_url}\""),
                     "-c".into(),
                     "mcp_servers.versyxdesk.default_tools_approval_mode=\"approve\"".into(),
                 ]);
-                if !cfg.model.trim().is_empty() {
-                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
                 args.push("-".into());
             }
             HarnessPreset::Opencode => {
                 args.push("run".into());
-                if !cfg.model.trim().is_empty() {
-                    args.extend(["--model".into(), cfg.model.trim().to_string()]);
+                if let Some(ref m) = validated_model {
+                    args.extend(["--model".into(), m.clone()]);
                 }
                 args.extend(extra);
             }
@@ -716,6 +809,8 @@ pub async fn run_harness_mcp_task(
         }
         bin
     };
+
+    validate_windows_batch_args(&bin_path, &args)?;
 
     let timeout = resolve_harness_timeout_ms(Some(cfg.timeout_ms as i64));
     let mut cmd = build_platform_command(&bin_path, &args);

@@ -323,7 +323,7 @@ pub fn extract_openai_account_meta(access_token: &str, id_token: Option<&str>) -
     let expires_at = access_claims
         .get("exp")
         .and_then(|v| v.as_i64())
-        .map(|s| s * 1000);
+        .map(|s| s.saturating_mul(1000));
 
     OpenAIAccountMeta {
         account_id,
@@ -442,6 +442,21 @@ pub struct ConfigStore {
     data_dir: PathBuf,
     config_file: PathBuf,
     inner: RwLock<AppConfig>,
+}
+
+/// Validates that a host identifier is strictly safe for storage and filesystem transfer subdirs
+/// (no dots, slashes, spaces, or path traversal segments).
+pub fn is_valid_host_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
 }
 
 impl ConfigStore {
@@ -584,10 +599,11 @@ impl ConfigStore {
     }
 
     pub fn get_transfers_dir(&self, host_id: &str) -> PathBuf {
+        // Never permit `.` in transfer subdir names so `"."` / `".."` can never traverse to `<data_dir>`!
         let safe_id: String = host_id
             .chars()
             .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
                     c
                 } else {
                     '-'
@@ -595,8 +611,13 @@ impl ConfigStore {
             })
             .collect();
         let trimmed = safe_id.trim_matches('-');
-        let final_id = if trimmed.is_empty() { "default" } else { trimmed };
-        let dir = self.get_data_dir().join("transfers").join(final_id);
+        let final_id = if trimmed.is_empty() || trimmed.len() > 64 {
+            "default"
+        } else {
+            trimmed
+        };
+        let transfers_root = self.get_data_dir().join("transfers");
+        let dir = transfers_root.join(final_id);
         let _ = fs::create_dir_all(&dir);
         dir
     }
@@ -709,12 +730,15 @@ impl ConfigStore {
             None | Some("__UNCHANGED__") => String::new(),
             Some(p) => p.to_string(),
         };
-        let new_id = input.id.unwrap_or_else(|| loop {
-            let candidate = format!("host-{}", random_hex4());
-            if !cfg.hosts.iter().any(|h| h.id == candidate) {
-                break candidate;
-            }
-        });
+        let new_id = input
+            .id
+            .filter(|id| is_valid_host_id(id))
+            .unwrap_or_else(|| loop {
+                let candidate = format!("host-{}", random_hex4());
+                if !cfg.hosts.iter().any(|h| h.id == candidate) {
+                    break candidate;
+                }
+            });
         let created = HostConfig {
             id: new_id,
             name: input.name,
@@ -901,13 +925,13 @@ impl ConfigStore {
             cfg.agent.max_steps = (n as u32).clamp(1, 50);
         }
         if let Some(n) = patch.get("stepDelayMs").and_then(|v| v.as_u64()) {
-            cfg.agent.step_delay_ms = n;
+            cfg.agent.step_delay_ms = n.clamp(50, 30_000);
         }
         if let Some(b) = patch.get("gridOverlayForVision").and_then(|v| v.as_bool()) {
             cfg.agent.grid_overlay_for_vision = b;
         }
         if let Some(n) = patch.get("screenshotMaxWidth").and_then(|v| v.as_u64()) {
-            cfg.agent.screenshot_max_width = n as u32;
+            cfg.agent.screenshot_max_width = (n.clamp(320, 3840)) as u32;
         }
         let out = cfg.agent.clone();
         self.save_locked(&cfg);
@@ -933,7 +957,7 @@ impl ConfigStore {
                     cfg.providers.anthropic.model = m.to_string();
                 }
                 if let Some(mt) = patch.get("maxTokens").and_then(|v| v.as_u64()) {
-                    cfg.providers.anthropic.max_tokens = mt as u32;
+                    cfg.providers.anthropic.max_tokens = mt.clamp(64, 32_768) as u32;
                 }
                 if let Some(tb_val) = patch.get("thinkingBudget") {
                     if tb_val.is_null() {

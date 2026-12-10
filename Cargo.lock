@@ -8553,6 +8553,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zune-jpeg",
 ]
 
 [[package]]

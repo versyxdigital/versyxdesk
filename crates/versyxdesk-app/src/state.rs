@@ -11,21 +11,22 @@ use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
 use versyxdesk_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
 use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
 use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
-    ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, DesktopAction, HarnessMode,
-    HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig, McpActivityRecord, NewlineMode,
-    OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
-    SanitizedConfig, SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
+    ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, ControlMode, DesktopAction,
+    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig, McpActivityRecord,
+    NewlineMode, OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction,
+    ResizeMethod, SanitizedConfig, SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
     TransferredFileInfo, TypeMethod,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Corners, Entity, FocusHandle, IntoElement, KeyDownEvent,
-    KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, Render, RenderImage,
-    Styled as _, Task, Window, canvas, div,
+    KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement as _, Pixels, Render,
+    RenderImage, Styled as _, Task, Window, canvas, div, px, rgba,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::ResizableState;
@@ -104,6 +105,55 @@ impl Render for DesktopFrameView {
             div().size_full().into_any_element()
         }
     }
+}
+
+/// Isolated GPUI view entity for the `(x, y)` hover coordinate HUD pill.
+/// Prevents 15 Hz mouse-hover coordinate updates from re-rendering the entire Workbench,
+/// TopBar, Sidebar, and Markdown trees!
+pub struct HoverCoordsView {
+    pub coords: Option<(i32, i32)>,
+}
+
+impl HoverCoordsView {
+    pub fn new() -> Self {
+        Self { coords: None }
+    }
+
+    pub fn set_coords(&mut self, next: Option<(i32, i32)>, cx: &mut Context<Self>) {
+        if self.coords != next {
+            self.coords = next;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for HoverCoordsView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((hx, hy)) = self.coords {
+            div()
+                .px(px(9.))
+                .py(px(4.))
+                .rounded_md()
+                .bg(rgba(0x0e0e0ee8))
+                .border_1()
+                .border_color(crate::theme::border_hairline())
+                .font_family(crate::theme::MONO_FONT)
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(crate::theme::text_muted())
+                .child(format!("({hx}, {hy})"))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        }
+    }
+}
+
+/// Physical key identifier invariant across Shift state transitions (e.g. `1` and `!` share
+/// AT scancode `(false, 0x02)`, so releasing Shift before releasing `1` still emits key-up for `!`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PhysicalKeyId {
+    Scancode(bool, u8),
+    Named(String),
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +249,7 @@ pub struct VersyxDeskWorkbench {
 
     // Dedicated 60fps framebuffer view entity (avoids re-rendering TopBar/Sidebar/Markdown per frame)
     pub desktop_frame_view: Entity<DesktopFrameView>,
+    pub hover_coords_view: Entity<HoverCoordsView>,
     frame_watcher_task: Option<Task<()>>,
 
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -206,7 +257,7 @@ pub struct VersyxDeskWorkbench {
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
     /// Tracks exact X11 keysym sent on KeyDown per physical key so Shift-release ordering never leaves stuck keys.
-    pub pressed_keys: HashMap<String, u32>,
+    pub pressed_keys: HashMap<PhysicalKeyId, u32>,
     pub prev_mods: Modifiers,
     pub prev_capslock: bool,
     pub hover_coords: Option<(i32, i32)>,
@@ -305,6 +356,7 @@ pub struct VersyxDeskWorkbench {
     pub harness_mode_draft: HarnessMode,
     pub harness_timeout_ms_draft: u64,
     pub discovered_harnesses: Vec<DiscoveredHarness>,
+    pub harnesses_scanned: bool,
     pub anthropic_models: Vec<DiscoveredModel>,
     pub openai_models: Vec<DiscoveredModel>,
     pub openai_models_source: String,
@@ -507,7 +559,9 @@ impl VersyxDeskWorkbench {
 
         let viewport_focus = cx.focus_handle();
         let desktop_frame_view = cx.new(|_| DesktopFrameView::new());
+        let hover_coords_view = cx.new(|_| HoverCoordsView::new());
         let sidebar_resizable = cx.new(|_| ResizableState::default());
+        let initial_capslock = window.capslock().on;
 
         // Re-render promptly when the user drags the sidebar divider
         cx.observe(&sidebar_resizable, |_, _, cx| cx.notify()).detach();
@@ -538,6 +592,7 @@ impl VersyxDeskWorkbench {
             transferred_files: Vec::new(),
             recorded_actions: Vec::new(),
             desktop_frame_view,
+            hover_coords_view,
             frame_watcher_task: None,
             viewport_bounds: Rc::new(Cell::new(None)),
             viewport_focus,
@@ -545,7 +600,7 @@ impl VersyxDeskWorkbench {
             held_modifier_syms: HashSet::new(),
             pressed_keys: HashMap::new(),
             prev_mods: Modifiers::default(),
-            prev_capslock: false,
+            prev_capslock: initial_capslock,
             hover_coords: None,
             last_hover_notify: Instant::now(),
             last_hover_send: Instant::now(),
@@ -621,6 +676,7 @@ impl VersyxDeskWorkbench {
             harness_mode_draft: p.local_harness.mode,
             harness_timeout_ms_draft: p.local_harness.timeout_ms,
             discovered_harnesses: Vec::new(),
+            harnesses_scanned: false,
             anthropic_models: Vec::new(),
             openai_models: Vec::new(),
             openai_models_source: String::new(),
@@ -638,6 +694,23 @@ impl VersyxDeskWorkbench {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.release_held_modifiers(cx);
+            } else {
+                // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap.
+                this.prev_capslock = window.capslock().on;
+            }
+        })
+        .detach();
+
+        // Global Escape interceptor: dismisses any active modal/popover OR stops an active
+        // autonomous agent run from anywhere in the window (including sidebar inputs).
+        let wb_weak_esc = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |evt, window, cx| {
+            if evt.keystroke.key.eq_ignore_ascii_case("escape")
+                && let Ok(handled) =
+                    wb_weak_esc.update(cx, |this, cx| this.handle_global_escape(window, cx))
+                && handled
+            {
+                cx.stop_propagation();
             }
         })
         .detach();
@@ -647,6 +720,18 @@ impl VersyxDeskWorkbench {
         cx.on_blur(&wb.viewport_focus, window, |this, _, cx| {
             this.release_held_modifiers(cx);
         })
+        .detach();
+
+        // Keep Harness custom timeout summary label live as minutes are typed
+        cx.subscribe_in(
+            &wb.provider_inputs.harness_custom_mins,
+            window,
+            |_this, _, evt: &InputEvent, _window, cx| {
+                if matches!(evt, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
         .detach();
 
         // Live color picker input subscriptions — update the remote grid overlay immediately as values are typed
@@ -704,17 +789,20 @@ impl VersyxDeskWorkbench {
         let rt = self.tokio_rt.clone();
         let mut frame_rx = sess.subscribe_frames();
         let (img_tx, mut img_rx) =
-            tokio::sync::watch::channel::<Option<(u64, Arc<RenderImage>)>>(None);
+            tokio::sync::watch::channel::<Option<(u64, u32, u32, Arc<RenderImage>)>>(None);
 
         let rt_handle = rt.spawn(async move {
-            let mut last_seq = u64::MAX;
+            let mut last_seq = 0u64;
             loop {
                 if img_tx.is_closed() {
                     break;
                 }
                 let frame = frame_rx.borrow_and_update().clone();
-                if frame.seq != last_seq && frame.width > 0 && frame.height > 0 {
+                // Skip seq == 0 blank placeholder frames so the first real remote frame paints cleanly
+                if frame.seq > 0 && frame.seq != last_seq && frame.width > 0 && frame.height > 0 {
                     let seq = frame.seq;
+                    let fw = frame.width;
+                    let fh = frame.height;
                     last_seq = seq;
                     let converted =
                         tokio::task::spawn_blocking(move || rgba_to_render_image(&frame))
@@ -722,7 +810,7 @@ impl VersyxDeskWorkbench {
                             .ok()
                             .flatten();
                     if let Some(img) = converted {
-                        img_tx.send_replace(Some((seq, img)));
+                        img_tx.send_replace(Some((seq, fw, fh, img)));
                     }
                 }
                 tokio::select! {
@@ -742,9 +830,10 @@ impl VersyxDeskWorkbench {
         let frame_view = self.desktop_frame_view.clone();
         self.frame_watcher_task = Some(cx.spawn(async move |weak, cx| {
             let mut first_notified = false;
+            let mut last_dims: Option<(u32, u32)> = None;
             while img_rx.changed().await.is_ok() {
                 let next = img_rx.borrow_and_update().clone();
-                let Some((seq, img)) = next else {
+                let Some((seq, fw, fh, img)) = next else {
                     continue;
                 };
                 let alive = weak
@@ -753,10 +842,13 @@ impl VersyxDeskWorkbench {
                             return false;
                         }
                         frame_view.update(cx, |fv, cx| fv.set_pending(seq, img, cx));
-                        // Notify the outer workbench ONCE on first frame so the "awaiting first frame"
-                        // overlay dismisses immediately; subsequent 60fps frames repaint ONLY DesktopFrameView!
-                        if !first_notified {
+                        // Notify the outer workbench on first frame OR when remote resolution changes
+                        // so overlays dismiss and aspect ratio/TopBar update immediately; steady-state
+                        // 60fps frames repaint ONLY DesktopFrameView!
+                        let dims_changed = last_dims != Some((fw, fh));
+                        if !first_notified || dims_changed {
                             first_notified = true;
+                            last_dims = Some((fw, fh));
                             cx.notify();
                         }
                         true
@@ -827,7 +919,14 @@ impl VersyxDeskWorkbench {
             self.event_rx = None;
         }
 
+        // Coalesce bursty session events so large snapshots (e.g. 120 DVR frames) are cloned at most ONCE per tick
         let mut need_files_refresh = false;
+        let mut need_mcp_refresh = false;
+        let mut need_timeline_refresh = false;
+        let mut need_recorded_refresh = false;
+        let mut need_run_refresh = false;
+        let mut need_history_refresh = false;
+
         for evt in collected {
             changed = true;
             match evt {
@@ -859,46 +958,57 @@ impl VersyxDeskWorkbench {
                 }
                 SessionStreamEvent::AgentRunUpdate { run } => {
                     self.active_run = Some(run);
-                    self.run_history = AGENT_RUNNER.get_run_history();
+                    need_run_refresh = false;
+                    need_history_refresh = true;
                 }
                 SessionStreamEvent::AgentStepUpdate { .. } => {
-                    self.active_run = AGENT_RUNNER.get_active_run();
+                    need_run_refresh = true;
                 }
                 SessionStreamEvent::McpActivity { .. } => {
-                    if let Some(ref s) = self.active_session {
-                        self.mcp_activities = s.mcp_activities();
-                    }
+                    need_mcp_refresh = true;
                 }
                 SessionStreamEvent::TimelineFrame { .. } => {
-                    if let Some(ref s) = self.active_session {
-                        let prev_selected_id = self
-                            .dvr_selected_index
-                            .and_then(|ix| self.timeline_frames.get(ix))
-                            .map(|f| f.id.clone());
-                        self.timeline_frames = s.timeline_frames();
-                        if let Some(sel_id) = prev_selected_id {
-                            self.dvr_selected_index =
-                                self.timeline_frames.iter().position(|f| f.id == sel_id);
-                        }
-                    }
+                    need_timeline_refresh = true;
                 }
                 SessionStreamEvent::RecordedAction { .. } => {
-                    if let Some(ref s) = self.active_session {
-                        self.recorded_actions = s.recorded_actions();
-                    }
+                    need_recorded_refresh = true;
                 }
                 SessionStreamEvent::FileTransferred { .. } => {
                     need_files_refresh = true;
                 }
-                SessionStreamEvent::SessionUpdate { .. } => {
-                    if let Some(ref s) = self.active_session {
-                        self.timeline_frames = s.timeline_frames();
-                        self.mcp_activities = s.mcp_activities();
+                SessionStreamEvent::SessionUpdate { session } => {
+                    if session.timeline_count != self.timeline_frames.len() {
+                        need_timeline_refresh = true;
                     }
                 }
                 SessionStreamEvent::ClipboardUpdate { .. } => {
-                    // Lightweight: avoid cloning 120 DVR frames + MCP logs on clipboard events
+                    // Lightweight: avoid cloning DVR frames or MCP logs on clipboard events
                 }
+            }
+        }
+        if need_run_refresh {
+            self.active_run = AGENT_RUNNER.get_active_run();
+        }
+        if need_history_refresh {
+            self.run_history = AGENT_RUNNER.get_run_history();
+        }
+        if let Some(ref s) = self.active_session {
+            if need_mcp_refresh {
+                self.mcp_activities = s.mcp_activities();
+            }
+            if need_timeline_refresh {
+                let prev_selected_id = self
+                    .dvr_selected_index
+                    .and_then(|ix| self.timeline_frames.get(ix))
+                    .map(|f| f.id.clone());
+                self.timeline_frames = s.timeline_frames();
+                if let Some(sel_id) = prev_selected_id {
+                    self.dvr_selected_index =
+                        self.timeline_frames.iter().position(|f| f.id == sel_id);
+                }
+            }
+            if need_recorded_refresh {
+                self.recorded_actions = s.recorded_actions();
             }
         }
         if need_files_refresh {
@@ -977,9 +1087,11 @@ impl VersyxDeskWorkbench {
     /// when the DVR tab or zoom lightbox is open (live 60fps desktop frames are managed directly
     /// by `DesktopFrameView` so they don't re-render the Workbench).
     pub fn sync_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_session.is_none()
-            && self.desktop_frame_view.read(cx).current_render_image.is_some()
-        {
+        let fv_has_img = {
+            let fv = self.desktop_frame_view.read(cx);
+            fv.current_render_image.is_some() || fv.pending_render_image.is_some()
+        };
+        if self.active_session.is_none() && fv_has_img {
             self.desktop_frame_view
                 .update(cx, |fv, cx| fv.clear(window, cx));
         }
@@ -993,6 +1105,16 @@ impl VersyxDeskWorkbench {
             self.dvr_preview_loading_id = None;
         }
 
+        // Always free stale DVR preview GPU texture when timeline is empty (even when off the DVR tab!)
+        if self.timeline_frames.is_empty() {
+            self.dvr_preview_id = None;
+            self.dvr_preview_loading_id = None;
+            if let Some(prev) = self.dvr_preview_image.take() {
+                let _ = window.drop_image(prev);
+            }
+            return;
+        }
+
         // Lazily decode DVR thumbnails off-thread ONLY when DVR tab or zoom lightbox is visible
         let dvr_visible = (self.show_sidebar && self.sidebar_tab == SidebarTab::Dvr)
             || self.dvr_zoom_open;
@@ -1001,42 +1123,33 @@ impl VersyxDeskWorkbench {
                 .dvr_selected_index
                 .and_then(|ix| self.timeline_frames.get(ix))
                 .or_else(|| self.timeline_frames.last());
-            match target_frame {
-                Some(tf) => {
-                    let desired_id = tf.id.clone();
-                    if self.dvr_preview_id.as_deref() != Some(desired_id.as_str())
-                        && self.dvr_preview_loading_id.as_deref() != Some(desired_id.as_str())
-                    {
-                        self.dvr_preview_loading_id = Some(desired_id.clone());
-                        let url = tf.thumbnail_data_url.clone();
-                        let weak = cx.entity().downgrade();
-                        cx.spawn(async move |_, cx| {
-                            let decoded = cx
-                                .background_executor()
-                                .spawn(async move { data_url_to_render_image(&url) })
-                                .await;
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.dvr_preview_loading_id.as_deref()
-                                    == Some(desired_id.as_str())
-                                {
-                                    if let Some(img) = decoded {
-                                        this.pending_dvr_preview = Some((desired_id, img));
-                                    } else {
-                                        this.dvr_preview_loading_id = None;
-                                    }
-                                    cx.notify();
+            if let Some(tf) = target_frame {
+                let desired_id = tf.id.clone();
+                if self.dvr_preview_id.as_deref() != Some(desired_id.as_str())
+                    && self.dvr_preview_loading_id.as_deref() != Some(desired_id.as_str())
+                {
+                    self.dvr_preview_loading_id = Some(desired_id.clone());
+                    let url = tf.thumbnail_data_url.clone();
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        let decoded = cx
+                            .background_executor()
+                            .spawn(async move { data_url_to_render_image(&url) })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.dvr_preview_loading_id.as_deref() == Some(desired_id.as_str()) {
+                                if let Some(img) = decoded {
+                                    this.pending_dvr_preview = Some((desired_id, img));
+                                } else {
+                                    // Mark this frame ID attempted so corrupt thumbnails never spin-loop!
+                                    this.dvr_preview_id = Some(desired_id);
+                                    this.dvr_preview_loading_id = None;
                                 }
-                            });
-                        })
-                        .detach();
-                    }
-                }
-                None => {
-                    self.dvr_preview_id = None;
-                    self.dvr_preview_loading_id = None;
-                    if let Some(prev) = self.dvr_preview_image.take() {
-                        let _ = window.drop_image(prev);
-                    }
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
         }
@@ -1202,6 +1315,8 @@ impl VersyxDeskWorkbench {
             let _ = window.drop_image(prev);
         }
         self.hover_coords = None;
+        self.hover_coords_view
+            .update(cx, |hv, cx| hv.set_coords(None, cx));
         self.agent_cursor = None;
         self.dvr_selected_index = None;
         self.dvr_playing = false;
@@ -1230,12 +1345,16 @@ impl VersyxDeskWorkbench {
         window.focus(&self.viewport_focus);
     }
 
-    pub fn reconnect_active_session(&mut self, cx: &mut Context<Self>) {
+    pub fn reconnect_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _tokio_guard = self.tokio_rt.enter();
-        if let Some(ref s) = self.active_session {
-            s.reconnect();
+        if let Some(s) = self.active_session.clone() {
+            self.release_held_modifiers(cx);
+            self.frame_watcher_task = None;
             self.desktop_frame_view
-                .update(cx, |fv, _| fv.current_frame_seq = 0);
+                .update(cx, |fv, cx| fv.clear(window, cx));
+            s.reconnect();
+            self.event_rx = Some(s.subscribe_events());
+            self.start_frame_watcher(s, cx);
             self.refresh_all_snapshots(cx);
         }
     }
@@ -1264,6 +1383,8 @@ impl VersyxDeskWorkbench {
         self.active_host_guardrails = HostGuardrails::default();
         self.event_rx = None;
         self.hover_coords = None;
+        self.hover_coords_view
+            .update(cx, |hv, cx| hv.set_coords(None, cx));
         self.agent_cursor = None;
         self.timeline_frames.clear();
         self.mcp_activities.clear();
@@ -1308,7 +1429,7 @@ impl VersyxDeskWorkbench {
     }
 
     /// Coalesced mouse move handler: sends pure hover at <=60 Hz (button drags immediately)
-    /// and updates the `(x, y)` HUD pill at <=15 Hz to avoid full-tree GPUI re-layouts on every pixel.
+    /// and updates the isolated `HoverCoordsView` entity at <=15 Hz (ZERO Workbench re-renders!).
     pub fn handle_viewport_mouse_move(&mut self, rx: i32, ry: i32, cx: &mut Context<Self>) {
         let now = Instant::now();
         let coords_changed = self.hover_coords != Some((rx, ry));
@@ -1316,7 +1437,8 @@ impl VersyxDeskWorkbench {
             self.hover_coords = Some((rx, ry));
             if now.duration_since(self.last_hover_notify) >= Duration::from_millis(66) {
                 self.last_hover_notify = now;
-                cx.notify();
+                self.hover_coords_view
+                    .update(cx, |hv, cx| hv.set_coords(Some((rx, ry)), cx));
             }
         }
         if let Some(ref s) = self.active_session
@@ -1326,6 +1448,13 @@ impl VersyxDeskWorkbench {
             self.last_hover_send = now;
             s.send_human_mouse(rx, ry, i32::from(self.pressed_mouse_mask));
         }
+    }
+
+    pub fn update_hover_coords_now(&mut self, rx: i32, ry: i32, cx: &mut Context<Self>) {
+        self.hover_coords = Some((rx, ry));
+        self.last_hover_notify = Instant::now();
+        self.hover_coords_view
+            .update(cx, |hv, cx| hv.set_coords(Some((rx, ry)), cx));
     }
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1349,13 +1478,51 @@ impl VersyxDeskWorkbench {
         let Some(ref s) = self.active_session else {
             return;
         };
+        let info = s.get_info();
+        if !info.connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        if matches!(info.control_mode, ControlMode::Watch | ControlMode::Autonomous) {
+            self.show_toast(
+                "Switch to Human or Co-Pilot mode to send shortcuts",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let is_cad = keys.len() == 3
+            && keys[0].eq_ignore_ascii_case("ctrl")
+            && keys[1].eq_ignore_ascii_case("alt")
+            && (keys[2].eq_ignore_ascii_case("delete") || keys[2].eq_ignore_ascii_case("del"));
+        if is_cad && info.protocol == HostProtocol::Native {
+            self.show_toast(
+                "Ctrl+Alt+Del requires Direct RDP (Versyx Native runs in user mode)",
+                "warning",
+                cx,
+            );
+            return;
+        }
         for step in hotkey_to_key_events(keys) {
             s.send_human_key(step.pressed == 1, step.keysym);
         }
         self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
     }
 
+    pub fn has_active_overlay(&self) -> bool {
+        self.host_modal_open
+            || self.dvr_zoom_open
+            || self.host_switcher_open
+            || self.clipboard_popover_open
+            || self.display_popover_open
+            || self.grid_popover_open
+            || self.grid_mode_dropdown_open
+    }
+
     pub fn handle_viewport_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.has_active_overlay() {
+            return;
+        }
         let Some(ref s) = self.active_session else {
             return;
         };
@@ -1376,41 +1543,59 @@ impl VersyxDeskWorkbench {
         cx.stop_propagation();
     }
 
+    /// Global Escape handler invoked from window-level keystroke interception so Escape works
+    /// consistently even when focus is inside a sidebar input or modal text field.
+    pub fn handle_global_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dismiss_active_overlay(window, cx) {
+            return true;
+        }
+        if let Some(ref run) = self.active_run
+            && matches!(
+                run.status,
+                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+            )
+        {
+            AGENT_RUNNER.stop_run();
+            self.show_toast("Agent stopped — human takeover", "warning", cx);
+            self.refresh_all_snapshots(cx);
+            return true;
+        }
+        false
+    }
+
     /// Dismisses the topmost open modal, lightbox, popover, or dropdown.
-    /// Returns `true` if an overlay was open and closed.
-    pub fn dismiss_active_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Restores keyboard focus to the live desktop viewport when the last overlay closes.
+    pub fn dismiss_active_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut dismissed = false;
         if self.dvr_zoom_open {
             self.dvr_zoom_open = false;
-            cx.notify();
-            return true;
-        }
-        if self.host_modal_open {
+            dismissed = true;
+        } else if self.host_modal_open {
             self.host_modal_open = false;
             self.host_modal_error = None;
-            cx.notify();
-            return true;
-        }
-        if self.grid_mode_dropdown_open {
+            dismissed = true;
+        } else if self.grid_mode_dropdown_open {
             self.grid_mode_dropdown_open = false;
-            cx.notify();
-            return true;
-        }
-        if self.clipboard_popover_open
+            dismissed = true;
+        } else if self.clipboard_popover_open
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
         {
             self.close_topbar_popovers();
-            cx.notify();
-            return true;
-        }
-        if self.anthropic_model_dropdown_open || self.openai_model_dropdown_open {
+            dismissed = true;
+        } else if self.anthropic_model_dropdown_open || self.openai_model_dropdown_open {
             self.anthropic_model_dropdown_open = false;
             self.openai_model_dropdown_open = false;
-            cx.notify();
-            return true;
+            dismissed = true;
         }
-        false
+        if dismissed {
+            if self.active_session.is_some() && !self.has_active_overlay() {
+                window.focus(&self.viewport_focus);
+            }
+            cx.notify();
+        }
+        dismissed
     }
 
     pub fn close_topbar_popovers(&mut self) {
@@ -1588,25 +1773,28 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    pub fn handle_viewport_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        // Esc dismisses open popovers/modals first before reaching the remote Windows PC
-        if event.keystroke.key.eq_ignore_ascii_case("escape") && self.dismiss_active_overlay(cx) {
+    fn physical_key_id(keystroke: &gpui::Keystroke, sym: Option<u32>) -> PhysicalKeyId {
+        if let Some(ks) = sym
+            && let Some((ext, code)) = keysym_to_rdp_scancode(ks)
+        {
+            return PhysicalKeyId::Scancode(ext, code);
+        }
+        PhysicalKeyId::Named(keystroke.key.to_lowercase())
+    }
+
+    pub fn handle_viewport_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.eq_ignore_ascii_case("escape")
+            && self.handle_global_escape(window, cx)
+        {
             cx.stop_propagation();
             return;
         }
-
-        // Esc stops an active autonomous agent run immediately (human takeover)
-        if event.keystroke.key.eq_ignore_ascii_case("escape")
-            && let Some(ref run) = self.active_run
-            && matches!(
-                run.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
-        {
-            AGENT_RUNNER.stop_run();
-            self.show_toast("Agent stopped — human takeover", "warning", cx);
-            self.refresh_all_snapshots(cx);
-            cx.stop_propagation();
+        if self.has_active_overlay() {
             return;
         }
 
@@ -1614,7 +1802,7 @@ impl VersyxDeskWorkbench {
             return;
         };
         if let Some(sym) = keystroke_to_x11_keysym(&event.keystroke, self.prev_capslock) {
-            let phys = event.keystroke.key.to_lowercase();
+            let phys = Self::physical_key_id(&event.keystroke, Some(sym));
             if let Some(prev_sym) = self.pressed_keys.insert(phys, sym)
                 && prev_sym != sym
             {
@@ -1627,14 +1815,22 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn handle_viewport_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        if self.has_active_overlay() {
+            return;
+        }
         let Some(ref s) = self.active_session else {
             return;
         };
-        let phys = event.keystroke.key.to_lowercase();
+        let fallback_sym = keystroke_to_x11_keysym(&event.keystroke, self.prev_capslock);
+        let phys = Self::physical_key_id(&event.keystroke, fallback_sym);
         let sym = self
             .pressed_keys
             .remove(&phys)
-            .or_else(|| keystroke_to_x11_keysym(&event.keystroke, self.prev_capslock));
+            .or_else(|| {
+                self.pressed_keys
+                    .remove(&PhysicalKeyId::Named(event.keystroke.key.to_lowercase()))
+            })
+            .or(fallback_sym);
         if let Some(sym) = sym {
             s.send_human_key(false, sym);
         }
@@ -1648,6 +1844,11 @@ impl VersyxDeskWorkbench {
     ) {
         let next = event.modifiers;
         let next_caps = event.capslock.on;
+        if self.has_active_overlay() {
+            self.prev_mods = next;
+            self.prev_capslock = next_caps;
+            return;
+        }
         let checks = [
             (self.prev_mods.control, next.control, keysym::CTRL),
             (self.prev_mods.alt, next.alt, keysym::ALT),
@@ -1738,6 +1939,7 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.height, "720", window, cx);
         set(&self.host_modal_inputs.dpi, "96", window, cx);
 
+        self.release_held_modifiers(cx);
         self.close_topbar_popovers();
         self.host_modal_open = true;
         self.host_modal_inputs
@@ -1784,8 +1986,13 @@ impl VersyxDeskWorkbench {
             cx,
         );
         set(&self.host_modal_inputs.password, String::new(), window, cx);
+        let edit_pw_placeholder = if h.protocol == HostProtocol::Native {
+            "Leave blank to keep saved access token"
+        } else {
+            "Leave blank to keep saved password"
+        };
         self.host_modal_inputs.password.update(cx, |s, cx| {
-            s.set_placeholder("Leave blank to keep saved password", window, cx);
+            s.set_placeholder(edit_pw_placeholder, window, cx);
         });
         set(
             &self.host_modal_inputs.domain,
@@ -1812,6 +2019,7 @@ impl VersyxDeskWorkbench {
             cx,
         );
 
+        self.release_held_modifiers(cx);
         self.close_topbar_popovers();
         self.host_modal_open = true;
         self.host_modal_inputs
@@ -1820,7 +2028,7 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
-    pub fn save_host_modal(&mut self, cx: &mut Context<Self>) {
+    pub fn save_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let get = |ent: &Entity<InputState>, cx: &App| ent.read(cx).value().to_string();
         let name = get(&self.host_modal_inputs.name, cx).trim().to_string();
         let hostname = if self.host_modal_protocol == HostProtocol::Sandbox {
@@ -1913,32 +2121,34 @@ impl VersyxDeskWorkbench {
             tags: None,
         });
 
-        // Dispose any stale or protocol/port-changed sessions for the edited host so the next
-        // Connect/Reconnect immediately uses the updated protocol, IP, port, and access token!
-        for ex in SESSION_MANAGER
+        // Dispose any stale or protocol/port-changed sessions for the edited host cleanly via end_session
+        // (stops active agent runs, releases held keys, frees GPU textures, and deletes session).
+        let stale_ids: Vec<String> = SESSION_MANAGER
             .list_sessions()
             .into_iter()
             .filter(|s| s.host_id == saved.id)
-        {
-            if let Some(sess) = SESSION_MANAGER.get_session(&ex.id) {
-                let changed_endpoint = sess.host.protocol != saved.protocol
-                    || sess.host.hostname != saved.hostname
-                    || sess.host.port != saved.port
-                    || !ex.connected;
-                if changed_endpoint {
-                    if self.active_session_id.as_deref() == Some(ex.id.as_str()) {
-                        self.active_session = None;
-                        self.active_session_id = None;
-                        self.frame_watcher_task = None;
-                        self.event_rx = None;
-                    }
-                    SESSION_MANAGER.delete_session(&ex.id);
-                }
-            }
+            .filter(|ex| {
+                SESSION_MANAGER
+                    .get_session(&ex.id)
+                    .map(|sess| {
+                        sess.host.protocol != saved.protocol
+                            || sess.host.hostname != saved.hostname
+                            || sess.host.port != saved.port
+                            || !ex.connected
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|ex| ex.id)
+            .collect();
+        for sid in stale_ids {
+            self.end_session(&sid, window, cx);
         }
 
         self.host_modal_open = false;
         self.host_modal_error = None;
+        if self.active_session.is_some() {
+            window.focus(&self.viewport_focus);
+        }
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Saved target \"{}\"", saved.name), "info", cx);
     }
@@ -2102,13 +2312,7 @@ impl VersyxDeskWorkbench {
             self.show_toast("Remote clipboard is currently empty", "warning", cx);
             return;
         }
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    let _ = cb.set_text(clip);
-                }
-            })
-            .detach();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
         self.show_toast("Copied remote clipboard to local PC", "info", cx);
     }
 
@@ -2195,10 +2399,12 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn pick_and_upload_file(&mut self, cx: &mut Context<Self>) {
+        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
         let Some(sess) = self.active_session.clone() else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        let is_native = sess.host.protocol == HostProtocol::Native;
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let (uploaded, failed) = cx
@@ -2210,6 +2416,14 @@ impl VersyxDeskWorkbench {
                     let mut count = 0usize;
                     let mut errs = 0usize;
                     for path in paths {
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            errs += 1;
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES {
+                            errs += 1;
+                            continue;
+                        }
                         let fname = path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -2231,7 +2445,10 @@ impl VersyxDeskWorkbench {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if uploaded > 0 && failed == 0 {
-                    this.show_toast(format!("Uploaded {uploaded} file(s)"), "info", cx);
+                    // For Native sessions, FileTransferAck delivers the remote confirmation toast
+                    if !is_native {
+                        this.show_toast(format!("Staged {uploaded} file(s)"), "info", cx);
+                    }
                     this.refresh_transferred_files_async(cx);
                 } else if uploaded > 0 {
                     this.show_toast(
@@ -2253,9 +2470,11 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn stage_dropped_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        let is_native = sess.host.protocol == HostProtocol::Native;
         let owned_paths: Vec<std::path::PathBuf> = paths.to_vec();
         if owned_paths.is_empty() {
             return;
@@ -2268,7 +2487,11 @@ impl VersyxDeskWorkbench {
                     let mut n = 0usize;
                     let mut errs = 0usize;
                     for p in owned_paths {
-                        if !p.is_file() {
+                        let Ok(meta) = std::fs::metadata(&p) else {
+                            errs += 1;
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES {
                             errs += 1;
                             continue;
                         }
@@ -2294,12 +2517,19 @@ impl VersyxDeskWorkbench {
             let _ = weak.update(cx, |this, cx| {
                 if count > 0 {
                     this.refresh_transferred_files_async(cx);
-                    let msg = if failed > 0 {
-                        format!("Transferred {count} file(s); {failed} skipped (folders or >25 MB)")
-                    } else {
-                        format!("Transferred {count} file(s) to VersyxDesk Drive")
-                    };
-                    this.show_toast(msg, if failed > 0 { "warning" } else { "info" }, cx);
+                    if failed > 0 {
+                        this.show_toast(
+                            format!("Transferred {count} file(s); {failed} skipped (folders or >25 MB)"),
+                            "warning",
+                            cx,
+                        );
+                    } else if !is_native {
+                        this.show_toast(
+                            format!("Staged {count} file(s) in local transfer folder"),
+                            "info",
+                            cx,
+                        );
+                    }
                 } else if failed > 0 {
                     this.show_toast(
                         "Drop skipped (folders and files >25 MB are not supported)",
@@ -2343,6 +2573,7 @@ impl VersyxDeskWorkbench {
             };
             let _ = weak.update(cx, |this, cx| {
                 this.discovered_harnesses = harnesses;
+                this.harnesses_scanned = true;
                 this.anthropic_models = anth.0;
                 this.openai_models = oai.0;
                 this.openai_models_source = oai.1.to_string();
@@ -2394,10 +2625,17 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
-    pub fn test_provider_connection(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+    pub fn test_provider_connection(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.provider_testing {
             return;
         }
+        // Persist draft provider fields first so Test verifies the edited URL/key/model!
+        self.persist_provider_draft(provider, window, cx);
         self.provider_testing = true;
         self.provider_banner = Some((BannerKind::Info, "Testing provider connection…".into()));
         cx.notify();
@@ -2421,8 +2659,14 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
-    /// Two-step host delete: first click arms confirmation for 3.5s, second click deletes.
-    pub fn request_delete_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+    /// Two-step host delete: first click arms confirmation for 3.5s, second click deletes
+    /// the host and cleanly disposes any active/background sessions targeting it.
+    pub fn request_delete_host(
+        &mut self,
+        host_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = Instant::now();
         let confirmed = self
             .pending_delete_host
@@ -2431,6 +2675,15 @@ impl VersyxDeskWorkbench {
             .unwrap_or(false);
         if confirmed {
             self.pending_delete_host = None;
+            let orphan_sids: Vec<String> = SESSION_MANAGER
+                .list_sessions()
+                .into_iter()
+                .filter(|s| s.host_id == host_id)
+                .map(|s| s.id)
+                .collect();
+            for sid in orphan_sids {
+                self.end_session(&sid, window, cx);
+            }
             let _ = CONFIG_STORE.delete_host(host_id);
             self.refresh_all_snapshots(cx);
             self.show_toast("Removed saved Windows target", "info", cx);
@@ -2607,11 +2860,17 @@ impl VersyxDeskWorkbench {
         self.show_toast(format!("Blocked hotkey \"{norm}\""), "info", cx);
     }
 
-    pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Persists the current draft inputs for `provider` into `CONFIG_STORE` without switching
+    /// the active engine (used by both `Test` and `Save & Use`).
+    pub fn persist_provider_draft(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let get = |ent: &Entity<InputState>, cx: &App| ent.read(cx).value().to_string();
-
-        let msg = match self.providers_subtab {
-            ProvidersSubTab::Anthropic => {
+        match provider {
+            ProviderId::Anthropic => {
                 let key = get(&self.provider_inputs.anthropic_key, cx).trim().to_string();
                 let mut patch = json!({
                     "baseUrl": get(&self.provider_inputs.anthropic_base_url, cx).trim(),
@@ -2626,11 +2885,8 @@ impl VersyxDeskWorkbench {
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Anthropic, patch);
-                let _ = CONFIG_STORE
-                    .update_agent_defaults(json!({ "activeProvider": ProviderId::Anthropic }));
-                "Anthropic settings saved and set active."
             }
-            ProvidersSubTab::OpenAISub => {
+            ProviderId::OpenAISub => {
                 let key = get(&self.provider_inputs.openai_api_key, cx).trim().to_string();
                 let oauth_tok = get(&self.provider_inputs.openai_oauth_token, cx)
                     .trim()
@@ -2654,17 +2910,14 @@ impl VersyxDeskWorkbench {
                         .update(cx, |st, cx| st.set_value(String::new(), window, cx));
                 }
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::OpenAISub, patch);
-                let _ = CONFIG_STORE
-                    .update_agent_defaults(json!({ "activeProvider": ProviderId::OpenAISub }));
-                "OpenAI Sub settings saved and set active."
             }
-            ProvidersSubTab::LocalHarness => {
+            ProviderId::LocalHarness => {
                 let raw_mins = get(&self.provider_inputs.harness_custom_mins, cx);
                 if let Ok(mins) = raw_mins.trim().parse::<u64>() {
                     self.harness_timeout_ms_draft = if mins == 0 {
                         0
                     } else {
-                        (mins * 60_000).min(2_147_000_000)
+                        mins.saturating_mul(60_000).min(2_147_000_000)
                     };
                 }
                 let patch = json!({
@@ -2677,11 +2930,8 @@ impl VersyxDeskWorkbench {
                     "timeoutMs": self.harness_timeout_ms_draft,
                 });
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::LocalHarness, patch);
-                let _ = CONFIG_STORE
-                    .update_agent_defaults(json!({ "activeProvider": ProviderId::LocalHarness }));
-                "Local Harness settings saved and set active."
             }
-            ProvidersSubTab::Ollama => {
+            ProviderId::Ollama => {
                 let raw_url = get(&self.provider_inputs.ollama_base_url, cx);
                 let normalized = normalize_ollama_base_url(Some(&raw_url));
                 self.provider_inputs
@@ -2694,11 +2944,31 @@ impl VersyxDeskWorkbench {
                     "keepAlive": get(&self.provider_inputs.ollama_keep_alive, cx).trim(),
                 });
                 let _ = CONFIG_STORE.update_provider_config(ProviderId::Ollama, patch);
-                let _ = CONFIG_STORE
-                    .update_agent_defaults(json!({ "activeProvider": ProviderId::Ollama }));
-                "Local Ollama settings saved and set active."
             }
+        }
+    }
+
+    pub fn save_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (provider, msg) = match self.providers_subtab {
+            ProvidersSubTab::Anthropic => (
+                ProviderId::Anthropic,
+                "Anthropic settings saved and set active.",
+            ),
+            ProvidersSubTab::OpenAISub => (
+                ProviderId::OpenAISub,
+                "OpenAI Sub settings saved and set active.",
+            ),
+            ProvidersSubTab::LocalHarness => (
+                ProviderId::LocalHarness,
+                "Local Harness settings saved and set active.",
+            ),
+            ProvidersSubTab::Ollama => (
+                ProviderId::Ollama,
+                "Local Ollama settings saved and set active.",
+            ),
         };
+        self.persist_provider_draft(provider, window, cx);
+        let _ = CONFIG_STORE.update_agent_defaults(json!({ "activeProvider": provider }));
 
         self.provider_banner = Some((BannerKind::Success, msg.to_string()));
         self.refresh_all_snapshots(cx);

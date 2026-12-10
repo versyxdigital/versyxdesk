@@ -66,6 +66,7 @@ pub fn render_dvr_tab(
                         )
                         .child(
                             div()
+                                .w_full()
                                 .truncate()
                                 .text_size(px(theme::TEXT_XS))
                                 .text_color(theme::text_muted())
@@ -87,7 +88,7 @@ pub fn render_dvr_tab(
                             .text_color(theme::rose_300())
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::rose_bg()).text_color(theme::rose_200()))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(ref s) = this.active_session {
                                     s.clear_timeline();
                                     this.dvr_selected_index = None;
@@ -96,6 +97,9 @@ pub fn render_dvr_tab(
                                     this.dvr_preview_id = None;
                                     this.dvr_preview_loading_id = None;
                                     this.pending_dvr_preview = None;
+                                    if let Some(prev) = this.dvr_preview_image.take() {
+                                        let _ = window.drop_image(prev);
+                                    }
                                     this.refresh_all_snapshots(cx);
                                 }
                             }))
@@ -182,8 +186,14 @@ pub fn render_dvr_tab(
                                                     .overflow_hidden()
                                                     .bg(rgba(0x000000ff))
                                                     .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.dvr_zoom_open = !this.dvr_zoom_open;
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        let next = !this.dvr_zoom_open;
+                                                        this.dvr_zoom_open = next;
+                                                        if next {
+                                                            this.release_held_modifiers(cx);
+                                                        } else if this.active_session.is_some() {
+                                                            window.focus(&this.viewport_focus);
+                                                        }
                                                         cx.notify();
                                                     }))
                                                     .when_some(preview_opt, |box_el, preview| {
@@ -539,15 +549,21 @@ pub fn render_dvr_zoom_modal(
             .gap_3()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.dvr_zoom_open = false;
+                    if this.active_session.is_some() {
+                        window.focus(&this.viewport_focus);
+                    }
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.dvr_zoom_open = false;
+                    if this.active_session.is_some() {
+                        window.focus(&this.viewport_focus);
+                    }
                     cx.notify();
                 }),
             )

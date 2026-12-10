@@ -2,18 +2,23 @@ use crate::types::{HostConfig, RgbaFrame};
 use des::Des;
 use des::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use flate2::{Decompress, FlushDecompress, Status};
-use image::ImageFormat;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 const MAX_RECT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ZLIB_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CURSOR_BYTES: usize = 16 * 1024 * 1024;
-const VNC_EVENT_CHANNEL_CAPACITY: usize = 16;
+const MAX_RRE_SUBRECTS: u32 = 65_536;
+const MAX_VNC_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const VNC_EVENT_CHANNEL_CAPACITY: usize = 4;
 
 const ENC_RAW: i32 = 0;
 const ENC_COPY_RECT: i32 = 1;
@@ -292,6 +297,26 @@ impl VncCanvas {
         }
     }
 
+    /// Blit 32-bit RGBA ([R, G, B, A]) pixels into (x, y, w, h) with an explicit `src_width`.
+    fn blit_rgba(&mut self, x: u32, y: u32, w: u32, h: u32, src_width: u32, src: &[u8]) {
+        if w == 0 || h == 0 || src_width == 0 {
+            return;
+        }
+        let copy_w = w.min(src_width).min(self.width.saturating_sub(x)) as usize;
+        let copy_h = h.min(self.height.saturating_sub(y)) as usize;
+        let src_stride = (src_width as usize) * 4;
+        let copy_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let src_row_off = row * src_stride;
+            let dst_row_off = (((y as usize) + row) * (self.width as usize) + (x as usize)) * 4;
+            if src_row_off + copy_bytes > src.len() || dst_row_off + copy_bytes > self.rgba.len() {
+                break;
+            }
+            self.rgba[dst_row_off..dst_row_off + copy_bytes]
+                .copy_from_slice(&src[src_row_off..src_row_off + copy_bytes]);
+        }
+    }
+
     /// Zero-allocation overlapping CopyRect blit within the framebuffer.
     fn copy_rect(&mut self, src_x: u32, src_y: u32, dst_x: u32, dst_y: u32, w: u32, h: u32) {
         if w == 0 || h == 0 || (src_x == dst_x && src_y == dst_y) {
@@ -371,7 +396,7 @@ fn checked_rect_bytes(w: u32, h: u32, bpp: usize, max_bytes: usize, label: &str)
     Ok(total)
 }
 
-fn zlib_inflate_exact(
+pub fn zlib_inflate_exact(
     decomp: &mut Decompress,
     input: &[u8],
     expected_out: usize,
@@ -416,10 +441,16 @@ fn zlib_inflate_exact(
         ));
     }
 
-    // Drain any remaining input bytes (e.g. the 4-byte Z_SYNC_FLUSH trailer 0x00 0x00 0xFF 0xFF)
-    // so stateful VNC Zlib/Tight streams never desynchronize across consecutive rectangles.
+    // Drain any remaining sync-flush trailer bytes (e.g. 0x00 0x00 0xFF 0xFF) so stateful VNC
+    // Zlib/Tight streams never desynchronize across rectangles — while strictly rejecting any
+    // unexpected extra decompressed output (zlib trailer bomb).
     let mut drain_scratch = [0u8; 64];
+    let mut drain_iters = 0usize;
     while in_pos < input.len() {
+        drain_iters += 1;
+        if drain_iters > 8 {
+            return Err("VNC zlib trailer drain exceeded maximum iterations".into());
+        }
         let before_in = decomp.total_in();
         let before_out = decomp.total_out();
         let status = decomp
@@ -427,10 +458,21 @@ fn zlib_inflate_exact(
             .map_err(|e| format!("VNC zlib trailer drain error: {e}"))?;
         let d_in = (decomp.total_in() - before_in) as usize;
         let d_out = (decomp.total_out() - before_out) as usize;
+        if d_out > 0 {
+            return Err(format!(
+                "VNC zlib stream produced unexpected trailing output ({d_out} extra bytes)"
+            ));
+        }
         in_pos += d_in;
-        if matches!(status, Status::StreamEnd) || (d_in == 0 && d_out == 0) {
+        if matches!(status, Status::StreamEnd) || d_in == 0 {
             break;
         }
+    }
+    if in_pos < input.len() {
+        return Err(format!(
+            "VNC zlib stream left {} unconsumed trailing bytes",
+            input.len() - in_pos
+        ));
     }
     Ok(())
 }
@@ -588,7 +630,15 @@ async fn run_vnc_session(
                         .unwrap_or_else(|_| "Connection rejected".into());
                     return Err(format!("VNC server rejected connection: {reason}"));
                 }
-                1 => {} // None — RFB 3.3 skips SecurityResult
+                1 => {
+                    // None — RFB 3.3 skips SecurityResult; never allow silent downgrade when a password is configured.
+                    if !password.is_empty() {
+                        return Err(
+                            "VNC server offered SecurityType::None (unauthenticated); refusing silent downgrade because a host password is configured."
+                                .into(),
+                        );
+                    }
+                }
                 2 => {
                     let mut challenge = [0u8; 16];
                     reader
@@ -625,7 +675,10 @@ async fn run_vnc_session(
                 } else if types.contains(&16) {
                     16
                 } else if types.contains(&1) {
-                    1
+                    return Err(
+                        "VNC server only offered unauthenticated access (SecurityType::None); refusing silent downgrade because a host password is configured."
+                            .into(),
+                    );
                 } else {
                     return Err(format!(
                         "VNC server offered unsupported security types: {types:?}"
@@ -701,6 +754,12 @@ async fn run_vnc_session(
                         ));
                     }
                     if num_auth == 0 {
+                        if !password.is_empty() {
+                            return Err(
+                                "VNC Tight server offered no authentication; refusing silent downgrade because a host password is configured."
+                                    .into(),
+                            );
+                        }
                         if negotiated_minor >= 8 {
                             check_security_result(&mut reader, negotiated_minor).await?;
                         }
@@ -712,8 +771,14 @@ async fn run_vnc_session(
                             reader.read_exact(&mut cap).await.map_err(|e| e.to_string())?;
                             auth_codes.push(code);
                         }
-                        let tight_auth = if !password.is_empty() && auth_codes.contains(&2) {
-                            2u32
+                        let tight_auth = if !password.is_empty() {
+                            if auth_codes.contains(&2) {
+                                2u32
+                            } else {
+                                return Err(format!(
+                                    "VNC Tight server did not offer VNCAuth (types: {auth_codes:?}); refusing unauthenticated fallback."
+                                ));
+                            }
                         } else if auth_codes.contains(&1) {
                             1u32
                         } else if auth_codes.contains(&2) {
@@ -1194,7 +1259,7 @@ async fn run_vnc_session(
                     let mut pad3 = [0u8; 3];
                     reader.read_exact(&mut pad3).await.map_err(|e| e.to_string())?;
                     let len = reader.read_u32().await.map_err(|e| e.to_string())? as usize;
-                    if len <= 4 * 1024 * 1024 {
+                    if len <= MAX_VNC_CLIPBOARD_BYTES {
                         let mut data = vec![0u8; len];
                         reader.read_exact(&mut data).await.map_err(|e| e.to_string())?;
                         // Latin-1 to UTF-8
@@ -1203,7 +1268,9 @@ async fn run_vnc_session(
                             return Ok(());
                         }
                     } else {
-                        return Err(format!("ServerCutText too large ({len} bytes)"));
+                        return Err(format!(
+                            "ServerCutText too large ({len} > {MAX_VNC_CLIPBOARD_BYTES} bytes)"
+                        ));
                     }
                 }
                 other => {
@@ -1259,6 +1326,11 @@ async fn decode_rre<R: AsyncRead + Unpin>(
     h: u32,
 ) -> Result<(), String> {
     let num_subrects = reader.read_u32().await.map_err(|e| e.to_string())?;
+    if num_subrects > MAX_RRE_SUBRECTS {
+        return Err(format!(
+            "VNC RRE subrect count exceeds limit ({num_subrects} > {MAX_RRE_SUBRECTS})"
+        ));
+    }
     let mut bg = [0u8; 4];
     reader.read_exact(&mut bg).await.map_err(|e| e.to_string())?;
     canvas.fill_rect_rgb(x, y, w, h, bg[2], bg[1], bg[0]);
@@ -1269,7 +1341,15 @@ async fn decode_rre<R: AsyncRead + Unpin>(
         let sy = reader.read_u16().await.map_err(|e| e.to_string())? as u32;
         let sw = reader.read_u16().await.map_err(|e| e.to_string())? as u32;
         let sh = reader.read_u16().await.map_err(|e| e.to_string())? as u32;
-        canvas.fill_rect_rgb(x + sx, y + sy, sw, sh, fg[2], fg[1], fg[0]);
+        canvas.fill_rect_rgb(
+            x.saturating_add(sx),
+            y.saturating_add(sy),
+            sw,
+            sh,
+            fg[2],
+            fg[1],
+            fg[0],
+        );
     }
     Ok(())
 }
@@ -1402,7 +1482,7 @@ async fn decode_tight<R: AsyncRead + Unpin>(
     }
 
     if mode == 9 {
-        // JpegCompression
+        // JpegCompression — SIMD decode via zune-jpeg directly to RGBA with strict dimension caps
         let jpeg_len = read_compact_len(reader).await?;
         if jpeg_len > 32 * 1024 * 1024 {
             return Err(format!("VNC Tight JPEG too large ({jpeg_len} bytes)"));
@@ -1412,11 +1492,34 @@ async fn decode_tight<R: AsyncRead + Unpin>(
             .read_exact(&mut decoder.scratch_in)
             .await
             .map_err(|e| format!("VNC Tight JPEG read error: {e}"))?;
-        let img = image::load_from_memory_with_format(&decoder.scratch_in, ImageFormat::Jpeg)
-            .map_err(|e| format!("VNC Tight JPEG decode error: {e}"))?;
-        let rgb = img.to_rgb8();
-        let (iw, ih) = rgb.dimensions();
-        canvas.blit_rgb24(x, y, iw.min(w), ih.min(h), iw, rgb.as_raw());
+        let max_w = w.clamp(1, 4096) as usize;
+        let max_h = h.clamp(1, 4096) as usize;
+        let opts = DecoderOptions::default()
+            .jpeg_set_out_colorspace(ColorSpace::RGBA)
+            .set_max_width(max_w)
+            .set_max_height(max_h);
+        let mut dec = JpegDecoder::new_with_options(ZCursor::new(&decoder.scratch_in), opts);
+        dec.decode_headers()
+            .map_err(|e| format!("VNC Tight JPEG header decode error: {e:?}"))?;
+        let (iw, ih) = dec
+            .dimensions()
+            .ok_or_else(|| "VNC Tight JPEG missing dimensions".to_string())?;
+        let iw_u32 = iw as u32;
+        let ih_u32 = ih as u32;
+        let out_bytes = checked_rect_bytes(iw_u32, ih_u32, 4, MAX_RECT_BYTES, "VNC Tight JPEG")?;
+        if decoder.scratch_out.len() < out_bytes {
+            decoder.scratch_out.resize(out_bytes, 0);
+        }
+        dec.decode_into(&mut decoder.scratch_out[..out_bytes])
+            .map_err(|e| format!("VNC Tight JPEG decode error: {e:?}"))?;
+        canvas.blit_rgba(
+            x,
+            y,
+            iw_u32.min(w),
+            ih_u32.min(h),
+            iw_u32,
+            &decoder.scratch_out[..out_bytes],
+        );
         return Ok(());
     }
 
@@ -1686,7 +1789,7 @@ async fn decode_zrle<R: AsyncRead + Unpin>(
                         let mut run = 1usize;
                         loop {
                             let b = read_u8(&mut pos)?;
-                            run += b as usize;
+                            run = run.saturating_add(b as usize);
                             if b != 255 {
                                 break;
                             }
@@ -1718,7 +1821,7 @@ async fn decode_zrle<R: AsyncRead + Unpin>(
                             let mut rlen = 1usize;
                             loop {
                                 let lb = read_u8(&mut pos)?;
-                                rlen += lb as usize;
+                                rlen = rlen.saturating_add(lb as usize);
                                 if lb != 255 {
                                     break;
                                 }

@@ -1,9 +1,23 @@
-use crate::types::{DesktopAction, HostGuardrails};
+use crate::desktop::keysyms::resolve_keysym;
+use crate::types::{DesktopAction, HostGuardrails, NewlineMode, TypeMethod};
 use std::collections::HashSet;
 
 pub fn normalize_key_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
+    // Handle single literal punctuation/space keys before stripping whitespace/hyphens
+    if raw == " " {
+        return "space".to_string();
+    }
+    let trimmed = raw.trim();
+    match trimmed {
+        "-" => return "minus".to_string(),
+        "." => return "period".to_string(),
+        "/" => return "slash".to_string(),
+        "+" => return "plus".to_string(),
+        "=" => return "equal".to_string(),
+        _ => {}
+    }
+
+    let cleaned: String = trimmed
         .to_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
@@ -30,6 +44,9 @@ pub fn normalize_key_token(raw: &str) -> String {
         "arrowdown" | "down" => "down".to_string(),
         "arrowleft" | "left" => "left".to_string(),
         "arrowright" | "right" => "right".to_string(),
+        "dot" | "period" => "period".to_string(),
+        "minus" | "hyphen" | "dash" => "minus".to_string(),
+        "contextmenu" | "apps" | "menu" => "menu".to_string(),
         _ => cleaned,
     }
 }
@@ -59,6 +76,21 @@ impl<'a> From<&'a Vec<String>> for HotkeyInput<'a> {
     fn from(s: &'a Vec<String>) -> Self {
         Self::Slice(s.as_slice())
     }
+}
+
+fn hotkey_token_set<'a>(input: impl Into<HotkeyInput<'a>>) -> HashSet<String> {
+    let raw_parts: Vec<&str> = match input.into() {
+        HotkeyInput::Str(s) => s.split('+').collect(),
+        HotkeyInput::Slice(slice) => slice.iter().map(|s| s.as_str()).collect(),
+    };
+    let mut set = HashSet::new();
+    for p in raw_parts {
+        let tok = normalize_key_token(p);
+        if !tok.is_empty() {
+            set.insert(tok);
+        }
+    }
+    set
 }
 
 pub fn normalize_hotkey_signature<'a>(input: impl Into<HotkeyInput<'a>>) -> String {
@@ -98,38 +130,143 @@ pub fn default_host_guardrails() -> HostGuardrails {
     HostGuardrails::default()
 }
 
+/// Liang-Barsky check: does the line segment `p0 -> p1` intersect the half-open box
+/// `[rx0, rx1) x [ry0, ry1)`? Prevents dragging straight across a protected zone.
+fn segment_intersects_rect(
+    (x0, y0): (i64, i64),
+    (x1, y1): (i64, i64),
+    (rx0, ry0, rx1, ry1): (i64, i64, i64, i64),
+) -> bool {
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return false;
+    }
+    let min_x = rx0 as f64;
+    let max_x = (rx1 - 1) as f64;
+    let min_y = ry0 as f64;
+    let max_y = (ry1 - 1) as f64;
+
+    let dx = (x1 - x0) as f64;
+    let dy = (y1 - y0) as f64;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    let checks = [
+        (-dx, (x0 as f64) - min_x),
+        (dx, max_x - (x0 as f64)),
+        (-dy, (y0 as f64) - min_y),
+        (dy, max_y - (y0 as f64)),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
 pub fn check_action_guardrails(
     action: &DesktopAction,
     guardrails: Option<&HostGuardrails>,
 ) -> Option<String> {
     let guardrails = guardrails?;
 
-    let blocked_set: HashSet<String> = guardrails
+    let blocked_entries: Vec<(String, HashSet<String>)> = guardrails
         .blocked_hotkeys
         .iter()
-        .map(|combo| normalize_hotkey_signature(combo.as_str()))
-        .filter(|s| !s.is_empty())
+        .map(|combo| {
+            (
+                normalize_hotkey_signature(combo.as_str()),
+                hotkey_token_set(combo.as_str()),
+            )
+        })
+        .filter(|(sig, set)| !sig.is_empty() && !set.is_empty())
         .collect();
+    let blocked_set: HashSet<&str> = blocked_entries.iter().map(|(s, _)| s.as_str()).collect();
 
-    if !blocked_set.is_empty() {
+    if !blocked_entries.is_empty() {
         match action {
             DesktopAction::Hotkey { keys } => {
-                let sig = normalize_hotkey_signature(keys.as_slice());
-                if !sig.is_empty() && blocked_set.contains(&sig) {
-                    return Some(format!(
-                        "Blocked by host guardrail: hotkey \"{}\" is protected on this host.",
-                        sig
-                    ));
+                // Reject unresolvable key tokens so attackers cannot pad blocked hotkeys with bogus keys
+                // (e.g. ["win", "l", "noop"]) that keysyms.rs would silently drop.
+                for k in keys {
+                    if resolve_keysym(k).is_none() {
+                        return Some(format!(
+                            "Blocked by host guardrail: unrecognized key token \"{k}\" in hotkey."
+                        ));
+                    }
+                }
+                let req_set = hotkey_token_set(keys.as_slice());
+                if !req_set.is_empty() {
+                    for (blocked_sig, blocked_tokens) in &blocked_entries {
+                        // Block exact match OR any superset containing all keys of a blocked shortcut
+                        // (e.g., win+l+shift still locks Windows!).
+                        if blocked_tokens.is_subset(&req_set) {
+                            return Some(format!(
+                                "Blocked by host guardrail: hotkey \"{}\" matches protected shortcut \"{}\".",
+                                normalize_hotkey_signature(keys.as_slice()),
+                                blocked_sig
+                            ));
+                        }
+                    }
                 }
             }
             DesktopAction::PressKey { key } => {
                 let single = [key.clone()];
                 let sig = normalize_hotkey_signature(single.as_slice());
-                if !sig.is_empty() && blocked_set.contains(&sig) {
+                if !sig.is_empty() && blocked_set.contains(sig.as_str()) {
                     return Some(format!(
                         "Blocked by host guardrail: key \"{}\" is protected on this host.",
                         sig
                     ));
+                }
+            }
+            DesktopAction::TypeText {
+                text,
+                submit,
+                newline_mode,
+                method,
+                ..
+            } => {
+                if *method == Some(TypeMethod::Paste) && blocked_set.contains("ctrl+v") {
+                    return Some(
+                        "Blocked by host guardrail: paste uses protected hotkey \"ctrl+v\".".into(),
+                    );
+                }
+                if submit.unwrap_or(false) && blocked_set.contains("enter") {
+                    return Some(
+                        "Blocked by host guardrail: submit uses protected key \"enter\".".into(),
+                    );
+                }
+                if text.contains('\n') || text.contains('\r') {
+                    let nl_sig = if *newline_mode == Some(NewlineMode::Enter) {
+                        "enter"
+                    } else {
+                        "shift+enter"
+                    };
+                    if blocked_set.contains(nl_sig) {
+                        return Some(format!(
+                            "Blocked by host guardrail: newline uses protected shortcut \"{nl_sig}\"."
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -138,6 +275,7 @@ pub fn check_action_guardrails(
 
     if !guardrails.protected_zones.is_empty() {
         let mut points: Vec<(i32, i32)> = Vec::new();
+        let mut drag_seg: Option<(i32, i32, i32, i32)> = None;
         match action {
             DesktopAction::Click { x, y, .. }
             | DesktopAction::DoubleClick { x, y }
@@ -151,6 +289,7 @@ pub fn check_action_guardrails(
             } => {
                 points.push((*from_x, *from_y));
                 points.push((*to_x, *to_y));
+                drag_seg = Some((*from_x, *from_y, *to_x, *to_y));
             }
             _ => {}
         }
@@ -167,6 +306,25 @@ pub fn check_action_guardrails(
                     return Some(format!(
                         "Blocked by host guardrail: coordinate ({}, {}) falls inside protected zone \"{}\".",
                         px, py, z.name
+                    ));
+                }
+            }
+        }
+
+        if let Some((fx, fy, tx, ty)) = drag_seg {
+            for z in &guardrails.protected_zones {
+                let zx = i64::from(z.x);
+                let zy = i64::from(z.y);
+                let zx_end = zx.saturating_add(i64::from(z.width));
+                let zy_end = zy.saturating_add(i64::from(z.height));
+                if segment_intersects_rect(
+                    (i64::from(fx), i64::from(fy)),
+                    (i64::from(tx), i64::from(ty)),
+                    (zx, zy, zx_end, zy_end),
+                ) {
+                    return Some(format!(
+                        "Blocked by host guardrail: drag path ({fx}, {fy}) -> ({tx}, {ty}) crosses protected zone \"{}\".",
+                        z.name
                     ));
                 }
             }

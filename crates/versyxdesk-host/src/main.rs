@@ -1,6 +1,10 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod capture;
 mod clipboard;
 mod input;
+mod tray;
+mod ui;
 
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
 use crate::clipboard::HostClipboardSync;
@@ -14,7 +18,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -59,6 +63,8 @@ struct CliArgs {
     data_dir: Option<PathBuf>,
     transfers_dir: Option<PathBuf>,
     reset_token: bool,
+    headless: bool,
+    minimized: bool,
     show_help: bool,
 }
 
@@ -72,6 +78,8 @@ fn parse_cli_args() -> CliArgs {
         data_dir: None,
         transfers_dir: None,
         reset_token: false,
+        headless: false,
+        minimized: false,
         show_help: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -80,6 +88,8 @@ fn parse_cli_args() -> CliArgs {
         match args[i].as_str() {
             "-h" | "--help" => out.show_help = true,
             "--reset-token" => out.reset_token = true,
+            "--headless" => out.headless = true,
+            "--minimized" | "--tray" => out.minimized = true,
             "--bind" => {
                 if let Some(v) = args.get(i + 1) {
                     out.bind = Some(v.clone());
@@ -147,6 +157,8 @@ OPTIONS:
   --monitor <INDEX>       Default monitor index to stream (default: 0)
   --data-dir <PATH>       Override host config/cert/log directory (default: %LOCALAPPDATA%\VersyxDesk-Host)
   --transfers-dir <PATH>  Directory where incoming uploaded files are saved
+  --minimized, --tray     Start minimized to the Windows system tray
+  --headless              Run without the GUI card window or tray icon (CLI/service mode)
   -h, --help              Show this help message
 "#
     );
@@ -416,20 +428,117 @@ impl AuthRateLimiter {
     }
 }
 
-struct SharedHostState {
-    host_name: String,
-    access_token: String,
+#[derive(Debug, Clone)]
+pub struct ConnectedClientInfo {
+    pub id: u64,
+    pub peer: SocketAddr,
+    pub client_name: String,
+    pub connected_at: Instant,
+}
+
+pub struct SharedHostState {
+    pub host_name: String,
+    pub connect_ip: String,
+    pub listen_port: u16,
+    pub listen_addr: SocketAddr,
+    pub cert_fp: String,
+    pub data_dir: PathBuf,
+    pub log_path: PathBuf,
+    pub transfers_dir: PathBuf,
+    pub fps: u32,
+    pub monitors: Vec<MonitorInfo>,
+
+    access_token: RwLock<String>,
+    config_snapshot: Mutex<HostAgentConfig>,
     cert_sha256: [u8; 32],
-    fps: u32,
     default_monitor: u32,
-    transfers_dir: PathBuf,
     input: Mutex<InputInjector>,
     clipboard: HostClipboardSync,
     clipboard_tx: broadcast::Sender<String>,
     active_clients: AtomicU64,
+    next_client_id: AtomicU64,
+    connected_clients: Mutex<Vec<ConnectedClientInfo>>,
     preauth_sem: Arc<Semaphore>,
     client_sem: Arc<Semaphore>,
     auth_limiter: Mutex<AuthRateLimiter>,
+
+    // Live host-side permissions (toggled instantaneously from the Host Card GUI)
+    pub allow_input: AtomicBool,
+    pub allow_clipboard: AtomicBool,
+    pub allow_files: AtomicBool,
+    pub pause_screen: AtomicBool,
+
+    disconnect_tx: broadcast::Sender<()>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl SharedHostState {
+    pub fn current_token(&self) -> String {
+        self.access_token.read().unwrap().clone()
+    }
+
+    pub fn connect_address(&self) -> String {
+        format!("{}:{}", self.connect_ip, self.listen_port)
+    }
+
+    pub fn connected_clients_snapshot(&self) -> Vec<ConnectedClientInfo> {
+        self.connected_clients.lock().unwrap().clone()
+    }
+
+    pub fn set_allow_input(&self, allow: bool) {
+        self.allow_input.store(allow, Ordering::SeqCst);
+        if !allow && let Ok(mut inp) = self.input.lock() {
+            inp.release_all();
+        }
+    }
+
+    pub fn set_allow_clipboard(&self, allow: bool) {
+        self.allow_clipboard.store(allow, Ordering::SeqCst);
+    }
+
+    pub fn set_allow_files(&self, allow: bool) {
+        self.allow_files.store(allow, Ordering::SeqCst);
+    }
+
+    pub fn set_pause_screen(&self, paused: bool) {
+        self.pause_screen.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn regenerate_token(&self) -> Result<String, String> {
+        let next = generate_readable_token();
+        let cfg_path = self.data_dir.join("host.json");
+        let json = {
+            let mut cfg = self.config_snapshot.lock().unwrap();
+            cfg.token = next.clone();
+            serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?
+        };
+        atomic_write_file(&cfg_path, json.as_bytes())
+            .map_err(|e| format!("Failed saving host.json: {e}"))?;
+        let _ = restrict_path_to_owner(&cfg_path);
+        *self.access_token.write().unwrap() = next.clone();
+        tracing::info!("Regenerated host access token via Host UI");
+        Ok(next)
+    }
+
+    pub fn disconnect_all_clients(&self) {
+        let count = self.connected_clients.lock().unwrap().len();
+        if count > 0 {
+            tracing::info!("Disconnecting {count} active client(s) via Host UI");
+        }
+        let _ = self.disconnect_tx.send(());
+        if let Ok(mut inp) = self.input.lock() {
+            inp.release_all();
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        tracing::info!("Shutting down VersyxDesk Native Host...");
+        let _ = self.disconnect_tx.send(());
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut inp) = self.input.lock() {
+            inp.release_all();
+        }
+    }
 }
 
 /// Non-blocking log writer that forwards log bytes over a bounded channel to a single dedicated
@@ -519,14 +628,17 @@ fn init_non_blocking_logging(data_dir: &Path) -> PathBuf {
     log_path
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     enable_per_monitor_dpi_awareness();
 
     let cli = parse_cli_args();
     if cli.show_help {
+        tray::attach_parent_console();
         print_help();
         return Ok(());
+    }
+    if cli.headless {
+        tray::attach_parent_console();
     }
 
     let data_dir = resolve_host_data_dir(cli.data_dir.as_deref());
@@ -544,9 +656,16 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("TLS server config failed: {e}"))?;
     let acceptor = TlsAcceptor::from(tls_cfg);
 
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?,
+    );
+
     let monitors = enumerate_monitors();
     let bind_addr = format!("{}:{}", cfg.bind, cfg.port);
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let listener = rt.block_on(TcpListener::bind(&bind_addr))?;
     let local_addr = listener.local_addr()?;
 
     let connect_ip = if local_addr.ip().is_unspecified() {
@@ -559,101 +678,152 @@ async fn main() -> anyhow::Result<()> {
     } else {
         local_addr.to_string()
     };
-    println!();
-    println!("  ┌─────────────────────────────────────────────────────────────────────┐");
-    println!("  │  VersyxDesk Native Host  ·  Pure-Rust DXGI Desktop Streaming Agent  │");
-    println!("  └─────────────────────────────────────────────────────────────────────┘");
-    println!("  Host Name      : {host_name}");
-    println!("  Listening On   : {listen_summary}");
-    println!("  Access Token   : {}", cfg.token);
-    println!("  TLS SHA-256    : {cert_fp}");
-    println!("  Target FPS     : {} fps  (TLS 1.3 + GPU Dirty-Rects)", cfg.fps);
-    println!("  Transfers Dir  : {}", transfers_dir.display());
-    println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
-    println!("  Monitors ({})   :", monitors.len());
-    for m in &monitors {
-        println!(
-            "    [{}] {} — {}×{} at ({}, {})",
-            m.info.index, m.info.name, m.info.width, m.info.height, m.info.x, m.info.y
+
+    if cli.headless {
+        println!();
+        println!("  ┌─────────────────────────────────────────────────────────────────────┐");
+        println!("  │  VersyxDesk Native Host  ·  Pure-Rust DXGI Desktop Streaming Agent  │");
+        println!("  └─────────────────────────────────────────────────────────────────────┘");
+        println!("  Host Name      : {host_name}");
+        println!("  Listening On   : {listen_summary}");
+        println!("  Access Token   : {}", cfg.token);
+        println!("  TLS SHA-256    : {cert_fp}");
+        println!("  Target FPS     : {} fps  (TLS 1.3 + GPU Dirty-Rects)", cfg.fps);
+        println!("  Transfers Dir  : {}", transfers_dir.display());
+        println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
+        println!("  Monitors ({})   :", monitors.len());
+        for m in &monitors {
+            println!(
+                "    [{}] {} — {}×{} at ({}, {})",
+                m.info.index, m.info.name, m.info.width, m.info.height, m.info.x, m.info.y
+            );
+        }
+        println!();
+        println!("  In VersyxDesk Client -> Add Host -> Protocol: Versyx Native");
+        println!("  Enter Host/IP ({connect_ip}), Port ({}), and the Access Token above.", local_addr.port());
+        println!("  Press Ctrl+C to stop.");
+        println!();
+    } else {
+        tracing::info!(
+            "VersyxDesk Host listening on {} (TLS 1.3 · {} fps · {} display(s))",
+            listen_summary,
+            cfg.fps,
+            monitors.len()
         );
     }
-    println!();
-    println!("  In VersyxDesk Client -> Add Host -> Protocol: Versyx Native");
-    println!("  Enter Host/IP ({connect_ip}), Port ({}), and the Access Token above.", local_addr.port());
-    println!("  Press Ctrl+C to stop.");
-    println!();
 
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
+    let (disconnect_tx, _) = broadcast::channel::<()>(8);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let shared = Arc::new(SharedHostState {
         host_name,
-        access_token: cfg.token,
-        cert_sha256,
-        fps: cfg.fps,
-        default_monitor: cli.monitor,
+        connect_ip,
+        listen_port: local_addr.port(),
+        listen_addr: local_addr,
+        cert_fp,
+        data_dir,
+        log_path,
         transfers_dir,
+        fps: cfg.fps,
+        monitors: monitors.iter().map(|m| m.info.clone()).collect(),
+        access_token: RwLock::new(cfg.token.clone()),
+        config_snapshot: Mutex::new(cfg),
+        cert_sha256,
+        default_monitor: cli.monitor,
         input: Mutex::new(InputInjector::new()),
         clipboard: HostClipboardSync::new(),
         clipboard_tx,
         active_clients: AtomicU64::new(0),
+        next_client_id: AtomicU64::new(1),
+        connected_clients: Mutex::new(Vec::new()),
         preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_CONCURRENT)),
         client_sem: Arc::new(Semaphore::new(MAX_AUTHENTICATED_CLIENTS)),
         auth_limiter: Mutex::new(AuthRateLimiter::default()),
+        allow_input: AtomicBool::new(true),
+        allow_clipboard: AtomicBool::new(true),
+        allow_files: AtomicBool::new(true),
+        pause_screen: AtomicBool::new(false),
+        disconnect_tx,
+        shutdown_tx,
     });
 
     // Single shared blocking clipboard watcher so multiple clients all receive local clipboard
     // updates without racing `poll_local_change()` and without calling Win32 OpenClipboard on Tokio.
-    let host_shutdown = Arc::new(AtomicBool::new(false));
     {
         let clip_shared = shared.clone();
-        let clip_stop = host_shutdown.clone();
-        std::thread::spawn(move || {
-            while !clip_stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
-                if clip_shared.active_clients.load(Ordering::Relaxed) == 0 {
-                    continue;
+        let clip_shutdown = shutdown_rx.clone();
+        std::thread::Builder::new()
+            .name("versyxdesk-host-clipboard".into())
+            .spawn(move || {
+                while !*clip_shutdown.borrow() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if clip_shared.active_clients.load(Ordering::Relaxed) == 0
+                        || !clip_shared.allow_clipboard.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+                    if let Some(text) = clip_shared.clipboard.poll_local_change() {
+                        let _ = clip_shared.clipboard_tx.send(text);
+                    }
                 }
-                if let Some(text) = clip_shared.clipboard.poll_local_change() {
-                    let _ = clip_shared.clipboard_tx.send(text);
-                }
-            }
-        });
+            })
+            .ok();
     }
 
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    // Background TCP accept loop running on our 4-worker Tokio runtime
+    let server_shared = shared.clone();
+    let mut server_shutdown = shutdown_rx.clone();
+    let server_task = rt.spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
 
-    loop {
-        tokio::select! {
-            _ = &mut ctrl_c => {
-                tracing::info!("Shutting down VersyxDesk Native Host...");
-                host_shutdown.store(true, Ordering::SeqCst);
-                if let Ok(mut inp) = shared.input.lock() {
-                    inp.release_all();
+        loop {
+            tokio::select! {
+                _ = &mut ctrl_c => {
+                    server_shared.request_shutdown();
+                    break;
                 }
-                break;
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, peer)) => {
-                        let Ok(preauth_permit) = shared.preauth_sem.clone().try_acquire_owned() else {
-                            tracing::warn!("Dropping {peer}: pre-auth connection limit reached");
-                            drop(stream);
-                            continue;
-                        };
-                        let acceptor_c = acceptor.clone();
-                        let shared_c = shared.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) = handle_client(stream, peer, acceptor_c, shared_c, preauth_permit).await {
-                                tracing::warn!("Client {peer} disconnected: {err}");
-                            }
-                        });
+                _ = server_shutdown.changed() => {
+                    if *server_shutdown.borrow() {
+                        break;
                     }
-                    Err(err) => {
-                        tracing::error!("TCP accept error: {err}");
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, peer)) => {
+                            let Ok(preauth_permit) = server_shared.preauth_sem.clone().try_acquire_owned() else {
+                                tracing::warn!("Dropping {peer}: pre-auth connection limit reached");
+                                drop(stream);
+                                continue;
+                            };
+                            let acceptor_c = acceptor.clone();
+                            let shared_c = server_shared.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_client(stream, peer, acceptor_c, shared_c, preauth_permit).await {
+                                    tracing::warn!("Client {peer} disconnected: {err}");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            tracing::error!("TCP accept error: {err}");
+                        }
                     }
                 }
             }
         }
+    });
+
+    if cli.headless {
+        rt.block_on(async {
+            let _ = server_task.await;
+        });
+    } else {
+        ui::run_host_gui(shared.clone(), cli.minimized);
+        shared.request_shutdown();
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        });
     }
 
     Ok(())
@@ -739,8 +909,9 @@ async fn handle_client(
         return Err("Missing or invalid client nonce".into());
     }
 
+    let current_token = shared.current_token();
     if !verify_client_auth_hmac(
-        &shared.access_token,
+        &current_token,
         &shared.cert_sha256,
         &nonce,
         &client_auth.client_nonce,
@@ -802,7 +973,7 @@ async fn handle_client(
     let initial_mon = initial_monitors[initial_idx].clone();
 
     let server_hmac = compute_server_auth_hmac(
-        &shared.access_token,
+        &current_token,
         &shared.cert_sha256,
         &nonce,
         &client_auth.client_nonce,
@@ -823,6 +994,16 @@ async fn handle_client(
     .await?;
 
     let quality = client_auth.preferred_quality.clamp(40, 95);
+    let client_id = shared.next_client_id.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut list = shared.connected_clients.lock().unwrap();
+        list.push(ConnectedClientInfo {
+            id: client_id,
+            peer,
+            client_name: safe_client_name.clone(),
+            connected_at: Instant::now(),
+        });
+    }
     let client_num = shared.active_clients.fetch_add(1, Ordering::SeqCst) + 1;
     tracing::info!(
         "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
@@ -865,6 +1046,7 @@ async fn handle_client(
     let cap_frame_tx = frame_tx.clone();
     let cap_ctrl_tx = ctrl_tx.clone();
     let cap_shutdown = shutdown_rx.clone();
+    let cap_shared = shared.clone();
     let cap_mon_idx = active_monitor_idx.clone();
     let cap_mon_info = active_monitor_info.clone();
     let cap_keyframe = keyframe_flag.clone();
@@ -874,6 +1056,7 @@ async fn handle_client(
             cap_frame_tx,
             cap_ctrl_tx,
             cap_shutdown,
+            cap_shared,
             cap_mon_idx,
             cap_mon_info,
             cap_keyframe,
@@ -925,22 +1108,28 @@ async fn handle_client(
                     wheel_delta_y,
                     wheel_delta_x,
                 })) => {
-                    let mon = reader_mon_info.lock().unwrap().clone();
-                    reader_shared.input.lock().unwrap().inject_mouse(
-                        &mon,
-                        x,
-                        y,
-                        button_mask,
-                        wheel_delta_y,
-                        wheel_delta_x,
-                    );
+                    if reader_shared.allow_input.load(Ordering::Relaxed) {
+                        let mon = reader_mon_info.lock().unwrap().clone();
+                        reader_shared.input.lock().unwrap().inject_mouse(
+                            &mon,
+                            x,
+                            y,
+                            button_mask,
+                            wheel_delta_y,
+                            wheel_delta_x,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::KeyEvent { keysym, pressed })) => {
-                    reader_shared.input.lock().unwrap().inject_key(keysym, pressed);
+                    if reader_shared.allow_input.load(Ordering::Relaxed) {
+                        reader_shared.input.lock().unwrap().inject_key(keysym, pressed);
+                    }
                 }
                 Ok(Some(NativeMessage::ClipboardSet(text))) => {
-                    let cb = reader_shared.clipboard.clone();
-                    let _ = tokio::task::spawn_blocking(move || cb.set_from_remote(&text)).await;
+                    if reader_shared.allow_clipboard.load(Ordering::Relaxed) {
+                        let cb = reader_shared.clipboard.clone();
+                        let _ = tokio::task::spawn_blocking(move || cb.set_from_remote(&text)).await;
+                    }
                 }
                 Ok(Some(NativeMessage::SelectMonitor(monitor_index))) => {
                     reader_mon_idx.store(monitor_index, Ordering::SeqCst);
@@ -950,6 +1139,17 @@ async fn handle_client(
                     reader_keyframe.store(true, Ordering::SeqCst);
                 }
                 Ok(Some(NativeMessage::FileUpload { filename, data })) => {
+                    if !reader_shared.allow_files.load(Ordering::Relaxed) {
+                        let _ = reader_ctrl_tx
+                            .send(NativeMessage::FileTransferAck(FileTransferAckPayload {
+                                filename,
+                                ok: false,
+                                saved_path: None,
+                                error: Some("File transfers are disabled by the host.".into()),
+                            }))
+                            .await;
+                        continue;
+                    }
                     let dir = reader_shared.transfers_dir.clone();
                     let ack = tokio::task::spawn_blocking(move || {
                         save_incoming_file(&dir, &filename, &data)
@@ -974,6 +1174,8 @@ async fn handle_client(
         last_err
     });
 
+    let mut host_disconnect_rx = shared.disconnect_tx.subscribe();
+
     tokio::pin!(reader_task);
     tokio::pin!(writer_task);
 
@@ -988,6 +1190,22 @@ async fn handle_client(
             reader_task.abort();
             None
         }
+        _ = host_disconnect_rx.recv() => {
+            let _ = shutdown_tx.send(true);
+            reader_task.abort();
+            drop(ctrl_tx);
+            drop(frame_tx);
+            let _ = tokio::time::timeout(Duration::from_millis(350), &mut writer_task).await;
+            writer_task.abort();
+            // Return directly through shared cleanup below
+            let _ = capture_task.await;
+            clip_task.abort();
+            shared.input.lock().unwrap().release_all();
+            shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
+            let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            tracing::info!("Client {peer} disconnected by host [active clients: {remaining}]");
+            return Ok(());
+        }
     };
 
     // Clean teardown: stop capture/clipboard/writer and release any held keys or mouse buttons!
@@ -997,6 +1215,7 @@ async fn handle_client(
     shared.input.lock().unwrap().release_all();
     let _ = capture_task.await;
     clip_task.abort();
+    shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     match read_err {
         None => tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]"),
@@ -1094,6 +1313,7 @@ fn run_capture_thread(
     frame_tx: mpsc::Sender<NativeMessage>,
     ctrl_tx: mpsc::Sender<NativeMessage>,
     shutdown_rx: watch::Receiver<bool>,
+    shared: Arc<SharedHostState>,
     active_monitor_idx: Arc<AtomicU32>,
     active_monitor_info: Arc<Mutex<MonitorInfo>>,
     keyframe_flag: Arc<AtomicBool>,
@@ -1114,9 +1334,34 @@ fn run_capture_thread(
     let mut dxgi_disabled_for_format = false;
     let mut frame_seq: u64 = 0;
     let mut paused_notice_sent = false;
+    let mut user_paused_notice_sent = false;
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() {
+        // Host-side Pause Screen permission toggle (instant privacy shield without disconnecting)
+        if shared.pause_screen.load(Ordering::Relaxed) {
+            if !user_paused_notice_sent {
+                user_paused_notice_sent = true;
+                frame_seq = frame_seq.wrapping_add(1);
+                if let Some(placeholder) = render_paused_desktop_frame(
+                    frame_seq,
+                    current_mon.info.index,
+                    current_mon.info.width,
+                    current_mon.info.height,
+                ) && frame_tx
+                    .blocking_send(NativeMessage::FrameUpdate(placeholder))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        } else if user_paused_notice_sent {
+            user_paused_notice_sent = false;
+            keyframe_flag.store(true, Ordering::SeqCst);
+        }
+
         // Real FPS pacer so 144Hz/240Hz displays never spin past target FPS
         let now = Instant::now();
         if now < next_frame_deadline && !keyframe_flag.load(Ordering::Relaxed) {

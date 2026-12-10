@@ -228,6 +228,57 @@ fn short_fingerprint(fp: &str) -> String {
     }
 }
 
+fn format_service_log_snapshot(source_path: &str, content: &str, truncated: bool) -> String {
+    let mut out = String::with_capacity(content.len() + 256);
+    out.push_str(&format!(
+        "# VersyxDesk Host Log Snapshot ({source_path})\r\n# Fetched via SYSTEM service IPC — click \"Host Log\" again to refresh.\r\n\r\n"
+    ));
+    if truncated {
+        out.push_str("[... earlier log entries omitted (showing latest 256 KB) ...]\r\n");
+    }
+    if content.is_empty() {
+        out.push_str("(Host log is currently empty)\r\n");
+    } else {
+        out.push_str(content);
+    }
+    out
+}
+
+fn write_service_log_snapshot(
+    source_path: &str,
+    content: &str,
+    truncated: bool,
+) -> Result<PathBuf, String> {
+    let base_dir = ["VERSYXDESK_HOST_DATA_DIR", "VERSYXDESK_DATA_DIR"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| PathBuf::from(s).join("VersyxDesk-Host"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("VersyxDesk-Host"));
+
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("Failed creating log snapshot directory: {e}"))?;
+    let _ = versyxdesk_core::store::config::restrict_path_to_owner(&base_dir);
+
+    let snap_path = base_dir.join("service-host.log");
+    let body = format_service_log_snapshot(source_path, content, truncated);
+    std::fs::write(&snap_path, body.as_bytes())
+        .map_err(|e| format!("Failed writing log snapshot: {e}"))?;
+    let _ = versyxdesk_core::store::config::restrict_path_to_owner(&snap_path);
+    Ok(snap_path)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopiedField {
     Address,
@@ -406,7 +457,7 @@ impl HostCardView {
                             this.backend = HostBackend::RemoteIpc { unreachable: false };
                             this.apply_snapshot(*snapshot, cx);
                         }
-                        Ok(IpcResponse::Error { .. }) | Err(_) => {
+                        Ok(IpcResponse::Error { .. } | IpcResponse::Log { .. }) | Err(_) => {
                             if !this.backend.is_unreachable() {
                                 this.backend = HostBackend::RemoteIpc { unreachable: true };
                                 this.snapshot.clients.clear();
@@ -572,6 +623,9 @@ impl HostCardView {
                 }
                 Ok(IpcResponse::Error { message }) => {
                     this.show_toast(message, true, cx);
+                }
+                Ok(IpcResponse::Log { .. }) => {
+                    this.show_toast("Unexpected service response", true, cx);
                 }
                 Err(err) => {
                     this.backend = HostBackend::RemoteIpc { unreachable: true };
@@ -874,6 +928,115 @@ impl HostCardView {
         .detach();
     }
 
+    fn open_transfers_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = PathBuf::from(&self.snapshot.transfers_dir);
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Err(err) = std::fs::create_dir_all(&dir) {
+                        return Err(format!("Could not create transfers folder: {err}"));
+                    }
+                    tray::open_directory_sync(&dir)
+                })
+                .await;
+            if let Err(err) = res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.show_toast(err, true, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_host_log(&mut self, cx: &mut Context<Self>) {
+        let log_path = PathBuf::from(&self.snapshot.log_path);
+        let is_remote = self.backend.is_remote();
+        let is_unreachable = self.backend.is_unreachable();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn(async move |_, cx| {
+            let res: Result<Option<String>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if log_path.as_os_str().is_empty() {
+                        return Err("Host log path is unavailable".to_string());
+                    }
+
+                    match std::fs::File::open(&log_path) {
+                        Ok(_) => {
+                            tray::open_log_file_sync(&log_path)?;
+                            Ok(None)
+                        }
+                        Err(open_err) if !is_remote => {
+                            if open_err.kind() == std::io::ErrorKind::NotFound {
+                                if let Some(parent) = log_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&log_path)
+                                    .map_err(|e| format!("Could not create host log: {e}"))?;
+                                tray::open_log_file_sync(&log_path)?;
+                                Ok(None)
+                            } else {
+                                Err(format!("Could not open host log: {open_err}"))
+                            }
+                        }
+                        Err(open_err) => {
+                            // SYSTEM service mode: %ProgramData%\VersyxDesk-Host is ACL-locked
+                            // to SYSTEM + Administrators only, so fetch the log tail via our
+                            // local interactive-only IPC pipe into a user-private snapshot file.
+                            match ipc::send_ipc_request(&IpcRequest::ReadLog {
+                                max_bytes: ipc::DEFAULT_LOG_IPC_READ_BYTES,
+                            }) {
+                                Ok(IpcResponse::Log {
+                                    content,
+                                    path,
+                                    truncated,
+                                }) => {
+                                    let snap_path =
+                                        write_service_log_snapshot(&path, &content, truncated)?;
+                                    tray::open_log_file_sync(&snap_path)?;
+                                    Ok(Some("Opened SYSTEM host log snapshot".to_string()))
+                                }
+                                Ok(IpcResponse::Error { message }) => Err(message),
+                                Ok(IpcResponse::State { .. }) => {
+                                    Err("Unexpected service response reading host log".to_string())
+                                }
+                                Err(_) => {
+                                    if is_unreachable {
+                                        Err(
+                                            "Host service stopped — log requires Administrator access"
+                                                .to_string(),
+                                        )
+                                    } else if open_err.kind() == std::io::ErrorKind::PermissionDenied
+                                    {
+                                        Err(
+                                            "Log locked to SYSTEM/Admin — reinstall service or run as Admin"
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        Err(format!("Could not open host log: {open_err}"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(Some(msg)) => this.show_toast(msg, false, cx),
+                Ok(None) => {}
+                Err(err) => this.show_toast(err, true, cx),
+            });
+        })
+        .detach();
+    }
+
     fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
         match action {
             TrayAction::WindowRestored => self.on_restored_from_tray(cx),
@@ -885,11 +1048,7 @@ impl HostCardView {
                 let tok = self.snapshot.access_token.clone();
                 self.copy_field(CopiedField::Token, tok, "access token", cx);
             }
-            TrayAction::OpenTransfers => {
-                let dir = PathBuf::from(&self.snapshot.transfers_dir);
-                let _ = std::fs::create_dir_all(&dir);
-                tray::open_path_in_explorer(&dir);
-            }
+            TrayAction::OpenTransfers => self.open_transfers_folder(cx),
             TrayAction::DisconnectAll => self.disconnect_all(cx),
             TrayAction::Quit => self.quit_or_close_card(cx),
         }
@@ -1676,11 +1835,8 @@ impl Render for HostCardView {
                                                 s.bg(bg_card_hover())
                                                     .border_color(border_hairline())
                                             })
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                let dir =
-                                                    PathBuf::from(&this.snapshot.transfers_dir);
-                                                let _ = std::fs::create_dir_all(&dir);
-                                                tray::open_path_in_explorer(&dir);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_transfers_folder(cx);
                                             }))
                                             .child(
                                                 Icon::new(IconName::FolderOpen)
@@ -1714,9 +1870,8 @@ impl Render for HostCardView {
                                                 s.bg(bg_card_hover())
                                                     .border_color(border_hairline())
                                             })
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                let log_p = PathBuf::from(&this.snapshot.log_path);
-                                                tray::open_path_in_explorer(&log_p);
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_host_log(cx);
                                             }))
                                             .child(
                                                 Icon::new(IconName::File)
@@ -2161,4 +2316,25 @@ fn run_host_gui_inner(backend: HostBackend, initial: HostSnapshot, start_minimiz
         });
 
     tray_for_cleanup.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_service_log_snapshot;
+
+    #[test]
+    fn service_log_snapshot_formats_empty_and_truncated_states() {
+        let empty = format_service_log_snapshot(r"C:\ProgramData\VersyxDesk-Host\host.log", "", false);
+        assert!(empty.contains(r"C:\ProgramData\VersyxDesk-Host\host.log"));
+        assert!(empty.contains("(Host log is currently empty)"));
+        assert!(!empty.contains("earlier log entries omitted"));
+
+        let trunc = format_service_log_snapshot(
+            r"C:\ProgramData\VersyxDesk-Host\host.log",
+            "2026-12-10T07:28:12Z INFO listening\n",
+            true,
+        );
+        assert!(trunc.contains("earlier log entries omitted"));
+        assert!(trunc.contains("INFO listening"));
+    }
 }

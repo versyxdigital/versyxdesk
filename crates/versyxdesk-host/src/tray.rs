@@ -144,38 +144,163 @@ pub fn hide_window_async(hwnd: isize) {
     }
 }
 
-/// Opens a folder or file in Windows Explorer on a detached background thread so `ShellExecuteW`'s
-/// internal COM message pump never re-enters GPUI's UI thread while `AppCell` is borrowed.
-pub fn open_path_in_explorer(path: &Path) {
-    #[cfg(target_os = "windows")]
-    {
-        let owned = path.to_path_buf();
-        std::thread::spawn(move || {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::Win32::UI::Shell::ShellExecuteW;
-            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-            use windows::core::{PCWSTR, w};
+/// Executes a Windows Shell verb on a dedicated STA-initialized thread using `ShellExecuteExW`
+/// (`SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`) so COM `DelegateExecute` handlers (such as Windows 11
+/// Packaged Notepad) initialize cleanly, finish before the thread exits, and never re-enter GPUI's
+/// UI thread while `AppCell` is borrowed.
+#[cfg(target_os = "windows")]
+fn shell_execute_sync(path: &Path, verb: Option<&str>) -> Result<(), String> {
+    let owned_path = path.to_path_buf();
+    let owned_verb = verb.map(str::to_string);
 
-            let wide: Vec<u16> = owned
+    std::thread::Builder::new()
+        .name("versyxdesk-shell-open".into())
+        .spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows::Win32::UI::Shell::{
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::PCWSTR;
+
+            let file_wide: Vec<u16> = owned_path
                 .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
+            let verb_wide: Option<Vec<u16>> = owned_verb
+                .as_deref()
+                .map(|v| v.encode_utf16().chain(std::iter::once(0)).collect());
+
             unsafe {
-                let _ = ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                let need_uninit = hr.is_ok();
+
+                let mut sei = SHELLEXECUTEINFOW {
+                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                    fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                    hwnd: HWND::default(),
+                    lpVerb: verb_wide
+                        .as_ref()
+                        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+                    lpFile: PCWSTR(file_wide.as_ptr()),
+                    lpParameters: PCWSTR::null(),
+                    lpDirectory: PCWSTR::null(),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+
+                let res =
+                    ShellExecuteExW(&mut sei).map_err(|e| format!("ShellExecuteExW failed: {e}"));
+
+                if need_uninit {
+                    CoUninitialize();
+                }
+                res
             }
-        });
+        })
+        .map_err(|e| format!("Failed spawning shell opener thread: {e}"))?
+        .join()
+        .map_err(|_| "Shell opener thread panicked".to_string())?
+}
+
+/// Opens a directory in Windows Explorer (blocking helper — call from a background executor).
+pub fn open_directory_sync(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if shell_execute_sync(path, Some("open")).is_ok() {
+            return Ok(());
+        }
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open folder: {e}"))
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = path;
+        Ok(())
+    }
+}
+
+/// Returns `true` if Windows has a real registered handler for `path`'s extension (ignoring
+/// `HKCR\Unknown` / `OpenWith.exe` fallbacks) so unassociated `.log` files go straight to
+/// `notepad.exe` instead of popping up the "How do you want to open this file?" picker.
+#[cfg(target_os = "windows")]
+fn has_registered_file_association(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::{
+        ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, AssocQueryStringW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let dot_ext: Vec<u16> = format!(".{ext}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_EXECUTABLE,
+            PCWSTR(dot_ext.as_ptr()),
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if hr.is_err() {
+        return false;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let exe = String::from_utf16_lossy(&buf[..nul_pos]);
+    !exe.is_empty() && !exe.to_ascii_lowercase().ends_with("openwith.exe")
+}
+
+/// Opens a text/log file using the user's configured handler (default verb via STA
+/// `ShellExecuteExW`), falling back to `notepad.exe` if `.log` is unassociated and finally to
+/// `explorer.exe /select,<path>`. Call from a background executor, never on GPUI's UI thread.
+pub fn open_log_file_sync(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if has_registered_file_association(path) && shell_execute_sync(path, None).is_ok() {
+            return Ok(());
+        }
+        if std::process::Command::new("notepad.exe")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let select_arg = format!("/select,{}", path.display());
+        std::process::Command::new("explorer.exe")
+            .arg(select_arg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not open log file: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -543,5 +668,20 @@ mod win_tray {
                 let _ = DestroyIcon(boxed.icon);
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::has_registered_file_association;
+    use std::path::Path;
+
+    #[test]
+    fn registered_association_check_distinguishes_known_and_unknown_extensions() {
+        assert!(has_registered_file_association(Path::new("notes.txt")));
+        assert!(!has_registered_file_association(Path::new(
+            "file.versyxdesk_unassociated_ext_test"
+        )));
+        assert!(!has_registered_file_association(Path::new("no_extension")));
     }
 }

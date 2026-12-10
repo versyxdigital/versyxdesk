@@ -1,12 +1,16 @@
 use crate::SharedHostState;
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 use versyxdesk_core::types::MonitorInfo;
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\VersyxDeskHostControl";
-const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_LOG_IPC_READ_BYTES: usize = 256 * 1024;
+const MAX_LOG_IPC_READ_BYTES: usize = 256 * 1024;
+const MAX_IPC_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +102,10 @@ pub enum IpcRequest {
     SetPermission { kind: PermissionKind, value: bool },
     RotateToken,
     DisconnectAll,
+    ReadLog {
+        #[serde(default)]
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +115,11 @@ pub enum IpcResponse {
         snapshot: Box<HostSnapshot>,
         #[serde(default)]
         message: Option<String>,
+    },
+    Log {
+        content: String,
+        path: String,
+        truncated: bool,
     },
     Error {
         message: String,
@@ -174,7 +187,52 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 message: Some("Disconnected remote client(s)".into()),
             }
         }
+        IpcRequest::ReadLog { max_bytes } => match read_log_tail(&shared.log_path, max_bytes) {
+            Ok((content, truncated)) => IpcResponse::Log {
+                content,
+                path: shared.log_path.to_string_lossy().to_string(),
+                truncated,
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("Failed reading host log: {err}"),
+            },
+        },
     }
+}
+
+pub(crate) fn read_log_tail(path: &Path, max_bytes: usize) -> Result<(String, bool), String> {
+    let cap = if max_bytes == 0 {
+        DEFAULT_LOG_IPC_READ_BYTES
+    } else {
+        max_bytes.min(MAX_LOG_IPC_READ_BYTES)
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((String::new(), false));
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = file_len > cap as u64;
+    if truncated {
+        file.seek(SeekFrom::Start(file_len - cap as u64))
+            .map_err(|e| format!("seek failed: {e}"))?;
+    }
+    let mut buf = Vec::with_capacity((file_len.min(cap as u64)) as usize);
+    file.take(cap as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+
+    let slice = if truncated {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) if pos + 1 < buf.len() => &buf[pos + 1..],
+            _ => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    Ok((String::from_utf8_lossy(slice).into_owned(), truncated))
 }
 
 /// Spawns the local-only Windows Named Pipe server (`\\.\pipe\VersyxDeskHostControl`) so the
@@ -443,5 +501,63 @@ mod tests {
     fn ipc_rejects_oversized_or_zero_frame() {
         assert!(decode_framed_json::<IpcRequest>(&[0, 0, 0, 0]).is_err());
         assert!(decode_framed_json::<IpcRequest>(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn ipc_read_log_frame_roundtrip() {
+        let req = IpcRequest::ReadLog { max_bytes: 8192 };
+        let bytes = encode_framed_json(&req).expect("encode req");
+        let decoded: IpcRequest = decode_framed_json(&bytes).expect("decode req");
+        assert!(matches!(decoded, IpcRequest::ReadLog { max_bytes: 8192 }));
+
+        let resp = IpcResponse::Log {
+            content: "line 1\nline 2\n".into(),
+            path: r"C:\ProgramData\VersyxDesk-Host\host.log".into(),
+            truncated: true,
+        };
+        let rbytes = encode_framed_json(&resp).expect("encode resp");
+        let rdec: IpcResponse = decode_framed_json(&rbytes).expect("decode resp");
+        match rdec {
+            IpcResponse::Log {
+                content,
+                path,
+                truncated,
+            } => {
+                assert_eq!(content, "line 1\nline 2\n");
+                assert!(path.ends_with("host.log"));
+                assert!(truncated);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_log_tail_handles_missing_small_and_truncated_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-ipc-log-test-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let (empty, trunc) = read_log_tail(&tmp, 128).expect("missing file ok");
+        assert!(empty.is_empty());
+        assert!(!trunc);
+
+        std::fs::write(&tmp, "alpha\nbeta\ngamma\n").expect("write small");
+        let (small, trunc) = read_log_tail(&tmp, 128).expect("small file ok");
+        assert_eq!(small, "alpha\nbeta\ngamma\n");
+        assert!(!trunc);
+
+        let mut big = String::new();
+        for i in 0..40 {
+            big.push_str(&format!("2026-12-10T00:00:{i:02}Z INFO entry-{i:02}\n"));
+        }
+        std::fs::write(&tmp, &big).expect("write big");
+        let (tail, trunc) = read_log_tail(&tmp, 120).expect("truncated file ok");
+        assert!(trunc);
+        assert!(tail.ends_with("entry-39\n"));
+        assert!(tail.starts_with("2026-12-10T"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

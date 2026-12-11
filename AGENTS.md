@@ -40,14 +40,15 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (16 tools)
     │   │   ├── server/                # Axum HTTP/WS router + security_guard_middleware
     │   │   ├── store/config.rs        # Atomic JSON config, secret masking, owner-only ACLs
-    │   │   └── types.rs               # Shared domain types
+    │   │   ├── types.rs               # Shared domain types
+    │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, capture (DXGI+GDI), input (SendInput),
     │                                  # clipboard, desktop_switch, service, ipc, tray, ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
-        └── src/                       # main, state, theme, topbar, viewport, launcher,
-                                       # host_modal, color_picker, markdown, mermaid,
+        └── src/                       # main, assets, state, theme, topbar, viewport, launcher,
+                                       # host_modal, update_modal, color_picker, markdown, mermaid,
                                        # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
 ```
 

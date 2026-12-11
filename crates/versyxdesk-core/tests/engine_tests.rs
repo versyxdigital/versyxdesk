@@ -3095,7 +3095,7 @@ async fn updater_mock_github_server_end_to_end() {
         .route(
             "/latest-missing-sums",
             get(|State(st): State<MockState>| async move {
-                axum::Json(json!({
+                let payload = json!({
                     "tag_name": "v9.9.9",
                     "draft": false,
                     "prerelease": false,
@@ -3106,7 +3106,13 @@ async fn updater_mock_github_server_end_to_end() {
                             "browser_download_url": format!("{}/assets/redirect-exe", st.base_url)
                         }
                     ]
-                }))
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ETAG, "\"etag-incomplete-v9.9.9\"")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
             }),
         )
         .route(
@@ -3420,6 +3426,22 @@ async fn updater_mock_github_server_end_to_end() {
             "expected UpToDate for {path}, got {:?}",
             res.outcome
         );
+        if path == "/latest-missing-sums" {
+            assert!(
+                matches!(
+                    res.outcome,
+                    UpdateCheckOutcome::UpToDate {
+                        latest_version: Some(ref v),
+                        ..
+                    } if v == "9.9.9"
+                ),
+                "incomplete newer release should report latest_version for publishing notice"
+            );
+            assert_eq!(
+                res.etag, None,
+                "incomplete newer release must not cache ETag so subsequent checks stay fresh"
+            );
+        }
     }
 
     // 5. Rate-limit (403 / 429) produces clear human-readable errors
@@ -3637,6 +3659,10 @@ async fn updater_mock_github_server_end_to_end() {
     dl_task.abort();
     let _ = dl_task.await;
     let slow_dir = tmp_data.join("updates").join("v9.9.13");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while has_any_part_file(&slow_dir) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         !has_any_part_file(&slow_dir),
         "RAII guard must remove unique .part file on task abort"

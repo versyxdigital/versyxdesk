@@ -503,6 +503,7 @@ fn build_http_client(allow_loopback_http: bool, timeout_secs: u64) -> Result<req
     let mut builder = reqwest::Client::builder()
         .redirect(policy)
         .https_only(!allow_loopback_http)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(timeout_secs));
 
@@ -785,13 +786,15 @@ pub async fn check_for_update_with_endpoint(
         .find(|a| a.name == CHECKSUMS_ASSET_NAME);
 
     // Require BOTH the target executable and SHA256SUMS.txt before offering an update.
+    // Omit `etag` here so subsequent checks do not hit `304 Not Modified`, preserving the
+    // publishing-in-progress `latest_version` notice and picking up assets as soon as they attach.
     let (Some(binary_asset), Some(checksums_asset)) = (binary_asset, checksums_asset) else {
         return Ok(UpdateCheckResult {
             outcome: UpdateCheckOutcome::UpToDate {
                 current_version: current_ver.to_string(),
                 latest_version: Some(latest_ver.to_string()),
             },
-            etag: response_etag,
+            etag: None,
         });
     };
 
@@ -1016,23 +1019,40 @@ impl PartFileGuard {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    async fn cleanup_async(mut self) {
+        drop(self.file.take());
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let path = self.path.clone();
+        let _ = tokio::task::spawn_blocking(move || remove_part_file_with_retry(&path)).await;
+    }
+}
+
+fn remove_part_file_with_retry(path: &Path) {
+    for attempt in 0..=5 {
+        if fs::remove_file(path).is_ok() || fs::symlink_metadata(path).is_err() {
+            break;
+        }
+        if attempt < 5 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for PartFileGuard {
     fn drop(&mut self) {
         drop(self.file.take());
-        if self.armed && fs::remove_file(&self.path).is_err() {
-            let path = self.path.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    for _ in 0..5 {
-                        std::thread::sleep(Duration::from_millis(50));
-                        if fs::remove_file(&path).is_ok() || fs::symlink_metadata(&path).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
+        if !self.armed {
+            return;
+        }
+        let path = self.path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || remove_part_file_with_retry(&path));
+        } else {
+            remove_part_file_with_retry(&path);
         }
     }
 }
@@ -1203,78 +1223,92 @@ where
     let mut part_guard = tokio::task::spawn_blocking(move || PartFileGuard::create(part_path_for_create))
         .await
         .map_err(|e| format!("Failed creating update staging file: {e}"))??;
-    let mut hasher = Sha256::new();
-    let mut downloaded_bytes: u64 = 0;
-    let mut last_reported_bytes: u64 = 0;
-    let mut magic_buf = [0u8; 2];
-    let mut magic_len: usize = 0;
 
-    while let Some(chunk) = binary_resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Download interrupted for {asset_name}: {e}"))?
-    {
-        if chunk.is_empty() {
-            continue;
-        }
-        let next_total = downloaded_bytes.saturating_add(chunk.len() as u64);
-        if next_total > MAX_BINARY_BYTES {
-            return Err(format!(
-                "Update binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
-            ));
-        }
-        if magic_len < 2 {
-            let take = (2 - magic_len).min(chunk.len());
-            magic_buf[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
-            magic_len += take;
-        }
-        part_guard.write_all(&chunk).await?;
-        hasher.update(&chunk);
-        downloaded_bytes = next_total;
+    let stream_and_verify_res: Result<u64, String> = async {
+        let mut hasher = Sha256::new();
+        let mut downloaded_bytes: u64 = 0;
+        let mut last_reported_bytes: u64 = 0;
+        let mut magic_buf = [0u8; 2];
+        let mut magic_len: usize = 0;
 
-        if downloaded_bytes.saturating_sub(last_reported_bytes) >= PROGRESS_REPORT_STEP_BYTES
-            || total_bytes == Some(downloaded_bytes)
+        while let Some(chunk) = binary_resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Download interrupted for {asset_name}: {e}"))?
         {
-            last_reported_bytes = downloaded_bytes;
+            if chunk.is_empty() {
+                continue;
+            }
+            let next_total = downloaded_bytes.saturating_add(chunk.len() as u64);
+            if next_total > MAX_BINARY_BYTES {
+                return Err(format!(
+                    "Update binary exceeds maximum allowed size ({MAX_BINARY_BYTES} bytes)"
+                ));
+            }
+            if magic_len < 2 {
+                let take = (2 - magic_len).min(chunk.len());
+                magic_buf[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+                magic_len += take;
+            }
+            part_guard.write_all(&chunk).await?;
+            hasher.update(&chunk);
+            downloaded_bytes = next_total;
+
+            if downloaded_bytes.saturating_sub(last_reported_bytes) >= PROGRESS_REPORT_STEP_BYTES
+                || total_bytes == Some(downloaded_bytes)
+            {
+                last_reported_bytes = downloaded_bytes;
+                on_progress(DownloadProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                    stage: DownloadStage::DownloadingBinary,
+                });
+            }
+        }
+
+        if downloaded_bytes != last_reported_bytes {
             on_progress(DownloadProgress {
                 downloaded_bytes,
-                total_bytes,
+                total_bytes: total_bytes.or(Some(downloaded_bytes)),
                 stage: DownloadStage::DownloadingBinary,
             });
         }
-    }
 
-    if downloaded_bytes != last_reported_bytes {
+        // 4. Verify PE header magic and constant-time SHA-256 digest.
         on_progress(DownloadProgress {
             downloaded_bytes,
-            total_bytes: total_bytes.or(Some(downloaded_bytes)),
-            stage: DownloadStage::DownloadingBinary,
+            total_bytes: Some(downloaded_bytes),
+            stage: DownloadStage::VerifyingChecksum,
         });
+
+        if magic_len < 2 || &magic_buf != b"MZ" {
+            return Err(format!(
+                "Downloaded {asset_name} is not a valid Windows PE executable (missing 'MZ' header)"
+            ));
+        }
+
+        let actual_digest = hasher.finalize();
+        if !bool::from(actual_digest.as_slice().ct_eq(&expected_digest)) {
+            let actual_hex = bytes_to_hex(actual_digest.as_slice());
+            return Err(format!(
+                "SHA-256 checksum mismatch for {asset_name} (expected {expected_hex}, got {actual_hex})"
+            ));
+        }
+
+        // 5. Flush/close async handle before final atomic rename.
+        part_guard.flush_and_close().await?;
+        Ok(downloaded_bytes)
     }
+    .await;
 
-    // 4. Verify PE header magic and constant-time SHA-256 digest.
-    on_progress(DownloadProgress {
-        downloaded_bytes,
-        total_bytes: Some(downloaded_bytes),
-        stage: DownloadStage::VerifyingChecksum,
-    });
+    let downloaded_bytes = match stream_and_verify_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            part_guard.cleanup_async().await;
+            return Err(err);
+        }
+    };
 
-    if magic_len < 2 || &magic_buf != b"MZ" {
-        return Err(format!(
-            "Downloaded {asset_name} is not a valid Windows PE executable (missing 'MZ' header)"
-        ));
-    }
-
-    let actual_digest = hasher.finalize();
-    if !bool::from(actual_digest.as_slice().ct_eq(&expected_digest)) {
-        let actual_hex = bytes_to_hex(actual_digest.as_slice());
-        return Err(format!(
-            "SHA-256 checksum mismatch for {asset_name} (expected {expected_hex}, got {actual_hex})"
-        ));
-    }
-
-    // 5. Flush/close async handle, then offload rename and ACL restriction off the async runtime.
-    part_guard.flush_and_close().await?;
     let finalize_part_path = part_path.clone();
     let finalize_final_path = final_path.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -1640,13 +1674,24 @@ fn rollback_executable_swap(current_exe: &Path, old_path: &Path) -> String {
         return " (WARNING: automatic rollback skipped because backup path is not a regular file)"
             .to_string();
     }
+    let current_is_regular_file = match fs::symlink_metadata(current_exe) {
+        Ok(cur_meta) => {
+            if is_symlink_or_reparse_point(&cur_meta) || !cur_meta.is_file() {
+                return " (WARNING: automatic rollback skipped because target path is not a regular file)"
+                    .to_string();
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            return " (WARNING: automatic rollback skipped because target path could not be inspected)"
+                .to_string();
+        }
+    };
     if fs::rename(old_path, current_exe).is_ok() {
         return " (rolled back previous executable)".to_string();
     }
-    if let Ok(cur_meta) = fs::symlink_metadata(current_exe)
-        && !is_symlink_or_reparse_point(&cur_meta)
-        && cur_meta.is_file()
-    {
+    if current_is_regular_file {
         let _ = fs::remove_file(current_exe);
     }
     if fs::rename(old_path, current_exe).is_ok() {
@@ -1751,12 +1796,12 @@ pub fn swap_executable_files(current_exe: &Path, staged_exe: &Path) -> Result<Pa
     })
 }
 
-/// Re-verifies `staged`, swaps it into the currently running executable, and launches the new
-/// executable directly with `--post-update-wait-pid <current_pid>`.
+/// Verifies that the current executable is eligible for in-place replacement and that `staged`
+/// still exists on disk with valid PE `MZ` magic and matching SHA-256 digest.
 ///
-/// On launch failure, immediately rolls back `<exe>.old` -> `<exe>` so the installation is never
-/// left broken.
-pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
+/// Call this off the UI thread before tearing down active sessions or AI runs so pre-flight
+/// failures (e.g., quarantined staged binary or read-only install directory) preserve live work.
+pub fn preflight_staged_update(staged: &StagedUpdate) -> Result<PathBuf, String> {
     let exe_path = match current_install_eligibility() {
         InstallEligibility::Supported { exe_path } => exe_path,
         InstallEligibility::CargoCheckout { exe_path } => {
@@ -1776,8 +1821,18 @@ pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> Result<(), Str
         }
     };
 
-    // TOCTOU defense #1: re-verify staged file before touching the target directory.
     verify_staged_update(staged)?;
+    Ok(exe_path)
+}
+
+/// Re-verifies `staged`, swaps it into the currently running executable, and launches the new
+/// executable directly with `--post-update-wait-pid <current_pid>`.
+///
+/// On launch failure, immediately rolls back `<exe>.old` -> `<exe>` so the installation is never
+/// left broken.
+pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
+    // TOCTOU defense #1: re-verify install eligibility and staged file before touching the target directory.
+    let exe_path = preflight_staged_update(staged)?;
 
     // TOCTOU defense #2: re-verify the exact bytes copied into `<exe>.new` before renaming.
     let old_path = swap_executable_files_internal(
@@ -2181,6 +2236,16 @@ mod tests {
             "unexpected error for junction: {err}"
         );
         assert!(reject_symlink_or_reparse_point(&real_dir).is_ok());
+
+        // Rollback must also refuse to overwrite a reparse point at `current_exe`.
+        let old_backup = tmp.join("VersyxDesk.exe.old");
+        fs::write(&old_backup, b"MZ-original-backup").unwrap();
+        let note = rollback_executable_swap(&junction_dir, &old_backup);
+        assert!(
+            note.contains("skipped") && note.contains("target path"),
+            "expected rollback to skip reparse-point target, got: {note}"
+        );
+        assert_eq!(fs::read(&old_backup).unwrap(), b"MZ-original-backup");
 
         let _ = fs::remove_dir(&junction_dir);
         let _ = fs::remove_dir_all(&tmp);

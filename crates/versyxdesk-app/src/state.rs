@@ -3149,10 +3149,15 @@ impl VersyxDeskWorkbench {
         self.trigger_discovery(cx);
     }
 
-    /// Safely opens a URL in the default browser via GPUI's native ShellExecuteW / OS opener
-    /// (avoids `cmd.exe /c start` truncating OAuth query parameters at `&`).
+    /// Safely opens a validated external `http://` / `https://` URL in the default browser via
+    /// GPUI's native ShellExecuteW / OS opener (avoids `cmd.exe /c start` truncating OAuth query
+    /// parameters at `&`).
     pub fn open_system_url(&self, url: &str, cx: &mut App) {
-        cx.open_url(url);
+        if let Some(safe_url) = updater::sanitize_external_url(url) {
+            cx.open_url(&safe_url);
+        } else {
+            tracing::warn!(url = %url.trim(), "Blocked unsafe external URL");
+        }
     }
 
     // ==================== Client Update Lifecycle ====================
@@ -3574,32 +3579,61 @@ impl VersyxDeskWorkbench {
         };
         cx.notify();
 
-        // Cleanly stop any active AI run and close open remote desktop sessions before relaunch.
-        if let Some(run) = AGENT_RUNNER.get_active_run()
-            && matches!(
-                run.status,
-                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
-            )
-        {
-            AGENT_RUNNER.stop_run();
-        }
-        let all_session_ids: Vec<String> = SESSION_MANAGER
-            .list_sessions()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        if self.active_session.is_some() {
-            self.detach_session(window, cx);
-        }
-        for sid in all_session_ids {
-            SESSION_MANAGER.delete_session(&sid);
-        }
-        self.sessions = SESSION_MANAGER.list_sessions();
-        self.active_run = AGENT_RUNNER.get_active_run();
-        cx.notify();
-
         let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
         cx.spawn(async move |_, cx| {
+            // Pre-flight install eligibility and staged PE/SHA-256 verification before stopping
+            // any active AI run or closing open remote sessions, so a missing/quarantined file
+            // or read-only directory never destroys active work.
+            let preflight_staged = staged.clone();
+            let preflight_res = cx
+                .background_executor()
+                .spawn(async move { updater::preflight_staged_update(&preflight_staged) })
+                .await;
+            if let Err(err) = preflight_res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.update_state = UpdateUiState::Error {
+                        message: err,
+                        release: Some(release),
+                    };
+                    cx.notify();
+                });
+                return;
+            }
+
+            // Pre-flight passed — cleanly stop any active AI run and close open sessions before swap/relaunch.
+            let teardown_ok = cx
+                .update_window(win_handle, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(run) = AGENT_RUNNER.get_active_run()
+                            && matches!(
+                                run.status,
+                                AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+                            )
+                        {
+                            AGENT_RUNNER.stop_run();
+                        }
+                        let all_session_ids: Vec<String> = SESSION_MANAGER
+                            .list_sessions()
+                            .into_iter()
+                            .map(|s| s.id)
+                            .collect();
+                        if this.active_session.is_some() {
+                            this.detach_session(window, cx);
+                        }
+                        for sid in all_session_ids {
+                            SESSION_MANAGER.delete_session(&sid);
+                        }
+                        this.sessions = SESSION_MANAGER.list_sessions();
+                        this.active_run = AGENT_RUNNER.get_active_run();
+                        cx.notify();
+                    });
+                })
+                .is_ok();
+            if !teardown_ok {
+                return;
+            }
+
             let res = cx
                 .background_executor()
                 .spawn(async move { updater::apply_staged_update_and_relaunch(&staged) })

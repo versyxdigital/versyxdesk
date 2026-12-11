@@ -1752,7 +1752,12 @@ pub fn render_topbar_popovers(
                 theme::signal_live_text(),
             ),
             UpdateUiState::Installing { .. } => ("Restarting…".to_string(), theme::text_secondary()),
-            UpdateUiState::Error { .. } => ("Check failed".to_string(), theme::rose_300()),
+            UpdateUiState::Error {
+                release: Some(_), ..
+            } => ("Update failed".to_string(), theme::rose_300()),
+            UpdateUiState::Error { release: None, .. } => {
+                ("Check failed".to_string(), theme::rose_300())
+            }
         };
 
         layer = layer.child(

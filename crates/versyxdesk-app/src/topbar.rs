@@ -9,6 +9,7 @@ use gpui::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 pub const TOPBAR_HEIGHT: f32 = 40.0;
@@ -537,39 +538,37 @@ pub fn render_topbar(
                         )
                         .child(toolbar_sep())
                 })
-                // Group 5: AI Sidebar Toggle (flat, transparent at rest)
-                .child(
+                // Group 5: AI Sidebar Toggle (icon-only, flat, transparent at rest)
+                .child({
+                    let show_sidebar = wb.show_sidebar;
                     div()
                         .id("tb-ai-sidebar")
-                        .h(px(CTRL_HEIGHT))
+                        .size(px(CTRL_HEIGHT))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(5.))
-                        .px(px(7.))
                         .rounded(px(theme::RADIUS_SM))
-                        .text_size(px(theme::TEXT_XS))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if wb.show_sidebar {
+                        .text_color(if show_sidebar {
                             theme::text_white()
                         } else {
                             theme::text_muted()
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if show_sidebar {
+                                "Hide AI sidebar"
+                            } else {
+                                "Show AI sidebar"
+                            })
+                            .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = !this.show_sidebar;
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Bot).size(px(12.5)).text_color(
-                            if wb.show_sidebar {
-                                theme::text_white()
-                            } else {
-                                theme::text_muted()
-                            },
-                        ))
-                        .child("AI"),
-                )
+                        .child(Icon::new(IconName::Bot).size(px(13.5)))
+                })
                 // Group 6: Help (? ▾) menu — transparent at rest, active fill ONLY when open
                 .child({
                     let show_update_dot = wb.has_visible_update_indicator();

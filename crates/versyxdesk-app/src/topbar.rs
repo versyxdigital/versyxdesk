@@ -1,5 +1,6 @@
+use crate::assets::VersyxIcon;
 use crate::color_picker::{self, GridColorDrag};
-use crate::state::VersyxDeskWorkbench;
+use crate::state::{UpdateUiState, VersyxDeskWorkbench};
 use crate::theme::{self, ScaleMode};
 use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo};
 use gpui::{
@@ -8,6 +9,7 @@ use gpui::{
     div, prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 pub const TOPBAR_HEIGHT: f32 = 40.0;
@@ -536,39 +538,109 @@ pub fn render_topbar(
                         )
                         .child(toolbar_sep())
                 })
-                // Group 5: AI Sidebar Toggle (flat, transparent at rest)
-                .child(
+                // Group 5: AI Sidebar Toggle (icon-only, flat, transparent at rest)
+                .child({
+                    let show_sidebar = wb.show_sidebar;
                     div()
                         .id("tb-ai-sidebar")
-                        .h(px(CTRL_HEIGHT))
+                        .size(px(CTRL_HEIGHT))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(5.))
-                        .px(px(7.))
                         .rounded(px(theme::RADIUS_SM))
-                        .text_size(px(theme::TEXT_XS))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if wb.show_sidebar {
+                        .text_color(if show_sidebar {
                             theme::text_white()
                         } else {
                             theme::text_muted()
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if show_sidebar {
+                                "Hide AI sidebar"
+                            } else {
+                                "Show AI sidebar"
+                            })
+                            .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = !this.show_sidebar;
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::Bot).size(px(12.5)).text_color(
-                            if wb.show_sidebar {
-                                theme::text_white()
+                        .child(Icon::new(IconName::Bot).size(px(13.5)))
+                })
+                // Group 6: Help (? ▾) menu — transparent at rest, active fill ONLY when open
+                .child({
+                    let show_update_dot = wb.has_visible_update_indicator();
+                    div()
+                        .id("tb-help")
+                        .h(px(CTRL_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.))
+                        .px(px(7.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(if wb.help_popover_open {
+                            theme::bg_selected()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .text_color(if wb.help_popover_open {
+                            theme::text_white()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| {
+                            if wb.help_popover_open {
+                                s
                             } else {
-                                theme::text_muted()
-                            },
-                        ))
-                        .child("AI"),
-                ),
+                                s.bg(theme::bg_hover()).text_color(theme::text_white())
+                            }
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let next = !this.help_popover_open;
+                            this.close_topbar_popovers();
+                            this.help_popover_open = next;
+                            if next {
+                                this.release_held_modifiers(cx);
+                            } else if this.active_session.is_some() && !this.has_active_overlay() {
+                                window.focus(&this.viewport_focus);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(VersyxIcon::CircleHelp).size(px(13.5)))
+                                .when(show_update_dot, |wrap| {
+                                    wrap.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-2.))
+                                            .right(px(-2.5))
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(theme::signal_live())
+                                            .border_1()
+                                            .border_color(theme::bg_topbar()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(10.5))
+                                .text_color(if wb.help_popover_open {
+                                    theme::text_secondary()
+                                } else {
+                                    theme::text_dim()
+                                }),
+                        )
+                }),
         )
         // ---------------- NATIVE WINDOWS 11 CAPTION CONTROLS (Min / Max+Snap / Close) ----------------
         .when(!is_fullscreen, |bar| {
@@ -768,6 +840,7 @@ pub fn render_topbar_popovers(
         && !wb.clipboard_popover_open
         && !wb.display_popover_open
         && !wb.grid_popover_open
+        && !wb.help_popover_open
     {
         return None;
     }
@@ -1564,6 +1637,289 @@ pub fn render_topbar_popovers(
                                         }))
                                         .child("Move App Right →"),
                                 ),
+                        ),
+                ),
+        );
+    }
+
+    // 4. Help & Updates Dropdown
+    if wb.help_popover_open {
+        let right_offset = if window.is_fullscreen() { 10. } else { 136. };
+        let current_ver = versyxdesk_core::core_version();
+
+        let (update_icon, update_label, update_label_color, badge_pill, is_emerald_pill): (
+            AnyElement,
+            &'static str,
+            gpui::Hsla,
+            Option<String>,
+            bool,
+        ) = match &wb.update_state {
+            UpdateUiState::Checking => (
+                Icon::new(IconName::LoaderCircle)
+                    .size(px(13.5))
+                    .text_color(theme::text_muted())
+                    .flex_none()
+                    .into_any_element(),
+                "Checking for updates…",
+                theme::text_secondary(),
+                None,
+                false,
+            ),
+            UpdateUiState::Available { release } if !wb.is_version_skipped(&release.version) => (
+                Icon::new(VersyxIcon::Download)
+                    .size(px(13.5))
+                    .text_color(theme::signal_live())
+                    .flex_none()
+                    .into_any_element(),
+                "Update available",
+                theme::text_white(),
+                Some(format!("v{}", release.version)),
+                true,
+            ),
+            UpdateUiState::Downloading { release, .. } => (
+                Icon::new(IconName::LoaderCircle)
+                    .size(px(13.5))
+                    .text_color(theme::text_secondary())
+                    .flex_none()
+                    .into_any_element(),
+                "Downloading update…",
+                theme::text_primary(),
+                Some(format!("v{}", release.version)),
+                false,
+            ),
+            UpdateUiState::ReadyToInstall { release, .. } => (
+                Icon::new(IconName::CircleCheck)
+                    .size(px(13.5))
+                    .text_color(theme::signal_live())
+                    .flex_none()
+                    .into_any_element(),
+                "Restart to update",
+                theme::text_white(),
+                Some(format!("v{}", release.version)),
+                true,
+            ),
+            UpdateUiState::Installing { release } => (
+                Icon::new(IconName::LoaderCircle)
+                    .size(px(13.5))
+                    .text_color(theme::text_secondary())
+                    .flex_none()
+                    .into_any_element(),
+                "Installing update…",
+                theme::text_primary(),
+                Some(format!("v{}", release.version)),
+                false,
+            ),
+            _ => (
+                Icon::new(VersyxIcon::RefreshCw)
+                    .size(px(13.5))
+                    .text_color(theme::text_secondary())
+                    .flex_none()
+                    .into_any_element(),
+                "Check for updates",
+                theme::text_primary(),
+                None,
+                false,
+            ),
+        };
+
+        let (footer_status, footer_status_color): (String, gpui::Hsla) = match &wb.update_state {
+            UpdateUiState::Idle => ("Ready".to_string(), theme::text_dim()),
+            UpdateUiState::Checking => ("Checking…".to_string(), theme::text_muted()),
+            UpdateUiState::UpToDate { .. } => ("Up to date".to_string(), theme::text_dim()),
+            UpdateUiState::Available { release } => {
+                if wb.is_version_skipped(&release.version) {
+                    (format!("v{} skipped", release.version), theme::text_dim())
+                } else {
+                    (
+                        format!("v{} available", release.version),
+                        theme::signal_live_text(),
+                    )
+                }
+            }
+            UpdateUiState::Downloading { progress, .. } => {
+                let pct_str = match progress.total_bytes {
+                    Some(total) if total > 0 => {
+                        let pct = ((progress.downloaded_bytes as f64 / total as f64) * 100.0)
+                            .clamp(0.0, 100.0);
+                        format!("Downloading {pct:.0}%")
+                    }
+                    _ => "Downloading…".to_string(),
+                };
+                (pct_str, theme::text_secondary())
+            }
+            UpdateUiState::ReadyToInstall { release, .. } => (
+                format!("v{} ready", release.version),
+                theme::signal_live_text(),
+            ),
+            UpdateUiState::Installing { .. } => ("Restarting…".to_string(), theme::text_secondary()),
+            UpdateUiState::Error {
+                release: Some(_), ..
+            } => ("Update failed".to_string(), theme::rose_300()),
+            UpdateUiState::Error { release: None, .. } => {
+                ("Check failed".to_string(), theme::rose_300())
+            }
+        };
+
+        layer = layer.child(
+            div()
+                .id("popover-help")
+                .absolute()
+                .top(px(6.))
+                .right(px(right_offset))
+                .w(px(236.))
+                .max_w_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::bg_topbar())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .shadow_lg()
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                // Row 1: Disabled placeholder reserved for upcoming Help sidebar
+                .child(
+                    div()
+                        .id("help-about-placeholder")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_default()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(IconName::Info)
+                                        .size(px(13.5))
+                                        .text_color(theme::text_dim())
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_dim())
+                                        .child("About VersyxDesk"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_white_03())
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_dim())
+                                .child("Soon"),
+                        ),
+                )
+                // Row 2: Clickable update action
+                .child(
+                    div()
+                        .id("help-check-updates")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_update_modal_from_menu(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(update_icon)
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(update_label_color)
+                                        .child(update_label),
+                                ),
+                        )
+                        .when_some(badge_pill, |row, ver_pill| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if is_emerald_pill {
+                                        theme::signal_live_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_emerald_pill {
+                                        theme::signal_live_border()
+                                    } else {
+                                        theme::border_hairline()
+                                    })
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(if is_emerald_pill {
+                                        theme::signal_live_text()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .child(ver_pill),
+                            )
+                        }),
+                )
+                // Subtle 1px divider
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.))
+                        .my(px(4.))
+                        .bg(theme::border_subtle()),
+                )
+                // Compact mono version & status footer
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme::text_dim())
+                                .child(format!("v{current_ver}")),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(footer_status_color)
+                                .child(footer_status),
                         ),
                 ),
         );

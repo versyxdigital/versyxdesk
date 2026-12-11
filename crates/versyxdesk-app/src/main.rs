@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod color_picker;
 mod host_modal;
 mod launcher;
@@ -9,6 +10,7 @@ mod sidebar;
 mod state;
 mod theme;
 mod topbar;
+mod update_modal;
 mod viewport;
 
 use versyxdesk_core::server::start_server;
@@ -108,6 +110,10 @@ impl Render for VersyxDeskWorkbench {
                 sidebar::dvr_tab::render_dvr_zoom_modal(self, window, cx),
                 |root, zoom| root.child(zoom),
             )
+            .when_some(
+                update_modal::render_update_modal(self, window, cx),
+                |root, modal| root.child(modal),
+            )
             // Global HUD Toast (works across Mission Control, Host Modal, and Active Sessions!)
             .when_some(self.hud_toast.as_ref(), |root, toast| {
                 let (bg, border, col) = match toast.kind.as_str() {
@@ -170,6 +176,9 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // Wait for any previous updated PID to release port 4680 and remove `<current_exe>.old`.
+    let is_post_update = versyxdesk_core::updater::handle_startup_update_handoff();
+
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -185,7 +194,35 @@ fn main() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(4680);
 
-    let server_handle = tokio_rt.block_on(start_server(&host, port, None))?;
+    // After an in-place update relaunch, retry transiently busy ports (`AddrInUse`) up to ~3s
+    // in case the previous process's Windows socket teardown lags briefly behind PID exit.
+    let server_handle = tokio_rt.block_on(async {
+        let max_attempts = if is_post_update { 20 } else { 1 };
+        for attempt in 1..=max_attempts {
+            match start_server(&host, port, None).await {
+                Ok(handle) => return Ok(handle),
+                Err(err) => {
+                    let is_addr_in_use = err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+                    });
+                    if is_addr_in_use && attempt < max_attempts {
+                        tracing::warn!(
+                            attempt,
+                            max_attempts,
+                            port,
+                            "Port transiently busy during post-update relaunch; retrying..."
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!("max_attempts is always >= 1")
+    })?;
     let bound_port = server_handle.local_addr.port();
     tracing::info!(
         "VersyxDesk embedded HTTP/MCP server listening on http://{}",
@@ -197,7 +234,7 @@ fn main() -> anyhow::Result<()> {
     let _tokio_guard = tokio_rt.enter();
 
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(assets::VersyxAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             theme::register_versyx_fonts(cx);

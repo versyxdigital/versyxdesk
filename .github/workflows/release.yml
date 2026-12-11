@@ -104,8 +104,36 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $repo = "${{ github.repository }}"
           $tag = "${{ steps.meta.outputs.tag }}"
           $version = "${{ steps.meta.outputs.version }}"
+
+          function Remove-StaleDraftReleases {
+            param(
+              [string]$RepoName,
+              [string]$ReleaseTag
+            )
+            $rawJson = gh api --paginate --slurp "repos/$RepoName/releases"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed listing releases for $RepoName (exit code $LASTEXITCODE)"
+            }
+            if ([string]::IsNullOrWhiteSpace($rawJson)) {
+              return
+            }
+            $pages = $rawJson | ConvertFrom-Json
+            $staleDrafts = @(
+              $pages |
+                ForEach-Object { $_ } |
+                Where-Object { $null -ne $_ -and $_.draft -eq $true -and $_.tag_name -eq $ReleaseTag }
+            )
+            foreach ($draft in $staleDrafts) {
+              Write-Host "Deleting stale draft release ID $($draft.id) for $ReleaseTag..."
+              gh api --method DELETE "repos/$RepoName/releases/$($draft.id)" | Out-Null
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed deleting stale draft release ID $($draft.id) (exit code $LASTEXITCODE)"
+              }
+            }
+          }
 
           $headerLines = @(
             '### Quick Install (Windows 10 / 11 x64)',
@@ -120,7 +148,7 @@ jobs:
 
           $autoNotes = ''
           try {
-            $autoNotes = (gh api "repos/${{ github.repository }}/releases/generate-notes" `
+            $autoNotes = (gh api "repos/$repo/releases/generate-notes" `
               -f "tag_name=$tag" `
               -f "target_commitish=${{ github.sha }}" `
               --jq '.body') -join "`n"
@@ -135,14 +163,43 @@ jobs:
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText($notesFile, $body, $utf8NoBom)
 
+          # Clean up any stale draft for $tag from an earlier interrupted run so retries
+          # never leave duplicate drafts or publish an incomplete release.
+          Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
+
+          # Create as a draft while uploading all 4 assets, then publish atomically so
+          # existing clients never observe a release before assets and SHA256SUMS.txt attach.
           gh release create $tag `
             dist/VersyxDesk.exe `
             dist/VersyxDesk-Host.exe `
             dist/VersyxDesk-Server.exe `
             dist/SHA256SUMS.txt `
+            --draft `
             --target "${{ github.sha }}" `
             --title "VersyxDesk $tag" `
             --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) {
+            $createExit = $LASTEXITCODE
+            Write-Host "Draft creation failed (exit code $createExit); cleaning up any partial draft..."
+            try {
+              Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
+            } catch {
+              Write-Host "Warning: partial draft cleanup failed ($($_.Exception.Message))"
+            }
+            throw "Failed to create draft release $tag (exit code $createExit)"
+          }
+
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE -ne 0) {
+            $publishExit = $LASTEXITCODE
+            Write-Host "Release publish failed (exit code $publishExit); cleaning up unpublished draft..."
+            try {
+              Remove-StaleDraftReleases -RepoName $repo -ReleaseTag $tag
+            } catch {
+              Write-Host "Warning: unpublished draft cleanup failed ($($_.Exception.Message))"
+            }
+            throw "Failed to publish release $tag (exit code $publishExit)"
+          }
 
           @(
             "## Published VersyxDesk $tag",

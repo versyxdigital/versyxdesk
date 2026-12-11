@@ -383,6 +383,14 @@ fn explorer_select_raw_arg(path: &Path) -> String {
     while sanitized.ends_with('\\') && sanitized.len() > 3 && !sanitized.ends_with(r":\") {
         sanitized.pop();
     }
+    // If a drive root like `C:\` still ends with `\`, double trailing backslashes per
+    // Windows `CommandLineToArgvW` quoting rules so the closing quote stays a delimiter.
+    if sanitized.ends_with('\\') {
+        let trailing = sanitized.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing {
+            sanitized.push('\\');
+        }
+    }
     format!("/select,\"{sanitized}\"")
 }
 
@@ -882,6 +890,10 @@ mod tests {
         assert_eq!(
             explorer_select_raw_arg(Path::new(r"C:\Temp\VersyxDesk Host\")),
             r#"/select,"C:\Temp\VersyxDesk Host""#
+        );
+        assert_eq!(
+            explorer_select_raw_arg(Path::new(r"C:\")),
+            r#"/select,"C:\\""#
         );
 
         let rel_arg = explorer_select_raw_arg(Path::new("relative/dir/host.log"));

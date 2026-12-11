@@ -5,7 +5,7 @@ use crate::types::{
     LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
     OpenAISubMode, OpenAISubProviderConfig, ProviderId, ProvidersConfig, RdpSecurity,
     ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
-    SanitizedProvidersConfig, SavedRegion,
+    SanitizedProvidersConfig, SavedRegion, UpdatePreferences,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -399,6 +399,7 @@ fn default_config() -> AppConfig {
                 keep_alive: "10m".into(),
             },
         },
+        updates: UpdatePreferences::default(),
     }
 }
 
@@ -700,6 +701,10 @@ impl ConfigStore {
                     defaults.providers.ollama = c;
                 }
         }
+        if let Some(u) = val.get("updates")
+            && let Ok(updates) = serde_json::from_value::<UpdatePreferences>(u.clone()) {
+                defaults.updates = updates;
+            }
         defaults
     }
 
@@ -1198,6 +1203,28 @@ impl ConfigStore {
         self.save_locked(&cfg);
     }
 
+    pub fn get_update_preferences(&self) -> UpdatePreferences {
+        self.inner.read().expect("config rwlock").updates.clone()
+    }
+
+    pub fn set_skipped_update_version(&self, version: Option<String>) -> UpdatePreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.updates.skipped_version = version
+            .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+            .filter(|v| !v.is_empty());
+        let out = cfg.updates.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_check_updates_on_launch(&self, enabled: bool) -> UpdatePreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.updates.check_on_launch = enabled;
+        let out = cfg.updates.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
     pub fn get_sanitized_config(&self) -> SanitizedConfig {
         let c = self.get_config();
         let mask = |s: &str| -> String {
@@ -1247,6 +1274,7 @@ impl ConfigStore {
                 local_harness: c.providers.local_harness,
                 ollama: c.providers.ollama,
             },
+            updates: c.updates,
         }
     }
 }

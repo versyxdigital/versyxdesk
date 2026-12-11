@@ -337,12 +337,36 @@ pub struct ProvidersConfig {
     pub ollama: OllamaProviderConfig,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreferences {
+    #[serde(default = "default_true")]
+    pub check_on_launch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            check_on_launch: true,
+            skipped_version: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub hosts: Vec<HostConfig>,
     pub agent: AgentDefaultsConfig,
     pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub updates: UpdatePreferences,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +425,8 @@ pub struct SanitizedProvidersConfig {
 pub struct SanitizedConfig {
     pub agent: AgentDefaultsConfig,
     pub providers: SanitizedProvidersConfig,
+    #[serde(default)]
+    pub updates: UpdatePreferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

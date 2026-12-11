@@ -14,6 +14,13 @@ use markdown::mdast::{self, AlignKind, Node};
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// Delegates to `versyxdesk_core::updater::sanitize_external_url` so only canonical
+/// `http://` or `https://` URLs without raw quotes, backslashes, userinfo, or control
+/// characters can be passed to `cx.open_url`.
+pub(crate) fn sanitize_external_url(raw: &str) -> Option<String> {
+    versyxdesk_core::updater::sanitize_external_url(raw)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkdownVariant {
     /// Full assistant response typography with generous breathing room.
@@ -227,7 +234,11 @@ impl InlineBuilder {
             InteractiveText::new(id, styled)
                 .on_click(ranges, move |ix, _, cx| {
                     if let Some(url) = urls.get(ix) {
-                        cx.open_url(url);
+                        if let Some(safe_url) = sanitize_external_url(url) {
+                            cx.open_url(&safe_url);
+                        } else {
+                            tracing::warn!(url = %url.trim(), "Blocked unsafe markdown link URL");
+                        }
                     }
                 })
                 .into_any_element()
@@ -1095,5 +1106,87 @@ mod tests {
         assert!(matches!(root.children[0], Node::Paragraph(_)));
         assert!(matches!(root.children[1], Node::List(_)));
         assert!(matches!(root.children[2], Node::Table(_)));
+    }
+
+    #[test]
+    fn external_url_guard_allows_only_safe_http_and_https_urls() {
+        let safe = [
+            (
+                "https://github.com/versyxdigital/versyxdesk/releases/tag/v0.1.3",
+                "https://github.com/versyxdigital/versyxdesk/releases/tag/v0.1.3",
+            ),
+            ("http://example.com", "http://example.com/"),
+            (
+                "HTTPS://VERSYX.DIGITAL/docs?ref=release&lang=en#install",
+                "https://versyx.digital/docs?ref=release&lang=en#install",
+            ),
+            (
+                "  https://versyx.digital/versyxdesk  ",
+                "https://versyx.digital/versyxdesk",
+            ),
+            (
+                "http://127.0.0.1:4680/api/health",
+                "http://127.0.0.1:4680/api/health",
+            ),
+            ("https://[::1]:8443/status", "https://[::1]:8443/status"),
+        ];
+        for (raw, expected) in safe {
+            assert_eq!(
+                sanitize_external_url(raw).as_deref(),
+                Some(expected),
+                "expected canonical safe URL for: {raw:?}"
+            );
+        }
+
+        let unsafe_urls = [
+            "",
+            "   ",
+            "https://",
+            "http://",
+            "https:///path/only",
+            "https://?query=only",
+            "https://#frag",
+            "https://:443/path",
+            "https://user@/path",
+            "https://github.com@evil.com/releases",
+            "https://user:pass@example.com/path",
+            "https://[]/path",
+            "https://[unclosed/path",
+            "https://[not-ipv6]/path",
+            "https://example.com:",
+            "https://example.com:/path",
+            "https://[::1]:",
+            "https://[::1]:/path",
+            "https://example.com:99999/path",
+            "https://example.com:notaport/path",
+            "https://.../path",
+            "https://example.com/\"--flag",
+            "https://example.com/path\\windows",
+            "https://example.com/with space",
+            "https://example.com/with\ttab",
+            "https://example.com/with\nnewline",
+            "https://example.com/\x07bell",
+            "\x00https://example.com",
+            "file:///C:/Windows/System32/cmd.exe",
+            "FILE://localhost/c$/windows/win.ini",
+            "javascript:alert(1)",
+            "javascript://comment%0aalert(1)",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "ms-msdt://exploit",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/file.zip",
+            "smb://192.0.2.1/share/payload.exe",
+            "mailto:security@versyx.digital",
+            "//example.com/protocol-relative",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\192.0.2.1\\share\\run.bat",
+        ];
+        for url in unsafe_urls {
+            assert!(
+                sanitize_external_url(url).is_none(),
+                "expected unsafe URL to be blocked: {url:?}"
+            );
+        }
     }
 }

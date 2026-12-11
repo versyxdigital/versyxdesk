@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncWriteExt as _;
 use url::Url;
 
 pub const DEFAULT_GITHUB_REPO: &str = "versyxdigital/versyxdesk";
@@ -964,12 +965,13 @@ fn apply_owner_acl_or_warn(path: &Path) {
     }
 }
 
-/// Owns the `.part` file handle and deletes the incomplete `.part` file automatically on error,
-/// panic, or async task cancellation/abort. Closing the file handle before `remove_file` ensures
-/// deterministic cleanup on Windows without `ERROR_SHARING_VIOLATION`.
+/// Owns the async `.part` file handle and deletes the incomplete `.part` file automatically on
+/// error, panic, or async task cancellation/abort. Closing the file handle before `remove_file`
+/// (with a bounded blocking retry fallback if an in-flight write was aborted on Windows) ensures
+/// deterministic cleanup without `ERROR_SHARING_VIOLATION`.
 struct PartFileGuard {
     path: PathBuf,
-    file: Option<fs::File>,
+    file: Option<tokio::fs::File>,
     armed: bool,
 }
 
@@ -984,25 +986,28 @@ impl PartFileGuard {
         apply_owner_acl_or_warn(&path);
         Ok(Self {
             path,
-            file: Some(file),
+            file: Some(tokio::fs::File::from_std(file)),
             armed: true,
         })
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
         let file = self
             .file
             .as_mut()
             .ok_or_else(|| "Staging file handle already closed".to_string())?;
         file.write_all(bytes)
+            .await
             .map_err(|e| format!("Failed writing update staging file: {e}"))
     }
 
-    fn flush_and_close(&mut self) -> Result<(), String> {
+    async fn flush_and_close(&mut self) -> Result<(), String> {
         if let Some(mut file) = self.file.take() {
             file.flush()
+                .await
                 .map_err(|e| format!("Failed flushing update staging file: {e}"))?;
             file.sync_all()
+                .await
                 .map_err(|e| format!("Failed syncing update staging file: {e}"))?;
         }
         Ok(())
@@ -1016,8 +1021,18 @@ impl PartFileGuard {
 impl Drop for PartFileGuard {
     fn drop(&mut self) {
         drop(self.file.take());
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+        if self.armed && fs::remove_file(&self.path).is_err() {
+            let path = self.path.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    for _ in 0..5 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if fs::remove_file(&path).is_ok() || fs::symlink_metadata(&path).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
         }
     }
 }
@@ -1213,7 +1228,7 @@ where
             magic_buf[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
             magic_len += take;
         }
-        part_guard.write_all(&chunk)?;
+        part_guard.write_all(&chunk).await?;
         hasher.update(&chunk);
         downloaded_bytes = next_total;
 
@@ -1258,11 +1273,11 @@ where
         ));
     }
 
-    // 5. Offload blocking flush, rename, and ACL restriction off the async runtime.
+    // 5. Flush/close async handle, then offload rename and ACL restriction off the async runtime.
+    part_guard.flush_and_close().await?;
     let finalize_part_path = part_path.clone();
     let finalize_final_path = final_path.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        part_guard.flush_and_close()?;
         reject_symlink_or_reparse_point(&finalize_part_path)?;
         reject_symlink_or_reparse_point(&finalize_final_path)?;
         fs::rename(&finalize_part_path, &finalize_final_path).map_err(|e| {
@@ -1564,14 +1579,76 @@ fn copy_and_sync_file(
     Ok(())
 }
 
+/// Atomically saves a verified staged update binary to a user-selected destination path.
+///
+/// Guards against self-truncation (`dest_path == staged.staged_path`), refuses symlinks/reparse
+/// points, re-verifies the PE header and SHA-256 digest while writing to a sibling temp file,
+/// fsyncs, and atomically renames into `dest_path` (removing the temp file on any error).
+pub fn copy_verified_update_to_destination(
+    staged: &StagedUpdate,
+    dest_path: &Path,
+) -> Result<(), String> {
+    let same_file = match (
+        fs::canonicalize(&staged.staged_path),
+        fs::canonicalize(dest_path),
+    ) {
+        (Ok(src), Ok(dst)) => src == dst,
+        _ => staged.staged_path == dest_path,
+    };
+    if same_file {
+        return Err(
+            "Choose a destination path different from the internal staged update file".to_string(),
+        );
+    }
+
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        reject_symlink_or_reparse_point(parent)?;
+    }
+    reject_symlink_or_reparse_point(dest_path)?;
+
+    verify_staged_update(staged)?;
+
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("VersyxDesk.exe");
+    let tmp_path = dest_path.with_file_name(format!(
+        "{file_name}.versyxtmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    copy_and_sync_file(&staged.staged_path, &tmp_path, Some(&staged.sha256_hex))?;
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed saving verified update to {}: {err}",
+            dest_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
 fn rollback_executable_swap(current_exe: &Path, old_path: &Path) -> String {
-    if !old_path.exists() {
+    let Ok(old_meta) = fs::symlink_metadata(old_path) else {
         return String::new();
+    };
+    if is_symlink_or_reparse_point(&old_meta) || !old_meta.is_file() {
+        return " (WARNING: automatic rollback skipped because backup path is not a regular file)"
+            .to_string();
     }
     if fs::rename(old_path, current_exe).is_ok() {
         return " (rolled back previous executable)".to_string();
     }
-    let _ = fs::remove_file(current_exe);
+    if let Ok(cur_meta) = fs::symlink_metadata(current_exe)
+        && !is_symlink_or_reparse_point(&cur_meta)
+        && cur_meta.is_file()
+    {
+        let _ = fs::remove_file(current_exe);
+    }
     if fs::rename(old_path, current_exe).is_ok() {
         return " (rolled back previous executable)".to_string();
     }
@@ -2106,6 +2183,55 @@ mod tests {
         assert!(reject_symlink_or_reparse_point(&real_dir).is_ok());
 
         let _ = fs::remove_dir(&junction_dir);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copy_verified_update_to_destination_is_atomic_and_safe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-save-as-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let staged_path = tmp.join("staged-VersyxDesk.exe");
+        let payload = b"MZ\x90\x00verified-update-payload-bytes";
+        fs::write(&staged_path, payload).unwrap();
+        let sha256_hex = bytes_to_hex(Sha256::digest(payload).as_slice());
+
+        let staged = StagedUpdate {
+            version: "0.2.0".to_string(),
+            staged_path: staged_path.clone(),
+            sha256_hex,
+            size_bytes: payload.len() as u64,
+        };
+
+        // 1. Self-overwrite rejected without truncating staged file.
+        let self_err = copy_verified_update_to_destination(&staged, &staged_path).unwrap_err();
+        assert!(self_err.contains("different"), "unexpected error: {self_err}");
+        assert_eq!(fs::read(&staged_path).unwrap(), payload);
+
+        // 2. Atomic write to new file and atomic overwrite of existing file leave no temp files.
+        let dest = tmp.join("VersyxDesk-v0.2.0.exe");
+        copy_verified_update_to_destination(&staged, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        fs::write(&dest, b"MZ-stale-version").unwrap();
+        copy_verified_update_to_destination(&staged, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        let leftover_temps: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".versyxtmp."))
+            .collect();
+        assert!(leftover_temps.is_empty(), "found leftover temp files: {leftover_temps:?}");
+
+        // 3. Tampered staged file fails verification and leaves existing destination intact.
+        fs::write(&staged_path, b"MZ\x90\x00tampered-bytes").unwrap();
+        assert!(copy_verified_update_to_destination(&staged, &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

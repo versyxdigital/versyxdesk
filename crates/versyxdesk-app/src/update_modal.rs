@@ -369,7 +369,11 @@ fn render_available_content(
     release: &UpdateReleaseInfo,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> (AnyElement, AnyElement) {
-    let can_install_in_place = wb.install_eligibility.is_supported();
+    let eligibility_known = wb.install_eligibility.is_some();
+    let can_install_in_place = wb
+        .install_eligibility
+        .as_ref()
+        .is_some_and(InstallEligibility::is_supported);
     let release_date = format_release_date(release.published_at.as_deref());
     let size_label = (release.asset_size > 0).then(|| format_bytes(release.asset_size));
     let meta_parts: Vec<String> = release_date.into_iter().chain(size_label).collect();
@@ -384,7 +388,10 @@ fn render_available_content(
     };
 
     let active_work_warning = wb.active_work_warning_summary();
-    let eligibility_notice = render_eligibility_notice(&wb.install_eligibility);
+    let eligibility_notice = wb
+        .install_eligibility
+        .as_ref()
+        .and_then(render_eligibility_notice);
     let github_url = release.html_url.clone();
     let skip_label = format!("Skip v{}", release.version);
 
@@ -552,30 +559,51 @@ fn render_available_content(
                         .h(px(30.))
                         .px(px(12.))
                         .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::btn_primary_bg())
+                        .bg(if eligibility_known {
+                            theme::btn_primary_bg()
+                        } else {
+                            theme::bg_pill()
+                        })
                         .border_1()
-                        .border_color(theme::btn_primary_border())
+                        .border_color(if eligibility_known {
+                            theme::btn_primary_border()
+                        } else {
+                            theme::border_subtle()
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(theme::TEXT_XS))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_white())
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(theme::btn_primary_hover())
-                                .border_color(theme::btn_primary_border_hover())
+                        .text_color(if eligibility_known {
+                            theme::text_white()
+                        } else {
+                            theme::text_dim()
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_update_download(!can_install_in_place, cx);
-                        }))
-                        .child(
+                        .when(eligibility_known, |btn| {
+                            btn.cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::btn_primary_hover())
+                                        .border_color(theme::btn_primary_border_hover())
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_update_download(!can_install_in_place, cx);
+                                }))
+                        })
+                        .when(!eligibility_known, |btn| btn.cursor_default())
+                        .child(if eligibility_known {
                             Icon::new(VersyxIcon::Download)
                                 .size(px(13.))
-                                .text_color(theme::text_white()),
-                        )
-                        .child(if can_install_in_place {
+                                .text_color(theme::text_white())
+                        } else {
+                            Icon::new(IconName::LoaderCircle)
+                                .size(px(13.))
+                                .text_color(theme::text_dim())
+                        })
+                        .child(if !eligibility_known {
+                            "Checking permissions…"
+                        } else if can_install_in_place {
                             "Download & Update"
                         } else {
                             "Download & Save EXE…"
@@ -749,9 +777,15 @@ fn render_ready_content(
     staged: &StagedUpdate,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> (AnyElement, AnyElement) {
-    let can_install_in_place = wb.install_eligibility.is_supported();
+    let can_install_in_place = wb
+        .install_eligibility
+        .as_ref()
+        .is_some_and(InstallEligibility::is_supported);
     let active_work_warning = wb.active_work_warning_summary();
-    let eligibility_notice = render_eligibility_notice(&wb.install_eligibility);
+    let eligibility_notice = wb
+        .install_eligibility
+        .as_ref()
+        .and_then(render_eligibility_notice);
     let short_hash = short_sha256_preview(&staged.sha256_hex);
 
     let body = div()

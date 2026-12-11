@@ -331,7 +331,7 @@ pub struct VersyxDeskWorkbench {
     pub update_state: UpdateUiState,
     pub update_etag: Option<String>,
     pub update_cached_release: Option<UpdateReleaseInfo>,
-    pub install_eligibility: InstallEligibility,
+    pub install_eligibility: Option<InstallEligibility>,
     pub update_download_abort: Option<tokio::task::AbortHandle>,
     update_check_generation: u64,
     update_download_generation: u64,
@@ -686,7 +686,7 @@ impl VersyxDeskWorkbench {
             update_state: UpdateUiState::Idle,
             update_etag: None,
             update_cached_release: None,
-            install_eligibility: InstallEligibility::UnsupportedPlatform,
+            install_eligibility: None,
             update_download_abort: None,
             update_check_generation: 0,
             update_download_generation: 0,
@@ -852,18 +852,7 @@ impl VersyxDeskWorkbench {
 
         // Probe install eligibility off the UI thread so startup never performs synchronous
         // temp-file write probes on the foreground thread.
-        let weak_elig = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let eligibility = cx
-                .background_executor()
-                .spawn(async move { updater::current_install_eligibility() })
-                .await;
-            let _ = weak_elig.update(cx, |this, cx| {
-                this.install_eligibility = eligibility;
-                cx.notify();
-            });
-        })
-        .detach();
+        wb.refresh_install_eligibility_async(cx);
 
         // Quiet background update check ~1.5s after launch (never pops modals, error toasts, or downloads).
         if check_updates_on_launch {
@@ -3213,10 +3202,28 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    pub fn refresh_install_eligibility_async(&self, cx: &mut Context<Self>) {
+        let weak_elig = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let eligibility = cx
+                .background_executor()
+                .spawn(async move { updater::current_install_eligibility() })
+                .await;
+            let _ = weak_elig.update(cx, |this, cx| {
+                if this.install_eligibility.as_ref() != Some(&eligibility) {
+                    this.install_eligibility = Some(eligibility);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn open_update_modal_from_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.close_topbar_popovers();
         self.release_held_modifiers(cx);
         self.update_modal_open = true;
+        self.refresh_install_eligibility_async(cx);
 
         let should_check = match &self.update_state {
             UpdateUiState::Checking
@@ -3477,7 +3484,10 @@ impl VersyxDeskWorkbench {
             _ => None,
         };
         if failed_release.is_some() {
-            let save_only = !self.install_eligibility.is_supported();
+            let save_only = !self
+                .install_eligibility
+                .as_ref()
+                .is_some_and(InstallEligibility::is_supported);
             self.start_update_download(save_only, cx);
         } else {
             self.check_for_updates(true, cx);
@@ -3513,27 +3523,7 @@ impl VersyxDeskWorkbench {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let same_file = match (
-                        std::fs::canonicalize(&staged.staged_path),
-                        std::fs::canonicalize(&copy_dest),
-                    ) {
-                        (Ok(src), Ok(dst)) => src == dst,
-                        _ => staged.staged_path == copy_dest,
-                    };
-                    if same_file {
-                        return Err(
-                            "Choose a destination path different from the internal staged update file"
-                                .to_string(),
-                        );
-                    }
-                    updater::verify_staged_update(&staged)?;
-                    std::fs::copy(&staged.staged_path, &copy_dest).map_err(|e| {
-                        format!(
-                            "Failed saving verified update to {}: {e}",
-                            copy_dest.display()
-                        )
-                    })?;
-                    Ok::<(), String>(())
+                    updater::copy_verified_update_to_destination(&staged, &copy_dest)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| match res {

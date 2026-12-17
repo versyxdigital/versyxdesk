@@ -3863,3 +3863,143 @@ fn config_store_update_preferences_backwards_compat_and_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
+    use versyxdesk_core::types::{HostProtocol, UiPreferences};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-ui-prefs-cfg-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Legacy config.json completely lacking `ui` key defaults `show_sandbox` to `true`
+    let default_store_tmp = ConfigStore::new_at(tmp_dir.join("seed"));
+    let mut raw_val = serde_json::to_value(default_store_tmp.get_config()).unwrap();
+    raw_val.as_object_mut().unwrap().remove("ui");
+    std::fs::write(
+        tmp_dir.join("config.json"),
+        serde_json::to_string_pretty(&raw_val).unwrap(),
+    )
+    .unwrap();
+
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        store.get_ui_preferences(),
+        UiPreferences { show_sandbox: true }
+    );
+    assert_eq!(
+        store.get_sanitized_config().ui,
+        UiPreferences { show_sandbox: true }
+    );
+
+    // 2. Disabling Windows Sandbox persists atomically and preserves the sandbox host entry
+    let disabled = store.set_show_sandbox(false);
+    assert_eq!(disabled, UiPreferences { show_sandbox: false });
+
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        reloaded.get_ui_preferences(),
+        UiPreferences { show_sandbox: false }
+    );
+    assert_eq!(
+        reloaded.get_sanitized_config().ui,
+        UiPreferences { show_sandbox: false }
+    );
+    assert!(
+        reloaded
+            .list_hosts()
+            .iter()
+            .any(|h| h.protocol == HostProtocol::Sandbox),
+        "disabling sandbox visibility must not delete the built-in sandbox host"
+    );
+
+    // 3. Re-enabling Windows Sandbox persists across reload
+    let enabled = reloaded.set_show_sandbox(true);
+    assert_eq!(enabled, UiPreferences { show_sandbox: true });
+    let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        reloaded2.get_ui_preferences(),
+        UiPreferences { show_sandbox: true }
+    );
+
+    // 4. Partial hydration handles missing fields and explicit `false`
+    let partial_empty_dir = tmp_dir.join("partial-empty");
+    std::fs::create_dir_all(&partial_empty_dir).unwrap();
+    std::fs::write(
+        partial_empty_dir.join("config.json"),
+        json!({ "ui": {} }).to_string(),
+    )
+    .unwrap();
+    let partial_empty_store = ConfigStore::new_at(partial_empty_dir);
+    assert_eq!(
+        partial_empty_store.get_ui_preferences(),
+        UiPreferences { show_sandbox: true }
+    );
+
+    let partial_false_dir = tmp_dir.join("partial-false");
+    std::fs::create_dir_all(&partial_false_dir).unwrap();
+    std::fs::write(
+        partial_false_dir.join("config.json"),
+        json!({ "ui": { "showSandbox": false } }).to_string(),
+    )
+    .unwrap();
+    let partial_false_store = ConfigStore::new_at(partial_false_dir);
+    assert_eq!(
+        partial_false_store.get_ui_preferences(),
+        UiPreferences { show_sandbox: false }
+    );
+
+    // 5. Malformed `ui` field type falls back to default (`show_sandbox: true`) while preserving sibling keys
+    let malformed_ui_dir = tmp_dir.join("malformed-ui");
+    std::fs::create_dir_all(&malformed_ui_dir).unwrap();
+    std::fs::write(
+        malformed_ui_dir.join("config.json"),
+        json!({
+            "ui": { "showSandbox": "invalid" },
+            "updates": { "checkOnLaunch": false }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let malformed_ui_store = ConfigStore::new_at(malformed_ui_dir);
+    assert_eq!(
+        malformed_ui_store.get_ui_preferences(),
+        UiPreferences { show_sandbox: true }
+    );
+    assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
+
+    // 6. Re-enabling sandbox restores a missing built-in sandbox host without duplicating it
+    let restore_dir = tmp_dir.join("restore-sandbox");
+    let restore_store = ConfigStore::new_at(restore_dir.clone());
+    assert!(restore_store.delete_host("sandbox-win11"));
+    assert!(
+        !restore_store
+            .list_hosts()
+            .iter()
+            .any(|h| h.protocol == HostProtocol::Sandbox)
+    );
+    let restored_prefs = restore_store.set_show_sandbox(true);
+    assert_eq!(restored_prefs, UiPreferences { show_sandbox: true });
+    let sandbox_count = restore_store
+        .list_hosts()
+        .iter()
+        .filter(|h| h.protocol == HostProtocol::Sandbox)
+        .count();
+    assert_eq!(sandbox_count, 1);
+
+    // Subsequent enable must not duplicate the sandbox host
+    restore_store.set_show_sandbox(true);
+    let reloaded_restore = ConfigStore::new_at(restore_dir);
+    assert_eq!(
+        reloaded_restore
+            .list_hosts()
+            .iter()
+            .filter(|h| h.protocol == HostProtocol::Sandbox)
+            .count(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

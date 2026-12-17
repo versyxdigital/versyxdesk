@@ -359,6 +359,19 @@ impl Default for UpdatePreferences {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiPreferences {
+    #[serde(default = "default_true")]
+    pub show_sandbox: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self { show_sandbox: true }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -367,6 +380,8 @@ pub struct AppConfig {
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub updates: UpdatePreferences,
+    #[serde(default)]
+    pub ui: UiPreferences,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +442,8 @@ pub struct SanitizedConfig {
     pub providers: SanitizedProvidersConfig,
     #[serde(default)]
     pub updates: UpdatePreferences,
+    #[serde(default)]
+    pub ui: UiPreferences,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

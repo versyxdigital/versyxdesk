@@ -38,11 +38,14 @@ pub fn render_launcher(
         .map(|h| h.name.to_string())
         .collect();
 
-    let sandbox_host = wb
-        .hosts
-        .iter()
-        .find(|h| h.protocol == HostProtocol::Sandbox)
-        .cloned();
+    let sandbox_host = if wb.is_sandbox_enabled() {
+        wb.hosts
+            .iter()
+            .find(|h| h.protocol == HostProtocol::Sandbox)
+            .cloned()
+    } else {
+        None
+    };
     let real_hosts: Vec<HostPublicConfig> = wb
         .hosts
         .iter()

@@ -602,8 +602,10 @@ pub fn render_agent_tab(
                                                                     .text_color(theme::text_muted())
                                                                     .child(if has_session {
                                                                         "Select a recipe or describe a task below."
-                                                                    } else {
+                                                                    } else if wb.is_sandbox_enabled() {
                                                                         "Connect to Sandbox or a Windows target first."
+                                                                    } else {
+                                                                        "Connect to a Windows target first."
                                                                     }),
                                                             ),
                                                     ),
@@ -647,7 +649,11 @@ pub fn render_agent_tab(
                                                                                     },
                                                                                 );
                                                                                 this.show_toast(
-                                                                                    "Launch Sandbox or connect a PC first",
+                                                                                    if this.is_sandbox_enabled() {
+                                                                                        "Launch Sandbox or connect a PC first"
+                                                                                    } else {
+                                                                                        "Connect to a Windows target first"
+                                                                                    },
                                                                                     "warning",
                                                                                     cx,
                                                                                 );

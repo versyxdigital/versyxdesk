@@ -1747,6 +1747,46 @@ impl VersyxDeskWorkbench {
         self.help_popover_open = false;
     }
 
+    pub fn is_sandbox_enabled(&self) -> bool {
+        self.sanitized_config.ui.show_sandbox
+            && self
+                .hosts
+                .iter()
+                .any(|h| h.protocol == HostProtocol::Sandbox)
+    }
+
+    pub fn toggle_sandbox_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.is_sandbox_enabled();
+        self.sanitized_config.ui = CONFIG_STORE.set_show_sandbox(next);
+        if next {
+            self.hosts = CONFIG_STORE.list_public_hosts();
+        }
+        self.close_topbar_popovers();
+        if self.active_session.is_some() && !self.has_active_overlay() {
+            window.focus(&self.viewport_focus);
+        }
+        let has_live_sandbox_session = self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.host.protocol == HostProtocol::Sandbox)
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.protocol == HostProtocol::Sandbox);
+        self.show_toast(
+            if next {
+                "Windows Sandbox shown in Mission Control"
+            } else if has_live_sandbox_session {
+                "Windows Sandbox hidden from Mission Control (active session stays open until ended)"
+            } else {
+                "Windows Sandbox hidden — show anytime from the Help menu"
+            },
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn grid_rgb(&self) -> (u8, u8, u8) {
         hsv_to_rgb(self.grid_hue, self.grid_sat, self.grid_val)
     }

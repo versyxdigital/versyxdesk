@@ -5,7 +5,7 @@ use crate::types::{
     LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
     OpenAISubMode, OpenAISubProviderConfig, ProviderId, ProvidersConfig, RdpSecurity,
     ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
-    SanitizedProvidersConfig, SavedRegion, UpdatePreferences,
+    SanitizedProvidersConfig, SavedRegion, UiPreferences, UpdatePreferences,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -282,40 +282,44 @@ fn random_hex4() -> String {
     format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
 }
 
+fn default_sandbox_host(now: String) -> HostConfig {
+    HostConfig {
+        id: "sandbox-win11".into(),
+        name: "Windows 11 Agent Sandbox".into(),
+        description: Some(
+            "Built-in pure-Rust Windows 11 desktop simulator — zero setup required for testing AI agents & controls."
+                .into(),
+        ),
+        protocol: HostProtocol::Sandbox,
+        hostname: "sandbox.local".into(),
+        port: 3389,
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: Some(96),
+        resize_method: Some(ResizeMethod::DisplayUpdate),
+        monitor_preset: Some(MonitorPreset::Primary),
+        enable_wallpaper: Some(true),
+        enable_font_smoothing: Some(true),
+        enable_desktop_composition: Some(true),
+        enable_audio: Some(false),
+        color_depth: Some(24),
+        saved_regions: Some(vec![]),
+        guardrails: Some(default_host_guardrails()),
+        tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
+        created_at: now.clone(),
+        updated_at: now,
+    }
+}
+
 fn default_hosts() -> Vec<HostConfig> {
     let now = Utc::now().to_rfc3339();
     vec![
-        HostConfig {
-            id: "sandbox-win11".into(),
-            name: "Windows 11 Agent Sandbox".into(),
-            description: Some(
-                "Built-in pure-Rust Windows 11 desktop simulator — zero setup required for testing AI agents & controls."
-                    .into(),
-            ),
-            protocol: HostProtocol::Sandbox,
-            hostname: "sandbox.local".into(),
-            port: 3389,
-            username: None,
-            password: None,
-            domain: None,
-            security: None,
-            ignore_cert: None,
-            width: Some(1280),
-            height: Some(720),
-            dpi: Some(96),
-            resize_method: Some(ResizeMethod::DisplayUpdate),
-            monitor_preset: Some(MonitorPreset::Primary),
-            enable_wallpaper: Some(true),
-            enable_font_smoothing: Some(true),
-            enable_desktop_composition: Some(true),
-            enable_audio: Some(false),
-            color_depth: Some(24),
-            saved_regions: Some(vec![]),
-            guardrails: Some(default_host_guardrails()),
-            tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        },
+        default_sandbox_host(now.clone()),
         HostConfig {
             id: "win-workstation-sample".into(),
             name: "Windows PC (RDP Template)".into(),
@@ -400,6 +404,7 @@ fn default_config() -> AppConfig {
             },
         },
         updates: UpdatePreferences::default(),
+        ui: UiPreferences::default(),
     }
 }
 
@@ -704,6 +709,10 @@ impl ConfigStore {
         if let Some(u) = val.get("updates")
             && let Ok(updates) = serde_json::from_value::<UpdatePreferences>(u.clone()) {
                 defaults.updates = updates;
+            }
+        if let Some(ui) = val.get("ui")
+            && let Ok(ui_prefs) = serde_json::from_value::<UiPreferences>(ui.clone()) {
+                defaults.ui = ui_prefs;
             }
         defaults
     }
@@ -1225,6 +1234,30 @@ impl ConfigStore {
         out
     }
 
+    pub fn get_ui_preferences(&self) -> UiPreferences {
+        self.inner.read().expect("config rwlock").ui.clone()
+    }
+
+    pub fn set_show_sandbox(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.show_sandbox = enabled;
+        if enabled && !cfg.hosts.iter().any(|h| h.protocol == HostProtocol::Sandbox) {
+            let mut sandbox = default_sandbox_host(Utc::now().to_rfc3339());
+            if cfg.hosts.iter().any(|h| h.id == sandbox.id) {
+                sandbox.id = loop {
+                    let candidate = format!("sandbox-{}", random_hex4());
+                    if !cfg.hosts.iter().any(|h| h.id == candidate) {
+                        break candidate;
+                    }
+                };
+            }
+            cfg.hosts.insert(0, sandbox);
+        }
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
     pub fn get_sanitized_config(&self) -> SanitizedConfig {
         let c = self.get_config();
         let mask = |s: &str| -> String {
@@ -1275,6 +1308,7 @@ impl ConfigStore {
                 ollama: c.providers.ollama,
             },
             updates: c.updates,
+            ui: c.ui,
         }
     }
 }

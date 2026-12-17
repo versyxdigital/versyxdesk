@@ -900,6 +900,18 @@ pub fn render_topbar_popovers(
     if wb.host_switcher_open {
         let active_host_id = wb.active_session.as_ref().map(|s| s.host.id.clone());
         let active_sess_id = wb.active_session_id.clone();
+        let show_sandbox = wb.is_sandbox_enabled();
+        let visible_hosts: Vec<_> = wb
+            .hosts
+            .iter()
+            .filter(|host| {
+                host.protocol != HostProtocol::Sandbox
+                    || show_sandbox
+                    || active_host_id.as_deref() == Some(host.id.as_str())
+                    || wb.sessions.iter().any(|s| s.host_id == host.id)
+            })
+            .collect();
+        let no_visible_hosts = visible_hosts.is_empty();
 
         layer = layer.child(
             div()
@@ -972,7 +984,19 @@ pub fn render_topbar_popovers(
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .children(wb.hosts.iter().enumerate().map(|(ix, host)| {
+                                        .when(no_visible_hosts, |list| {
+                                            list.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(10.))
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(theme::text_dim())
+                                                    .child(
+                                                        "No saved targets yet. Click + Add PC to add one.",
+                                                    ),
+                                            )
+                                        })
+                                        .children(visible_hosts.into_iter().enumerate().map(|(ix, host)| {
                                             let hid = host.id.clone();
                                             let is_active =
                                                 active_host_id.as_deref() == Some(host.id.as_str());
@@ -1888,6 +1912,64 @@ pub fn render_topbar_popovers(
                             )
                         }),
                 )
+                // Subtle 1px divider separating Help/Updates from workspace toggles
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.))
+                        .my(px(4.))
+                        .bg(theme::border_subtle()),
+                )
+                // Row 3: Windows Sandbox visibility toggle
+                .child({
+                    let sandbox_enabled = wb.is_sandbox_enabled();
+                    let sandbox_icon = if sandbox_enabled {
+                        IconName::EyeOff
+                    } else {
+                        IconName::Eye
+                    };
+                    let sandbox_label = if sandbox_enabled {
+                        "Hide Windows Sandbox"
+                    } else {
+                        "Show Windows Sandbox"
+                    };
+                    div()
+                        .id("help-toggle-sandbox")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_sandbox_visibility(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(sandbox_icon)
+                                        .size(px(13.5))
+                                        .text_color(theme::text_secondary())
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(sandbox_label),
+                                ),
+                        )
+                })
                 // Subtle 1px divider
                 .child(
                     div()

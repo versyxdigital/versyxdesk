@@ -8,6 +8,7 @@ mod ipc;
 mod service;
 mod tray;
 mod ui;
+mod update_ui;
 
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
 use crate::clipboard::HostClipboardSync;
@@ -19,6 +20,7 @@ use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -42,6 +44,7 @@ use versyxdesk_core::desktop::native_proto::{
 };
 use versyxdesk_core::store::config::restrict_path_to_owner;
 use versyxdesk_core::types::MonitorInfo;
+use versyxdesk_core::updater::{self, POST_UPDATE_WAIT_PID_FLAG, UpdateCheckOutcome, UpdateTarget};
 
 const MAX_PREAUTH_CONCURRENT: usize = 16;
 const MAX_AUTHENTICATED_CLIENTS: usize = 4;
@@ -60,6 +63,13 @@ struct HostAgentConfig {
     fps: u32,
     #[serde(default)]
     transfers_dir: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostLaunchContext {
+    pub data_dir: PathBuf,
+    pub is_post_update: bool,
+    pub relaunch_args: Vec<OsString>,
 }
 
 struct CliArgs {
@@ -81,10 +91,20 @@ struct CliArgs {
     start_service: bool,
     stop_service: bool,
     service_status: bool,
+    check_update: bool,
+    update_service: bool,
+    target_version: Option<String>,
+    staged_path: Option<PathBuf>,
+    expected_sha256: Option<String>,
+    show_version: bool,
     show_help: bool,
 }
 
-fn parse_cli_args() -> CliArgs {
+fn parse_cli_args_from<I, S>(iter: I) -> CliArgs
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut out = CliArgs {
         bind: None,
         port: None,
@@ -104,13 +124,48 @@ fn parse_cli_args() -> CliArgs {
         start_service: false,
         stop_service: false,
         service_status: false,
+        check_update: false,
+        update_service: false,
+        target_version: None,
+        staged_path: None,
+        expected_sha256: None,
+        show_version: false,
         show_help: false,
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = iter.into_iter().map(Into::into).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => out.show_help = true,
+            "-V" | "--version" => out.show_version = true,
+            "--check-update" => out.check_update = true,
+            "--update-service" => out.update_service = true,
+            "--target-version" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.target_version = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--staged" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.staged_path = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--expected-sha256" => {
+                if let Some(v) = args.get(i + 1) {
+                    out.expected_sha256 = Some(v.clone());
+                    i += 1;
+                }
+            }
+            flag if flag == POST_UPDATE_WAIT_PID_FLAG => {
+                // Handled directly by `updater::handle_startup_update_handoff_in_dir`; skip its PID value here.
+                if args.get(i + 1).is_some() {
+                    i += 1;
+                }
+            }
+            flag if flag.starts_with(POST_UPDATE_WAIT_PID_FLAG)
+                && flag[POST_UPDATE_WAIT_PID_FLAG.len()..].starts_with('=') => {}
             "--reset-token" => out.reset_token = true,
             "--headless" => out.headless = true,
             "--minimized" | "--tray" => out.minimized = true,
@@ -176,6 +231,45 @@ fn parse_cli_args() -> CliArgs {
     out
 }
 
+fn parse_cli_args() -> CliArgs {
+    parse_cli_args_from(std::env::args().skip(1))
+}
+
+/// Builds the safe subset of CLI arguments to forward when standalone `VersyxDesk-Host.exe`
+/// relaunches itself after an in-place update. Never forwards secrets (`--token`/`--password`) or
+/// one-shot flags (`--reset-token`, `--post-update-wait-pid`).
+fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
+    let mut out = Vec::new();
+    if let Some(ref bind) = cli.bind {
+        out.push(OsString::from("--bind"));
+        out.push(OsString::from(bind));
+    }
+    if let Some(port) = cli.port {
+        out.push(OsString::from("--port"));
+        out.push(OsString::from(port.to_string()));
+    }
+    if let Some(fps) = cli.fps {
+        out.push(OsString::from("--fps"));
+        out.push(OsString::from(fps.to_string()));
+    }
+    if cli.monitor != 0 {
+        out.push(OsString::from("--monitor"));
+        out.push(OsString::from(cli.monitor.to_string()));
+    }
+    if let Some(ref data_dir) = cli.data_dir {
+        out.push(OsString::from("--data-dir"));
+        out.push(data_dir.as_os_str().to_os_string());
+    }
+    if let Some(ref transfers_dir) = cli.transfers_dir {
+        out.push(OsString::from("--transfers-dir"));
+        out.push(transfers_dir.as_os_str().to_os_string());
+    }
+    if cli.minimized {
+        out.push(OsString::from("--minimized"));
+    }
+    out
+}
+
 fn print_help() {
     println!(
         r#"VersyxDesk Native Host — Lightweight Windows Remote Desktop Streaming Agent
@@ -201,6 +295,9 @@ OPTIONS:
   --start-service         Start the installed Windows Service
   --stop-service          Stop the installed Windows Service
   --service-status        Print the current Windows Service state
+  --check-update          Check GitHub Releases for a newer VersyxDesk-Host version
+  --update-service        Download, verify, and atomically update the installed SYSTEM Service
+  -V, --version           Print VersyxDesk-Host version
   -h, --help              Show this help message
 "#
     );
@@ -714,11 +811,73 @@ fn main() -> anyhow::Result<()> {
         print_help();
         return Ok(());
     }
+    if cli.show_version {
+        tray::attach_parent_console();
+        println!("VersyxDesk-Host v{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if cli.service_status {
         tray::attach_parent_console();
         let st = service::query_service_state();
         println!("VersyxDeskHost service status: {}", st.label());
         return Ok(());
+    }
+    if cli.check_update {
+        tray::attach_parent_console();
+        let live_svc_ver = ipc::probe_service_ipc()
+            .and_then(|s| updater::SemVer::parse(&s.host_version))
+            .map(|v| v.to_string());
+        let current_ver = live_svc_ver
+            .as_deref()
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        match rt.block_on(updater::check_for_update(
+            UpdateTarget::Host,
+            current_ver,
+            None,
+            None,
+        )) {
+            Ok(res) => match res.outcome {
+                UpdateCheckOutcome::UpToDate {
+                    current_version, ..
+                } => {
+                    println!("VersyxDesk-Host is up to date (v{current_version}).");
+                }
+                UpdateCheckOutcome::UpdateAvailable(rel) => {
+                    println!(
+                        "Update available: v{current_ver} -> v{} ({})",
+                        rel.version, rel.html_url
+                    );
+                    if service::query_service_state() != service::ServiceState::NotInstalled {
+                        println!(
+                            "Run elevated `VersyxDesk-Host.exe --update-service` to update the SYSTEM service."
+                        );
+                    }
+                }
+            },
+            Err(err) => anyhow::bail!("Update check failed: {err}"),
+        }
+        return Ok(());
+    }
+    if cli.update_service {
+        tray::attach_parent_console();
+        let req = service::ServiceUpdateRequest {
+            target_version: cli.target_version,
+            staged_path: cli.staged_path,
+            expected_sha256: cli.expected_sha256,
+        };
+        match service::update_installed_service(req) {
+            Ok(msg) => {
+                println!("{msg}");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(err.exit_code as i32);
+            }
+        }
     }
     if cli.install_service {
         tray::attach_parent_console();
@@ -752,6 +911,21 @@ fn main() -> anyhow::Result<()> {
         return service::run_windows_service(data_dir);
     }
 
+    // Complete any post-update PID handoff, `.old` cleanup, and staging prune BEFORE probing IPC
+    // or binding TCP port 4685 so relaunched standalone hosts and Host Cards never race locks.
+    let handoff_data_dir = resolve_host_data_dir(cli.data_dir.as_deref());
+    let user_handoff_dir = update_ui::resolve_user_data_dir(&handoff_data_dir);
+    let is_post_update = if !cli.session_worker {
+        updater::handle_startup_update_handoff_in_dir(&user_handoff_dir)
+    } else {
+        false
+    };
+    let launch_ctx = HostLaunchContext {
+        data_dir: handoff_data_dir,
+        is_post_update,
+        relaunch_args: build_safe_relaunch_args(&cli),
+    };
+
     // Normal desktop GUI launch with no custom port/bind overrides:
     // If the SYSTEM service is already active on the control pipe, attach the Host Card directly
     // to the running service instead of trying to bind port 4685 twice!
@@ -760,7 +934,13 @@ fn main() -> anyhow::Result<()> {
     if !custom_standalone
         && let Some(snapshot) = ipc::probe_service_ipc()
     {
-        ui::run_host_gui_service(snapshot, cli.minimized);
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?,
+        );
+        ui::run_host_gui_service(snapshot, cli.minimized, rt, launch_ctx);
         return Ok(());
     }
 
@@ -824,6 +1004,24 @@ fn main() -> anyhow::Result<()> {
                         "Port {bind_addr} busy during service handoff; retrying in 400ms..."
                     );
                     std::thread::sleep(Duration::from_millis(400));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    } else if is_post_update {
+        // After a standalone in-place update relaunch, retry transiently busy sockets up to ~3s.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match rt.block_on(TcpListener::bind(&bind_addr)) {
+                Ok(l) => break l,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < deadline =>
+                {
+                    tracing::warn!(
+                        "Port {bind_addr} transiently busy during post-update relaunch; retrying..."
+                    );
+                    std::thread::sleep(Duration::from_millis(150));
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -1005,7 +1203,7 @@ fn main() -> anyhow::Result<()> {
             let _ = server_task.await;
         });
     } else {
-        ui::run_host_gui_local(shared.clone(), cli.minimized);
+        ui::run_host_gui_local(shared.clone(), cli.minimized, rt.clone(), launch_ctx);
         shared.request_shutdown();
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
@@ -1085,6 +1283,7 @@ async fn handle_client(
                 ),
                 server_hmac: [0u8; 32],
                 host_name: String::new(),
+                host_version: String::new(),
                 monitors: Vec::new(),
                 active_monitor: 0,
                 width: 0,
@@ -1116,6 +1315,7 @@ async fn handle_client(
                 message: "Invalid VersyxDesk host access token/password.".into(),
                 server_hmac: [0u8; 32],
                 host_name: String::new(),
+                host_version: String::new(),
                 monitors: Vec::new(),
                 active_monitor: 0,
                 width: 0,
@@ -1141,6 +1341,7 @@ async fn handle_client(
                     ),
                     server_hmac: [0u8; 32],
                     host_name: String::new(),
+                    host_version: String::new(),
                     monitors: Vec::new(),
                     active_monitor: 0,
                     width: 0,
@@ -1171,6 +1372,7 @@ async fn handle_client(
             message: "Authenticated".into(),
             server_hmac,
             host_name: shared.host_name.clone(),
+            host_version: env!("CARGO_PKG_VERSION").to_string(),
             monitors: initial_monitors.iter().map(|m| m.info.clone()).collect(),
             active_monitor: initial_mon.info.index,
             width: initial_mon.info.width,
@@ -1829,4 +2031,88 @@ fn render_paused_desktop_frame(
         moves: Vec::new(),
         tiles: vec![tile],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_safe_relaunch_args, parse_cli_args_from};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parse_cli_args_update_flags_and_safe_relaunch_args() {
+        let sha = "a".repeat(64);
+        let parsed = parse_cli_args_from([
+            "--update-service",
+            "--target-version",
+            "0.1.5",
+            "--staged",
+            r"C:\Temp\VersyxDesk-Host.exe",
+            "--expected-sha256",
+            &sha,
+        ]);
+        assert!(parsed.update_service);
+        assert!(!parsed.show_version);
+        assert_eq!(parsed.target_version.as_deref(), Some("0.1.5"));
+        assert_eq!(
+            parsed.staged_path,
+            Some(PathBuf::from(r"C:\Temp\VersyxDesk-Host.exe"))
+        );
+        assert_eq!(parsed.expected_sha256.as_deref(), Some(sha.as_str()));
+
+        let ver_cli = parse_cli_args_from(["-V"]);
+        assert!(ver_cli.show_version);
+        let check_cli = parse_cli_args_from(["--check-update"]);
+        assert!(check_cli.check_update);
+
+        // Safe relaunch args preserve runtime options and strictly drop secrets & one-shot flags.
+        let standalone = parse_cli_args_from([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "14685",
+            "--fps",
+            "30",
+            "--monitor",
+            "1",
+            "--data-dir",
+            r"C:\Temp\host-data",
+            "--transfers-dir",
+            r"C:\Temp\transfers",
+            "--minimized",
+            "--token",
+            "VXD-SECRET-TOKEN-DO-NOT-FORWARD",
+            "--reset-token",
+            "--post-update-wait-pid",
+            "4242",
+        ]);
+        let relaunch = build_safe_relaunch_args(&standalone);
+        assert_eq!(
+            relaunch,
+            vec![
+                OsString::from("--bind"),
+                OsString::from("127.0.0.1"),
+                OsString::from("--port"),
+                OsString::from("14685"),
+                OsString::from("--fps"),
+                OsString::from("30"),
+                OsString::from("--monitor"),
+                OsString::from("1"),
+                OsString::from("--data-dir"),
+                OsString::from(r"C:\Temp\host-data"),
+                OsString::from("--transfers-dir"),
+                OsString::from(r"C:\Temp\transfers"),
+                OsString::from("--minimized"),
+            ]
+        );
+        assert!(
+            !relaunch
+                .iter()
+                .any(|a| a.to_string_lossy().contains("SECRET")
+                    || a == "--token"
+                    || a == "--password"
+                    || a == "--reset-token"
+                    || a == "--post-update-wait-pid")
+        );
+    }
 }

@@ -78,6 +78,19 @@ pub enum UpdateUiState {
     },
 }
 
+impl UpdateUiState {
+    /// Returns the discovered release version while an update is available or in flight.
+    pub fn known_latest_version(&self) -> Option<&str> {
+        match self {
+            Self::Available { release }
+            | Self::Downloading { release, .. }
+            | Self::ReadyToInstall { release, .. }
+            | Self::Installing { release } => Some(release.version.as_str()),
+            Self::Idle | Self::Checking | Self::UpToDate { .. } | Self::Error { .. } => None,
+        }
+    }
+}
+
 /// Dedicated GPUI view entity for the live remote desktop video surface.
 /// Isolates 60 FPS framebuffer repaints from the Workbench so TopBar, Sidebar,
 /// DVR lists, and Markdown do zero layout/render work during live streaming!
@@ -1003,6 +1016,7 @@ impl VersyxDeskWorkbench {
                             || a.connected != b.connected
                             || a.headless_ready != b.headless_ready
                             || a.timeline_count != b.timeline_count
+                            || a.host_version != b.host_version
                     })
             {
                 self.sessions = next_sessions;
@@ -1095,6 +1109,9 @@ impl VersyxDeskWorkbench {
                 SessionStreamEvent::SessionUpdate { session } => {
                     if session.timeline_count != self.timeline_frames.len() {
                         need_timeline_refresh = true;
+                    }
+                    if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                        *existing = session;
                     }
                 }
                 SessionStreamEvent::ClipboardUpdate { .. } => {

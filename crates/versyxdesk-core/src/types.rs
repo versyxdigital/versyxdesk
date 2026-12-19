@@ -809,6 +809,8 @@ pub struct SessionInfo {
     pub id: String,
     pub host_id: String,
     pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
     pub protocol: HostProtocol,
     pub width: u32,
     pub height: u32,

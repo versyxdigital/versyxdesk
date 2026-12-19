@@ -6,11 +6,22 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     WindowRestored,
+    OpenUpdates,
     CopyAddress,
     CopyToken,
     OpenTransfers,
     DisconnectAll,
     Quit,
+}
+
+pub(crate) fn format_update_menu_label(available_version: Option<&str>) -> String {
+    match available_version
+        .map(|v| v.trim().trim_start_matches(['v', 'V']))
+        .filter(|v| !v.is_empty())
+    {
+        Some(ver) => format!("Update Available (v{ver})…"),
+        None => "Check for Updates…".to_string(),
+    }
 }
 
 #[derive(Clone)]
@@ -28,6 +39,7 @@ pub struct TrayHandle {
 #[cfg(target_os = "windows")]
 struct TraySharedState {
     tooltip: String,
+    available_update_version: Option<String>,
     tx: mpsc::UnboundedSender<TrayAction>,
     main_hwnd: Arc<AtomicIsize>,
     taskbar_created_msg: u32,
@@ -47,6 +59,7 @@ impl TrayHandle {
             let service_mode = Arc::new(AtomicBool::new(is_service_mode));
             let state = Arc::new(Mutex::new(TraySharedState {
                 tooltip: initial_tip,
+                available_update_version: None,
                 tx,
                 main_hwnd,
                 taskbar_created_msg: 0,
@@ -86,6 +99,22 @@ impl TrayHandle {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = enabled;
+        }
+    }
+
+    pub fn set_available_update_version(&self, version: Option<String>) {
+        #[cfg(target_os = "windows")]
+        {
+            let cleaned = version
+                .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+                .filter(|v| !v.is_empty());
+            if let Ok(mut st) = self.state.lock() {
+                st.available_update_version = cleaned;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = version;
         }
     }
 
@@ -445,7 +474,7 @@ pub fn attach_parent_console() {
 
 #[cfg(target_os = "windows")]
 mod win_tray {
-    use super::{TrayAction, TraySharedState};
+    use super::{TrayAction, TraySharedState, format_update_menu_label};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -479,6 +508,7 @@ mod win_tray {
     const MENU_OPEN_TRANSFERS: usize = 1004;
     const MENU_DISCONNECT: usize = 1005;
     const MENU_QUIT: usize = 1006;
+    const MENU_CHECK_UPDATES: usize = 1007;
 
     struct TrayContext {
         state: Arc<Mutex<TraySharedState>>,
@@ -578,6 +608,15 @@ mod win_tray {
             return;
         };
         let is_connected = ctx.connected.load(Ordering::Relaxed);
+        let update_label = ctx
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.available_update_version.clone());
+        let update_label_w: Vec<u16> = format_update_menu_label(update_label.as_deref())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Open VersyxDesk Host"));
             let _ = SetMenuDefaultItem(menu, MENU_SHOW as u32, 0);
@@ -589,6 +628,12 @@ mod win_tray {
                 MF_STRING,
                 MENU_OPEN_TRANSFERS,
                 w!("Open Transfers Folder"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_CHECK_UPDATES,
+                PCWSTR(update_label_w.as_ptr()),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let disc_flags = if is_connected {
@@ -670,6 +715,13 @@ mod win_tray {
                     let cmd = wparam.0 & 0xFFFF;
                     if cmd == MENU_SHOW {
                         unsafe { restore_main_window(ctx) };
+                        return LRESULT(0);
+                    }
+                    if cmd == MENU_CHECK_UPDATES {
+                        unsafe { restore_main_window(ctx) };
+                        if let Ok(st) = ctx.state.lock() {
+                            let _ = st.tx.send(TrayAction::OpenUpdates);
+                        }
                         return LRESULT(0);
                     }
                     let action = match cmd {
@@ -803,8 +855,8 @@ mod win_tray {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::{
-        explorer_select_raw_arg, has_registered_file_association, normalize_shell_path,
-        resolve_system_binary,
+        explorer_select_raw_arg, format_update_menu_label, has_registered_file_association,
+        normalize_shell_path, resolve_system_binary,
     };
     use std::path::Path;
 
@@ -930,5 +982,20 @@ mod tests {
             "fallback.exe",
         );
         assert_eq!(fallback, Path::new("fallback.exe"));
+    }
+
+    #[test]
+    fn format_update_menu_label_switches_between_default_and_available() {
+        assert_eq!(format_update_menu_label(None), "Check for Updates…");
+        assert_eq!(format_update_menu_label(Some("")), "Check for Updates…");
+        assert_eq!(format_update_menu_label(Some("  ")), "Check for Updates…");
+        assert_eq!(
+            format_update_menu_label(Some("0.1.5")),
+            "Update Available (v0.1.5)…"
+        );
+        assert_eq!(
+            format_update_menu_label(Some("v0.2.0")),
+            "Update Available (v0.2.0)…"
+        );
     }
 }

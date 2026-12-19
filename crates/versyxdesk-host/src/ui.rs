@@ -1,7 +1,10 @@
 use crate::ipc::{self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PermissionKind};
 use crate::service::{self, ServiceState};
 use crate::tray::{self, TrayAction, TrayHandle};
-use crate::SharedHostState;
+use crate::update_ui::{
+    self, HostInstallMode, HostUpdatePreferences, HostUpdateState, ServiceVersionMismatch,
+};
+use crate::{HostLaunchContext, SharedHostState};
 use gpui::{
     App, AppContext as _, Application, Bounds, ClipboardItem, Context, Corners, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Render,
@@ -13,16 +16,20 @@ use gpui_component::{Icon, IconName, Root, Theme, ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use versyxdesk_core::updater::{
+    self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, UpdateCheckOutcome,
+    UpdateReleaseInfo, UpdateTarget,
+};
 
-const UI_FONT: &str = "Geist";
-const MONO_FONT: &str = "Geist Mono";
+pub(crate) const UI_FONT: &str = "Geist";
+pub(crate) const MONO_FONT: &str = "Geist Mono";
 
 const CARD_WIDTH: f32 = 408.0;
-const CARD_HEIGHT: f32 = 752.0;
+const CARD_HEIGHT: f32 = 768.0;
 const TITLEBAR_HEIGHT: f32 = 40.0;
 
 // Official Versyx Digital Monochrome + Signal Palette
@@ -32,70 +39,70 @@ fn bg_app() -> Hsla {
 fn bg_topbar() -> Hsla {
     rgba(0x0d0d0dff).into()
 }
-fn bg_card() -> Hsla {
+pub(crate) fn bg_card() -> Hsla {
     rgba(0x111111ff).into()
 }
-fn bg_card_hover() -> Hsla {
+pub(crate) fn bg_card_hover() -> Hsla {
     rgba(0x171717ff).into()
 }
-fn bg_field() -> Hsla {
+pub(crate) fn bg_field() -> Hsla {
     rgba(0x090909ff).into()
 }
-fn bg_white_06() -> Hsla {
+pub(crate) fn bg_white_06() -> Hsla {
     rgba(0xffffff14).into()
 }
-fn border_hairline() -> Hsla {
+pub(crate) fn border_hairline() -> Hsla {
     rgba(0x2a2a2aff).into()
 }
-fn border_subtle() -> Hsla {
+pub(crate) fn border_subtle() -> Hsla {
     rgba(0x1e1e1eff).into()
 }
-fn text_white() -> Hsla {
+pub(crate) fn text_white() -> Hsla {
     rgba(0xf2f2f2ff).into()
 }
-fn text_primary() -> Hsla {
+pub(crate) fn text_primary() -> Hsla {
     rgba(0xecececff).into()
 }
-fn text_secondary() -> Hsla {
+pub(crate) fn text_secondary() -> Hsla {
     rgba(0xbdbdbdff).into()
 }
-fn text_muted() -> Hsla {
+pub(crate) fn text_muted() -> Hsla {
     rgba(0x9a9a9aff).into()
 }
-fn text_dim() -> Hsla {
+pub(crate) fn text_dim() -> Hsla {
     rgba(0x737373ff).into()
 }
-fn live_dot() -> Hsla {
+pub(crate) fn live_dot() -> Hsla {
     rgba(0x22c55eff).into()
 }
-fn live_text() -> Hsla {
+pub(crate) fn live_text() -> Hsla {
     rgba(0x4ade80ff).into()
 }
-fn live_bg() -> Hsla {
+pub(crate) fn live_bg() -> Hsla {
     rgba(0x0b160fff).into()
 }
-fn live_border() -> Hsla {
+pub(crate) fn live_border() -> Hsla {
     rgba(0x16a34a59).into()
 }
-fn amber_text() -> Hsla {
+pub(crate) fn amber_text() -> Hsla {
     rgba(0xfcd34dff).into()
 }
-fn amber_bg() -> Hsla {
+pub(crate) fn amber_bg() -> Hsla {
     rgba(0x1c1507ff).into()
 }
-fn amber_border() -> Hsla {
+pub(crate) fn amber_border() -> Hsla {
     rgba(0xf59e0b55).into()
 }
-fn rose_text() -> Hsla {
+pub(crate) fn rose_text() -> Hsla {
     rgba(0xfda4afff).into()
 }
-fn rose_bg() -> Hsla {
+pub(crate) fn rose_bg() -> Hsla {
     rgba(0x220c10ff).into()
 }
 fn rose_bg_hover() -> Hsla {
     rgba(0x321117ff).into()
 }
-fn rose_border() -> Hsla {
+pub(crate) fn rose_border() -> Hsla {
     rgba(0xf43f5e66).into()
 }
 
@@ -123,7 +130,7 @@ fn apply_versyx_theme(window: &mut Window, cx: &mut App) {
 }
 
 /// Official Versyx Digital isometric cube mark rendered with crisp vector geometry.
-fn render_versyx_mark(size_px: f32) -> impl IntoElement {
+pub(crate) fn render_versyx_mark(size_px: f32) -> impl IntoElement {
     canvas(
         |bounds, _window, _cx| bounds,
         move |bounds, _, window, _cx| {
@@ -330,21 +337,10 @@ fn format_install_service_args(migrate_from: Option<&Path>) -> String {
     let Some(dir) = migrate_from.filter(|p| !p.as_os_str().is_empty()) else {
         return "--install-service".to_string();
     };
-    let normalized = tray::normalize_shell_path(dir);
-    let mut cleaned = normalized.to_string_lossy().replace('"', "");
-    // Strip non-root trailing backslashes so `"<path>\"` never escapes the closing quote.
-    while cleaned.ends_with('\\') && cleaned.len() > 3 && !cleaned.ends_with(r":\") {
-        cleaned.pop();
-    }
-    // If a drive root like `C:\` still ends with `\`, double trailing backslashes per
-    // Windows `CommandLineToArgvW` quoting rules so the closing quote stays a delimiter.
-    if cleaned.ends_with('\\') {
-        let trailing = cleaned.bytes().rev().take_while(|&b| b == b'\\').count();
-        for _ in 0..trailing {
-            cleaned.push('\\');
-        }
-    }
-    format!("--install-service --migrate-from \"{cleaned}\"")
+    format!(
+        "--install-service --migrate-from {}",
+        service::quote_windows_shell_path(dir)
+    )
 }
 
 fn classify_remote_log_open_error(svc_state: ServiceState, open_err: &std::io::Error) -> String {
@@ -390,12 +386,18 @@ impl HostBackend {
     }
 }
 
-struct HostCardView {
+enum ServicePostUpdateOutcome {
+    QuitAfterRelaunch,
+    StayOpenUpdated,
+    StayOpenSaveOnly(InstallEligibility),
+}
+
+pub(crate) struct HostCardView {
     backend: HostBackend,
-    snapshot: HostSnapshot,
+    pub(crate) snapshot: HostSnapshot,
     snapshot_at: Instant,
     service_state: ServiceState,
-    service_busy: Option<&'static str>,
+    pub(crate) service_busy: Option<&'static str>,
     log_opening: bool,
     ipc_poller_started: bool,
 
@@ -403,6 +405,21 @@ struct HostCardView {
     hwnd: Arc<AtomicIsize>,
     quitting: Arc<AtomicBool>,
     hidden_in_tray: Arc<AtomicBool>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    launch_ctx: HostLaunchContext,
+
+    pub(crate) update_prefs: HostUpdatePreferences,
+    pub(crate) update_state: HostUpdateState,
+    pub(crate) update_overlay_open: bool,
+    pub(crate) install_eligibility: Option<InstallEligibility>,
+    pub(crate) running_from_install_exe: Option<bool>,
+    update_etag: Option<String>,
+    update_cached_release: Option<UpdateReleaseInfo>,
+    update_check_generation: u64,
+    update_download_generation: u64,
+    update_download_abort: Option<tokio::task::AbortHandle>,
+    prefs_save_gen: u64,
+    prefs_save_lock: Arc<Mutex<u64>>,
 
     show_token: bool,
     copied: Option<(CopiedField, Instant)>,
@@ -419,6 +436,8 @@ impl HostCardView {
         hwnd: Arc<AtomicIsize>,
         quitting: Arc<AtomicBool>,
         hidden_in_tray: Arc<AtomicBool>,
+        tokio_rt: Arc<tokio::runtime::Runtime>,
+        launch_ctx: HostLaunchContext,
         cx: &mut Context<Self>,
     ) -> Self {
         let is_remote = backend.is_remote();
@@ -477,6 +496,30 @@ impl HostCardView {
         })
         .detach();
 
+        // Task 4: Quiet startup update check (~2s) + 24-hour periodic re-check reusing cached ETag
+        let weak_upd = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            loop {
+                let keep_going = weak_upd.update(cx, |this, cx| {
+                    if this.update_prefs.check_on_launch
+                        && !updater::startup_update_check_disabled()
+                    {
+                        this.check_for_updates(false, cx);
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(24 * 60 * 60))
+                    .await;
+            }
+        })
+        .detach();
+
+        let is_post_update = launch_ctx.is_post_update;
+        let update_prefs = update_ui::load_update_prefs(&launch_ctx.data_dir);
         let mut view = Self {
             backend,
             snapshot: initial_snapshot,
@@ -489,15 +532,42 @@ impl HostCardView {
             hwnd,
             quitting,
             hidden_in_tray,
+            tokio_rt,
+            launch_ctx,
+            update_prefs,
+            update_state: HostUpdateState::Idle,
+            update_overlay_open: false,
+            install_eligibility: None,
+            running_from_install_exe: None,
+            update_etag: None,
+            update_cached_release: None,
+            update_check_generation: 0,
+            update_download_generation: 0,
+            update_download_abort: None,
+            prefs_save_gen: 0,
+            prefs_save_lock: Arc::new(Mutex::new(0)),
             show_token: false,
             copied: None,
-            toast: None,
+            toast: if is_post_update {
+                Some(ToastMsg {
+                    text: format!(
+                        "Updated VersyxDesk Host to v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    is_warn: false,
+                    expires_at: Instant::now() + Duration::from_secs(4),
+                })
+            } else {
+                None
+            },
         };
 
         if is_remote {
             view.ensure_ipc_poller(cx);
         }
+        view.refresh_install_eligibility_async(cx);
         view.update_tray_tooltip();
+        view.sync_tray_update_status();
         view
     }
 
@@ -601,6 +671,14 @@ impl HostCardView {
     }
 
     fn quit_or_close_card(&mut self, cx: &mut Context<Self>) {
+        if self.is_installing_update() {
+            self.show_toast(
+                "Update in progress — please wait until installation finishes",
+                true,
+                cx,
+            );
+            return;
+        }
         self.quitting.store(true, Ordering::SeqCst);
         if let HostBackend::Local(ref shared) = self.backend {
             shared.request_shutdown();
@@ -641,6 +719,30 @@ impl HostCardView {
     fn apply_snapshot(&mut self, snapshot: HostSnapshot, cx: &mut Context<Self>) {
         self.snapshot = snapshot;
         self.snapshot_at = Instant::now();
+        // If an update was previously advertised or staged and the running service/card now
+        // satisfies it (e.g., upgraded via CLI or the mismatch banner), clear the stale state.
+        let satisfied_version = match &self.update_state {
+            HostUpdateState::Available { release }
+            | HostUpdateState::ReadyToInstall { release, .. } => {
+                if let (Some(rel_ver), Some(eff_ver)) = (
+                    SemVer::parse(&release.version),
+                    SemVer::parse(&self.effective_version()),
+                ) && rel_ver <= eff_ver
+                {
+                    Some(release.version.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(latest) = satisfied_version {
+            self.update_cached_release = None;
+            self.update_state = HostUpdateState::UpToDate {
+                latest_version: Some(latest),
+            };
+            self.sync_tray_update_status();
+        }
         self.update_tray_tooltip();
         if !self.hidden_in_tray.load(Ordering::Relaxed) {
             cx.notify();
@@ -837,19 +939,38 @@ impl HostCardView {
     }
 
     /// Launches the elevated `--install-service` UAC flow and seamlessly transitions this open
-    /// Host Card from Standalone User Mode into `SYSTEM` Service Controller Mode once started.
-    fn trigger_install_service(&mut self, cx: &mut Context<Self>) {
-        if self.service_busy.is_some() {
+    /// Host Card from Standalone User Mode into `SYSTEM` Service Controller Mode once started
+    /// (or upgrades an out-of-date `SYSTEM` service in place to match this Host Card binary).
+    pub(crate) fn trigger_install_service(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy.is_some() || self.is_installing_update() {
+            if self.is_installing_update() {
+                self.show_toast("Wait for the active update to finish", true, cx);
+            }
             return;
         }
         let local_shared = match &self.backend {
             HostBackend::Local(shared) => Some(shared.clone()),
             HostBackend::RemoteIpc { .. } => None,
         };
+        let expect_card_version = self.backend.is_remote()
+            && !self.backend.is_unreachable()
+            && self.snapshot.host_version != env!("CARGO_PKG_VERSION");
         let args = format_install_service_args(local_shared.as_ref().map(|s| s.data_dir.as_path()));
 
-        self.service_busy = Some("Installing service...");
-        self.show_toast("Approve UAC prompt to install SYSTEM service", false, cx);
+        self.service_busy = Some(if expect_card_version {
+            "Upgrading service..."
+        } else {
+            "Installing service..."
+        });
+        self.show_toast(
+            if expect_card_version {
+                "Approve UAC prompt to upgrade SYSTEM service"
+            } else {
+                "Approve UAC prompt to install SYSTEM service"
+            },
+            false,
+            cx,
+        );
 
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -860,7 +981,14 @@ impl HostCardView {
             if let Err(err) = launch_res {
                 let msg = match err {
                     service::ElevatedLaunchError::Cancelled => {
-                        "Service install cancelled (UAC declined)".to_string()
+                        if expect_card_version {
+                            "Service upgrade cancelled (UAC declined)".to_string()
+                        } else {
+                            "Service install cancelled (UAC declined)".to_string()
+                        }
+                    }
+                    service::ElevatedLaunchError::TimedOut => {
+                        "Elevated service installer timed out".to_string()
                     }
                     service::ElevatedLaunchError::Failed(detail) => {
                         format!("Could not launch elevated installer: {detail}")
@@ -900,6 +1028,11 @@ impl HostCardView {
                         .spawn(async { ipc::probe_service_ipc() })
                         .await
                     {
+                        if expect_card_version
+                            && snap.host_version != env!("CARGO_PKG_VERSION")
+                        {
+                            continue;
+                        }
                         let _ = weak.update(cx, |this, cx| {
                             this.service_busy = None;
                             this.service_state = ServiceState::Running;
@@ -907,11 +1040,22 @@ impl HostCardView {
                             this.tray.set_service_mode(true);
                             this.apply_snapshot(snap, cx);
                             this.ensure_ipc_poller(cx);
-                            this.show_toast(
-                                "SYSTEM service active — UAC & Lock Screen enabled",
-                                false,
-                                cx,
-                            );
+                            if expect_card_version {
+                                this.show_toast(
+                                    format!(
+                                        "SYSTEM service upgraded to v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                            } else {
+                                this.show_toast(
+                                    "SYSTEM service active — UAC & Lock Screen enabled",
+                                    false,
+                                    cx,
+                                );
+                            }
                         });
                         return;
                     }
@@ -930,6 +1074,9 @@ impl HostCardView {
                     this.tray.set_service_mode(true);
                     this.ensure_ipc_poller(cx);
                     this.show_toast("Service installed — waiting for worker...", true, cx);
+                } else if expect_card_version {
+                    this.refresh_remote_now(cx);
+                    this.show_toast("Service upgrade timed out waiting for worker", true, cx);
                 } else {
                     this.show_toast("Service install cancelled or timed out", true, cx);
                 }
@@ -939,7 +1086,10 @@ impl HostCardView {
     }
 
     fn trigger_start_service(&mut self, cx: &mut Context<Self>) {
-        if self.service_busy.is_some() {
+        if self.service_busy.is_some() || self.is_installing_update() {
+            if self.is_installing_update() {
+                self.show_toast("Wait for the active update to finish", true, cx);
+            }
             return;
         }
         self.service_busy = Some("Starting service...");
@@ -955,6 +1105,9 @@ impl HostCardView {
                 let msg = match err {
                     service::ElevatedLaunchError::Cancelled => {
                         "Service start cancelled (UAC declined)".to_string()
+                    }
+                    service::ElevatedLaunchError::TimedOut => {
+                        "Elevated service starter timed out".to_string()
                     }
                     service::ElevatedLaunchError::Failed(detail) => {
                         format!("Could not launch elevated service starter: {detail}")
@@ -1001,7 +1154,10 @@ impl HostCardView {
     }
 
     fn trigger_uninstall_service(&mut self, cx: &mut Context<Self>) {
-        if self.service_busy.is_some() {
+        if self.service_busy.is_some() || self.is_installing_update() {
+            if self.is_installing_update() {
+                self.show_toast("Wait for the active update to finish", true, cx);
+            }
             return;
         }
         self.service_busy = Some("Uninstalling...");
@@ -1019,6 +1175,9 @@ impl HostCardView {
                 let msg = match err {
                     service::ElevatedLaunchError::Cancelled => {
                         "Service uninstall cancelled (UAC declined)".to_string()
+                    }
+                    service::ElevatedLaunchError::TimedOut => {
+                        "Elevated service uninstaller timed out".to_string()
                     }
                     service::ElevatedLaunchError::Failed(detail) => {
                         format!("Could not launch elevated uninstaller: {detail}")
@@ -1248,9 +1407,910 @@ impl HostCardView {
         .detach();
     }
 
+    // ==================== Host Update Lifecycle ====================
+
+    pub(crate) fn is_service_mode(&self) -> bool {
+        self.snapshot.running_as_service || self.backend.is_remote()
+    }
+
+    pub(crate) fn is_service_reachable(&self) -> bool {
+        self.is_service_mode() && !self.backend.is_unreachable()
+    }
+
+    pub(crate) fn is_installing_update(&self) -> bool {
+        matches!(self.update_state, HostUpdateState::Installing { .. })
+    }
+
+    pub(crate) fn service_version_mismatch(&self) -> Option<ServiceVersionMismatch> {
+        update_ui::detect_service_version_mismatch(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn effective_version(&self) -> String {
+        update_ui::effective_current_version(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn has_visible_update_indicator(&self) -> bool {
+        match &self.update_state {
+            HostUpdateState::Available { release } => {
+                !self.update_prefs.is_version_skipped(&release.version)
+            }
+            HostUpdateState::ReadyToInstall { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn sync_tray_update_status(&self) {
+        let ver = match &self.update_state {
+            HostUpdateState::Available { release }
+                if !self.update_prefs.is_version_skipped(&release.version) =>
+            {
+                Some(release.version.clone())
+            }
+            HostUpdateState::ReadyToInstall { release, .. } => Some(release.version.clone()),
+            _ => None,
+        };
+        self.tray.set_available_update_version(ver);
+    }
+
+    fn persist_update_prefs_async(&mut self, cx: &mut Context<Self>) {
+        self.prefs_save_gen = self.prefs_save_gen.wrapping_add(1);
+        let save_gen = self.prefs_save_gen;
+        let prefs = self.update_prefs.clone();
+        let path = update_ui::ui_prefs_path_for(&self.launch_ctx.data_dir);
+        let lock = self.prefs_save_lock.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    let Ok(mut last_gen) = lock.lock() else {
+                        return;
+                    };
+                    if save_gen < *last_gen {
+                        return;
+                    }
+                    if let Err(err) = update_ui::save_update_prefs_to(&path, &prefs) {
+                        tracing::warn!("Failed saving Host Card UI preferences: {err}");
+                    } else {
+                        *last_gen = save_gen;
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn refresh_install_eligibility_async(&self, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (eligibility, running_from_install_exe) = cx
+                .background_executor()
+                .spawn(async move {
+                    let elig = updater::current_install_eligibility();
+                    let install_exe = service::service_install_exe_path();
+                    let from_install = std::env::current_exe()
+                        .ok()
+                        .is_some_and(|cur| update_ui::paths_refer_to_same_file(&cur, &install_exe));
+                    (elig, from_install)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let mut changed = false;
+                if this.install_eligibility.as_ref() != Some(&eligibility) {
+                    this.install_eligibility = Some(eligibility);
+                    changed = true;
+                }
+                if this.running_from_install_exe != Some(running_from_install_exe) {
+                    this.running_from_install_exe = Some(running_from_install_exe);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_update_overlay(&mut self, cx: &mut Context<Self>) {
+        self.update_overlay_open = true;
+        self.refresh_install_eligibility_async(cx);
+
+        let should_check = match &self.update_state {
+            HostUpdateState::Checking
+            | HostUpdateState::Downloading { .. }
+            | HostUpdateState::ReadyToInstall { .. }
+            | HostUpdateState::Installing { .. } => false,
+            HostUpdateState::Available { release } => {
+                self.update_prefs.is_version_skipped(&release.version)
+            }
+            HostUpdateState::Idle
+            | HostUpdateState::UpToDate { .. }
+            | HostUpdateState::Error { .. } => true,
+        };
+
+        if should_check {
+            self.check_for_updates(true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_update_overlay(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, HostUpdateState::Installing { .. }) {
+            return;
+        }
+        self.update_overlay_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            HostUpdateState::Downloading { .. } | HostUpdateState::Installing { .. }
+        ) {
+            if manual {
+                self.update_overlay_open = true;
+                cx.notify();
+            }
+            return;
+        }
+        if !manual
+            && matches!(
+                self.update_state,
+                HostUpdateState::Checking | HostUpdateState::ReadyToInstall { .. }
+            )
+        {
+            return;
+        }
+
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let check_gen = self.update_check_generation;
+        if manual {
+            self.update_overlay_open = true;
+            self.update_state = HostUpdateState::Checking;
+            cx.notify();
+        } else if matches!(self.update_state, HostUpdateState::Idle) {
+            self.update_state = HostUpdateState::Checking;
+        }
+
+        let rt = self.tokio_rt.clone();
+        let effective_ver = self.effective_version();
+        let cached_etag = self.update_etag.clone();
+        let cached_release = self.update_cached_release.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    updater::check_for_update(
+                        UpdateTarget::Host,
+                        &effective_ver,
+                        cached_etag.as_deref(),
+                        cached_release.as_ref(),
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Update check task failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.update_check_generation != check_gen {
+                    return;
+                }
+                if matches!(
+                    this.update_state,
+                    HostUpdateState::Downloading { .. }
+                        | HostUpdateState::ReadyToInstall { .. }
+                        | HostUpdateState::Installing { .. }
+                ) {
+                    return;
+                }
+                match res {
+                    Ok(check_res) => {
+                        this.update_etag = check_res.etag;
+                        match check_res.outcome {
+                            UpdateCheckOutcome::UpToDate { latest_version, .. } => {
+                                this.update_cached_release = None;
+                                this.update_state = HostUpdateState::UpToDate { latest_version };
+                            }
+                            UpdateCheckOutcome::UpdateAvailable(release) => {
+                                this.update_cached_release = Some(release.clone());
+                                this.update_state = HostUpdateState::Available { release };
+                            }
+                        }
+                        this.sync_tray_update_status();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if manual || this.update_overlay_open {
+                            this.update_state = HostUpdateState::Error {
+                                message: err,
+                                release: None,
+                            };
+                        } else {
+                            tracing::debug!("Silent Host update check failed: {err}");
+                            if matches!(this.update_state, HostUpdateState::Checking) {
+                                this.update_state = HostUpdateState::Idle;
+                            }
+                        }
+                        this.sync_tray_update_status();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_update_download(&mut self, save_only: bool, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            HostUpdateState::Available { release } => release.clone(),
+            HostUpdateState::Error {
+                release: Some(release),
+                ..
+            } => release.clone(),
+            _ => match self.update_cached_release.clone() {
+                Some(r) => r,
+                None => return,
+            },
+        };
+
+        if self.update_prefs.is_version_skipped(&release.version) {
+            self.update_prefs.set_skipped_version(None);
+            self.persist_update_prefs_async(cx);
+        }
+
+        if let Some(prev_abort) = self.update_download_abort.take() {
+            prev_abort.abort();
+        }
+        // Invalidate any in-flight background check so it cannot overwrite state after Cancel/Error.
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        let dl_gen = self.update_download_generation;
+
+        let initial_progress = DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+            stage: DownloadStage::FetchingChecksums,
+        };
+        self.update_state = HostUpdateState::Downloading {
+            release: release.clone(),
+            progress: initial_progress,
+            save_only,
+        };
+        self.sync_tray_update_status();
+        cx.notify();
+
+        let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(initial_progress);
+        let rt = self.tokio_rt.clone();
+        let release_for_dl = release.clone();
+        let staging_data_dir = update_ui::resolve_user_data_dir(&self.launch_ctx.data_dir);
+        let join_handle = rt.spawn(async move {
+            updater::download_and_verify_update_in_dir(
+                &release_for_dl,
+                UpdateTarget::Host,
+                &staging_data_dir,
+                move |p| {
+                    progress_tx.send_replace(p);
+                },
+            )
+            .await
+        });
+        self.update_download_abort = Some(join_handle.abort_handle());
+
+        let weak_prog = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            while progress_rx.changed().await.is_ok() {
+                let next = *progress_rx.borrow_and_update();
+                let keep_going = weak_prog
+                    .update(cx, |this, cx| {
+                        if this.update_download_generation != dl_gen {
+                            return false;
+                        }
+                        if let HostUpdateState::Downloading { progress, .. } =
+                            &mut this.update_state
+                        {
+                            *progress = next;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let weak_done = cx.entity().downgrade();
+        let release_for_done = release;
+        cx.spawn(async move |_, cx| {
+            let res = join_handle.await;
+            let _ = weak_done.update(cx, |this, cx| {
+                if this.update_download_generation != dl_gen {
+                    return;
+                }
+                this.update_download_abort = None;
+                match res {
+                    Ok(Ok(staged)) => {
+                        this.update_state = HostUpdateState::ReadyToInstall {
+                            release: release_for_done,
+                            staged,
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        this.update_state = HostUpdateState::Error {
+                            message: err,
+                            release: Some(release_for_done),
+                        };
+                    }
+                    Err(join_err) if join_err.is_cancelled() => {}
+                    Err(join_err) => {
+                        this.update_state = HostUpdateState::Error {
+                            message: format!("Update download task failed: {join_err}"),
+                            release: Some(release_for_done),
+                        };
+                    }
+                }
+                this.sync_tray_update_status();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        if let Some(abort) = self.update_download_abort.take() {
+            abort.abort();
+        }
+        let release = match &self.update_state {
+            HostUpdateState::Downloading { release, .. } => Some(release.clone()),
+            _ => self.update_cached_release.clone(),
+        };
+        if let Some(release) = release {
+            self.update_state = HostUpdateState::Available { release };
+        } else {
+            self.update_state = HostUpdateState::Idle;
+        }
+        self.sync_tray_update_status();
+        cx.notify();
+    }
+
+    pub(crate) fn retry_from_update_error(&mut self, cx: &mut Context<Self>) {
+        let failed_release = match &self.update_state {
+            HostUpdateState::Error { release, .. } => release.clone(),
+            _ => None,
+        };
+        if let Some(ref rel) = failed_release {
+            let mode = update_ui::resolve_install_mode(
+                self.is_service_mode(),
+                self.is_service_reachable(),
+                &self.snapshot.host_version,
+                Some(rel.version.as_str()),
+                self.running_from_install_exe,
+                self.install_eligibility.as_ref(),
+            );
+            if mode == HostInstallMode::ServiceCardRelaunchOnly {
+                self.relaunch_installed_card(cx);
+                return;
+            }
+            let save_only = mode == HostInstallMode::SaveOnly;
+            self.start_update_download(save_only, cx);
+        } else {
+            self.check_for_updates(true, cx);
+        }
+    }
+
+    /// Relaunches the already-updated `%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe` binary
+    /// directly without re-downloading when the `SYSTEM` service was updated externally while this
+    /// Host Card remained open.
+    pub(crate) fn relaunch_installed_card(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy.is_some() || self.is_installing_update() {
+            return;
+        }
+        let release = match &self.update_state {
+            HostUpdateState::Available { release }
+            | HostUpdateState::ReadyToInstall { release, .. } => release.clone(),
+            HostUpdateState::Error {
+                release: Some(release),
+                ..
+            } => release.clone(),
+            _ => match self.update_cached_release.clone() {
+                Some(r) => r,
+                None => return,
+            },
+        };
+
+        self.update_state = HostUpdateState::Installing {
+            release: release.clone(),
+            stage_label: "Restarting Host Card…".to_string(),
+        };
+        self.sync_tray_update_status();
+        cx.notify();
+
+        let relaunch_args = update_ui::build_relaunch_args(
+            &self.launch_ctx.relaunch_args,
+            self.hidden_in_tray.load(Ordering::Relaxed),
+        );
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let install_exe = service::service_install_exe_path();
+                    updater::relaunch_executable_after_update(&install_exe, &relaunch_args)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.quitting.store(true, Ordering::SeqCst);
+                    this.tray.shutdown();
+                    cx.quit();
+                }
+                Err(err) => {
+                    this.update_state = HostUpdateState::Error {
+                        message: format!("Failed restarting Host Card: {err}"),
+                        release: Some(release),
+                    };
+                    this.sync_tray_update_status();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn skip_available_update(&mut self, cx: &mut Context<Self>) {
+        let version = match &self.update_state {
+            HostUpdateState::Available { release }
+            | HostUpdateState::ReadyToInstall { release, .. } => release.version.clone(),
+            _ => return,
+        };
+        self.update_prefs.set_skipped_version(Some(version.clone()));
+        self.persist_update_prefs_async(cx);
+        self.update_overlay_open = false;
+        self.sync_tray_update_status();
+        self.show_toast(
+            format!("Skipped v{version} — click version pill anytime to check again"),
+            false,
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_check_on_launch(&mut self, cx: &mut Context<Self>) {
+        self.update_prefs.check_on_launch = !self.update_prefs.check_on_launch;
+        self.persist_update_prefs_async(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_verified_update_as(&mut self, cx: &mut Context<Self>) {
+        let HostUpdateState::ReadyToInstall { release, staged } = &self.update_state else {
+            return;
+        };
+        let staged = staged.clone();
+        let default_name = format!("VersyxDesk-Host-v{}.exe", release.version);
+        let default_dir = std::env::var_os("USERPROFILE")
+            .map(|p| {
+                let base = PathBuf::from(p);
+                let downloads = base.join("Downloads");
+                if downloads.is_dir() {
+                    downloads
+                } else {
+                    base.join("Desktop")
+                }
+            })
+            .filter(|p| p.is_dir())
+            .unwrap_or_default();
+
+        let prompt_rx = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(dest_path))) = prompt_rx.await else {
+                return;
+            };
+            let copy_dest = dest_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::copy_verified_update_to_destination(&staged, &copy_dest)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(()) => this.show_toast(
+                    format!("Saved verified EXE to {}", dest_path.display()),
+                    false,
+                    cx,
+                ),
+                Err(err) => this.show_toast(err, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_staged_update(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy.is_some() {
+            self.show_toast("Wait for the active service operation to finish", true, cx);
+            return;
+        }
+        let HostUpdateState::ReadyToInstall { release, staged } = &self.update_state else {
+            return;
+        };
+        let release = release.clone();
+        let staged = staged.clone();
+
+        if self.is_service_mode() {
+            // If the SYSTEM service is already at or above `release.version` (only the Host Card
+            // binary is behind), skip `--update-service` to avoid anti-downgrade `INVALID_REQUEST`
+            // and update only the Host Card cleanly without UAC.
+            if update_ui::service_already_at_or_above(
+                true,
+                self.is_service_reachable(),
+                &self.snapshot.host_version,
+                &release.version,
+            ) {
+                self.update_state = HostUpdateState::Installing {
+                    release: release.clone(),
+                    stage_label: "Updating Host Card…".to_string(),
+                };
+                self.sync_tray_update_status();
+                cx.notify();
+
+                let relaunch_args = update_ui::build_relaunch_args(
+                    &self.launch_ctx.relaunch_args,
+                    self.hidden_in_tray.load(Ordering::Relaxed),
+                );
+                let staged_for_swap = staged.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let card_res: Result<ServicePostUpdateOutcome, String> = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let install_exe = service::service_install_exe_path();
+                            let current_exe = std::env::current_exe().map_err(|e| {
+                                format!("Failed resolving current executable path: {e}")
+                            })?;
+                            if update_ui::paths_refer_to_same_file(&current_exe, &install_exe) {
+                                updater::relaunch_executable_after_update(
+                                    &install_exe,
+                                    &relaunch_args,
+                                )?;
+                                return Ok(ServicePostUpdateOutcome::QuitAfterRelaunch);
+                            }
+                            let elig = updater::check_install_eligibility(&current_exe);
+                            if elig.is_supported() {
+                                updater::apply_staged_update_and_relaunch_with_args(
+                                    &staged_for_swap,
+                                    &relaunch_args,
+                                )?;
+                                Ok(ServicePostUpdateOutcome::QuitAfterRelaunch)
+                            } else {
+                                Ok(ServicePostUpdateOutcome::StayOpenSaveOnly(elig))
+                            }
+                        })
+                        .await;
+
+                    let _ = weak.update(cx, |this, cx| match card_res {
+                        Ok(ServicePostUpdateOutcome::QuitAfterRelaunch) => {
+                            this.quitting.store(true, Ordering::SeqCst);
+                            this.tray.shutdown();
+                            cx.quit();
+                        }
+                        Ok(ServicePostUpdateOutcome::StayOpenSaveOnly(elig)) => {
+                            this.install_eligibility = Some(elig);
+                            this.running_from_install_exe = Some(false);
+                            this.update_state = HostUpdateState::ReadyToInstall { release, staged };
+                            this.sync_tray_update_status();
+                            this.show_toast(
+                                "In-place Host Card swap unavailable here — save the verified EXE instead",
+                                true,
+                                cx,
+                            );
+                        }
+                        Ok(ServicePostUpdateOutcome::StayOpenUpdated) => {
+                            this.update_cached_release = None;
+                            this.update_state = HostUpdateState::UpToDate {
+                                latest_version: Some(release.version.clone()),
+                            };
+                            this.update_overlay_open = false;
+                            this.sync_tray_update_status();
+                            this.refresh_remote_now(cx);
+                        }
+                        Err(err) => {
+                            this.update_state = HostUpdateState::Error {
+                                message: format!("Host Card update failed: {err}"),
+                                release: Some(release),
+                            };
+                            this.sync_tray_update_status();
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+
+            let args = match service::format_update_service_args(
+                &release.version,
+                &staged.staged_path,
+                &staged.sha256_hex,
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    self.update_state = HostUpdateState::Error {
+                        message: err,
+                        release: Some(release),
+                    };
+                    self.sync_tray_update_status();
+                    cx.notify();
+                    return;
+                }
+            };
+
+            let snapshot_host_version = self.snapshot.host_version.clone();
+            self.update_state = HostUpdateState::Installing {
+                release: release.clone(),
+                stage_label: "Approve UAC prompt to update SYSTEM service…".to_string(),
+            };
+            self.sync_tray_update_status();
+            cx.notify();
+
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let elevated_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let install_exe = service::service_install_exe_path();
+                        let current_exe = std::env::current_exe().map_err(|e| {
+                            service::ElevatedLaunchError::Failed(format!(
+                                "Failed resolving current executable path: {e}"
+                            ))
+                        })?;
+                        let running_from_install_exe =
+                            update_ui::paths_refer_to_same_file(&current_exe, &install_exe);
+                        let elevated_exe = update_ui::select_elevated_service_updater_exe(
+                            &install_exe,
+                            install_exe.is_file(),
+                            &snapshot_host_version,
+                            &current_exe,
+                        );
+                        let code = service::launch_elevated_exe_and_wait_sync(
+                            &elevated_exe,
+                            args,
+                            Duration::from_secs(90),
+                        )?;
+                        Ok::<_, service::ElevatedLaunchError>((
+                            code,
+                            install_exe,
+                            current_exe,
+                            running_from_install_exe,
+                        ))
+                    })
+                    .await;
+
+                match elevated_res {
+                    Err(service::ElevatedLaunchError::Cancelled) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.update_state = HostUpdateState::ReadyToInstall { release, staged };
+                            this.sync_tray_update_status();
+                            this.show_toast(
+                                "Service update cancelled (UAC declined)",
+                                true,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(service::ElevatedLaunchError::TimedOut) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.update_state = HostUpdateState::Error {
+                                message: "Elevated service updater timed out waiting for completion"
+                                    .to_string(),
+                                release: Some(release),
+                            };
+                            this.sync_tray_update_status();
+                            cx.notify();
+                        });
+                    }
+                    Err(service::ElevatedLaunchError::Failed(detail)) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.update_state = HostUpdateState::Error {
+                                message: detail,
+                                release: Some(release),
+                            };
+                            this.sync_tray_update_status();
+                            cx.notify();
+                        });
+                    }
+                    Ok((
+                        service::update_exit::SUCCESS,
+                        install_exe,
+                        current_exe,
+                        running_from_install_exe,
+                    )) => {
+                        let Ok(relaunch_args) = weak.update(cx, |this, cx| {
+                            this.update_state = HostUpdateState::Installing {
+                                release: release.clone(),
+                                stage_label: "Finalizing updated Host Card…".to_string(),
+                            };
+                            cx.notify();
+                            update_ui::build_relaunch_args(
+                                &this.launch_ctx.relaunch_args,
+                                this.hidden_in_tray.load(Ordering::Relaxed),
+                            )
+                        }) else {
+                            return;
+                        };
+
+                        let post_res: Result<ServicePostUpdateOutcome, String> = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if running_from_install_exe {
+                                    updater::relaunch_executable_after_update(
+                                        &install_exe,
+                                        &relaunch_args,
+                                    )?;
+                                    Ok(ServicePostUpdateOutcome::QuitAfterRelaunch)
+                                } else if updater::check_install_eligibility(&current_exe)
+                                    .is_supported()
+                                {
+                                    updater::apply_staged_update_and_relaunch_with_args(
+                                        &staged,
+                                        &relaunch_args,
+                                    )?;
+                                    Ok(ServicePostUpdateOutcome::QuitAfterRelaunch)
+                                } else {
+                                    Ok(ServicePostUpdateOutcome::StayOpenUpdated)
+                                }
+                            })
+                            .await;
+
+                        let _ = weak.update(cx, |this, cx| match post_res {
+                            Ok(ServicePostUpdateOutcome::QuitAfterRelaunch) => {
+                                this.quitting.store(true, Ordering::SeqCst);
+                                this.tray.shutdown();
+                                cx.quit();
+                            }
+                            Ok(
+                                ServicePostUpdateOutcome::StayOpenUpdated
+                                | ServicePostUpdateOutcome::StayOpenSaveOnly(_),
+                            ) => {
+                                this.update_cached_release = None;
+                                this.update_state = HostUpdateState::UpToDate {
+                                    latest_version: Some(release.version.clone()),
+                                };
+                                this.update_overlay_open = false;
+                                this.sync_tray_update_status();
+                                this.refresh_remote_now(cx);
+                                this.show_toast(
+                                    format!("SYSTEM service updated to v{}", release.version),
+                                    false,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                this.update_cached_release = None;
+                                this.refresh_remote_now(cx);
+                                this.update_state = HostUpdateState::Error {
+                                    message: format!(
+                                        "SYSTEM service updated to v{}, but Host Card restart failed: {err}",
+                                        release.version
+                                    ),
+                                    release: None,
+                                };
+                                this.sync_tray_update_status();
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Ok((code, ..)) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.update_state = HostUpdateState::Error {
+                                message: service::update_exit::describe(code).to_string(),
+                                release: Some(release),
+                            };
+                            this.sync_tray_update_status();
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+
+        // Standalone Mode (`HostBackend::Local`)
+        let HostBackend::Local(shared) = &self.backend else {
+            return;
+        };
+        let shared = shared.clone();
+
+        self.update_state = HostUpdateState::Installing {
+            release: release.clone(),
+            stage_label: "Verifying staged package…".to_string(),
+        };
+        self.sync_tray_update_status();
+        cx.notify();
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let preflight_staged = staged.clone();
+            let preflight_res = cx
+                .background_executor()
+                .spawn(async move { updater::preflight_staged_update(&preflight_staged) })
+                .await;
+            if let Err(err) = preflight_res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.update_state = HostUpdateState::Error {
+                        message: err,
+                        release: Some(release),
+                    };
+                    this.sync_tray_update_status();
+                    cx.notify();
+                });
+                return;
+            }
+
+            let Ok(relaunch_args) = weak.update(cx, |this, cx| {
+                this.update_state = HostUpdateState::Installing {
+                    release: release.clone(),
+                    stage_label: "Replacing executable and restarting…".to_string(),
+                };
+                cx.notify();
+                update_ui::build_relaunch_args(
+                    &this.launch_ctx.relaunch_args,
+                    this.hidden_in_tray.load(Ordering::Relaxed),
+                )
+            }) else {
+                return;
+            };
+
+            let swap_res = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::apply_staged_update_and_relaunch_with_args(&staged, &relaunch_args)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| match swap_res {
+                Ok(()) => {
+                    // Only shut down the live TCP server & clipboard thread once the replacement
+                    // EXE has already been swapped and spawned (the new process waits for our PID
+                    // via `--post-update-wait-pid` before binding the port).
+                    shared.request_shutdown();
+                    this.quitting.store(true, Ordering::SeqCst);
+                    this.tray.shutdown();
+                    cx.quit();
+                }
+                Err(err) => {
+                    this.update_state = HostUpdateState::Error {
+                        message: err,
+                        release: Some(release),
+                    };
+                    this.sync_tray_update_status();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn handle_tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
         match action {
             TrayAction::WindowRestored => self.on_restored_from_tray(cx),
+            TrayAction::OpenUpdates => self.open_update_overlay(cx),
             TrayAction::CopyAddress => {
                 let addr = self.snapshot.connect_address();
                 self.copy_field(CopiedField::Address, addr, "host address", cx);
@@ -1289,9 +2349,10 @@ impl HostCardView {
 }
 
 impl Render for HostCardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unreachable = self.backend.is_unreachable();
-        let is_service = self.snapshot.running_as_service || self.backend.is_remote();
+        let is_service = self.is_service_mode();
+        let has_update_dot = self.has_visible_update_indicator();
         let on_secure_desktop = self
             .snapshot
             .active_desktop
@@ -1360,7 +2421,7 @@ impl Render for HostCardView {
                     .justify_between()
                     .child(
                         div()
-                            .flex_1()
+                            .flex_none()
                             .h_full()
                             .pl(px(12.))
                             .flex()
@@ -1376,6 +2437,69 @@ impl Render for HostCardView {
                                     .child("VersyxDesk Host"),
                             )
                             .child(div().size(px(7.)).rounded_full().bg(title_dot)),
+                    )
+                    // Flexible empty drag spacer (WindowControlArea::Drag NEVER wraps interactive buttons)
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(8.))
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    // Clickable version pill outside WindowControlArea::Drag
+                    .child(
+                        div()
+                            .id("host-version-pill")
+                            .flex_none()
+                            .mr(px(6.))
+                            .h(px(22.))
+                            .px(px(7.))
+                            .rounded(px(6.))
+                            .bg(if has_update_dot {
+                                live_bg()
+                            } else {
+                                bg_field()
+                            })
+                            .border_1()
+                            .border_color(if has_update_dot {
+                                live_border()
+                            } else {
+                                border_subtle()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(if has_update_dot {
+                                    rgba(0x102116ff).into()
+                                } else {
+                                    bg_card_hover()
+                                })
+                                .border_color(if has_update_dot {
+                                    live_border()
+                                } else {
+                                    border_hairline()
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_update_overlay(cx);
+                            }))
+                            .when(has_update_dot, |pill| {
+                                pill.child(div().size(px(5.5)).rounded_full().bg(live_dot()))
+                            })
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if has_update_dot {
+                                        live_text()
+                                    } else {
+                                        text_muted()
+                                    })
+                                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                            ),
                     )
                     .child(
                         div()
@@ -1424,10 +2548,10 @@ impl Render for HostCardView {
                     .min_h(px(0.))
                     .w_full()
                     .px(px(14.))
-                    .py(px(12.))
+                    .py(px(10.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     // ---- HERO STATUS / ACTIVE CLIENT CARD ----
                     .child(if let Some(ref client) = primary_client {
                         let initial = client
@@ -1450,7 +2574,7 @@ impl Render for HostCardView {
                             .bg(live_bg())
                             .border_1()
                             .border_color(live_border())
-                            .p(px(13.))
+                            .p(px(12.))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1590,7 +2714,7 @@ impl Render for HostCardView {
                             .bg(bg_card())
                             .border_1()
                             .border_color(border_hairline())
-                            .p(px(13.))
+                            .p(px(12.))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1661,6 +2785,10 @@ impl Render for HostCardView {
                                             .child(badge_label),
                                     ),
                             )
+                    })
+                    // ---- COMPACT INLINE UPDATE OR SERVICE/CARD MISMATCH BANNER ----
+                    .when_some(update_ui::render_inline_banner(self, cx), |col, banner| {
+                        col.child(banner)
                     })
                     // ---- CONNECTION DETAILS CARD (ADDRESS + ACCESS TOKEN) ----
                     .child(
@@ -2164,126 +3292,148 @@ impl Render for HostCardView {
                                 )
                             }),
                     )
-                    // Spacer pushes bottom action controls cleanly to bottom edge
-                    .child(div().flex_1())
-                    // ---- DISCONNECT BUTTON (ONLY WHEN CLIENT CONNECTED) ----
-                    .when(is_connected, |col| {
-                        col.child(
-                            div()
-                                .id("disconnect-all-btn")
-                                .w_full()
-                                .h(px(36.))
-                                .rounded(px(9.))
-                                .bg(rose_bg())
-                                .border_1()
-                                .border_color(rose_border())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(7.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rose_bg_hover()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.disconnect_all(cx);
-                                }))
-                                .child(
-                                    Icon::new(IconName::Close)
-                                        .size(px(13.))
-                                        .text_color(rose_text()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rose_text())
-                                        .child(if self.snapshot.clients.len() > 1 {
-                                            format!(
-                                                "Disconnect All ({})",
-                                                self.snapshot.clients.len()
-                                            )
-                                        } else {
-                                            "Disconnect Client".to_string()
-                                        }),
-                                ),
-                        )
-                    })
-                    // ---- FOOTER STRIP ----
+                    // ---- BOTTOM ACTIONS (PUSHED CLEANLY TO BOTTOM EDGE VIA mt_auto) ----
                     .child(
                         div()
-                            .w_full()
+                            .mt_auto()
                             .pt(px(2.))
+                            .w_full()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(6.))
+                            // ---- DISCONNECT BUTTON (ONLY WHEN CLIENT CONNECTED) ----
+                            .when(is_connected, |col| {
+                                col.child(
+                                    div()
+                                        .id("disconnect-all-btn")
+                                        .w_full()
+                                        .h(px(34.))
+                                        .rounded(px(9.))
+                                        .bg(rose_bg())
+                                        .border_1()
+                                        .border_color(rose_border())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(7.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rose_bg_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.disconnect_all(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(13.))
+                                                .text_color(rose_text()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rose_text())
+                                                .child(if self.snapshot.clients.len() > 1 {
+                                                    format!(
+                                                        "Disconnect All ({})",
+                                                        self.snapshot.clients.len()
+                                                    )
+                                                } else {
+                                                    "Disconnect Client".to_string()
+                                                }),
+                                        ),
+                                )
+                            })
+                            // ---- FOOTER STRIP ----
                             .child(
                                 div()
-                                    .id("hide-tray-btn")
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(bg_white_06()).text_color(text_primary()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.hide_to_tray(cx);
-                                    }))
-                                    .text_size(px(11.5))
-                                    .text_color(text_muted())
-                                    .child("Hide to Tray"),
-                            )
-                            .child(
-                                div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
-                                    .when(
-                                        is_service && self.service_state != ServiceState::NotInstalled,
-                                        |row| {
-                                            row.child(
-                                                div()
-                                                    .id("uninstall-svc-btn")
-                                                    .px(px(8.))
-                                                    .py(px(5.))
-                                                    .rounded(px(6.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(rose_bg()).text_color(rose_text())
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.trigger_uninstall_service(cx);
-                                                    }))
-                                                    .text_size(px(11.5))
-                                                    .text_color(text_dim())
-                                                    .child("Uninstall Service"),
-                                            )
-                                        },
-                                    )
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .id("quit-host-btn")
+                                            .id("hide-tray-btn")
                                             .px(px(8.))
                                             .py(px(5.))
                                             .rounded(px(6.))
                                             .cursor_pointer()
                                             .hover(|s| {
-                                                if is_service {
-                                                    s.bg(bg_white_06()).text_color(text_primary())
-                                                } else {
-                                                    s.bg(rose_bg()).text_color(rose_text())
-                                                }
+                                                s.bg(bg_white_06()).text_color(text_primary())
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.quit_or_close_card(cx);
+                                                this.hide_to_tray(cx);
                                             }))
                                             .text_size(px(11.5))
-                                            .text_color(text_dim())
-                                            .child(if is_service {
-                                                "Close Card"
-                                            } else {
-                                                "Quit Host"
-                                            }),
+                                            .text_color(text_muted())
+                                            .child("Hide to Tray"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .when(
+                                                is_service
+                                                    && self.service_state
+                                                        != ServiceState::NotInstalled,
+                                                |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("uninstall-svc-btn")
+                                                            .px(px(8.))
+                                                            .py(px(5.))
+                                                            .rounded(px(6.))
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(rose_bg())
+                                                                    .text_color(rose_text())
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.trigger_uninstall_service(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .text_size(px(11.5))
+                                                            .text_color(text_dim())
+                                                            .child("Uninstall Service"),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("quit-host-btn")
+                                                    .px(px(8.))
+                                                    .py(px(5.))
+                                                    .rounded(px(6.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        if is_service {
+                                                            s.bg(bg_white_06())
+                                                                .text_color(text_primary())
+                                                        } else {
+                                                            s.bg(rose_bg()).text_color(rose_text())
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.quit_or_close_card(cx);
+                                                    }))
+                                                    .text_size(px(11.5))
+                                                    .text_color(text_dim())
+                                                    .child(if is_service {
+                                                        "Close Card"
+                                                    } else {
+                                                        "Quit Host"
+                                                    }),
+                                            ),
                                     ),
                             ),
                     ),
+            )
+            // ---- CENTERED UPDATE OVERLAY ----
+            .when_some(
+                update_ui::render_update_overlay(self, window, cx),
+                |root, overlay| root.child(overlay),
             )
             // ---- FLOATING MICRO TOAST ----
             .when_some(self.toast.as_ref(), |root, t| {
@@ -2431,20 +3581,44 @@ fn perm_tile(
         )
 }
 
-pub fn run_host_gui_local(shared: Arc<SharedHostState>, start_minimized: bool) {
+pub fn run_host_gui_local(
+    shared: Arc<SharedHostState>,
+    start_minimized: bool,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    launch_ctx: HostLaunchContext,
+) {
     let initial = HostSnapshot::from_shared(&shared);
-    run_host_gui_inner(HostBackend::Local(shared), initial, start_minimized);
+    run_host_gui_inner(
+        HostBackend::Local(shared),
+        initial,
+        start_minimized,
+        tokio_rt,
+        launch_ctx,
+    );
 }
 
-pub fn run_host_gui_service(initial: HostSnapshot, start_minimized: bool) {
+pub fn run_host_gui_service(
+    initial: HostSnapshot,
+    start_minimized: bool,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    launch_ctx: HostLaunchContext,
+) {
     run_host_gui_inner(
         HostBackend::RemoteIpc { unreachable: false },
         initial,
         start_minimized,
+        tokio_rt,
+        launch_ctx,
     );
 }
 
-fn run_host_gui_inner(backend: HostBackend, initial: HostSnapshot, start_minimized: bool) {
+fn run_host_gui_inner(
+    backend: HostBackend,
+    initial: HostSnapshot,
+    start_minimized: bool,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    launch_ctx: HostLaunchContext,
+) {
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let (tray_tx, tray_rx) = mpsc::unbounded_channel::<TrayAction>();
     let is_service = backend.is_remote() || initial.running_as_service;
@@ -2513,7 +3687,8 @@ fn run_host_gui_inner(backend: HostBackend, initial: HostSnapshot, start_minimiz
 
                     let view = cx.new(|cx| {
                         HostCardView::new(
-                            backend, initial, tray_c, tray_rx, hwnd_c, quit_c, hidden_c, cx,
+                            backend, initial, tray_c, tray_rx, hwnd_c, quit_c, hidden_c,
+                            tokio_rt, launch_ctx, cx,
                         )
                     });
                     cx.new(|cx| Root::new(view, window, cx))
@@ -2675,5 +3850,12 @@ mod tests {
         assert!(quoted.starts_with('"') && quoted.ends_with('"'));
         assert!(!quoted.contains('/'));
         assert!(quoted.ends_with(r#"\local\host-data""#));
+
+        // Control characters (`\r`, `\n`, `\0`) and quotes are stripped cleanly.
+        let sanitized = format_install_service_args(Some(Path::new("C:\\Temp\\bad\r\n\"dir")));
+        assert_eq!(
+            sanitized,
+            r#"--install-service --migrate-from "C:\Temp\baddir""#
+        );
     }
 }

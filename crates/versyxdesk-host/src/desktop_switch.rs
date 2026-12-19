@@ -211,15 +211,24 @@ pub fn is_running_as_system() -> bool {
     }
 }
 
-/// Returns `true` when the current process token is elevated (Administrator or SYSTEM).
+/// Returns `true` when the current process is running as `NT AUTHORITY\SYSTEM` OR as an
+/// elevated member of `BUILTIN\Administrators` (guards against `EnableLUA=0` where standard users
+/// report `TokenIsElevated != 0`).
 pub fn is_elevated_admin() -> bool {
     #[cfg(target_os = "windows")]
     {
+        if is_running_as_system() {
+            return true;
+        }
+
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::Security::{
-            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+            CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, PSID,
+            SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+            WinBuiltinAdministratorsSid,
         };
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::BOOL;
 
         unsafe {
             let mut token = HANDLE::default();
@@ -228,7 +237,7 @@ pub fn is_elevated_admin() -> bool {
             }
             let mut elev = TOKEN_ELEVATION::default();
             let mut ret_len = 0u32;
-            let ok = GetTokenInformation(
+            let elev_ok = GetTokenInformation(
                 token,
                 TokenElevation,
                 Some(&mut elev as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
@@ -237,7 +246,25 @@ pub fn is_elevated_admin() -> bool {
             )
             .is_ok();
             let _ = CloseHandle(token);
-            ok && elev.TokenIsElevated != 0
+            if !elev_ok || elev.TokenIsElevated == 0 {
+                return false;
+            }
+
+            let mut sid_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+            let mut sid_size = sid_buf.len() as u32;
+            let admin_sid = PSID(sid_buf.as_mut_ptr() as *mut core::ffi::c_void);
+            if CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                None,
+                Some(admin_sid),
+                &mut sid_size,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut is_member = BOOL(0);
+            CheckTokenMembership(None, admin_sid, &mut is_member).is_ok() && is_member.as_bool()
         }
     }
 
@@ -301,39 +328,10 @@ pub fn resolve_active_user_transfers_dir() -> Option<PathBuf> {
     }
 }
 
-/// Locks a service data directory (`%ProgramData%\VersyxDesk-Host`) to `SYSTEM` + `Administrators`
-/// only, stripping inherited standard-user permissions so `host-key.der` and `host.json` cannot
-/// be read or tampered with by unprivileged local accounts.
+/// Locks a service data directory (`%ProgramData%\VersyxDesk-Host`) and all regular descendants
+/// to `SYSTEM` + `Administrators` only via direct Win32 `SetNamedSecurityInfoW` (Protected DACL,
+/// zero external `icacls` subprocesses, fails closed on error or planted reparse points).
 pub fn restrict_service_data_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let path_str = path.to_string_lossy().to_string();
-        let status = std::process::Command::new("icacls")
-            .args([
-                &path_str,
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(std::io::Error::other(format!(
-                "icacls failed with exit status {status}"
-            )));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = path;
-        Ok(())
-    }
+    versyxdesk_core::store::config::restrict_dir_tree_to_system_admins(path)
+        .map_err(std::io::Error::other)
 }

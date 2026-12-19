@@ -1942,6 +1942,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                         message: "Bad token".into(),
                         server_hmac: [0u8; 32],
                         host_name: String::new(),
+                        host_version: String::new(),
                         monitors: Vec::new(),
                         active_monitor: 0,
                         width: 0,
@@ -1967,6 +1968,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                     message: "OK".into(),
                     server_hmac,
                     host_name: "MockNativePC".into(),
+                    host_version: "0.1.5".into(),
                     monitors: monitors.clone(),
                     active_monitor: 0,
                     width: 64,
@@ -2129,11 +2131,13 @@ async fn direct_native_tls_end_to_end_live_session() {
             DirectNativeEvent::Ready {
                 width,
                 height,
+                host_version,
                 monitors,
                 active_monitor,
                 ..
             } => {
                 assert_eq!((width, height), (64, 48));
+                assert_eq!(host_version.as_deref(), Some("0.1.5"));
                 assert_eq!(monitors.len(), 2);
                 assert_eq!(active_monitor, 0);
                 got_ready = true;
@@ -2300,6 +2304,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 message: "OK".into(),
                 server_hmac,
                 host_name: "FloodHost".into(),
+                host_version: "0.1.5".into(),
                 monitors: vec![MonitorInfo {
                     index: 0,
                     name: "Display 1 (Primary)".into(),
@@ -4001,5 +4006,476 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
         1
     );
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn updater_host_target_and_release_checksum_fetch_e2e() {
+    use axum::Router;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use sha2::{Digest, Sha256};
+    use versyxdesk_core::updater::{
+        SemVer, UpdateCheckOutcome, UpdateTarget, check_for_update_with_endpoint,
+        download_and_verify_update_to_dir, fetch_official_release_sha256,
+        fetch_release_sha256_with_url, sha256_hex_eq,
+    };
+
+    let host_payload = b"MZ\x90\x00fake-versyxdesk-host-pe-binary-v9.9.9".to_vec();
+    let host_hash: String = Sha256::digest(&host_payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let checksums_body = format!("{host_hash}  VersyxDesk-Host.exe\n");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+    let latest_base = base_url.clone();
+    let host_payload_c = host_payload.clone();
+    let checksums_c = checksums_body.clone();
+    let app = Router::new()
+        .route(
+            "/releases/latest",
+            get(move || {
+                let b = latest_base.clone();
+                let sz = host_payload_c.len() as u64;
+                async move {
+                    axum::Json(json!({
+                        "tag_name": "v9.9.9",
+                        "name": "VersyxDesk v9.9.9",
+                        "body": "Host updater integration release",
+                        "html_url": format!("{b}/releases/v9.9.9"),
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "VersyxDesk-Host.exe",
+                                "size": sz,
+                                "browser_download_url": format!("{b}/assets/VersyxDesk-Host.exe")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "size": 128,
+                                "browser_download_url": format!("{b}/assets/SHA256SUMS.txt")
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/assets/VersyxDesk-Host.exe",
+            get(move || {
+                let bytes = host_payload.clone();
+                async move { bytes }
+            }),
+        )
+        .route(
+            "/assets/SHA256SUMS.txt",
+            get(move || {
+                let txt = checksums_c.clone();
+                async move { txt }
+            }),
+        )
+        .route(
+            "/assets/bad-redirect-sums",
+            get(|| async {
+                let mut resp = StatusCode::FOUND.into_response();
+                resp.headers_mut().insert(
+                    header::LOCATION,
+                    HeaderValue::from_static("https://evil.example.com/SHA256SUMS.txt"),
+                );
+                resp
+            }),
+        );
+
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Check and download UpdateTarget::Host into custom host data dir
+    let check = check_for_update_with_endpoint(
+        &format!("{base_url}/releases/latest"),
+        true,
+        UpdateTarget::Host,
+        "0.1.4",
+        None,
+        None,
+    )
+    .await
+    .expect("host update check");
+
+    let release = match check.outcome {
+        UpdateCheckOutcome::UpdateAvailable(r) => r,
+        other => panic!("expected UpdateAvailable for Host, got {other:?}"),
+    };
+    assert_eq!(release.asset_name, "VersyxDesk-Host.exe");
+
+    let tmp_host_data = std::env::temp_dir().join(format!(
+        "versyxdesk-host-upd-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let staged = download_and_verify_update_to_dir(
+        &release,
+        UpdateTarget::Host,
+        &tmp_host_data,
+        true,
+        |_| {},
+    )
+    .await
+    .expect("download host binary");
+    assert_eq!(staged.version, "9.9.9");
+    assert!(sha256_hex_eq(&staged.sha256_hex, &host_hash));
+    assert!(
+        staged
+            .staged_path
+            .ends_with(std::path::Path::new("updates").join("v9.9.9").join("VersyxDesk-Host.exe"))
+    );
+
+    // 2. Direct checksum fetch matches Host asset & rejects missing Client entry
+    let fetched = fetch_release_sha256_with_url(
+        &format!("{base_url}/assets/SHA256SUMS.txt"),
+        true,
+        UpdateTarget::Host,
+    )
+    .await
+    .expect("fetch host checksum");
+    assert!(sha256_hex_eq(&fetched, &host_hash));
+
+    assert!(
+        fetch_release_sha256_with_url(
+            &format!("{base_url}/assets/SHA256SUMS.txt"),
+            true,
+            UpdateTarget::Client,
+        )
+        .await
+        .is_err(),
+        "missing asset entry must fail closed"
+    );
+
+    // 3. Disallow loopback when allow_loopback_http == false (official-only security guard)
+    assert!(
+        fetch_release_sha256_with_url(
+            &format!("{base_url}/assets/SHA256SUMS.txt"),
+            false,
+            UpdateTarget::Host,
+        )
+        .await
+        .is_err(),
+        "official-only fetch must reject loopback HTTP"
+    );
+
+    // 4. Disallowed redirect is blocked
+    assert!(
+        fetch_release_sha256_with_url(
+            &format!("{base_url}/assets/bad-redirect-sums"),
+            true,
+            UpdateTarget::Host,
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. Pre-release version rejected before any network call
+    let pre = SemVer::parse("0.2.0-rc.1").unwrap();
+    let pre_err = fetch_official_release_sha256(&pre, UpdateTarget::Host)
+        .await
+        .unwrap_err();
+    assert!(pre_err.contains("pre-release"), "unexpected error: {pre_err}");
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_host_data);
+}
+
+#[test]
+fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, ServerHelloPayload,
+    };
+    use versyxdesk_core::types::{
+        ControlMode, HostProtocol, McpApprovalMode, MonitorPreset, SessionInfo,
+    };
+
+    // 1. Legacy pre-0.1.5 AuthResult JSON without `hostVersion` deserializes cleanly as empty string.
+    let legacy_json = serde_json::json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![0u8; 32],
+        "hostName": "LegacyHost",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080
+    });
+    let legacy: AuthResultPayload =
+        serde_json::from_value(legacy_json).expect("legacy AuthResult must deserialize");
+    assert!(legacy.ok);
+    assert_eq!(legacy.host_name, "LegacyHost");
+    assert_eq!(legacy.host_version, "");
+
+    // 2. Modern AuthResultPayload round-trips `hostVersion` cleanly.
+    let modern = AuthResultPayload {
+        ok: true,
+        message: "OK".into(),
+        server_hmac: [0xABu8; 32],
+        host_name: "ModernHost".into(),
+        host_version: "0.1.5".into(),
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
+    assert_eq!(
+        modern_val.get("hostVersion").and_then(|v| v.as_str()),
+        Some("0.1.5")
+    );
+    let round_trip: AuthResultPayload =
+        serde_json::from_value(modern_val).expect("deserialize modern AuthResult");
+    assert_eq!(round_trip.host_version, "0.1.5");
+
+    // 3. Pre-auth ServerHelloPayload MUST NOT contain a `hostVersion` field in serialized JSON.
+    let hello = ServerHelloPayload {
+        version: NATIVE_PROTOCOL_VERSION,
+        host_name: String::new(),
+        nonce: [0x42u8; 32],
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+    };
+    let hello_json = serde_json::to_value(&hello).expect("serialize ServerHello");
+    let hello_obj = hello_json.as_object().expect("ServerHello JSON object");
+    assert!(
+        !hello_obj.contains_key("hostVersion") && !hello_obj.contains_key("host_version"),
+        "ServerHello must never expose hostVersion before auth: {hello_json}"
+    );
+
+    // 4. SessionInfo omits `hostVersion` when None and exposes camelCase `hostVersion` when Some.
+    let mut info = SessionInfo {
+        id: "sess-test".into(),
+        host_id: "host-1".into(),
+        host_name: "Lab PC".into(),
+        host_version: None,
+        protocol: HostProtocol::Native,
+        width: 1920,
+        height: 1080,
+        connected: true,
+        browser_attached: false,
+        headless_ready: true,
+        control_mode: ControlMode::Human,
+        mcp_approval_mode: McpApprovalMode::Auto,
+        monitor_preset: MonitorPreset::Primary,
+        created_at: String::new(),
+        last_activity_at: String::new(),
+        clipboard_text: String::new(),
+        recorded_action_count: 0,
+        timeline_count: 0,
+        remote_monitors: Vec::new(),
+        active_monitor_index: 0,
+    };
+    let none_val = serde_json::to_value(&info).expect("serialize SessionInfo without hostVersion");
+    assert!(
+        none_val.get("hostVersion").is_none(),
+        "SessionInfo should skip hostVersion when None"
+    );
+
+    info.host_version = Some("0.1.5".into());
+    let some_val = serde_json::to_value(&info).expect("serialize SessionInfo with hostVersion");
+    assert_eq!(
+        some_val.get("hostVersion").and_then(|v| v.as_str()),
+        Some("0.1.5")
+    );
+}
+
+#[tokio::test]
+async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect() {
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, read_native_message_or_eof,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-session-hostver-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-SESS-HOSTVER-9912".to_string();
+
+    let allow_second_auth = Arc::new(Notify::new());
+    let server_allow_second = allow_second_auth.clone();
+    let server_secret = secret.clone();
+
+    let server_task = tokio::spawn(async move {
+        let versions = ["0.1.5", "0.1.6"];
+        for (attempt, host_ver) in versions.into_iter().enumerate() {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = tcp.set_nodelay(true);
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (mut reader, mut writer) = tokio::io::split(tls);
+            let nonce = [0x33u8.wrapping_add(attempt as u8); 32];
+
+            write_native_message(
+                &mut writer,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let auth = match read_native_message(&mut reader).await.unwrap() {
+                NativeMessage::ClientAuth(c) => c,
+                other => panic!("Expected ClientAuth, got {other:?}"),
+            };
+            assert!(verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256
+            ));
+
+            // Gate the second handshake so the test can assert `host_version == None` right after reconnect().
+            if attempt == 1 {
+                server_allow_second.notified().await;
+            }
+
+            let server_hmac =
+                compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "SessionVerHost".into(),
+                    host_version: host_ver.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1 (Primary)".into(),
+                        width: 64,
+                        height: 48,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                }),
+            )
+            .await
+            .unwrap();
+
+            // Hold connection open until client closes/reconnects or disposes.
+            loop {
+                match read_native_message_or_eof(&mut reader).await {
+                    Ok(Some(NativeMessage::Ping(seq))) => {
+                        let _ = write_native_message(&mut writer, &NativeMessage::Pong(seq)).await;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    });
+
+    let host = HostConfig {
+        id: format!("native-sess-ver-{}", uuid::Uuid::new_v4()),
+        name: "SessionVerHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = DesktopSession::new(host, Some(64), Some(48));
+
+    // 1. Initial handshake populates SessionInfo.host_version with "0.1.5".
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected {
+            assert_eq!(info.host_version.as_deref(), Some("0.1.5"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Timed out waiting for initial Native session Ready (last_error: {:?})",
+            session.last_error()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // 2. reconnect() immediately clears stale host_version before the new handshake completes.
+    session.reconnect();
+    let mid_info = session.get_info();
+    assert!(!mid_info.connected);
+    assert_eq!(
+        mid_info.host_version, None,
+        "reconnect() must clear stale host_version immediately"
+    );
+
+    // 3. Release second AuthResult ("0.1.6") and verify SessionInfo reflects the upgraded host.
+    allow_second_auth.notify_one();
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected {
+            assert_eq!(info.host_version.as_deref(), Some("0.1.6"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "Timed out waiting for reconnected Native session Ready (last_error: {:?})",
+            session.last_error()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    session.dispose();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

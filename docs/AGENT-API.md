@@ -73,7 +73,7 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **nat
 
 | Tool | Required Args | Optional Args & Notes |
 | :--- | :--- | :--- |
-| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata, dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
+| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion` on Versyx Native sessions), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
 | `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
 | `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
 | `desktop_action_sequence` | `steps` (1–8 items) | `sessionId`, `pauseBeforeSubmit` (default `true`), `settleMs`, `checkpointWithGrid`, `checkpointRegion`, `checkpointRegionName`, `checkpointMaxWidth`. Stops immediately on error or guardrail block and returns a final checkpoint PNG. |
@@ -140,7 +140,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/sessions` | List active sessions / open a persistent session (`{ hostId, width?, height? }`) |
+| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion` on Versyx Native sessions) / open a persistent session (`{ hostId, width?, height? }`) |
 | `GET` / `DELETE` | `/api/sessions/{id}` | Inspect or terminate a session |
 | `GET` | `/api/sessions/{id}/screenshot` | Capture PNG screenshot (query params: `withGrid`, `gridStep`, `maxWidth`, `regionName`, `x/y/width/height`) |
 | `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |

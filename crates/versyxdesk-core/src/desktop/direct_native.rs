@@ -17,6 +17,21 @@ use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 4;
+const MAX_HOST_VERSION_CHARS: usize = 32;
+
+fn normalize_host_version(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+        .take(MAX_HOST_VERSION_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum DirectNativeEvent {
@@ -24,6 +39,7 @@ pub enum DirectNativeEvent {
         width: u32,
         height: u32,
         name: String,
+        host_version: Option<String>,
         monitors: Vec<MonitorInfo>,
         active_monitor: u32,
     },
@@ -267,6 +283,8 @@ async fn run_direct_native_loop(
         );
     }
 
+    let init_host_version = normalize_host_version(&auth.host_version);
+
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
         if auth.width > 0 && auth.height > 0 {
@@ -314,6 +332,7 @@ async fn run_direct_native_loop(
             width: cur_w,
             height: cur_h,
             name: init_name,
+            host_version: init_host_version,
             monitors: init_monitors,
             active_monitor: init_active_mon,
         })
@@ -499,4 +518,35 @@ async fn run_direct_native_loop(
     };
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_host_version;
+
+    #[test]
+    fn normalize_host_version_trims_sanitizes_and_bounds() {
+        assert_eq!(normalize_host_version(""), None);
+        assert_eq!(normalize_host_version("   \r\n\t  "), None);
+        assert_eq!(normalize_host_version("\x1b\0\x07"), None);
+        assert_eq!(normalize_host_version("\u{202E}\u{200F}\u{200B}🚀日本語"), None);
+        assert_eq!(
+            normalize_host_version("  0.1.5 \r\n"),
+            Some("0.1.5".to_string())
+        );
+        assert_eq!(
+            normalize_host_version("v0.1.5\0\x1b"),
+            Some("v0.1.5".to_string())
+        );
+        // Unicode Cf/BiDi overrides (e.g. RLO U+202E) and non-ASCII/punctuation are stripped
+        assert_eq!(
+            normalize_host_version("\u{202E}v0.1.5+build_1-rc.2\u{202C} é 🚀 <>\""),
+            Some("v0.1.5+build_1-rc.2".to_string())
+        );
+
+        let long = format!("0.1.5-{}", "a".repeat(64));
+        let normalized = normalize_host_version(&long).expect("should keep bounded version");
+        assert_eq!(normalized.chars().count(), 32);
+        assert!(normalized.starts_with("0.1.5-"));
+    }
 }

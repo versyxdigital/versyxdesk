@@ -138,6 +138,8 @@ pub struct AuthResultPayload {
     #[serde(default)]
     pub host_name: String,
     #[serde(default)]
+    pub host_version: String,
+    #[serde(default)]
     pub monitors: Vec<MonitorInfo>,
     #[serde(default)]
     pub active_monitor: u32,

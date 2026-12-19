@@ -147,6 +147,206 @@ pub fn restrict_path_to_owner(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::{BOOL, PCWSTR};
+
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"))?;
+
+        let apply_res = (|| -> Result<(), String> {
+            let mut dacl_present = BOOL(0);
+            let mut dacl_defaulted = BOOL(0);
+            let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorDacl failed: {e}"))?;
+            if !dacl_present.as_bool() || dacl_ptr.is_null() {
+                return Err("Parsed security descriptor missing DACL".into());
+            }
+
+            let err = SetNamedSecurityInfoW(
+                PCWSTR(path_wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl_ptr),
+                None,
+            );
+            if err != ERROR_SUCCESS {
+                return Err(format!("SetNamedSecurityInfoW failed: {err:?}"));
+            }
+            Ok(())
+        })();
+
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        apply_res
+    }
+}
+
+fn is_path_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locks a file or directory to `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` ONLY
+/// (Protected DACL stripping inherited ACEs and excluding the interactive user SID so split-token
+/// unelevated processes in an admin's session cannot read or tamper with service state).
+pub fn restrict_path_to_system_admins(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting {} for ACL hardening: {e}", path.display()))?;
+    if is_path_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "Refusing to modify ACL on symlink or reparse point: {}",
+            path.display()
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let sddl = if meta.is_dir() {
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        } else {
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+        };
+        apply_sddl_dacl(path, sddl)
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {mode:o} failed: {e}"))
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Recursively locks `root` and all regular non-symlink/non-reparse descendants to
+/// `SYSTEM` + `Administrators` only, overriding any child Protected DACLs.
+pub fn restrict_dir_tree_to_system_admins(root: &Path) -> Result<(), String> {
+    restrict_path_to_system_admins(root)?;
+    let meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("Failed inspecting {}: {e}", root.display()))?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("Failed reading directory {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed iterating {}: {e}", dir.display()))?;
+            let child = entry.path();
+            let cmeta = fs::symlink_metadata(&child)
+                .map_err(|e| format!("Failed inspecting {}: {e}", child.display()))?;
+            if is_path_symlink_or_reparse(&cmeta) {
+                return Err(format!(
+                    "Refusing to traverse symlink or reparse point in service dir: {}",
+                    child.display()
+                ));
+            }
+            restrict_path_to_system_admins(&child)?;
+            if cmeta.is_dir() {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` while keeping parent and target strictly locked to
+/// `SYSTEM` + `Administrators` only (never granting `{user_sid}` access even momentarily).
+pub fn atomic_write_bytes_system_admins(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && is_path_symlink_or_reparse(&meta)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to write into reparse point: {}", parent.display()),
+            ));
+        }
+        fs::create_dir_all(parent)?;
+        restrict_path_to_system_admins(parent).map_err(std::io::Error::other)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && is_path_symlink_or_reparse(&meta)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing to overwrite reparse point: {}", path.display()),
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("service.dat");
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        restrict_path_to_system_admins(&tmp_path).map_err(std::io::Error::other)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    restrict_path_to_system_admins(path).map_err(std::io::Error::other)?;
+    Ok(())
+}
+
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent()

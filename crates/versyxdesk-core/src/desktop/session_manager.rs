@@ -219,6 +219,7 @@ struct SessionMutableState {
     pub control_mode: ControlMode,
     pub mcp_approval_mode: McpApprovalMode,
     pub monitor_preset: MonitorPreset,
+    pub host_version: Option<String>,
     pub remote_monitors: Vec<MonitorInfo>,
     pub active_monitor_index: u32,
     pub clipboard_text: String,
@@ -278,6 +279,7 @@ impl DesktopSession {
                 control_mode: ControlMode::Human,
                 mcp_approval_mode: McpApprovalMode::Auto,
                 monitor_preset,
+                host_version: None,
                 remote_monitors: Vec::new(),
                 active_monitor_index: 0,
                 clipboard_text: String::new(),
@@ -344,6 +346,7 @@ impl DesktopSession {
             id: self.id.clone(),
             host_id: self.host.id.clone(),
             host_name: self.host.name.clone(),
+            host_version: st.host_version.clone(),
             protocol: self.host.protocol,
             width: st.width,
             height: st.height,
@@ -374,6 +377,7 @@ impl DesktopSession {
             id: self.id.clone(),
             host_id: self.host.id.clone(),
             host_name: self.host.name.clone(),
+            host_version: st.host_version.clone(),
             protocol: self.host.protocol,
             width: st.width,
             height: st.height,
@@ -435,6 +439,7 @@ impl DesktopSession {
             st.connected = false;
             st.connecting = true;
             st.last_error = None;
+            st.host_version = None;
         }
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
@@ -713,6 +718,7 @@ impl DesktopSession {
                     DirectNativeEvent::Ready {
                         width,
                         height,
+                        host_version,
                         monitors,
                         active_monitor,
                         ..
@@ -725,6 +731,7 @@ impl DesktopSession {
                             let mut st = sess.state.lock().unwrap();
                             st.width = width;
                             st.height = height;
+                            st.host_version = host_version;
                             st.remote_monitors = monitors;
                             st.active_monitor_index = active_monitor;
                             st.connected = true;

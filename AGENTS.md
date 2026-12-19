@@ -44,8 +44,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
-    │   └── src/                       # main, capture (DXGI+GDI), input (SendInput),
-    │                                  # clipboard, desktop_switch, service, ipc, tray, ui
+    │   └── src/                       # main, assets, capture (DXGI+GDI), input (SendInput),
+    │                                  # clipboard, desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, state, theme, topbar, viewport, launcher,
                                        # host_modal, update_modal, color_picker, markdown, mermaid,

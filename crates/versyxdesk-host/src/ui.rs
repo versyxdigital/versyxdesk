@@ -1,3 +1,4 @@
+use crate::assets::{HostAssets, HostIcon};
 use crate::ipc::{self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PermissionKind};
 use crate::service::{self, ServiceState};
 use crate::tray::{self, TrayAction, TrayHandle};
@@ -6,13 +7,14 @@ use crate::update_ui::{
 };
 use crate::{HostLaunchContext, SharedHostState};
 use gpui::{
-    App, AppContext as _, Application, Bounds, ClipboardItem, Context, Corners, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Render,
-    StatefulInteractiveElement as _, Styled as _, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowOptions, canvas, div, fill, point, prelude::FluentBuilder as _, px,
-    rgba, size,
+    AnyElement, App, AppContext as _, Application, Bounds, ClipboardItem, Context, Corners,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    PathBuilder, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
+    point, prelude::FluentBuilder as _, px, rgba, size,
 };
-use gpui_component::{Icon, IconName, Root, Theme, ThemeMode};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::{Icon, IconName, IconNamed, Root, Theme, ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -21,41 +23,57 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use versyxdesk_core::updater::{
-    self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, UpdateCheckOutcome,
-    UpdateReleaseInfo, UpdateTarget,
+    self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
+    UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
 };
 
 pub(crate) const UI_FONT: &str = "Geist";
 pub(crate) const MONO_FONT: &str = "Geist Mono";
 
-const CARD_WIDTH: f32 = 408.0;
-const CARD_HEIGHT: f32 = 768.0;
-const TITLEBAR_HEIGHT: f32 = 40.0;
+pub(crate) const CARD_WIDTH: f32 = 408.0;
+pub(crate) const CARD_HEIGHT: f32 = 644.0;
+const TITLEBAR_HEIGHT: f32 = 38.0;
 
-// Official Versyx Digital Monochrome + Signal Palette
+pub(crate) const RADIUS_XS: f32 = 3.0;
+pub(crate) const RADIUS_SM: f32 = 4.0;
+pub(crate) const RADIUS_MD: f32 = 6.0;
+
+// Official Versyx Digital Monochrome + Signal Palette (aligned with versyxdesk-app/src/theme.rs)
 fn bg_app() -> Hsla {
-    rgba(0x060606ff).into()
+    rgba(0x0b0b0bff).into()
 }
 fn bg_topbar() -> Hsla {
-    rgba(0x0d0d0dff).into()
+    rgba(0x0e0e0eff).into()
 }
 pub(crate) fn bg_card() -> Hsla {
     rgba(0x111111ff).into()
+}
+pub(crate) fn bg_elevated() -> Hsla {
+    rgba(0x141414ff).into()
 }
 pub(crate) fn bg_card_hover() -> Hsla {
     rgba(0x171717ff).into()
 }
 pub(crate) fn bg_field() -> Hsla {
-    rgba(0x090909ff).into()
+    rgba(0x080808ff).into()
+}
+pub(crate) fn bg_hover() -> Hsla {
+    rgba(0xffffff10).into()
+}
+pub(crate) fn bg_selected() -> Hsla {
+    rgba(0x282828ff).into()
 }
 pub(crate) fn bg_white_06() -> Hsla {
     rgba(0xffffff14).into()
 }
+pub(crate) fn border_strong() -> Hsla {
+    rgba(0x454545ff).into()
+}
 pub(crate) fn border_hairline() -> Hsla {
-    rgba(0x2a2a2aff).into()
+    rgba(0x2f2f2fff).into()
 }
 pub(crate) fn border_subtle() -> Hsla {
-    rgba(0x1e1e1eff).into()
+    rgba(0x1f1f1fff).into()
 }
 pub(crate) fn text_white() -> Hsla {
     rgba(0xf2f2f2ff).into()
@@ -103,7 +121,7 @@ fn rose_bg_hover() -> Hsla {
     rgba(0x321117ff).into()
 }
 pub(crate) fn rose_border() -> Hsla {
-    rgba(0xf43f5e66).into()
+    rgba(0xf43f5e59).into()
 }
 
 fn register_versyx_fonts(cx: &mut App) {
@@ -126,6 +144,11 @@ fn apply_versyx_theme(window: &mut Window, cx: &mut App) {
     theme.font_size = px(13.);
     theme.mono_font_family = MONO_FONT.into();
     theme.mono_font_size = px(12.);
+    theme.radius = px(RADIUS_SM);
+    theme.radius_lg = px(RADIUS_MD);
+    theme.colors.scrollbar = rgba(0x00000000).into();
+    theme.colors.scrollbar_thumb = rgba(0xffffff26).into();
+    theme.colors.scrollbar_thumb_hover = rgba(0xffffff48).into();
     window.refresh();
 }
 
@@ -236,9 +259,9 @@ fn short_fingerprint(fp: &str) -> String {
 }
 
 const IPC_SNAPSHOT_SOURCE_NOTE: &str =
-    "Fetched via SYSTEM service IPC — click \"Host Log\" again to refresh.";
+    "Fetched via SYSTEM service IPC — click \"Host log\" again to refresh.";
 const DIRECT_SNAPSHOT_SOURCE_NOTE: &str =
-    "Read from SYSTEM host log — click \"Host Log\" again to refresh.";
+    "Read from SYSTEM host log — click \"Host log\" again to refresh.";
 
 fn format_service_log_snapshot_with_note(
     source_path: &str,
@@ -365,6 +388,65 @@ enum CopiedField {
     Fingerprint,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FooterMenu {
+    Settings,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceBusyOp {
+    Installing,
+    Upgrading,
+    Starting,
+    Uninstalling,
+}
+
+impl ServiceBusyOp {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Installing => "Installing service...",
+            Self::Upgrading => "Upgrading service...",
+            Self::Starting => "Starting service...",
+            Self::Uninstalling => "Uninstalling...",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivilegeInlineAction {
+    None,
+    Busy(&'static str),
+    Install,
+    Start,
+}
+
+fn resolve_privilege_inline_action(
+    is_service: bool,
+    unreachable: bool,
+    service_state: ServiceState,
+    busy: Option<ServiceBusyOp>,
+) -> PrivilegeInlineAction {
+    if is_service && !unreachable {
+        return PrivilegeInlineAction::None;
+    }
+    if let Some(op) = busy {
+        return PrivilegeInlineAction::Busy(op.label());
+    }
+    if unreachable
+        && matches!(
+            service_state,
+            ServiceState::Stopped | ServiceState::StopPending
+        )
+    {
+        PrivilegeInlineAction::Start
+    } else if !is_service || service_state == ServiceState::NotInstalled {
+        PrivilegeInlineAction::Install
+    } else {
+        PrivilegeInlineAction::None
+    }
+}
+
 struct ToastMsg {
     text: String,
     is_warn: bool,
@@ -397,7 +479,7 @@ pub(crate) struct HostCardView {
     pub(crate) snapshot: HostSnapshot,
     snapshot_at: Instant,
     service_state: ServiceState,
-    pub(crate) service_busy: Option<&'static str>,
+    pub(crate) service_busy: Option<ServiceBusyOp>,
     log_opening: bool,
     ipc_poller_started: bool,
 
@@ -422,6 +504,7 @@ pub(crate) struct HostCardView {
     prefs_save_lock: Arc<Mutex<u64>>,
 
     show_token: bool,
+    open_menu: Option<FooterMenu>,
     copied: Option<(CopiedField, Instant)>,
     toast: Option<ToastMsg>,
 }
@@ -518,6 +601,18 @@ impl HostCardView {
         })
         .detach();
 
+        // Global Escape dismissal for active Update Overlay or footer popovers.
+        let weak_keys = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |evt, _window, cx| {
+            if evt.keystroke.key.eq_ignore_ascii_case("escape")
+                && let Ok(handled) = weak_keys.update(cx, |this, cx| this.handle_escape(cx))
+                && handled
+            {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+
         let is_post_update = launch_ctx.is_post_update;
         let update_prefs = update_ui::load_update_prefs(&launch_ctx.data_dir);
         let mut view = Self {
@@ -547,6 +642,7 @@ impl HostCardView {
             prefs_save_gen: 0,
             prefs_save_lock: Arc::new(Mutex::new(0)),
             show_token: false,
+            open_menu: None,
             copied: None,
             toast: if is_post_update {
                 Some(ToastMsg {
@@ -655,6 +751,7 @@ impl HostCardView {
     }
 
     fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         self.hidden_in_tray.store(true, Ordering::SeqCst);
         let h = self.hwnd.load(Ordering::Acquire);
         tray::hide_window_async(h);
@@ -662,12 +759,43 @@ impl HostCardView {
     }
 
     fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         self.hidden_in_tray.store(false, Ordering::SeqCst);
         match &self.backend {
             HostBackend::Local(_) => self.sync_local_state(cx),
             HostBackend::RemoteIpc { .. } => self.refresh_remote_now(cx),
         }
         cx.notify();
+    }
+
+    fn toggle_footer_menu(&mut self, menu: FooterMenu, cx: &mut Context<Self>) {
+        self.open_menu = if self.open_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        cx.notify();
+    }
+
+    fn close_footer_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.update_overlay_open {
+            if !self.is_installing_update() {
+                self.update_overlay_open = false;
+                cx.notify();
+            }
+            return true;
+        }
+        if self.open_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn quit_or_close_card(&mut self, cx: &mut Context<Self>) {
@@ -958,9 +1086,9 @@ impl HostCardView {
         let args = format_install_service_args(local_shared.as_ref().map(|s| s.data_dir.as_path()));
 
         self.service_busy = Some(if expect_card_version {
-            "Upgrading service..."
+            ServiceBusyOp::Upgrading
         } else {
-            "Installing service..."
+            ServiceBusyOp::Installing
         });
         self.show_toast(
             if expect_card_version {
@@ -1092,7 +1220,7 @@ impl HostCardView {
             }
             return;
         }
-        self.service_busy = Some("Starting service...");
+        self.service_busy = Some(ServiceBusyOp::Starting);
         self.show_toast("Approve UAC prompt to start SYSTEM service", false, cx);
 
         let weak = cx.entity().downgrade();
@@ -1160,7 +1288,7 @@ impl HostCardView {
             }
             return;
         }
-        self.service_busy = Some("Uninstalling...");
+        self.service_busy = Some(ServiceBusyOp::Uninstalling);
         self.show_toast("Approve UAC prompt to uninstall SYSTEM service", true, cx);
 
         let weak = cx.entity().downgrade();
@@ -1521,6 +1649,7 @@ impl HostCardView {
     }
 
     pub(crate) fn open_update_overlay(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         self.update_overlay_open = true;
         self.refresh_install_eligibility_async(cx);
 
@@ -1885,7 +2014,7 @@ impl HostCardView {
         self.update_overlay_open = false;
         self.sync_tray_update_status();
         self.show_toast(
-            format!("Skipped v{version} — click version pill anytime to check again"),
+            format!("Skipped v{version} — check again anytime from Help or version"),
             false,
             cx,
         );
@@ -2382,22 +2511,12 @@ impl Render for HostCardView {
         let copied_tok = matches!(self.copied, Some((CopiedField::Token, _)));
         let copied_fp = matches!(self.copied, Some((CopiedField::Fingerprint, _)));
 
-        let display_summary = match self.snapshot.monitors.as_slice() {
-            [] => "Default Display".to_string(),
-            [m] => format!("{} · {}×{}", m.name, m.width, m.height),
-            list => {
-                let p = list.iter().find(|m| m.primary).unwrap_or(&list[0]);
-                format!("{} displays · {}×{}", list.len(), p.width, p.height)
-            }
-        };
-
-        let title_dot = if unreachable {
-            rose_text()
-        } else if pause_screen || on_secure_desktop {
-            amber_text()
-        } else {
-            live_dot()
-        };
+        let display_summary = format_display_summary(&self.snapshot.monitors);
+        let inline_banner = update_ui::render_inline_banner(self, cx);
+        let compact_y = inline_banner.is_some();
+        let sec_py = if compact_y { px(6.) } else { px(8.) };
+        let settings_open = self.open_menu == Some(FooterMenu::Settings);
+        let help_open = self.open_menu == Some(FooterMenu::Help);
 
         div()
             .relative()
@@ -2423,20 +2542,19 @@ impl Render for HostCardView {
                         div()
                             .flex_none()
                             .h_full()
-                            .pl(px(12.))
+                            .pl(px(14.))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .window_control_area(WindowControlArea::Drag)
-                            .child(render_versyx_mark(20.))
+                            .child(render_versyx_mark(18.))
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(text_white())
                                     .child("VersyxDesk Host"),
-                            )
-                            .child(div().size(px(7.)).rounded_full().bg(title_dot)),
+                            ),
                     )
                     // Flexible empty drag spacer (WindowControlArea::Drag NEVER wraps interactive buttons)
                     .child(
@@ -2446,52 +2564,30 @@ impl Render for HostCardView {
                             .min_w(px(8.))
                             .window_control_area(WindowControlArea::Drag),
                     )
-                    // Clickable version pill outside WindowControlArea::Drag
+                    // Borderless version shortcut outside WindowControlArea::Drag
                     .child(
                         div()
                             .id("host-version-pill")
                             .flex_none()
-                            .mr(px(6.))
+                            .mr(px(4.))
                             .h(px(22.))
-                            .px(px(7.))
-                            .rounded(px(6.))
-                            .bg(if has_update_dot {
-                                live_bg()
-                            } else {
-                                bg_field()
-                            })
-                            .border_1()
-                            .border_color(if has_update_dot {
-                                live_border()
-                            } else {
-                                border_subtle()
-                            })
+                            .px(px(6.))
+                            .rounded(px(RADIUS_SM))
                             .flex()
                             .items_center()
                             .gap(px(5.))
                             .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(if has_update_dot {
-                                    rgba(0x102116ff).into()
-                                } else {
-                                    bg_card_hover()
-                                })
-                                .border_color(if has_update_dot {
-                                    live_border()
-                                } else {
-                                    border_hairline()
-                                })
-                            })
+                            .hover(|s| s.bg(bg_hover()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_update_overlay(cx);
                             }))
-                            .when(has_update_dot, |pill| {
-                                pill.child(div().size(px(5.5)).rounded_full().bg(live_dot()))
+                            .when(has_update_dot, |btn| {
+                                btn.child(div().size(px(5.5)).rounded_full().bg(live_dot()))
                             })
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if has_update_dot {
                                         live_text()
@@ -2510,7 +2606,7 @@ impl Render for HostCardView {
                             .child(
                                 div()
                                     .id("host-win-min")
-                                    .w(px(40.))
+                                    .w(px(36.))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -2526,7 +2622,7 @@ impl Render for HostCardView {
                             .child(
                                 div()
                                     .id("host-win-close")
-                                    .w(px(44.))
+                                    .w(px(40.))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -2541,958 +2637,1741 @@ impl Render for HostCardView {
                             ),
                     ),
             )
-            // ==================== 2. MAIN CARD BODY ====================
+            // ==================== 2. SCROLL-SAFE FLAT BODY ====================
+            // CRITICAL GPUI/Taffy invariant: `.flex().flex_col().overflow_hidden()` around `.overflow_y_scrollbar()`.
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .px(px(14.))
-                    .py(px(10.))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    // ---- HERO STATUS / ACTIVE CLIENT CARD ----
-                    .child(if let Some(ref client) = primary_client {
-                        let initial = client
-                            .client_name
-                            .chars()
-                            .next()
-                            .unwrap_or('V')
-                            .to_ascii_uppercase()
-                            .to_string();
-                        let elapsed =
-                            format_elapsed_secs(client.connected_secs.saturating_add(delta_secs));
-                        let extra = if self.snapshot.clients.len() > 1 {
-                            format!("  +{} more", self.snapshot.clients.len() - 1)
-                        } else {
-                            String::new()
-                        };
+                    .overflow_hidden()
+                    .child(
                         div()
-                            .w_full()
-                            .rounded(px(12.))
-                            .bg(live_bg())
-                            .border_1()
-                            .border_color(live_border())
-                            .p(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
+                            .id("host-card-body-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w_full()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(11.))
+                                    .flex_col()
+                                    // ---- HERO STATUS HEADER (FLAT, NO TINTED CONTAINER) ----
+                                    .child(self.render_hero_section(
+                                        primary_client.as_ref(),
+                                        delta_secs,
+                                        is_service,
+                                        unreachable,
+                                        on_secure_desktop,
+                                        compact_y,
+                                    ))
+                                    .child(section_divider())
+                                    // ---- OPTIONAL INLINE UPDATE / SERVICE MISMATCH BANNER ----
+                                    .when_some(inline_banner, |col, banner| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(16.))
+                                                .pt(px(8.))
+                                                .child(banner),
+                                        )
+                                    })
+                                    // ---- CONNECTION SECTION ----
                                     .child(
                                         div()
-                                            .size(px(40.))
-                                            .flex_none()
-                                            .rounded(px(10.))
-                                            .bg(rgba(0x16a34a33))
-                                            .border_1()
-                                            .border_color(live_border())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(18.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(live_text())
-                                            .child(initial),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .w_full()
+                                            .px(px(16.))
+                                            .py(sec_py)
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.))
+                                            .gap(px(6.))
+                                            .child(section_eyebrow("CONNECTION"))
+                                            // Host address
                                             .child(
                                                 div()
-                                                    .truncate()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(text_white())
-                                                    .child(format!(
-                                                        "{}{}",
-                                                        client.client_name, extra
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(11.5))
-                                                    .text_color(text_secondary())
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.))
                                                     .child(
-                                                        peer_ip_display(&client.peer).to_string(),
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(text_secondary())
+                                                            .child("Host address"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(31.))
+                                                            .px(px(10.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(bg_field())
+                                                            .border_1()
+                                                            .border_color(border_subtle())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .font_family(MONO_FONT)
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(text_white())
+                                                                    .child(connect_addr),
+                                                            )
+                                                            .child(icon_action_btn(
+                                                                "copy-addr-btn",
+                                                                if copied_addr {
+                                                                    IconName::Check
+                                                                } else {
+                                                                    IconName::Copy
+                                                                },
+                                                                copied_addr,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    let a = this
+                                                                        .snapshot
+                                                                        .connect_address();
+                                                                    this.copy_field(
+                                                                        CopiedField::Address,
+                                                                        a,
+                                                                        "host address",
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )),
+                                                    ),
+                                            )
+                                            // Access token
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(text_secondary())
+                                                            .child("Access token"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(31.))
+                                                            .px(px(10.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(bg_field())
+                                                            .border_1()
+                                                            .border_color(border_subtle())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(4.))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .font_family(MONO_FONT)
+                                                                    .text_size(px(12.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if self.show_token {
+                                                                        text_white()
+                                                                    } else {
+                                                                        text_muted()
+                                                                    })
+                                                                    .child(token_display),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(2.))
+                                                                    .child(icon_action_btn(
+                                                                        "toggle-tok-btn",
+                                                                        if self.show_token {
+                                                                            IconName::EyeOff
+                                                                        } else {
+                                                                            IconName::Eye
+                                                                        },
+                                                                        false,
+                                                                        cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.show_token =
+                                                                                    !this
+                                                                                        .show_token;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ),
+                                                                    ))
+                                                                    .child(icon_action_btn(
+                                                                        "copy-tok-btn",
+                                                                        if copied_tok {
+                                                                            IconName::Check
+                                                                        } else {
+                                                                            IconName::Copy
+                                                                        },
+                                                                        copied_tok,
+                                                                        cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                let t = this
+                                                                                    .snapshot
+                                                                                    .access_token
+                                                                                    .clone();
+                                                                                this.copy_field(
+                                                                                    CopiedField::Token,
+                                                                                    t,
+                                                                                    "access token",
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    ))
+                                                                    .child(icon_action_btn(
+                                                                        "reset-tok-btn",
+                                                                        HostIcon::RefreshCw,
+                                                                        false,
+                                                                        cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.rotate_token(
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    )),
+                                                            ),
                                                     ),
                                             ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .bg(if on_secure_desktop {
-                                                amber_bg()
-                                            } else {
-                                                rgba(0x16a34a2e).into()
-                                            })
-                                            .border_1()
-                                            .border_color(if on_secure_desktop {
-                                                amber_border()
-                                            } else {
-                                                live_border()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .child(div().size(px(6.)).rounded_full().bg(
-                                                if on_secure_desktop {
-                                                    amber_text()
-                                                } else {
-                                                    live_dot()
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if on_secure_desktop {
-                                                        amber_text()
-                                                    } else {
-                                                        live_text()
-                                                    })
-                                                    .child(if on_secure_desktop {
-                                                        "Secure Desktop"
-                                                    } else {
-                                                        "Connected"
-                                                    }),
-                                            ),
                                     )
+                                    .child(section_divider())
+                                    // ---- SESSION PERMISSIONS (COMPACT TOGGLE ROWS) ----
                                     .child(
                                         div()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
-                                            .text_color(text_secondary())
-                                            .child(elapsed),
-                                    ),
-                            )
-                    } else {
-                        let subtitle = if is_service {
-                            format!("TLS 1.3 · SYSTEM Service · {} FPS", self.snapshot.fps)
-                        } else {
-                            format!("TLS 1.3 · DXGI · {} FPS", self.snapshot.fps)
-                        };
-                        let (badge_bg, badge_border, badge_dot, badge_txt, badge_label) =
-                            if unreachable {
-                                (
-                                    amber_bg(),
-                                    amber_border(),
-                                    amber_text(),
-                                    amber_text(),
-                                    self.service_state.label(),
-                                )
-                            } else {
-                                (live_bg(), live_border(), live_dot(), live_text(), "Ready")
-                            };
-
-                        div()
-                            .w_full()
-                            .rounded(px(12.))
-                            .bg(bg_card())
-                            .border_1()
-                            .border_color(border_hairline())
-                            .p(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(11.))
-                                    .child(
-                                        div()
-                                            .size(px(40.))
-                                            .flex_none()
-                                            .rounded(px(10.))
-                                            .bg(bg_field())
-                                            .border_1()
-                                            .border_color(border_hairline())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(render_versyx_mark(22.)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .w_full()
+                                            .px(px(16.))
+                                            .py(sec_py)
                                             .flex()
                                             .flex_col()
-                                            .gap(px(2.))
+                                            .gap(px(1.))
                                             .child(
                                                 div()
-                                                    .truncate()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(text_white())
-                                                    .child(self.snapshot.host_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(11.))
-                                                    .text_color(text_dim())
-                                                    .child(subtitle),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded_full()
-                                    .bg(badge_bg)
-                                    .border_1()
-                                    .border_color(badge_border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(div().size(px(6.)).rounded_full().bg(badge_dot))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(badge_txt)
-                                            .child(badge_label),
-                                    ),
-                            )
-                    })
-                    // ---- COMPACT INLINE UPDATE OR SERVICE/CARD MISMATCH BANNER ----
-                    .when_some(update_ui::render_inline_banner(self, cx), |col, banner| {
-                        col.child(banner)
-                    })
-                    // ---- CONNECTION DETAILS CARD (ADDRESS + ACCESS TOKEN) ----
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(12.))
-                            .bg(bg_card())
-                            .border_1()
-                            .border_color(border_hairline())
-                            .p(px(12.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(9.))
-                            // Host Address field
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(text_dim())
-                                            .child("HOST ADDRESS"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(36.))
-                                            .px(px(10.))
-                                            .rounded(px(8.))
-                                            .bg(bg_field())
-                                            .border_1()
-                                            .border_color(border_subtle())
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(6.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(text_white())
-                                                    .child(connect_addr.clone()),
-                                            )
-                                            .child(icon_action_btn(
-                                                "copy-addr-btn",
-                                                if copied_addr {
-                                                    IconName::Check
-                                                } else {
-                                                    IconName::Copy
-                                                },
-                                                copied_addr,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let a = this.snapshot.connect_address();
-                                                    this.copy_field(
-                                                        CopiedField::Address,
-                                                        a,
-                                                        "host address",
-                                                        cx,
-                                                    );
-                                                }),
-                                            )),
-                                    ),
-                            )
-                            // Access Token field
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(text_dim())
-                                            .child("ACCESS TOKEN"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(36.))
-                                            .px(px(10.))
-                                            .rounded(px(8.))
-                                            .bg(bg_field())
-                                            .border_1()
-                                            .border_color(border_subtle())
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(4.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(if self.show_token {
-                                                        text_white()
-                                                    } else {
-                                                        text_secondary()
-                                                    })
-                                                    .child(token_display),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_none()
+                                                    .w_full()
+                                                    .pb(px(3.))
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(2.))
-                                                    .child(icon_action_btn(
-                                                        "toggle-tok-btn",
-                                                        if self.show_token {
-                                                            IconName::EyeOff
-                                                        } else {
-                                                            IconName::Eye
-                                                        },
-                                                        false,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.show_token = !this.show_token;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                    .child(icon_action_btn(
-                                                        "copy-tok-btn",
-                                                        if copied_tok {
-                                                            IconName::Check
-                                                        } else {
-                                                            IconName::Copy
-                                                        },
-                                                        copied_tok,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let t =
-                                                                this.snapshot.access_token.clone();
-                                                            this.copy_field(
-                                                                CopiedField::Token,
-                                                                t,
-                                                                "access token",
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                    .child(icon_action_btn(
-                                                        "reset-tok-btn",
-                                                        IconName::Redo2,
-                                                        false,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.rotate_token(cx);
-                                                        }),
-                                                    )),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // ---- LIVE PERMISSIONS CARD (2x2 GRID) ----
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(12.))
-                            .bg(bg_card())
-                            .border_1()
-                            .border_color(border_hairline())
-                            .p(px(12.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(9.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(text_dim())
-                                            .child("PERMISSIONS"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(text_dim())
-                                            .child("Live controls"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(perm_tile(
-                                        "perm-input",
-                                        IconName::SquareTerminal,
-                                        "Input",
-                                        if allow_input { "Allowed" } else { "View-Only" },
-                                        allow_input,
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_permission(PermissionKind::Input, cx);
-                                        }),
-                                    ))
-                                    .child(perm_tile(
-                                        "perm-clip",
-                                        IconName::Copy,
-                                        "Clipboard",
-                                        if allow_clipboard { "Synced" } else { "Blocked" },
-                                        allow_clipboard,
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_permission(PermissionKind::Clipboard, cx);
-                                        }),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .child(perm_tile(
-                                        "perm-files",
-                                        IconName::File,
-                                        "File Transfer",
-                                        if allow_files { "Allowed" } else { "Blocked" },
-                                        allow_files,
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_permission(PermissionKind::Files, cx);
-                                        }),
-                                    ))
-                                    .child(perm_tile(
-                                        "perm-screen",
-                                        if pause_screen {
-                                            IconName::EyeOff
-                                        } else {
-                                            IconName::Eye
-                                        },
-                                        "Screen",
-                                        if pause_screen { "Paused" } else { "Streaming" },
-                                        !pause_screen,
-                                        pause_screen,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_permission(PermissionKind::PauseScreen, cx);
-                                        }),
-                                    )),
-                            ),
-                    )
-                    // ---- SYSTEM DETAILS, SERVICE MODE & QUICK LINKS ----
-                    .child(
-                        div()
-                            .w_full()
-                            .rounded(px(12.))
-                            .bg(bg_card())
-                            .border_1()
-                            .border_color(border_hairline())
-                            .p(px(11.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(7.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(text_dim())
-                                            .child("Privilege"),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .text_color(if is_service && !unreachable {
-                                                live_text()
-                                            } else {
-                                                text_secondary()
-                                            })
-                                            .child(if is_service && !unreachable {
-                                                "SYSTEM · UAC & Lock Screen"
-                                            } else if unreachable {
-                                                self.service_state.label()
-                                            } else {
-                                                "User session · No UAC"
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(text_dim())
-                                            .child("Display"),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .text_color(text_secondary())
-                                            .child(display_summary),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(text_dim())
-                                            .child("TLS SHA-256"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .child(
-                                                div()
-                                                    .font_family(MONO_FONT)
-                                                    .text_size(px(11.))
-                                                    .text_color(text_secondary())
-                                                    .child(short_fp),
+                                                    .justify_between()
+                                                    .child(section_eyebrow("SESSION PERMISSIONS"))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(if unreachable {
+                                                                amber_text()
+                                                            } else {
+                                                                text_muted()
+                                                            })
+                                                            .child(if unreachable {
+                                                                "Service offline"
+                                                            } else {
+                                                                "Live controls"
+                                                            }),
+                                                    ),
                                             )
-                                            .child(icon_action_btn(
-                                                "copy-fp-btn",
-                                                if copied_fp {
-                                                    IconName::Check
+                                            .child(perm_row(
+                                                "perm-input",
+                                                IconName::SquareTerminal,
+                                                "Remote input",
+                                                if allow_input {
+                                                    "Allowed"
                                                 } else {
-                                                    IconName::Copy
+                                                    "View-only"
                                                 },
-                                                copied_fp,
+                                                allow_input,
+                                                false,
+                                                unreachable,
                                                 cx.listener(|this, _, _, cx| {
-                                                    let fp = this.snapshot.cert_fp.clone();
-                                                    this.copy_field(
-                                                        CopiedField::Fingerprint,
-                                                        fp,
-                                                        "TLS fingerprint",
+                                                    this.toggle_permission(
+                                                        PermissionKind::Input,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(perm_row(
+                                                "perm-clip",
+                                                HostIcon::Clipboard,
+                                                "Clipboard",
+                                                if allow_clipboard {
+                                                    "Synced"
+                                                } else {
+                                                    "Blocked"
+                                                },
+                                                allow_clipboard,
+                                                false,
+                                                unreachable,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_permission(
+                                                        PermissionKind::Clipboard,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(perm_row(
+                                                "perm-files",
+                                                HostIcon::FileUp,
+                                                "File transfer",
+                                                if allow_files {
+                                                    "Allowed"
+                                                } else {
+                                                    "Blocked"
+                                                },
+                                                allow_files,
+                                                false,
+                                                unreachable,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_permission(
+                                                        PermissionKind::Files,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(perm_row(
+                                                "perm-screen",
+                                                HostIcon::Monitor,
+                                                "Screen capture",
+                                                if pause_screen {
+                                                    "Paused"
+                                                } else {
+                                                    "Streaming"
+                                                },
+                                                !pause_screen,
+                                                pause_screen,
+                                                unreachable,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_permission(
+                                                        PermissionKind::PauseScreen,
                                                         cx,
                                                     );
                                                 }),
                                             )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(3.))
-                                    .flex()
-                                    .gap(px(7.))
-                                    .child(
-                                        div()
-                                            .id("open-transfers-btn")
-                                            .flex_1()
-                                            .h(px(30.))
-                                            .px(px(9.))
-                                            .rounded(px(7.))
-                                            .bg(bg_field())
-                                            .border_1()
-                                            .border_color(border_subtle())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(6.))
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(bg_card_hover())
-                                                    .border_color(border_hairline())
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_transfers_folder(cx);
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::FolderOpen)
-                                                    .size(px(12.))
-                                                    .text_color(text_muted()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(text_secondary())
-                                                    .child("Transfers Folder"),
-                                            ),
                                     )
+                                    .child(section_divider())
+                                    // ---- HOST DETAILS & QUICK LINKS ----
                                     .child(
                                         div()
-                                            .id("open-log-btn")
-                                            .flex_1()
-                                            .h(px(30.))
-                                            .px(px(9.))
-                                            .rounded(px(7.))
-                                            .bg(bg_field())
-                                            .border_1()
-                                            .border_color(border_subtle())
+                                            .w_full()
+                                            .px(px(16.))
+                                            .py(sec_py)
                                             .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(6.))
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(bg_card_hover())
-                                                    .border_color(border_hairline())
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_host_log(cx);
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::File)
-                                                    .size(px(12.))
-                                                    .text_color(text_muted()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(text_secondary())
-                                                    .child("Host Log"),
-                                            ),
-                                    ),
-                            )
-                            // One-click SYSTEM Service installer (Local Mode) or Service recovery (Stopped)
-                            .when(!is_service || unreachable, |card| {
-                                let is_start = unreachable
-                                    && matches!(
-                                        self.service_state,
-                                        ServiceState::Stopped | ServiceState::StopPending
-                                    );
-                                let label = if let Some(busy) = self.service_busy {
-                                    busy
-                                } else if is_start {
-                                    "Start SYSTEM Service"
-                                } else {
-                                    "Install SYSTEM Service (UAC & Lock Screen)"
-                                };
-                                card.child(
-                                    div()
-                                        .id("install-or-start-svc-btn")
-                                        .w_full()
-                                        .h(px(30.))
-                                        .px(px(10.))
-                                        .rounded(px(7.))
-                                        .bg(if self.service_busy.is_some() {
-                                            amber_bg()
-                                        } else {
-                                            bg_field()
-                                        })
-                                        .border_1()
-                                        .border_color(if self.service_busy.is_some() {
-                                            amber_border()
-                                        } else {
-                                            live_border()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(6.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bg_card_hover()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if is_start {
-                                                this.trigger_start_service(cx);
-                                            } else {
-                                                this.trigger_install_service(cx);
-                                            }
-                                        }))
-                                        .child(div().size(px(6.)).rounded_full().bg(
-                                            if self.service_busy.is_some() {
-                                                amber_text()
-                                            } else {
-                                                live_dot()
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if self.service_busy.is_some() {
-                                                    amber_text()
-                                                } else {
-                                                    text_primary()
-                                                })
-                                                .child(label),
-                                        ),
-                                )
-                            }),
-                    )
-                    // ---- BOTTOM ACTIONS (PUSHED CLEANLY TO BOTTOM EDGE VIA mt_auto) ----
-                    .child(
-                        div()
-                            .mt_auto()
-                            .pt(px(2.))
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            // ---- DISCONNECT BUTTON (ONLY WHEN CLIENT CONNECTED) ----
-                            .when(is_connected, |col| {
-                                col.child(
-                                    div()
-                                        .id("disconnect-all-btn")
-                                        .w_full()
-                                        .h(px(34.))
-                                        .rounded(px(9.))
-                                        .bg(rose_bg())
-                                        .border_1()
-                                        .border_color(rose_border())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(7.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rose_bg_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.disconnect_all(cx);
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::Close)
-                                                .size(px(13.))
-                                                .text_color(rose_text()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rose_text())
-                                                .child(if self.snapshot.clients.len() > 1 {
-                                                    format!(
-                                                        "Disconnect All ({})",
-                                                        self.snapshot.clients.len()
-                                                    )
-                                                } else {
-                                                    "Disconnect Client".to_string()
-                                                }),
-                                        ),
-                                )
-                            })
-                            // ---- FOOTER STRIP ----
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .id("hide-tray-btn")
-                                            .px(px(8.))
-                                            .py(px(5.))
-                                            .rounded(px(6.))
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(bg_white_06()).text_color(text_primary())
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.hide_to_tray(cx);
-                                            }))
-                                            .text_size(px(11.5))
-                                            .text_color(text_muted())
-                                            .child("Hide to Tray"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
+                                            .flex_col()
                                             .gap(px(4.))
-                                            .when(
-                                                is_service
-                                                    && self.service_state
-                                                        != ServiceState::NotInstalled,
-                                                |row| {
-                                                    row.child(
+                                            .child(
+                                                div()
+                                                    .pb(px(1.))
+                                                    .child(section_eyebrow("HOST DETAILS")),
+                                            )
+                                            // Privilege row (with inline Install/Start link when standalone or stopped)
+                                            .child(self.render_privilege_row(
+                                                is_service,
+                                                unreachable,
+                                                cx,
+                                            ))
+                                            // Display row (sans-serif, not monospace)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(
                                                         div()
-                                                            .id("uninstall-svc-btn")
-                                                            .px(px(8.))
-                                                            .py(px(5.))
-                                                            .rounded(px(6.))
+                                                            .flex_none()
+                                                            .text_size(px(12.))
+                                                            .text_color(text_muted())
+                                                            .child("Display"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(12.))
+                                                            .text_color(text_secondary())
+                                                            .child(display_summary),
+                                                    ),
+                                            )
+                                            // TLS SHA-256 row (selective monospace + inline copy)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(12.))
+                                                            .text_color(text_muted())
+                                                            .child("TLS SHA-256"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.))
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .font_family(MONO_FONT)
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(text_secondary())
+                                                                    .child(short_fp),
+                                                            )
+                                                            .child(icon_action_btn(
+                                                                "copy-fp-btn",
+                                                                if copied_fp {
+                                                                    IconName::Check
+                                                                } else {
+                                                                    IconName::Copy
+                                                                },
+                                                                copied_fp,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    let fp = this
+                                                                        .snapshot
+                                                                        .cert_fp
+                                                                        .clone();
+                                                                    this.copy_field(
+                                                                        CopiedField::Fingerprint,
+                                                                        fp,
+                                                                        "TLS fingerprint",
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )),
+                                                    ),
+                                            )
+                                            // Quick action buttons
+                                            .child(
+                                                div()
+                                                    .pt(px(4.))
+                                                    .w_full()
+                                                    .flex()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .id("open-transfers-btn")
+                                                            .flex_1()
+                                                            .h(px(30.))
+                                                            .px(px(10.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(bg_card())
+                                                            .border_1()
+                                                            .border_color(border_hairline())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap(px(6.))
                                                             .cursor_pointer()
                                                             .hover(|s| {
-                                                                s.bg(rose_bg())
-                                                                    .text_color(rose_text())
+                                                                s.bg(bg_card_hover())
+                                                                    .border_color(border_strong())
                                                             })
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
-                                                                    this.trigger_uninstall_service(
-                                                                        cx,
-                                                                    );
+                                                                    this.open_transfers_folder(cx);
                                                                 },
                                                             ))
-                                                            .text_size(px(11.5))
-                                                            .text_color(text_dim())
-                                                            .child("Uninstall Service"),
+                                                            .child(
+                                                                Icon::new(IconName::FolderOpen)
+                                                                    .size(px(13.))
+                                                                    .text_color(text_secondary()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(text_primary())
+                                                                    .child("Transfers folder"),
+                                                            ),
                                                     )
-                                                },
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("quit-host-btn")
-                                                    .px(px(8.))
-                                                    .py(px(5.))
-                                                    .rounded(px(6.))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        if is_service {
-                                                            s.bg(bg_white_06())
-                                                                .text_color(text_primary())
-                                                        } else {
-                                                            s.bg(rose_bg()).text_color(rose_text())
-                                                        }
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.quit_or_close_card(cx);
-                                                    }))
-                                                    .text_size(px(11.5))
-                                                    .text_color(text_dim())
-                                                    .child(if is_service {
-                                                        "Close Card"
-                                                    } else {
-                                                        "Quit Host"
-                                                    }),
+                                                    .child(
+                                                        div()
+                                                            .id("open-log-btn")
+                                                            .flex_1()
+                                                            .h(px(30.))
+                                                            .px(px(10.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(bg_card())
+                                                            .border_1()
+                                                            .border_color(border_hairline())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap(px(6.))
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(bg_card_hover())
+                                                                    .border_color(border_strong())
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.open_host_log(cx);
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(HostIcon::FileText)
+                                                                    .size(px(13.))
+                                                                    .text_color(text_secondary()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(text_primary())
+                                                                    .child("Host log"),
+                                                            ),
+                                                    ),
                                             ),
                                     ),
                             ),
                     ),
             )
+            // ==================== 3. FULL-WIDTH BOTTOM ACTION & FOOTER DOCK ====================
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(border_subtle())
+                    .px(px(16.))
+                    .pt(px(8.))
+                    .pb(px(7.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    // Disconnect button (only when a remote client is connected)
+                    .when(is_connected, |col| {
+                        col.child(
+                            div()
+                                .id("disconnect-all-btn")
+                                .w_full()
+                                .h(px(32.))
+                                .rounded(px(RADIUS_SM))
+                                .bg(rose_bg())
+                                .border_1()
+                                .border_color(rose_border())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(7.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rose_bg_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.disconnect_all(cx);
+                                }))
+                                .child(
+                                    Icon::new(HostIcon::Unplug)
+                                        .size(px(13.5))
+                                        .text_color(rose_text()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rose_text())
+                                        .child(if self.snapshot.clients.len() > 1 {
+                                            format!(
+                                                "Disconnect all ({})",
+                                                self.snapshot.clients.len()
+                                            )
+                                        } else {
+                                            "Disconnect client".to_string()
+                                        }),
+                                ),
+                        )
+                    })
+                    // Footer strip (Hide to tray + Settings & Help menu triggers)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("hide-tray-btn")
+                                    .h(px(26.))
+                                    .ml(px(-6.))
+                                    .px(px(6.))
+                                    .rounded(px(RADIUS_SM))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .text_color(text_muted())
+                                    .hover(|s| s.bg(bg_hover()).text_color(text_primary()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hide_to_tray(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(12.))
+                                            .text_color(text_dim()),
+                                    )
+                                    .child(div().text_size(px(12.)).child("Hide to tray")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .id("footer-settings-btn")
+                                            .size(px(26.))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(if settings_open {
+                                                bg_selected()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if settings_open {
+                                                    s
+                                                } else {
+                                                    s.bg(bg_hover())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_footer_menu(FooterMenu::Settings, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::Settings)
+                                                    .size(px(14.))
+                                                    .text_color(if settings_open {
+                                                        text_white()
+                                                    } else {
+                                                        text_muted()
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("footer-help-btn")
+                                            .relative()
+                                            .size(px(26.))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(if help_open {
+                                                bg_selected()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if help_open {
+                                                    s
+                                                } else {
+                                                    s.bg(bg_hover())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_footer_menu(FooterMenu::Help, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(HostIcon::CircleHelp)
+                                                    .size(px(14.))
+                                                    .text_color(if help_open {
+                                                        text_white()
+                                                    } else {
+                                                        text_muted()
+                                                    }),
+                                            )
+                                            .when(has_update_dot, |btn| {
+                                                btn.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(4.))
+                                                        .right(px(4.))
+                                                        .size(px(5.5))
+                                                        .rounded_full()
+                                                        .bg(live_dot()),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            // ---- FLOATING MICRO TOAST (HIDDEN WHEN A POPOVER OR MODAL IS OPEN) ----
+            .when(self.open_menu.is_none() && !self.update_overlay_open, |root| {
+                root.when_some(self.toast.as_ref(), |root, t| {
+                    root.child(
+                        div()
+                            .absolute()
+                            .bottom(px(if is_connected { 84. } else { 44. }))
+                            .left_0()
+                            .right_0()
+                            .px(px(16.))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if t.is_warn {
+                                        amber_bg()
+                                    } else {
+                                        rgba(0x141414f5).into()
+                                    })
+                                    .border_1()
+                                    .border_color(if t.is_warn {
+                                        amber_border()
+                                    } else {
+                                        border_hairline()
+                                    })
+                                    .shadow_md()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if t.is_warn {
+                                        amber_text()
+                                    } else {
+                                        text_white()
+                                    })
+                                    .child(t.text.clone()),
+                            ),
+                    )
+                })
+            })
+            // ---- ANCHORED FOOTER POPOVER (SETTINGS / HELP) ----
+            .when_some(self.open_menu, |root, menu| {
+                root.child(self.render_footer_popover(menu, is_service, unreachable, cx))
+            })
             // ---- CENTERED UPDATE OVERLAY ----
             .when_some(
                 update_ui::render_update_overlay(self, window, cx),
                 |root, overlay| root.child(overlay),
             )
-            // ---- FLOATING MICRO TOAST ----
-            .when_some(self.toast.as_ref(), |root, t| {
-                root.child(
+    }
+}
+
+impl HostCardView {
+    fn render_hero_section(
+        &self,
+        primary_client: Option<&ConnectedClientDto>,
+        delta_secs: u64,
+        is_service: bool,
+        unreachable: bool,
+        on_secure_desktop: bool,
+        compact_y: bool,
+    ) -> impl IntoElement {
+        let hero_py = if compact_y { px(7.) } else { px(9.) };
+
+        if let Some(client) = primary_client {
+            let initial = client
+                .client_name
+                .chars()
+                .next()
+                .unwrap_or('V')
+                .to_ascii_uppercase()
+                .to_string();
+            let elapsed = format_elapsed_secs(client.connected_secs.saturating_add(delta_secs));
+            let extra = if self.snapshot.clients.len() > 1 {
+                format!("  +{} more", self.snapshot.clients.len() - 1)
+            } else {
+                String::new()
+            };
+            let (status_dot, status_color, status_label) = if on_secure_desktop {
+                (amber_text(), amber_text(), "Secure Desktop")
+            } else {
+                (live_dot(), live_text(), "Connected")
+            };
+
+            div()
+                .w_full()
+                .px(px(16.))
+                .py(hero_py)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
                     div()
-                        .absolute()
-                        .bottom(px(46.))
-                        .left_0()
-                        .right_0()
-                        .px(px(16.))
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .justify_center()
+                        .items_center()
+                        .gap(px(11.))
                         .child(
                             div()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .rounded(px(8.))
-                                .bg(if t.is_warn {
-                                    amber_bg()
-                                } else {
-                                    rgba(0x141414f5).into()
-                                })
+                                .size(px(36.))
+                                .flex_none()
+                                .rounded(px(RADIUS_SM))
+                                .bg(rgba(0x16a34a24))
                                 .border_1()
-                                .border_color(if t.is_warn {
-                                    amber_border()
-                                } else {
-                                    border_hairline()
-                                })
-                                .shadow_md()
+                                .border_color(rgba(0x16a34a38))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(live_text())
+                                .child(initial),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(text_white())
+                                        .child(format!("{}{}", client.client_name, extra)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(text_muted())
+                                        .child(peer_ip_display(&client.peer).to_string()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().size(px(6.)).rounded_full().bg(status_dot))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_color)
+                                        .child(status_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
                                 .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if t.is_warn {
-                                    amber_text()
+                                .text_color(text_muted())
+                                .child(elapsed),
+                        ),
+                )
+        } else {
+            let subtitle = format_idle_subtitle(is_service, unreachable, self.snapshot.fps);
+            let (status_dot, status_color, status_label) = if unreachable {
+                if self.service_state == ServiceState::NotInstalled {
+                    (rose_text(), rose_text(), self.service_state.label())
+                } else {
+                    (amber_text(), amber_text(), self.service_state.label())
+                }
+            } else {
+                (live_dot(), live_text(), "Ready")
+            };
+
+            div()
+                .w_full()
+                .px(px(16.))
+                .py(hero_py)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(11.))
+                        .child(
+                            div()
+                                .size(px(36.))
+                                .flex_none()
+                                .rounded(px(RADIUS_SM))
+                                .bg(bg_card())
+                                .border_1()
+                                .border_color(border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_versyx_mark(20.)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(text_white())
+                                        .child(self.snapshot.host_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(text_muted())
+                                        .child(subtitle),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().size(px(6.)).rounded_full().bg(status_dot))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_color)
+                                        .child(status_label),
+                                ),
+                        )
+                        .when(!unreachable, |col| {
+                            col.child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(text_dim())
+                                    .child("TLS 1.3"),
+                            )
+                        }),
+                )
+        }
+    }
+
+    fn render_privilege_row(
+        &self,
+        is_service: bool,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let action = resolve_privilege_inline_action(
+            is_service,
+            unreachable,
+            self.service_state,
+            self.service_busy,
+        );
+        let installing_update = self.is_installing_update();
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(text_muted())
+                    .child("Privilege"),
+            )
+            .child(if is_service && !unreachable {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(live_text())
+                    .child("SYSTEM · UAC & Lock Screen")
+                    .into_any_element()
+            } else {
+                let state_text = if unreachable {
+                    self.service_state.label()
+                } else {
+                    "User session"
+                };
+                let state_color = if unreachable {
+                    amber_text()
+                } else {
+                    text_secondary()
+                };
+
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(state_color)
+                            .child(state_text),
+                    )
+                    .when(action != PrivilegeInlineAction::None, |row| {
+                        let (action_label, action_color, clickable, is_start) = match action {
+                            PrivilegeInlineAction::Busy(label) => {
+                                (label, amber_text(), false, false)
+                            }
+                            PrivilegeInlineAction::Start => (
+                                "Start service →",
+                                if installing_update {
+                                    text_dim()
                                 } else {
-                                    text_white()
+                                    live_text()
+                                },
+                                !installing_update,
+                                true,
+                            ),
+                            PrivilegeInlineAction::Install => (
+                                "Install service →",
+                                if installing_update {
+                                    text_dim()
+                                } else {
+                                    live_text()
+                                },
+                                !installing_update,
+                                false,
+                            ),
+                            PrivilegeInlineAction::None => ("", text_dim(), false, false),
+                        };
+                        row.child(div().text_size(px(11.)).text_color(text_dim()).child("·"))
+                            .child(
+                                div()
+                                    .id("inline-install-or-start-svc-btn")
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(RADIUS_SM))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(action_color)
+                                    .when(clickable, |btn| {
+                                        btn.cursor_pointer()
+                                            .hover(|s| s.bg(bg_hover()).text_color(text_white()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if is_start {
+                                                    this.trigger_start_service(cx);
+                                                } else {
+                                                    this.trigger_install_service(cx);
+                                                }
+                                            }))
+                                    })
+                                    .child(action_label),
+                            )
+                    })
+                    .into_any_element()
+            })
+    }
+
+    fn render_footer_popover(
+        &self,
+        menu: FooterMenu,
+        is_service: bool,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let panel = match menu {
+            FooterMenu::Settings => self
+                .render_settings_popover(is_service, unreachable, cx)
+                .into_any_element(),
+            FooterMenu::Help => self.render_help_popover(is_service, unreachable, cx).into_any_element(),
+        };
+
+        div()
+            .id("footer-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_footer_menu(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_footer_menu(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(panel)
+    }
+
+    fn render_settings_popover(
+        &self,
+        is_service: bool,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let auto_check = self.update_prefs.check_on_launch;
+        let busy = self.service_busy;
+        let any_disabled = busy.is_some() || self.is_installing_update();
+        let can_start = unreachable
+            && matches!(
+                self.service_state,
+                ServiceState::Stopped | ServiceState::StopPending
+            );
+        let can_uninstall = is_service && self.service_state != ServiceState::NotInstalled;
+
+        div()
+            .id("popover-host-settings")
+            .absolute()
+            .bottom(px(36.))
+            .right(px(16.))
+            .w(px(236.))
+            .rounded(px(RADIUS_MD))
+            .bg(bg_elevated())
+            .border_1()
+            .border_color(border_hairline())
+            .shadow_lg()
+            .p(px(5.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // Row 1: Auto-check updates toggle
+            .child(
+                div()
+                    .id("settings-auto-check-updates")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_check_on_launch(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary())
+                            .child("Auto-check updates"),
+                    )
+                    .child(toggle_switch(auto_check, false, false)),
+            )
+            .child(popover_divider())
+            // Service lifecycle actions
+            .when(!is_service || self.service_state == ServiceState::NotInstalled, |col| {
+                let row_busy = matches!(
+                    busy,
+                    Some(ServiceBusyOp::Installing | ServiceBusyOp::Upgrading)
+                );
+                let label = match busy {
+                    Some(op @ (ServiceBusyOp::Installing | ServiceBusyOp::Upgrading)) => op.label(),
+                    _ => "Install SYSTEM service…",
+                };
+                col.child(
+                    div()
+                        .id("settings-install-service")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(!any_disabled, |row| {
+                            row.cursor_pointer()
+                                .hover(|s| s.bg(bg_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_footer_menu(cx);
+                                    this.trigger_install_service(cx);
+                                }))
+                        })
+                        .child(
+                            Icon::new(HostIcon::Shield)
+                                .size(px(13.5))
+                                .text_color(if row_busy {
+                                    amber_text()
+                                } else if any_disabled {
+                                    text_dim()
+                                } else {
+                                    live_text()
                                 })
-                                .child(t.text.clone()),
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if row_busy {
+                                    amber_text()
+                                } else if any_disabled {
+                                    text_dim()
+                                } else {
+                                    text_primary()
+                                })
+                                .child(label),
                         ),
                 )
             })
+            .when(can_start, |col| {
+                let row_busy = busy == Some(ServiceBusyOp::Starting);
+                let label = if row_busy {
+                    ServiceBusyOp::Starting.label()
+                } else {
+                    "Start SYSTEM service"
+                };
+                col.child(
+                    div()
+                        .id("settings-start-service")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(!any_disabled, |row| {
+                            row.cursor_pointer()
+                                .hover(|s| s.bg(bg_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_footer_menu(cx);
+                                    this.trigger_start_service(cx);
+                                }))
+                        })
+                        .child(
+                            Icon::new(HostIcon::Shield)
+                                .size(px(13.5))
+                                .text_color(if row_busy {
+                                    amber_text()
+                                } else if any_disabled {
+                                    text_dim()
+                                } else {
+                                    live_text()
+                                })
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if row_busy {
+                                    amber_text()
+                                } else if any_disabled {
+                                    text_dim()
+                                } else {
+                                    text_primary()
+                                })
+                                .child(label),
+                        ),
+                )
+            })
+            .when(can_uninstall, |col| {
+                let row_busy = busy == Some(ServiceBusyOp::Uninstalling);
+                let label = if row_busy {
+                    ServiceBusyOp::Uninstalling.label()
+                } else {
+                    "Uninstall SYSTEM service…"
+                };
+                col.child(
+                    div()
+                        .id("uninstall-svc-btn")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_color(if row_busy {
+                            amber_text()
+                        } else if any_disabled {
+                            text_dim()
+                        } else {
+                            text_secondary()
+                        })
+                        .when(!any_disabled, |row| {
+                            row.cursor_pointer()
+                                .hover(|s| s.bg(rose_bg()).text_color(rose_text()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_footer_menu(cx);
+                                    this.trigger_uninstall_service(cx);
+                                }))
+                        })
+                        .child(
+                            Icon::new(HostIcon::Trash2)
+                                .size(px(13.5))
+                                .text_color(if row_busy {
+                                    amber_text()
+                                } else if any_disabled {
+                                    text_dim()
+                                } else {
+                                    rose_text()
+                                })
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        ),
+                )
+            })
+            .child(popover_divider())
+            // Lifecycle close / quit row
+            .child(
+                div()
+                    .id("quit-host-btn")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .text_color(text_secondary())
+                    .hover(|s| {
+                        if is_service {
+                            s.bg(bg_hover()).text_color(text_white())
+                        } else {
+                            s.bg(rose_bg()).text_color(rose_text())
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_footer_menu(cx);
+                        this.quit_or_close_card(cx);
+                    }))
+                    .child(
+                        Icon::new(HostIcon::Power)
+                            .size(px(13.5))
+                            .text_color(if is_service {
+                                text_muted()
+                            } else {
+                                rose_text()
+                            })
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if is_service {
+                                "Close Host Card"
+                            } else {
+                                "Quit VersyxDesk Host"
+                            }),
+                    ),
+            )
     }
+
+    fn render_help_popover(
+        &self,
+        is_service: bool,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (update_icon, update_label, update_label_color, badge_pill, is_emerald_pill): (
+            AnyElement,
+            &'static str,
+            Hsla,
+            Option<String>,
+            bool,
+        ) = match &self.update_state {
+            HostUpdateState::Checking => (
+                Icon::new(IconName::LoaderCircle)
+                    .size(px(13.5))
+                    .text_color(text_muted())
+                    .flex_none()
+                    .into_any_element(),
+                "Checking for updates…",
+                text_secondary(),
+                None,
+                false,
+            ),
+            HostUpdateState::Available { release }
+                if !self.update_prefs.is_version_skipped(&release.version) =>
+            {
+                (
+                    Icon::new(HostIcon::Download)
+                        .size(px(13.5))
+                        .text_color(live_text())
+                        .flex_none()
+                        .into_any_element(),
+                    "Update available",
+                    text_white(),
+                    Some(format!("v{}", release.version)),
+                    true,
+                )
+            }
+            HostUpdateState::Downloading { release, .. } => (
+                Icon::new(IconName::LoaderCircle)
+                    .size(px(13.5))
+                    .text_color(text_secondary())
+                    .flex_none()
+                    .into_any_element(),
+                "Downloading update…",
+                text_primary(),
+                Some(format!("v{}", release.version)),
+                false,
+            ),
+            HostUpdateState::ReadyToInstall { release, .. } => (
+                Icon::new(IconName::CircleCheck)
+                    .size(px(13.5))
+                    .text_color(live_text())
+                    .flex_none()
+                    .into_any_element(),
+                "Install update",
+                text_white(),
+                Some(format!("v{}", release.version)),
+                true,
+            ),
+            HostUpdateState::Installing { release, .. } => (
+                Icon::new(IconName::LoaderCircle)
+                    .size(px(13.5))
+                    .text_color(text_secondary())
+                    .flex_none()
+                    .into_any_element(),
+                "Installing update…",
+                text_primary(),
+                Some(format!("v{}", release.version)),
+                false,
+            ),
+            _ => (
+                Icon::new(HostIcon::RefreshCw)
+                    .size(px(13.5))
+                    .text_color(text_secondary())
+                    .flex_none()
+                    .into_any_element(),
+                "Check for updates",
+                text_primary(),
+                None,
+                false,
+            ),
+        };
+
+        let (footer_status, footer_status_color): (String, Hsla) =
+            if let Some(mismatch) = self.service_version_mismatch() {
+                (mismatch.banner_label(), amber_text())
+            } else {
+                match &self.update_state {
+                    HostUpdateState::Idle => (
+                        if is_service && !unreachable {
+                            "SYSTEM service".to_string()
+                        } else if unreachable {
+                            self.service_state.label().to_string()
+                        } else {
+                            "Standalone".to_string()
+                        },
+                        text_dim(),
+                    ),
+                    HostUpdateState::Checking => ("Checking…".to_string(), text_muted()),
+                    HostUpdateState::UpToDate { .. } => ("Up to date".to_string(), text_dim()),
+                    HostUpdateState::Available { release } => {
+                        if self.update_prefs.is_version_skipped(&release.version) {
+                            (format!("v{} skipped", release.version), text_dim())
+                        } else {
+                            (format!("v{} available", release.version), live_text())
+                        }
+                    }
+                    HostUpdateState::Downloading { progress, .. } => {
+                        let pct_str = match progress.total_bytes {
+                            Some(total) if total > 0 => {
+                                let pct = ((progress.downloaded_bytes as f64 / total as f64)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0);
+                                format!("Downloading {pct:.0}%")
+                            }
+                            _ => "Downloading…".to_string(),
+                        };
+                        (pct_str, text_secondary())
+                    }
+                    HostUpdateState::ReadyToInstall { release, .. } => {
+                        (format!("v{} ready", release.version), live_text())
+                    }
+                    HostUpdateState::Installing { .. } => {
+                        ("Installing…".to_string(), text_secondary())
+                    }
+                    HostUpdateState::Error {
+                        release: Some(_), ..
+                    } => ("Update failed".to_string(), rose_text()),
+                    HostUpdateState::Error { release: None, .. } => {
+                        ("Check failed".to_string(), rose_text())
+                    }
+                }
+            };
+
+        div()
+            .id("popover-host-help")
+            .absolute()
+            .bottom(px(36.))
+            .right(px(16.))
+            .w(px(236.))
+            .rounded(px(RADIUS_MD))
+            .bg(bg_elevated())
+            .border_1()
+            .border_color(border_hairline())
+            .shadow_lg()
+            .p(px(5.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // Row 1: Check for updates / active update action
+            .child(
+                div()
+                    .id("help-check-updates")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_update_overlay(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(update_icon)
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(update_label_color)
+                                    .child(update_label),
+                            ),
+                    )
+                    .when_some(badge_pill, |row, ver_pill| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(RADIUS_XS))
+                                .bg(if is_emerald_pill {
+                                    live_bg()
+                                } else {
+                                    bg_card()
+                                })
+                                .border_1()
+                                .border_color(if is_emerald_pill {
+                                    live_border()
+                                } else {
+                                    border_hairline()
+                                })
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.5))
+                                .text_color(if is_emerald_pill {
+                                    live_text()
+                                } else {
+                                    text_secondary()
+                                })
+                                .child(ver_pill),
+                        )
+                    }),
+            )
+            // Row 2: GitHub Releases link
+            .child(
+                div()
+                    .id("help-github-releases")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_footer_menu(cx);
+                        update_ui::open_safe_url(DEFAULT_RELEASES_PAGE_URL, cx);
+                    }))
+                    .child(
+                        Icon::new(HostIcon::ExternalLink)
+                            .size(px(13.5))
+                            .text_color(text_secondary())
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary())
+                            .child("GitHub Releases"),
+                    ),
+            )
+            .child(popover_divider())
+            // Compact mono version & status footer
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.5))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(text_dim())
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(footer_status_color)
+                            .child(footer_status),
+                    ),
+            )
+    }
+}
+
+fn format_display_summary(monitors: &[versyxdesk_core::types::MonitorInfo]) -> String {
+    match monitors {
+        [] => "Default display".to_string(),
+        [m] => format!("{} · {} × {}", m.name, m.width, m.height),
+        list => {
+            let p = list.iter().find(|m| m.primary).unwrap_or(&list[0]);
+            format!("{} displays · {} × {}", list.len(), p.width, p.height)
+        }
+    }
+}
+
+fn format_idle_subtitle(is_service: bool, unreachable: bool, fps: u32) -> String {
+    if unreachable {
+        "Windows service unavailable".to_string()
+    } else if is_service {
+        format!("SYSTEM service · {fps} FPS")
+    } else {
+        format!("Standalone · {fps} FPS")
+    }
+}
+
+fn section_divider() -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(16.))
+        .child(div().w_full().h(px(1.)).bg(border_subtle()))
+}
+
+fn popover_divider() -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(1.))
+        .my(px(3.))
+        .bg(border_subtle())
+}
+
+fn section_eyebrow(label: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(text_muted())
+        .child(label)
+}
+
+pub(crate) fn toggle_switch(checked: bool, warn_off: bool, disabled: bool) -> impl IntoElement {
+    let (track_bg, thumb_bg) = if disabled {
+        (rgba(0x1f1f1fff), text_dim())
+    } else if checked {
+        (rgba(0x22c55ecc), text_white())
+    } else if warn_off {
+        (rgba(0x3a2a0cff), amber_text())
+    } else {
+        (rgba(0x2a2a2aff), text_muted())
+    };
+
+    div()
+        .flex_none()
+        .w(px(28.))
+        .h(px(16.))
+        .p(px(2.))
+        .rounded_full()
+        .bg(track_bg)
+        .flex()
+        .items_center()
+        .when(checked, |sw| sw.justify_end())
+        .when(!checked, |sw| sw.justify_start())
+        .child(div().size(px(12.)).rounded_full().bg(thumb_bg))
 }
 
 fn icon_action_btn(
     id: &'static str,
-    icon: IconName,
+    icon: impl IconNamed,
     accent: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .size(px(24.))
+        .size(px(22.))
         .flex_none()
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(bg_white_06()))
+        .hover(|s| s.bg(bg_hover()))
         .on_click(on_click)
         .child(
             Icon::new(icon)
@@ -3502,82 +4381,93 @@ fn icon_action_btn(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn perm_tile(
+fn perm_row(
     id: &'static str,
-    icon: IconName,
-    label: &'static str,
+    icon: impl IconNamed,
+    label: impl Into<SharedString>,
     status: &'static str,
     active: bool,
-    warn_state: bool,
+    warn_off: bool,
+    disabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let (bg, border, icon_col, status_col) = if warn_state {
-        (amber_bg(), amber_border(), amber_text(), amber_text())
+    let icon_color = if disabled {
+        text_dim()
+    } else if warn_off {
+        amber_text()
     } else if active {
-        (bg_field(), live_border(), text_white(), live_text())
+        text_muted()
     } else {
-        (bg_field(), border_subtle(), text_dim(), text_dim())
+        text_dim()
+    };
+    let label_color = if disabled {
+        text_dim()
+    } else if active || warn_off {
+        text_primary()
+    } else {
+        text_muted()
+    };
+    let status_color = if disabled {
+        text_dim()
+    } else if warn_off {
+        amber_text()
+    } else if active {
+        live_text()
+    } else {
+        text_dim()
     };
 
     div()
         .id(id)
-        .flex_1()
-        .min_w_0()
-        .px(px(10.))
-        .py(px(9.))
-        .rounded(px(9.))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
+        .mx(px(-6.))
+        .px(px(6.))
+        .h(px(26.))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
-        .gap(px(9.))
-        .cursor_pointer()
-        .hover(|s| s.bg(bg_card_hover()))
-        .on_click(on_click)
-        .child(
-            div()
-                .size(px(28.))
-                .flex_none()
-                .rounded(px(7.))
-                .bg(if warn_state {
-                    rgba(0xf59e0b22)
-                } else if active {
-                    rgba(0x16a34a22)
-                } else {
-                    rgba(0xffffff08)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(icon).size(px(14.)).text_color(icon_col)),
-        )
+        .justify_between()
+        .gap(px(8.))
+        .when(!disabled, |row| {
+            row.cursor_pointer()
+                .hover(|s| s.bg(bg_hover()))
+                .on_click(on_click)
+        })
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(1.))
+                .items_center()
+                .gap(px(9.))
                 .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if active || warn_state {
-                            text_primary()
-                        } else {
-                            text_muted()
-                        })
-                        .child(label),
+                    Icon::new(icon)
+                        .size(px(13.5))
+                        .text_color(icon_color)
+                        .flex_none(),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(10.5))
-                        .text_color(status_col)
-                        .child(status),
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(label_color)
+                        .child(label.into()),
                 ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(status_color)
+                        .child(status),
+                )
+                .child(toggle_switch(active, warn_off, disabled)),
         )
 }
 
@@ -3637,7 +4527,7 @@ fn run_host_gui_inner(
     let hidden_in_tray = Arc::new(AtomicBool::new(start_minimized));
 
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(HostAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             register_versyx_fonts(cx);
@@ -3707,12 +4597,14 @@ fn run_host_gui_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        IPC_SNAPSHOT_SOURCE_NOTE, classify_remote_log_open_error, format_install_service_args,
-        format_service_log_snapshot, snapshot_direct_service_log_in_dir,
-        write_service_log_snapshot_in_dir_with_note,
+        IPC_SNAPSHOT_SOURCE_NOTE, PrivilegeInlineAction, ServiceBusyOp,
+        classify_remote_log_open_error, format_display_summary, format_idle_subtitle,
+        format_install_service_args, format_service_log_snapshot, resolve_privilege_inline_action,
+        snapshot_direct_service_log_in_dir, write_service_log_snapshot_in_dir_with_note,
     };
     use crate::service::ServiceState;
     use std::path::Path;
+    use versyxdesk_core::types::MonitorInfo;
 
     #[test]
     fn service_log_snapshot_formats_empty_and_truncated_states() {
@@ -3857,5 +4749,115 @@ mod tests {
             sanitized,
             r#"--install-service --migrate-from "C:\Temp\baddir""#
         );
+    }
+
+    #[test]
+    fn host_card_display_summary_and_idle_subtitle_formatting() {
+        assert_eq!(format_display_summary(&[]), "Default display");
+        let primary = MonitorInfo {
+            index: 0,
+            name: "Display 1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let secondary = MonitorInfo {
+            index: 1,
+            name: "Display 2".into(),
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            primary: false,
+        };
+        assert_eq!(
+            format_display_summary(std::slice::from_ref(&primary)),
+            "Display 1 · 1920 × 1080"
+        );
+        assert_eq!(
+            format_display_summary(&[secondary, primary]),
+            "2 displays · 1920 × 1080"
+        );
+
+        assert_eq!(format_idle_subtitle(true, false, 60), "SYSTEM service · 60 FPS");
+        assert_eq!(format_idle_subtitle(false, false, 60), "Standalone · 60 FPS");
+        assert_eq!(
+            format_idle_subtitle(true, true, 60),
+            "Windows service unavailable"
+        );
+    }
+
+    #[test]
+    fn privilege_inline_action_matches_service_lifecycle_states() {
+        // Running & reachable SYSTEM service shows no inline install/start link.
+        assert_eq!(
+            resolve_privilege_inline_action(true, false, ServiceState::Running, None),
+            PrivilegeInlineAction::None
+        );
+
+        // Standalone mode offers Install service.
+        assert_eq!(
+            resolve_privilege_inline_action(false, false, ServiceState::NotInstalled, None),
+            PrivilegeInlineAction::Install
+        );
+
+        // Unreachable SYSTEM service offers Start only when Stopped or StopPending,
+        // Install only when NotInstalled, and no bogus Install action while StartPending/Running/Unknown.
+        assert_eq!(
+            resolve_privilege_inline_action(true, true, ServiceState::Stopped, None),
+            PrivilegeInlineAction::Start
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(true, true, ServiceState::StopPending, None),
+            PrivilegeInlineAction::Start
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(true, true, ServiceState::NotInstalled, None),
+            PrivilegeInlineAction::Install
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(true, true, ServiceState::StartPending, None),
+            PrivilegeInlineAction::None
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(true, true, ServiceState::Running, None),
+            PrivilegeInlineAction::None
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(true, true, ServiceState::Unknown, None),
+            PrivilegeInlineAction::None
+        );
+
+        // Active busy operations surface their exact status label without offering a clickable action.
+        assert_eq!(
+            resolve_privilege_inline_action(
+                false,
+                false,
+                ServiceState::NotInstalled,
+                Some(ServiceBusyOp::Installing)
+            ),
+            PrivilegeInlineAction::Busy("Installing service...")
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(
+                true,
+                true,
+                ServiceState::Stopped,
+                Some(ServiceBusyOp::Starting)
+            ),
+            PrivilegeInlineAction::Busy("Starting service...")
+        );
+        assert_eq!(
+            resolve_privilege_inline_action(
+                true,
+                true,
+                ServiceState::Stopped,
+                Some(ServiceBusyOp::Uninstalling)
+            ),
+            PrivilegeInlineAction::Busy("Uninstalling...")
+        );
+        assert_eq!(ServiceBusyOp::Upgrading.label(), "Upgrading service...");
     }
 }

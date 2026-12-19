@@ -34,6 +34,8 @@ pub struct ConnectedClientDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSnapshot {
+    #[serde(default)]
+    pub host_version: String,
     pub host_name: String,
     pub connect_ip: String,
     pub listen_port: u16,
@@ -72,6 +74,7 @@ impl HostSnapshot {
             .unwrap_or_else(|_| "Default".to_string());
 
         Self {
+            host_version: env!("CARGO_PKG_VERSION").to_string(),
             host_name: shared.host_name.clone(),
             connect_ip: shared.connect_ip.clone(),
             listen_port: shared.listen_port,
@@ -303,37 +306,132 @@ mod win_pipe {
     use crate::SharedHostState;
     use std::ffi::c_void;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tokio::sync::watch;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree,
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_SUCCESS,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_KERNEL_OBJECT,
     };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, WriteFile,
     };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
     };
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows::core::{PCWSTR, w};
+
+    const IPC_CONNECT_POLL_MS: u32 = 500;
+    const IPC_IO_TIMEOUT_MS: u32 = 3_000;
+    const IPC_DRAIN_TIMEOUT_MS: u32 = 1_000;
+
+    struct OwnedEvent(HANDLE);
+
+    impl OwnedEvent {
+        fn new_manual_reset() -> Result<Self, String> {
+            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map(Self)
+                .map_err(|e| format!("CreateEventW failed: {e}"))
+        }
+
+        fn handle(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn read_exact_handle(h: HANDLE, buf: &mut [u8]) -> Result<(), String> {
+    fn wait_overlapped_or_cancel(
+        h: HANDLE,
+        ov: &mut OVERLAPPED,
+        event: HANDLE,
+        timeout_ms: u32,
+        op_label: &str,
+    ) -> Result<u32, String> {
+        let wait = unsafe { WaitForSingleObject(event, timeout_ms) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            unsafe { GetOverlappedResult(h, ov, &mut transferred, false) }
+                .map_err(|e| format!("Pipe {op_label} failed: {e}"))?;
+            return Ok(transferred);
+        }
+
+        // Cancel pending kernel I/O and wait synchronously for completion BEFORE returning so the
+        // stack-allocated OVERLAPPED and caller buffer are never touched after unwind/return.
+        unsafe {
+            let _ = CancelIoEx(h, Some(ov));
+            let mut ignored = 0u32;
+            let _ = GetOverlappedResult(h, ov, &mut ignored, true);
+        }
+
+        if wait == WAIT_TIMEOUT {
+            Err(format!("Pipe {op_label} timed out after {timeout_ms}ms"))
+        } else {
+            Err(format!("Pipe {op_label} wait failed ({wait:?})"))
+        }
+    }
+
+    fn read_exact_overlapped(h: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Result<(), String> {
+        let event = OwnedEvent::new_manual_reset()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         let mut offset = 0usize;
+
         while offset < buf.len() {
-            let mut read = 0u32;
-            unsafe {
-                ReadFile(h, Some(&mut buf[offset..]), Some(&mut read), None)
-                    .map_err(|e| format!("Pipe ReadFile failed: {e}"))?;
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            if remaining == 0 {
+                return Err(format!("Pipe ReadFile timed out after {timeout_ms}ms"));
             }
+
+            unsafe {
+                let _ = ResetEvent(event.handle());
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: event.handle(),
+                ..Default::default()
+            };
+
+            let read = match unsafe {
+                ReadFile(h, Some(&mut buf[offset..]), None, Some(&mut ov))
+            } {
+                Ok(()) => {
+                    let mut transferred = 0u32;
+                    unsafe { GetOverlappedResult(h, &ov, &mut transferred, true) }
+                        .map_err(|e| format!("Pipe ReadFile completion failed: {e}"))?;
+                    transferred
+                }
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                    wait_overlapped_or_cancel(h, &mut ov, event.handle(), remaining, "ReadFile")?
+                }
+                Err(e) => return Err(format!("Pipe ReadFile failed: {e}")),
+            };
+
             if read == 0 {
                 return Err("Pipe EOF".into());
             }
@@ -342,13 +440,40 @@ mod win_pipe {
         Ok(())
     }
 
-    fn write_all_handle(h: HANDLE, mut buf: &[u8]) -> Result<(), String> {
+    fn write_all_overlapped(h: HANDLE, mut buf: &[u8], timeout_ms: u32) -> Result<(), String> {
+        let event = OwnedEvent::new_manual_reset()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+
         while !buf.is_empty() {
-            let mut written = 0u32;
-            unsafe {
-                WriteFile(h, Some(buf), Some(&mut written), None)
-                    .map_err(|e| format!("Pipe WriteFile failed: {e}"))?;
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            if remaining == 0 {
+                return Err(format!("Pipe WriteFile timed out after {timeout_ms}ms"));
             }
+
+            unsafe {
+                let _ = ResetEvent(event.handle());
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: event.handle(),
+                ..Default::default()
+            };
+
+            let written = match unsafe { WriteFile(h, Some(buf), None, Some(&mut ov)) } {
+                Ok(()) => {
+                    let mut transferred = 0u32;
+                    unsafe { GetOverlappedResult(h, &ov, &mut transferred, true) }
+                        .map_err(|e| format!("Pipe WriteFile completion failed: {e}"))?;
+                    transferred
+                }
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                    wait_overlapped_or_cancel(h, &mut ov, event.handle(), remaining, "WriteFile")?
+                }
+                Err(e) => return Err(format!("Pipe WriteFile failed: {e}")),
+            };
+
             if written == 0 {
                 return Err("Pipe WriteFile wrote 0 bytes".into());
             }
@@ -357,40 +482,121 @@ mod win_pipe {
         Ok(())
     }
 
+    /// Bounded replacement for `FlushFileBuffers` on a named-pipe server: waits briefly for the
+    /// client to finish reading the response and close its handle (`ERROR_BROKEN_PIPE`) without
+    /// ever letting a non-reading client wedge the single-instance pipe indefinitely.
+    fn wait_for_client_drain_or_close(pipe: HANDLE, timeout_ms: u32) {
+        let Ok(event) = OwnedEvent::new_manual_reset() else {
+            return;
+        };
+        let mut ov = OVERLAPPED {
+            hEvent: event.handle(),
+            ..Default::default()
+        };
+        let mut scratch = [0u8; 1];
+        match unsafe { ReadFile(pipe, Some(&mut scratch), None, Some(&mut ov)) } {
+            Ok(()) => {
+                let mut ignored = 0u32;
+                let _ = unsafe { GetOverlappedResult(pipe, &ov, &mut ignored, true) };
+            }
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                let _ =
+                    wait_overlapped_or_cancel(pipe, &mut ov, event.handle(), timeout_ms, "drain");
+            }
+            Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => {}
+            Err(_) => {}
+        }
+    }
+
+    fn connect_named_pipe_overlapped(
+        pipe: HANDLE,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<bool, String> {
+        let event = OwnedEvent::new_manual_reset()?;
+        let mut ov = OVERLAPPED {
+            hEvent: event.handle(),
+            ..Default::default()
+        };
+
+        match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+            Ok(()) => Ok(true),
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(true),
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                loop {
+                    if *shutdown.borrow() {
+                        unsafe {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut ignored = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut ignored, true);
+                        }
+                        return Ok(false);
+                    }
+                    let wait = unsafe { WaitForSingleObject(event.handle(), IPC_CONNECT_POLL_MS) };
+                    if wait == WAIT_OBJECT_0 {
+                        let mut ignored = 0u32;
+                        return unsafe { GetOverlappedResult(pipe, &ov, &mut ignored, false) }
+                            .map(|()| true)
+                            .map_err(|e| format!("ConnectNamedPipe completion failed: {e}"));
+                    }
+                    if wait != WAIT_TIMEOUT {
+                        unsafe {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut ignored = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut ignored, true);
+                        }
+                        return Err(format!("ConnectNamedPipe wait failed ({wait:?})"));
+                    }
+                }
+            }
+            Err(e) => Err(format!("ConnectNamedPipe failed: {e}")),
+        }
+    }
+
     fn read_framed_handle<T: for<'de> serde::Deserialize<'de>>(
         h: HANDLE,
         max_bytes: usize,
+        timeout_ms: u32,
     ) -> Result<T, String> {
         let mut hdr = [0u8; 4];
-        read_exact_handle(h, &mut hdr)?;
+        read_exact_overlapped(h, &mut hdr, timeout_ms)?;
         let len = u32::from_be_bytes(hdr) as usize;
         if len == 0 || len > max_bytes {
             return Err(format!("Invalid IPC payload size: {len}"));
         }
         let mut body = vec![0u8; len];
-        read_exact_handle(h, &mut body)?;
+        read_exact_overlapped(h, &mut body, timeout_ms)?;
         serde_json::from_slice(&body).map_err(|e| format!("IPC decode error: {e}"))
+    }
+
+    pub(super) fn handle_pipe_client_with_timeout<F>(
+        pipe: HANDLE,
+        io_timeout_ms: u32,
+        handler: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(IpcRequest) -> IpcResponse,
+    {
+        let req = read_framed_handle::<IpcRequest>(pipe, MAX_IPC_REQUEST_BYTES, io_timeout_ms)?;
+        let resp = handler(req);
+        let framed = encode_framed_json(&resp, MAX_IPC_RESPONSE_BYTES)?;
+        write_all_overlapped(pipe, &framed, io_timeout_ms)?;
+        wait_for_client_drain_or_close(pipe, io_timeout_ms.min(IPC_DRAIN_TIMEOUT_MS));
+        Ok(())
     }
 
     pub(super) fn handle_pipe_client<F>(pipe: HANDLE, handler: F) -> Result<(), String>
     where
         F: FnOnce(IpcRequest) -> IpcResponse,
     {
-        let req = read_framed_handle::<IpcRequest>(pipe, MAX_IPC_REQUEST_BYTES)?;
-        let resp = handler(req);
-        let framed = encode_framed_json(&resp, MAX_IPC_RESPONSE_BYTES)?;
-        write_all_handle(pipe, &framed)?;
-        unsafe {
-            let _ = FlushFileBuffers(pipe);
-        }
-        Ok(())
+        handle_pipe_client_with_timeout(pipe, IPC_IO_TIMEOUT_MS, handler)
     }
 
     pub fn run_server(shared: Arc<SharedHostState>, shutdown: watch::Receiver<bool>) {
         let wide_name = to_wide_null(CONTROL_PIPE_NAME);
-        // Local-only DACL: SYSTEM (Full), Built-in Administrators (Full), Interactive console users (R/W).
+        // Explicit SYSTEM owner (`O:SY`) + Protected local-only DACL (`D:P`):
+        // SYSTEM (Full), Built-in Administrators (Full), Interactive console users (R/W).
         // Combined with PIPE_REJECT_REMOTE_CLIENTS so network logons are unconditionally denied.
-        let sddl = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+        let sddl = w!("O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
 
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let sd_ok = unsafe {
@@ -406,65 +612,136 @@ mod win_pipe {
             tracing::warn!("Failed to build IPC named-pipe SDDL; falling back to default DACL");
         }
 
+        let mut pipe_handle: Option<HANDLE> = None;
+
         while !*shutdown.borrow() {
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: if sd_ok {
-                    sd.0
-                } else {
-                    std::ptr::null_mut::<c_void>()
-                },
-                bInheritHandle: false.into(),
-            };
+            let pipe = match pipe_handle {
+                Some(h) if !h.is_invalid() => h,
+                _ => {
+                    let sa = SECURITY_ATTRIBUTES {
+                        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                        lpSecurityDescriptor: if sd_ok {
+                            sd.0
+                        } else {
+                            std::ptr::null_mut::<c_void>()
+                        },
+                        bInheritHandle: false.into(),
+                    };
 
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide_name.as_ptr()),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    4,
-                    64 * 1024,
-                    64 * 1024,
-                    500,
-                    Some(&sa),
-                )
-            };
+                    // Claim exclusive first-instance ownership (`FILE_FLAG_FIRST_PIPE_INSTANCE`,
+                    // `nMaxInstances = 1`), enable overlapped I/O for bounded timeouts/shutdown,
+                    // and keep the handle open across connections so a local unprivileged process
+                    // can never squat `\\.\pipe\VersyxDeskHostControl`.
+                    let created = unsafe {
+                        CreateNamedPipeW(
+                            PCWSTR(wide_name.as_ptr()),
+                            PIPE_ACCESS_DUPLEX
+                                | FILE_FLAG_FIRST_PIPE_INSTANCE
+                                | FILE_FLAG_OVERLAPPED,
+                            PIPE_TYPE_BYTE
+                                | PIPE_READMODE_BYTE
+                                | PIPE_WAIT
+                                | PIPE_REJECT_REMOTE_CLIENTS,
+                            1,
+                            64 * 1024,
+                            64 * 1024,
+                            500,
+                            Some(&sa),
+                        )
+                    };
 
-            if pipe.is_invalid() {
-                std::thread::sleep(Duration::from_millis(300));
-                continue;
-            }
-
-            let connected = unsafe {
-                match ConnectNamedPipe(pipe, None) {
-                    Ok(()) => true,
-                    Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+                    if created.is_invalid() {
+                        std::thread::sleep(Duration::from_millis(300));
+                        continue;
+                    }
+                    pipe_handle = Some(created);
+                    created
                 }
             };
 
-            if connected && !*shutdown.borrow() {
-                let _ = handle_pipe_client(pipe, |req| dispatch_ipc_request(&shared, req));
+            match connect_named_pipe_overlapped(pipe, &shutdown) {
+                Ok(true) if !*shutdown.borrow() => {
+                    let _ = handle_pipe_client(pipe, |req| dispatch_ipc_request(&shared, req));
+                    unsafe {
+                        let _ = DisconnectNamedPipe(pipe);
+                    }
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    unsafe {
+                        let _ = DisconnectNamedPipe(pipe);
+                        let _ = CloseHandle(pipe);
+                    }
+                    pipe_handle = None;
+                }
             }
+        }
 
+        if let Some(h) = pipe_handle.take()
+            && !h.is_invalid()
+        {
             unsafe {
-                let _ = DisconnectNamedPipe(pipe);
-                let _ = CloseHandle(pipe);
+                let _ = DisconnectNamedPipe(h);
+                let _ = CloseHandle(h);
             }
         }
 
         if sd_ok && !sd.0.is_null() {
             unsafe {
-                let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
         }
     }
 
-    pub(super) fn client_roundtrip_on_pipe(
+    /// Verifies the connected control pipe is owned by `NT AUTHORITY\SYSTEM` (`S-1-5-18`) or
+    /// `BUILTIN\Administrators` (`S-1-5-32-544`).
+    ///
+    /// Both SIDs are accepted because `LocalSystem`'s default `TokenOwner` on Windows is
+    /// `BUILTIN\Administrators` (including legacy pre-0.1.5 service workers whose SDDL omitted
+    /// `O:SY`), whereas standard users and unelevated split-token admins always own objects under
+    /// their individual user SID (`S-1-5-21-...`) and cannot spoof either privileged SID.
+    fn verify_pipe_owned_by_privileged_account(handle: HANDLE) -> Result<(), String> {
+        unsafe {
+            let mut owner_sid = PSID::default();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            );
+            let is_privileged = err == ERROR_SUCCESS
+                && !owner_sid.0.is_null()
+                && (IsWellKnownSid(owner_sid, WinLocalSystemSid).as_bool()
+                    || IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid).as_bool());
+            if !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            if is_privileged {
+                Ok(())
+            } else {
+                Err(
+                    "Refusing IPC connection: control pipe is not owned by NT AUTHORITY\\SYSTEM or BUILTIN\\Administrators"
+                        .into(),
+                )
+            }
+        }
+    }
+
+    fn client_roundtrip_on_pipe_inner(
         pipe_name: &str,
         req: &IpcRequest,
+        require_privileged_owner: bool,
     ) -> Result<IpcResponse, String> {
         let wide_name = to_wide_null(pipe_name);
         let framed = encode_framed_json(req, MAX_IPC_REQUEST_BYTES)?;
+        // Prevent any rogue pipe server from impersonating the calling user/admin token, and use
+        // overlapped I/O so client calls have bounded read/write timeouts.
+        let open_flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED;
 
         let handle = unsafe {
             match CreateFileW(
@@ -473,7 +750,7 @@ mod win_pipe {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                open_flags,
                 None,
             ) {
                 Ok(h) => h,
@@ -485,7 +762,7 @@ mod win_pipe {
                         FILE_SHARE_NONE,
                         None,
                         OPEN_EXISTING,
-                        FILE_FLAGS_AND_ATTRIBUTES(0),
+                        open_flags,
                         None,
                     )
                     .map_err(|e| format!("Could not connect to VersyxDesk Host service: {e}"))?
@@ -494,8 +771,11 @@ mod win_pipe {
         };
 
         let result = (|| {
-            write_all_handle(handle, &framed)?;
-            read_framed_handle::<IpcResponse>(handle, MAX_IPC_RESPONSE_BYTES)
+            if require_privileged_owner {
+                verify_pipe_owned_by_privileged_account(handle)?;
+            }
+            write_all_overlapped(handle, &framed, IPC_IO_TIMEOUT_MS)?;
+            read_framed_handle::<IpcResponse>(handle, MAX_IPC_RESPONSE_BYTES, IPC_IO_TIMEOUT_MS)
         })();
 
         unsafe {
@@ -504,8 +784,24 @@ mod win_pipe {
         result
     }
 
+    #[cfg(test)]
+    pub(super) fn client_roundtrip_on_pipe(
+        pipe_name: &str,
+        req: &IpcRequest,
+    ) -> Result<IpcResponse, String> {
+        client_roundtrip_on_pipe_inner(pipe_name, req, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn client_roundtrip_on_pipe_requiring_privileged(
+        pipe_name: &str,
+        req: &IpcRequest,
+    ) -> Result<IpcResponse, String> {
+        client_roundtrip_on_pipe_inner(pipe_name, req, true)
+    }
+
     pub fn client_roundtrip(req: &IpcRequest) -> Result<IpcResponse, String> {
-        client_roundtrip_on_pipe(CONTROL_PIPE_NAME, req)
+        client_roundtrip_on_pipe_inner(CONTROL_PIPE_NAME, req, true)
     }
 
     #[cfg(test)]
@@ -521,7 +817,7 @@ mod win_pipe {
         let pipe = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide_name.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 64 * 1024,
@@ -535,22 +831,95 @@ mod win_pipe {
         }
         let _ = ready.send(());
 
-        let connected = unsafe {
-            match ConnectNamedPipe(pipe, None) {
-                Ok(()) => true,
-                Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
-            }
-        };
-        let res = if connected {
-            handle_pipe_client(pipe, handler)
-        } else {
-            Err("ConnectNamedPipe failed in test".into())
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let res = match connect_named_pipe_overlapped(pipe, &shutdown_rx) {
+            Ok(true) => handle_pipe_client(pipe, handler),
+            Ok(false) => Err("ConnectNamedPipe cancelled in test".into()),
+            Err(e) => Err(e),
         };
         unsafe {
             let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
         }
         res
+    }
+
+    #[cfg(test)]
+    pub(super) fn serve_two_test_connections_with_timeout<F>(
+        pipe_name: &str,
+        io_timeout_ms: u32,
+        ready: std::sync::mpsc::Sender<()>,
+        mut handler: F,
+    ) -> (Result<(), String>, Result<(), String>)
+    where
+        F: FnMut(IpcRequest) -> IpcResponse,
+    {
+        let wide_name = to_wide_null(pipe_name);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                500,
+                None,
+            )
+        };
+        if pipe.is_invalid() {
+            return (
+                Err("CreateNamedPipeW failed in test".into()),
+                Err("CreateNamedPipeW failed in test".into()),
+            );
+        }
+        let _ = ready.send(());
+
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let first = match connect_named_pipe_overlapped(pipe, &shutdown_rx) {
+            Ok(true) => handle_pipe_client_with_timeout(pipe, io_timeout_ms, &mut handler),
+            Ok(false) => Err("cancelled".into()),
+            Err(e) => Err(e),
+        };
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe);
+        }
+
+        let second = match connect_named_pipe_overlapped(pipe, &shutdown_rx) {
+            Ok(true) => handle_pipe_client_with_timeout(pipe, io_timeout_ms, &mut handler),
+            Ok(false) => Err("cancelled".into()),
+            Err(e) => Err(e),
+        };
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+        }
+        (first, second)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_stalled_test_client(pipe_name: &str) -> Result<HANDLE, String> {
+        let wide_name = to_wide_null(pipe_name);
+        unsafe {
+            let _ = WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), 1000);
+            CreateFileW(
+                PCWSTR(wide_name.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+            .map_err(|e| format!("stalled test CreateFileW failed: {e}"))
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_test_handle(handle: HANDLE) {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
     }
 
     #[cfg(test)]
@@ -564,12 +933,12 @@ mod win_pipe {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_FLAG_OVERLAPPED,
                 None,
             )
             .map_err(|e| format!("test CreateFileW failed: {e}"))?
         };
-        let res = write_all_handle(handle, raw);
+        let res = write_all_overlapped(handle, raw, IPC_IO_TIMEOUT_MS);
         unsafe {
             let _ = CloseHandle(handle);
         }
@@ -856,6 +1225,121 @@ mod tests {
                 !handler_called.load(Ordering::SeqCst),
                 "handler must not be invoked for rejected length {bad_len}"
             );
+        }
+
+        // 3. Production privileged-owner verification rejects unprivileged / split-token pipe squatters.
+        if !crate::desktop_switch::is_elevated_admin() {
+            let pipe_squat = format!(r"\\.\pipe\VersyxDeskHostIpcTest-{pid}-squat");
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let pipe_squat_srv = pipe_squat.clone();
+            let srv = std::thread::spawn(move || {
+                win_pipe::serve_one_test_connection(&pipe_squat_srv, ready_tx, |_req| {
+                    IpcResponse::Error {
+                        message: "squatter should never receive request".into(),
+                    }
+                })
+            });
+            ready_rx.recv().expect("squatter pipe created");
+            let err = win_pipe::client_roundtrip_on_pipe_requiring_privileged(
+                &pipe_squat,
+                &IpcRequest::GetState,
+            )
+            .expect_err("non-privileged pipe must be rejected");
+            assert!(
+                err.contains("NT AUTHORITY\\SYSTEM") && err.contains("BUILTIN\\Administrators"),
+                "unexpected owner verification error: {err}"
+            );
+            let _ = srv.join();
+        }
+
+        // 4. Stalled client on the single-instance pipe times out cleanly and the next client succeeds.
+        let pipe_stall = format!(r"\\.\pipe\VersyxDeskHostIpcTest-{pid}-stall");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let pipe_stall_srv = pipe_stall.clone();
+        let srv = std::thread::spawn(move || {
+            win_pipe::serve_two_test_connections_with_timeout(
+                &pipe_stall_srv,
+                250,
+                ready_tx,
+                |req| match req {
+                    IpcRequest::ReadLog { .. } => IpcResponse::Log {
+                        content: "recovered-after-stall\n".into(),
+                        path: r"C:\ProgramData\VersyxDesk-Host\host.log".into(),
+                        truncated: false,
+                    },
+                    other => panic!("unexpected request: {other:?}"),
+                },
+            )
+        });
+        ready_rx.recv().expect("stall test pipe created");
+
+        // First client opens pipe and hangs without sending any bytes.
+        let stalled_client = win_pipe::open_stalled_test_client(&pipe_stall).expect("open stalled");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+
+        // Second client connects while the stalled handle is still open and completes cleanly.
+        let recovered = win_pipe::client_roundtrip_on_pipe(
+            &pipe_stall,
+            &IpcRequest::ReadLog { max_bytes: 1024 },
+        )
+        .expect("second client must succeed after stalled client times out");
+        win_pipe::close_test_handle(stalled_client);
+
+        let (first_res, second_res) = srv.join().expect("stall server thread");
+        assert!(
+            first_res
+                .as_ref()
+                .is_err_and(|e| e.to_ascii_lowercase().contains("timed out")),
+            "expected first stalled client to time out, got: {first_res:?}"
+        );
+        assert!(second_res.is_ok(), "second connection failed: {second_res:?}");
+        match recovered {
+            IpcResponse::Log { content, .. } => assert_eq!(content, "recovered-after-stall\n"),
+            other => panic!("unexpected response after stall recovery: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_snapshot_host_version_backwards_compat_and_roundtrip() {
+        // Legacy pre-0.1.5 IPC payload without `hostVersion` must deserialize cleanly.
+        let legacy_json = r#"{
+            "hostName": "WORKSTATION-01",
+            "connectIp": "192.0.2.10",
+            "listenPort": 4685,
+            "certFp": "AA:BB:CC",
+            "accessToken": "VXD-DEMO-DEMO-DEMO-DEMO",
+            "transfersDir": "C:\\Transfers",
+            "logPath": "C:\\ProgramData\\VersyxDesk-Host\\host.log",
+            "fps": 60,
+            "monitors": [],
+            "allowInput": true,
+            "allowClipboard": true,
+            "allowFiles": true,
+            "pauseScreen": false,
+            "runningAsService": true,
+            "activeDesktop": "Default",
+            "clients": []
+        }"#;
+        let legacy: HostSnapshot =
+            serde_json::from_str(legacy_json).expect("legacy HostSnapshot deserializes");
+        assert!(legacy.host_version.is_empty());
+        assert_eq!(legacy.host_name, "WORKSTATION-01");
+
+        // Modern payload with `hostVersion` round-trips cleanly via framed IPC.
+        let mut modern = legacy;
+        modern.host_version = "0.1.5".to_string();
+        let resp = IpcResponse::State {
+            snapshot: Box::new(modern),
+            message: None,
+        };
+        let encoded = encode_framed_json(&resp, MAX_IPC_RESPONSE_BYTES).expect("encode state");
+        let decoded: IpcResponse =
+            decode_framed_json(&encoded, MAX_IPC_RESPONSE_BYTES).expect("decode state");
+        match decoded {
+            IpcResponse::State { snapshot, .. } => {
+                assert_eq!(snapshot.host_version, "0.1.5");
+            }
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 }

@@ -1,9 +1,12 @@
-use crate::store::config::{resolve_data_dir, restrict_path_to_owner};
+use crate::store::config::{
+    resolve_data_dir, restrict_path_to_owner, restrict_path_to_system_admins,
+};
 use reqwest::header::{ACCEPT, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, RETRY_AFTER, USER_AGENT};
 use reqwest::redirect;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
@@ -601,6 +604,100 @@ fn format_rate_limit_error(status: reqwest::StatusCode, headers: &HeaderMap) -> 
     }
 }
 
+/// Checks the official pinned GitHub Releases endpoint for a newer stable release of `target`,
+/// intentionally ignoring `VERSYXDESK_UPDATE_URL` so elevated service updaters cannot be
+/// redirected via inherited environment variables.
+pub async fn check_for_official_update(
+    target: UpdateTarget,
+    current_version: &str,
+) -> Result<UpdateCheckResult, String> {
+    let endpoint = default_latest_release_url();
+    check_for_update_with_endpoint(&endpoint, false, target, current_version, None, None).await
+}
+
+/// Builds the official pinned GitHub Release download URL for `SHA256SUMS.txt` at stable tag `v<version>`.
+pub fn official_release_checksums_url(version: &SemVer) -> String {
+    format!(
+        "https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{CHECKSUMS_ASSET_NAME}"
+    )
+}
+
+/// Fetches `SHA256SUMS.txt` strictly from the official pinned GitHub Releases endpoint for stable
+/// release `version` (ignoring `VERSYXDESK_UPDATE_URL`) and returns the canonical lowercase
+/// 64-char SHA-256 hex digest for `target.asset_name()`.
+pub async fn fetch_official_release_sha256(
+    version: &SemVer,
+    target: UpdateTarget,
+) -> Result<String, String> {
+    if version.is_prerelease() {
+        return Err(format!(
+            "Refusing to fetch checksums for pre-release version v{version}"
+        ));
+    }
+    let url = official_release_checksums_url(version);
+    fetch_release_sha256_with_url(&url, false, target).await
+}
+
+/// Explicit-URL variant of [`fetch_official_release_sha256`] for race-free automated testing.
+pub async fn fetch_release_sha256_with_url(
+    checksums_url: &str,
+    allow_loopback_http: bool,
+    target: UpdateTarget,
+) -> Result<String, String> {
+    let parsed = Url::parse(checksums_url.trim())
+        .map_err(|e| format!("Invalid checksums URL: {e}"))?;
+    if !is_allowed_update_url(&parsed, allow_loopback_http) {
+        return Err(format!(
+            "Disallowed checksums URL: scheme={}, host={}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("<unknown>")
+        ));
+    }
+
+    let client = build_http_client(allow_loopback_http, METADATA_TIMEOUT_SECS)?;
+    let ua = HeaderValue::from_str(&build_user_agent(env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|_| HeaderValue::from_static("VersyxDesk"));
+
+    let resp = client
+        .get(parsed)
+        .header(USER_AGENT, ua)
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading {CHECKSUMS_ASSET_NAME}: {e}"))?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(format_rate_limit_error(status, resp.headers()));
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "Failed downloading {CHECKSUMS_ASSET_NAME} (HTTP {})",
+            status.as_u16()
+        ));
+    }
+
+    let bytes = read_capped_bytes(resp, MAX_CHECKSUMS_BYTES, CHECKSUMS_ASSET_NAME).await?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid UTF-8"))?;
+    let asset_name = target.asset_name();
+    parse_sha256sums(&text, asset_name).ok_or_else(|| {
+        format!("{CHECKSUMS_ASSET_NAME} is missing a valid SHA-256 entry for {asset_name}")
+    })
+}
+
+/// Constant-time comparison of two 64-character SHA-256 hex digests (case-insensitive; invalid
+/// hex always returns `false`).
+pub fn sha256_hex_eq(a: &str, b: &str) -> bool {
+    let Some(a_bytes) = hex_to_32_bytes(a.trim()) else {
+        return false;
+    };
+    let Some(b_bytes) = hex_to_32_bytes(b.trim()) else {
+        return false;
+    };
+    bool::from(a_bytes.ct_eq(&b_bytes))
+}
+
 /// Checks GitHub Releases (or `VERSYXDESK_UPDATE_URL` when explicitly overridden to a loopback
 /// test server) for a newer stable release containing both `target.asset_name()` and
 /// `SHA256SUMS.txt`.
@@ -925,6 +1022,25 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Returns `true` when `path` uses a local Windows drive prefix (`C:\...` or `\\?\C:\...`),
+/// rejecting UNC network shares (`\\server\share`, `\\?\UNC\...`), device namespace paths
+/// (`\\.\...`), and relative paths.
+pub fn is_local_disk_path(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.is_absolute()
+    }
+}
+
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -940,7 +1056,9 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     false
 }
 
-fn reject_symlink_or_reparse_point(path: &Path) -> Result<(), String> {
+/// Checks `path` (and optionally its existing ancestors up to root) for symlinks / NTFS
+/// junctions / reparse points.
+pub fn reject_symlink_or_reparse_point(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
@@ -959,12 +1077,37 @@ fn reject_symlink_or_reparse_point(path: &Path) -> Result<(), String> {
     }
 }
 
-fn apply_owner_acl_or_warn(path: &Path) {
-    if let Err(err) = restrict_path_to_owner(path) {
-        tracing::warn!(
-            path = %path.display(),
-            "Failed restricting update path ACL to owner: {err}"
-        );
+/// Checks `path` and every existing ancestor up to the drive/filesystem root for symlinks,
+/// NTFS junctions, or reparse points.
+pub fn reject_ancestors_reparse_points(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            // Stop at drive/filesystem root.
+            break;
+        }
+        reject_symlink_or_reparse_point(ancestor)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingAclPolicy {
+    OwnerOnly,
+    SystemAdminsOnly,
+}
+
+fn apply_staging_acl(path: &Path, policy: StagingAclPolicy) -> Result<(), String> {
+    match policy {
+        StagingAclPolicy::OwnerOnly => {
+            if let Err(err) = restrict_path_to_owner(path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Failed restricting update path ACL to owner: {err}"
+                );
+            }
+            Ok(())
+        }
+        StagingAclPolicy::SystemAdminsOnly => restrict_path_to_system_admins(path),
     }
 }
 
@@ -979,14 +1122,21 @@ struct PartFileGuard {
 }
 
 impl PartFileGuard {
-    fn create(path: PathBuf) -> Result<Self, String> {
+    fn create(path: PathBuf, acl_policy: StagingAclPolicy) -> Result<Self, String> {
         reject_symlink_or_reparse_point(&path)?;
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|e| format!("Failed creating staging file {}: {e}", path.display()))?;
-        apply_owner_acl_or_warn(&path);
+        if let Err(err) = apply_staging_acl(&path, acl_policy) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(format!(
+                "Failed hardening staging file ACL {}: {err}",
+                path.display()
+            ));
+        }
         Ok(Self {
             path,
             file: Some(tokio::fs::File::from_std(file)),
@@ -1068,12 +1218,50 @@ pub async fn download_and_verify_update<F>(
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
 {
+    download_and_verify_update_in_dir(release, target, &resolve_data_dir(), on_progress).await
+}
+
+/// Downloads and verifies an update into a caller-supplied `data_dir` (e.g.
+/// `%LOCALAPPDATA%\VersyxDesk-Host`), honoring `VERSYXDESK_UPDATE_URL` when explicitly set.
+pub async fn download_and_verify_update_in_dir<F>(
+    release: &UpdateReleaseInfo,
+    target: UpdateTarget,
+    data_dir: &Path,
+    on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
     let allow_loopback_http = env_allows_loopback_http();
     download_and_verify_update_to_dir(
         release,
         target,
-        &resolve_data_dir(),
+        data_dir,
         allow_loopback_http,
+        on_progress,
+    )
+    .await
+}
+
+/// Downloads and verifies an update into `data_dir` strictly from official pinned GitHub HTTPS
+/// hosts (never allowing loopback HTTP or `VERSYXDESK_UPDATE_URL` overrides), locking staging
+/// directories and files strictly to `SYSTEM` + `Administrators` only (excluding interactive user
+/// SIDs so split-token processes cannot tamper with `%ProgramData%` staging).
+pub async fn download_and_verify_official_update_to_dir<F>(
+    release: &UpdateReleaseInfo,
+    target: UpdateTarget,
+    data_dir: &Path,
+    on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
+    download_and_verify_update_to_dir_with_acl(
+        release,
+        target,
+        data_dir,
+        false,
+        StagingAclPolicy::SystemAdminsOnly,
         on_progress,
     )
     .await
@@ -1085,6 +1273,28 @@ pub async fn download_and_verify_update_to_dir<F>(
     target: UpdateTarget,
     data_dir: &Path,
     allow_loopback_http: bool,
+    on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: Fn(DownloadProgress) + Send + Sync + 'static,
+{
+    download_and_verify_update_to_dir_with_acl(
+        release,
+        target,
+        data_dir,
+        allow_loopback_http,
+        StagingAclPolicy::OwnerOnly,
+        on_progress,
+    )
+    .await
+}
+
+async fn download_and_verify_update_to_dir_with_acl<F>(
+    release: &UpdateReleaseInfo,
+    target: UpdateTarget,
+    data_dir: &Path,
+    allow_loopback_http: bool,
+    acl_policy: StagingAclPolicy,
     on_progress: F,
 ) -> Result<StagedUpdate, String>
 where
@@ -1156,10 +1366,12 @@ where
         uuid::Uuid::new_v4().simple()
     ));
 
+    let prep_data_dir = data_dir.to_path_buf();
     let prep_updates_root = updates_root.clone();
     let prep_staging_dir = staging_dir.clone();
     let prep_final_path = final_path.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        reject_ancestors_reparse_points(&prep_data_dir)?;
         reject_symlink_or_reparse_point(&prep_updates_root)?;
         fs::create_dir_all(&prep_updates_root).map_err(|e| {
             format!(
@@ -1168,7 +1380,7 @@ where
             )
         })?;
         reject_symlink_or_reparse_point(&prep_updates_root)?;
-        apply_owner_acl_or_warn(&prep_updates_root);
+        apply_staging_acl(&prep_updates_root, acl_policy)?;
 
         reject_symlink_or_reparse_point(&prep_staging_dir)?;
         fs::create_dir_all(&prep_staging_dir).map_err(|e| {
@@ -1178,7 +1390,7 @@ where
             )
         })?;
         reject_symlink_or_reparse_point(&prep_staging_dir)?;
-        apply_owner_acl_or_warn(&prep_staging_dir);
+        apply_staging_acl(&prep_staging_dir, acl_policy)?;
 
         reject_symlink_or_reparse_point(&prep_final_path)?;
         Ok(())
@@ -1220,7 +1432,9 @@ where
     });
 
     let part_path_for_create = part_path.clone();
-    let mut part_guard = tokio::task::spawn_blocking(move || PartFileGuard::create(part_path_for_create))
+    let mut part_guard = tokio::task::spawn_blocking(move || {
+        PartFileGuard::create(part_path_for_create, acl_policy)
+    })
         .await
         .map_err(|e| format!("Failed creating update staging file: {e}"))??;
 
@@ -1321,7 +1535,7 @@ where
             )
         })?;
         part_guard.disarm();
-        apply_owner_acl_or_warn(&finalize_final_path);
+        apply_staging_acl(&finalize_final_path, acl_policy)?;
         Ok(())
     })
     .await
@@ -1450,12 +1664,70 @@ pub fn verify_staged_update(staged: &StagedUpdate) -> Result<(), String> {
     verify_file_pe_and_sha256(&staged.staged_path, &staged.sha256_hex)
 }
 
+/// Opens a regular local disk file for reading without following NTFS symlinks/reparse points
+/// and verifies the opened handle refers to a regular `FILE_TYPE_DISK` file (closing symlink-open
+/// TOCTOU, UNC SMB hash-leak, and named-pipe hang vectors).
+fn open_regular_file_no_reparse(path: &Path) -> Result<fs::File, String> {
+    reject_symlink_or_reparse_point(path)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+        };
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+
+        let raw = HANDLE(file.as_raw_handle());
+        let file_type = unsafe { GetFileType(raw) };
+        if file_type != FILE_TYPE_DISK {
+            return Err(format!(
+                "Refusing non-disk file handle (type={file_type:?}): {}",
+                path.display()
+            ));
+        }
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(raw, &mut info) }.map_err(|e| {
+            format!(
+                "Failed inspecting opened file handle {}: {e}",
+                path.display()
+            )
+        })?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!(
+                "Refusing to follow symlink or reparse point: {}",
+                path.display()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err(format!(
+                "Expected regular file, found directory: {}",
+                path.display()
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))
+    }
+}
+
 fn verify_file_pe_and_sha256(path: &Path, expected_sha256_hex: &str) -> Result<(), String> {
     reject_symlink_or_reparse_point(path)?;
     let expected_digest = hex_to_32_bytes(expected_sha256_hex.trim())
         .ok_or_else(|| "Invalid expected SHA-256 digest".to_string())?;
 
-    let mut file = fs::File::open(path)
+    let mut file = open_regular_file_no_reparse(path)
         .map_err(|e| format!("Failed opening staged update {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -1544,7 +1816,7 @@ fn copy_and_sync_file(
     }
 
     let copy_res = (|| -> Result<(), String> {
-        let mut reader = fs::File::open(src)
+        let mut reader = open_regular_file_no_reparse(src)
             .map_err(|e| format!("Failed opening staged binary {}: {e}", src.display()))?;
         let mut writer = fs::OpenOptions::new()
             .write(true)
@@ -1622,6 +1894,9 @@ pub fn copy_verified_update_to_destination(
     staged: &StagedUpdate,
     dest_path: &Path,
 ) -> Result<(), String> {
+    reject_ancestors_reparse_points(&staged.staged_path)?;
+    reject_ancestors_reparse_points(dest_path)?;
+
     let same_file = match (
         fs::canonicalize(&staged.staged_path),
         fs::canonicalize(dest_path),
@@ -1634,13 +1909,6 @@ pub fn copy_verified_update_to_destination(
             "Choose a destination path different from the internal staged update file".to_string(),
         );
     }
-
-    if let Some(parent) = dest_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        reject_symlink_or_reparse_point(parent)?;
-    }
-    reject_symlink_or_reparse_point(dest_path)?;
 
     verify_staged_update(staged)?;
 
@@ -1655,6 +1923,10 @@ pub fn copy_verified_update_to_destination(
     ));
 
     copy_and_sync_file(&staged.staged_path, &tmp_path, Some(&staged.sha256_hex))?;
+    if let Err(err) = reject_symlink_or_reparse_point(dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     if let Err(err) = fs::rename(&tmp_path, dest_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
@@ -1666,7 +1938,62 @@ pub fn copy_verified_update_to_destination(
     Ok(())
 }
 
-fn rollback_executable_swap(current_exe: &Path, old_path: &Path) -> String {
+fn rotated_old_executable_path(exe_path: &Path) -> PathBuf {
+    let mut os = exe_path.as_os_str().to_os_string();
+    os.push(format!(".old.{}", uuid::Uuid::new_v4().simple()));
+    PathBuf::from(os)
+}
+
+fn failed_executable_path(exe_path: &Path) -> PathBuf {
+    let mut os = exe_path.as_os_str().to_os_string();
+    os.push(format!(".failed.{}", uuid::Uuid::new_v4().simple()));
+    PathBuf::from(os)
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_delete_on_reboot(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MoveFileExW(PCWSTR(wide.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn schedule_delete_on_reboot(_path: &Path) {}
+
+fn rollback_executable_swap(
+    current_exe: &Path,
+    old_path: &Path,
+    allow_reboot_delete: bool,
+) -> String {
+    rollback_executable_swap_with(
+        current_exe,
+        old_path,
+        allow_reboot_delete,
+        |src, dst| fs::rename(src, dst),
+        |p| fs::remove_file(p),
+    )
+}
+
+fn rollback_executable_swap_with<R, D>(
+    current_exe: &Path,
+    old_path: &Path,
+    allow_reboot_delete: bool,
+    mut rename_fn: R,
+    remove_current_fn: D,
+) -> String
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    D: FnOnce(&Path) -> std::io::Result<()>,
+{
     let Ok(old_meta) = fs::symlink_metadata(old_path) else {
         return String::new();
     };
@@ -1688,11 +2015,19 @@ fn rollback_executable_swap(current_exe: &Path, old_path: &Path) -> String {
                 .to_string();
         }
     };
-    if fs::rename(old_path, current_exe).is_ok() {
+    if rename_fn(old_path, current_exe).is_ok() {
         return " (rolled back previous executable)".to_string();
     }
-    if current_is_regular_file {
-        let _ = fs::remove_file(current_exe);
+    if current_is_regular_file && remove_current_fn(current_exe).is_err() {
+        // If a failing new binary briefly still holds a file handle, move it aside to a unique
+        // `.failed.<uuid>` sibling so NTFS lets us restore `old_path -> current_exe` immediately.
+        let aside = failed_executable_path(current_exe);
+        if reject_symlink_or_reparse_point(&aside).is_ok()
+            && fs::rename(current_exe, &aside).is_ok()
+            && allow_reboot_delete
+        {
+            schedule_delete_on_reboot(&aside);
+        }
     }
     if fs::rename(old_path, current_exe).is_ok() {
         return " (rolled back previous executable)".to_string();
@@ -1701,6 +2036,240 @@ fn rollback_executable_swap(current_exe: &Path, old_path: &Path) -> String {
         " (WARNING: automatic rollback failed; previous executable remains at {})",
         old_path.display()
     )
+}
+
+/// Restores a previously swapped backup executable (`old_path`) back into `target_exe`, refusing
+/// symlinks/reparse points and moving a locked failing replacement aside if necessary.
+pub fn rollback_swapped_executable(target_exe: &Path, old_path: &Path) -> Result<String, String> {
+    rollback_swapped_executable_with_options(target_exe, old_path, false)
+}
+
+/// Like [`rollback_swapped_executable`], optionally scheduling `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`
+/// when `allow_reboot_delete` is `true` (ONLY enable for admin-protected directories such as
+/// `%ProgramFiles%\VersyxDesk\`).
+pub fn rollback_swapped_executable_with_options(
+    target_exe: &Path,
+    old_path: &Path,
+    allow_reboot_delete: bool,
+) -> Result<String, String> {
+    let expected_old = old_executable_path(target_exe);
+    if old_path != expected_old {
+        return Err("Refusing rollback: backup path does not match <target>.old".into());
+    }
+    let note = rollback_executable_swap(target_exe, old_path, allow_reboot_delete);
+    if note.contains("rolled back previous executable") {
+        Ok(note)
+    } else if note.is_empty() {
+        Err(format!(
+            "Backup executable no longer exists at {}",
+            old_path.display()
+        ))
+    } else {
+        Err(format!(
+            "Rollback of {} failed{note}",
+            target_exe.display()
+        ))
+    }
+}
+
+/// RAII staging guard representing a verified `<target_exe>.new` binary already copied and fsynced
+/// inside the target executable's own directory.
+///
+/// Using two-phase prepare → commit lets callers (such as `VersyxDeskHost` Windows Service
+/// upgrades) copy and cryptographically verify the replacement inside admin-only
+/// `%ProgramFiles%\VersyxDesk\` **before** stopping the running service — achieving zero downtime
+/// on verification failure and zero TOCTOU across privilege boundaries.
+///
+/// Dropping `PreparedSwap` without calling [`PreparedSwap::commit`] deletes `<target_exe>.new`.
+pub struct PreparedSwap {
+    target_exe: PathBuf,
+    new_path: PathBuf,
+    allow_reboot_delete: bool,
+    armed: bool,
+}
+
+impl PreparedSwap {
+    pub fn new_path(&self) -> &Path {
+        &self.new_path
+    }
+
+    /// Enables `MOVEFILE_DELAY_UNTIL_REBOOT` for rotated `.old.<uuid>` / `.failed.<uuid>` files.
+    /// ONLY enable this when `target_exe` resides in an admin-protected directory (such as
+    /// `%ProgramFiles%\VersyxDesk\`) so `PendingFileRenameOperations` can never be pointed at a
+    /// user-writable directory.
+    pub fn allow_reboot_delete(mut self, allow: bool) -> Self {
+        self.allow_reboot_delete = allow;
+        self
+    }
+
+    /// Atomically swaps `<target_exe>.new` into `target_exe`, moving any existing `target_exe`
+    /// aside to `<target_exe>.old` (rotating a locked pre-existing `.old` to `.old.<uuid>` if an
+    /// older Host Card is still mapped from it).
+    ///
+    /// Returns `Ok(Some(old_path))` when an existing executable was replaced, or `Ok(None)` when
+    /// `target_exe` did not previously exist (fresh install).
+    pub fn commit(self) -> Result<Option<PathBuf>, String> {
+        self.commit_with(|p| fs::remove_file(p), |src, dst| fs::rename(src, dst))
+    }
+
+    fn commit_with<D, R>(
+        mut self,
+        remove_stale_old: D,
+        promote_new_to_current: R,
+    ) -> Result<Option<PathBuf>, String>
+    where
+        D: FnOnce(&Path) -> std::io::Result<()>,
+        R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    {
+        reject_symlink_or_reparse_point(&self.target_exe)?;
+        reject_symlink_or_reparse_point(&self.new_path)?;
+
+        let target_exists = match fs::symlink_metadata(&self.target_exe) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(format!(
+                        "Refusing to replace symlink or reparse point: {}",
+                        self.target_exe.display()
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "Target executable path is not a regular file: {}",
+                        self.target_exe.display()
+                    ));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting target executable {}: {e}",
+                    self.target_exe.display()
+                ));
+            }
+        };
+
+        if !target_exists {
+            if let Err(e) = promote_new_to_current(&self.new_path, &self.target_exe) {
+                return Err(format!(
+                    "Failed installing executable into {}: {e}",
+                    self.target_exe.display()
+                ));
+            }
+            self.armed = false;
+            return Ok(None);
+        }
+
+        let old_path = old_executable_path(&self.target_exe);
+        reject_symlink_or_reparse_point(&old_path)?;
+
+        // Clear any stale regular `<exe>.old`. If a lingering process still holds `<exe>.old` open
+        // on Windows, rotate it to a unique `.old.<uuid>` sibling (NTFS permits renaming mapped
+        // executables) and schedule reboot cleanup so the update never blocks.
+        match fs::symlink_metadata(&old_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(format!(
+                        "Refusing to remove symlink or reparse point at backup path {}",
+                        old_path.display()
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "Backup path is not a regular file: {}",
+                        old_path.display()
+                    ));
+                }
+                if let Err(remove_err) = remove_stale_old(&old_path) {
+                    let rotated = rotated_old_executable_path(&self.target_exe);
+                    reject_symlink_or_reparse_point(&rotated)?;
+                    if let Err(rot_err) = fs::rename(&old_path, &rotated) {
+                        return Err(format!(
+                            "Failed removing stale backup executable {} ({remove_err}) and failed rotating it aside ({rot_err})",
+                            old_path.display()
+                        ));
+                    }
+                    if self.allow_reboot_delete {
+                        schedule_delete_on_reboot(&rotated);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting backup executable {}: {e}",
+                    old_path.display()
+                ));
+            }
+        }
+
+        // Rename running/existing `<exe>` -> `<exe>.old`.
+        if let Err(e) = fs::rename(&self.target_exe, &old_path) {
+            return Err(format!(
+                "Failed moving current executable {} aside: {e}",
+                self.target_exe.display()
+            ));
+        }
+
+        // Rename `<exe>.new` -> `<exe>`, rolling back `<exe>.old` -> `<exe>` immediately on failure.
+        if let Err(e) = promote_new_to_current(&self.new_path, &self.target_exe) {
+            let rollback_note =
+                rollback_executable_swap(&self.target_exe, &old_path, self.allow_reboot_delete);
+            return Err(format!(
+                "Failed promoting staged executable into {}: {e}{rollback_note}",
+                self.target_exe.display()
+            ));
+        }
+
+        self.armed = false;
+        Ok(Some(old_path))
+    }
+}
+
+impl Drop for PreparedSwap {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.new_path);
+        }
+    }
+}
+
+/// Copies `source_exe` into `<target_exe>.new`, verifying PE `MZ` magic and constant-time SHA-256
+/// (when `expected_sha256_hex` is `Some`) on the exact copied bytes, and returns an RAII
+/// [`PreparedSwap`] guard ready to commit atomically.
+pub fn prepare_executable_replacement(
+    target_exe: &Path,
+    source_exe: &Path,
+    expected_sha256_hex: Option<&str>,
+) -> Result<PreparedSwap, String> {
+    // Reject symlinks/reparse points across all path ancestors BEFORE opening or canonicalizing.
+    reject_ancestors_reparse_points(target_exe)?;
+    reject_ancestors_reparse_points(source_exe)?;
+
+    let same_file = match (fs::canonicalize(target_exe), fs::canonicalize(source_exe)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => target_exe == source_exe,
+    };
+    if same_file {
+        return Err("Target executable and staged executable paths must differ".to_string());
+    }
+    if !source_exe.is_file() {
+        return Err(format!(
+            "Staged executable does not exist: {}",
+            source_exe.display()
+        ));
+    }
+
+    let new_path = new_executable_path(target_exe);
+    reject_symlink_or_reparse_point(&new_path)?;
+    copy_and_sync_file(source_exe, &new_path, expected_sha256_hex)?;
+
+    Ok(PreparedSwap {
+        target_exe: target_exe.to_path_buf(),
+        new_path,
+        allow_reboot_delete: false,
+        armed: true,
+    })
 }
 
 fn swap_executable_files_internal<R>(
@@ -1716,76 +2285,20 @@ where
         return Err("Current executable and staged executable paths must differ".to_string());
     }
     reject_symlink_or_reparse_point(current_exe)?;
-    reject_symlink_or_reparse_point(staged_exe)?;
     if !current_exe.is_file() {
         return Err(format!(
             "Current executable does not exist: {}",
             current_exe.display()
         ));
     }
-    if !staged_exe.is_file() {
-        return Err(format!(
-            "Staged executable does not exist: {}",
-            staged_exe.display()
-        ));
-    }
-
-    let new_path = new_executable_path(current_exe);
-    let old_path = old_executable_path(current_exe);
-    reject_symlink_or_reparse_point(&new_path)?;
-    reject_symlink_or_reparse_point(&old_path)?;
-
-    // 1. Copy staged binary onto the same volume as `<exe>.new` and flush to disk.
-    copy_and_sync_file(staged_exe, &new_path, expected_sha256_hex)?;
-
-    // 2. Remove any stale regular `<exe>.old` before moving the active executable aside.
-    match fs::symlink_metadata(&old_path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse_point(&meta) {
-                let _ = fs::remove_file(&new_path);
-                return Err(format!(
-                    "Refusing to remove symlink or reparse point at backup path {}",
-                    old_path.display()
-                ));
-            }
-            if let Err(e) = fs::remove_file(&old_path) {
-                let _ = fs::remove_file(&new_path);
-                return Err(format!(
-                    "Failed removing stale backup executable {}: {e}",
-                    old_path.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            let _ = fs::remove_file(&new_path);
-            return Err(format!(
-                "Failed inspecting backup executable {}: {e}",
-                old_path.display()
-            ));
-        }
-    }
-
-    // 3. Rename running `<exe>` -> `<exe>.old`.
-    if let Err(e) = fs::rename(current_exe, &old_path) {
-        let _ = fs::remove_file(&new_path);
-        return Err(format!(
-            "Failed moving current executable {} aside: {e}",
+    let prepared = prepare_executable_replacement(current_exe, staged_exe, expected_sha256_hex)?;
+    match prepared.commit_with(|p| fs::remove_file(p), promote_new_to_current)? {
+        Some(old_path) => Ok(old_path),
+        None => Err(format!(
+            "Current executable disappeared before swap: {}",
             current_exe.display()
-        ));
+        )),
     }
-
-    // 4. Rename `<exe>.new` -> `<exe>`, rolling back `<exe>.old` -> `<exe>` immediately on failure.
-    if let Err(e) = promote_new_to_current(&new_path, current_exe) {
-        let rollback_note = rollback_executable_swap(current_exe, &old_path);
-        let _ = fs::remove_file(&new_path);
-        return Err(format!(
-            "Failed promoting staged executable into {}: {e}{rollback_note}",
-            current_exe.display()
-        ));
-    }
-
-    Ok(old_path)
 }
 
 /// Atomically swaps `staged_exe` into `current_exe` on the same volume via `<exe>.new` and
@@ -1794,6 +2307,21 @@ pub fn swap_executable_files(current_exe: &Path, staged_exe: &Path) -> Result<Pa
     swap_executable_files_internal(current_exe, staged_exe, None, |src, dst| {
         fs::rename(src, dst)
     })
+}
+
+/// Atomically swaps `staged_exe` into `target_exe`, enforcing PE `MZ` header and constant-time
+/// SHA-256 verification on the copied `<target_exe>.new` bytes before moving `target_exe` aside.
+pub fn swap_executable_files_verified(
+    target_exe: &Path,
+    staged_exe: &Path,
+    expected_sha256_hex: &str,
+) -> Result<PathBuf, String> {
+    swap_executable_files_internal(
+        target_exe,
+        staged_exe,
+        Some(expected_sha256_hex),
+        |src, dst| fs::rename(src, dst),
+    )
 }
 
 /// Verifies that the current executable is eligible for in-place replacement and that `staged`
@@ -1825,27 +2353,44 @@ pub fn preflight_staged_update(staged: &StagedUpdate) -> Result<PathBuf, String>
     Ok(exe_path)
 }
 
-/// Re-verifies `staged`, swaps it into the currently running executable, and launches the new
-/// executable directly with `--post-update-wait-pid <current_pid>`.
-///
-/// On launch failure, immediately rolls back `<exe>.old` -> `<exe>` so the installation is never
-/// left broken.
-pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
-    // TOCTOU defense #1: re-verify install eligibility and staged file before touching the target directory.
-    let exe_path = preflight_staged_update(staged)?;
+fn filter_relaunch_extra_args(extra_args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(extra_args.len());
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let lossy = arg.to_string_lossy();
+        if lossy == POST_UPDATE_WAIT_PID_FLAG {
+            let _ = iter.next();
+            continue;
+        }
+        if lossy.starts_with(POST_UPDATE_WAIT_PID_FLAG)
+            && lossy[POST_UPDATE_WAIT_PID_FLAG.len()..].starts_with('=')
+        {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
 
-    // TOCTOU defense #2: re-verify the exact bytes copied into `<exe>.new` before renaming.
-    let old_path = swap_executable_files_internal(
-        &exe_path,
-        &staged.staged_path,
-        Some(&staged.sha256_hex),
-        |src, dst| fs::rename(src, dst),
-    )?;
-
-    // Spawn the newly swapped executable directly (zero shell / PowerShell / batch scripts).
+/// Launches `exe_path` directly (zero shell scripts) with `extra_args` plus
+/// `--post-update-wait-pid <current_pid>`, used when an executable has already been replaced on
+/// disk (for example, relaunching the Host Card after an elevated `SYSTEM` service upgrade).
+pub fn relaunch_executable_after_update(
+    exe_path: &Path,
+    extra_args: &[OsString],
+) -> Result<(), String> {
+    reject_symlink_or_reparse_point(exe_path)?;
+    if !exe_path.is_file() {
+        return Err(format!(
+            "Updated executable does not exist at {}",
+            exe_path.display()
+        ));
+    }
     let current_pid = std::process::id().to_string();
-    let mut cmd = Command::new(&exe_path);
-    cmd.arg(POST_UPDATE_WAIT_PID_FLAG)
+    let safe_extra = filter_relaunch_extra_args(extra_args);
+    let mut cmd = Command::new(exe_path);
+    cmd.args(&safe_extra)
+        .arg(POST_UPDATE_WAIT_PID_FLAG)
         .arg(&current_pid)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1857,12 +2402,44 @@ pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> Result<(), Str
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    if let Err(err) = cmd.spawn() {
-        let rollback_note = rollback_executable_swap(&exe_path, &old_path);
-        return Err(format!(
-            "Failed launching updated executable {}: {err}{rollback_note}",
+    cmd.spawn().map_err(|err| {
+        format!(
+            "Failed launching updated executable {}: {err}",
             exe_path.display()
-        ));
+        )
+    })?;
+    Ok(())
+}
+
+/// Re-verifies `staged`, swaps it into the currently running executable, and launches the new
+/// executable directly with `--post-update-wait-pid <current_pid>`.
+///
+/// On launch failure, immediately rolls back `<exe>.old` -> `<exe>` so the installation is never
+/// left broken.
+pub fn apply_staged_update_and_relaunch(staged: &StagedUpdate) -> Result<(), String> {
+    apply_staged_update_and_relaunch_with_args(staged, &[])
+}
+
+/// Like [`apply_staged_update_and_relaunch`], forwarding sanitized `extra_args` (such as
+/// `--minimized` or `--port`) to the relaunched process alongside `--post-update-wait-pid`.
+pub fn apply_staged_update_and_relaunch_with_args(
+    staged: &StagedUpdate,
+    extra_args: &[OsString],
+) -> Result<(), String> {
+    // TOCTOU defense #1: re-verify install eligibility and staged file before touching the target directory.
+    let exe_path = preflight_staged_update(staged)?;
+
+    // TOCTOU defense #2: re-verify the exact bytes copied into `<exe>.new` before renaming.
+    let old_path = swap_executable_files_internal(
+        &exe_path,
+        &staged.staged_path,
+        Some(&staged.sha256_hex),
+        |src, dst| fs::rename(src, dst),
+    )?;
+
+    if let Err(err) = relaunch_executable_after_update(&exe_path, extra_args) {
+        let rollback_note = rollback_executable_swap(&exe_path, &old_path, false);
+        return Err(format!("{err}{rollback_note}"));
     }
 
     Ok(())
@@ -1935,6 +2512,9 @@ pub fn cleanup_old_executable(exe_path: &Path, retry: bool) -> bool {
     for attempt in 0..attempts {
         match fs::remove_file(&old_path) {
             Ok(()) => return true,
+            // Break immediately on PermissionDenied (e.g. unelevated Host Card running from
+            // `%ProgramFiles%\VersyxDesk\` where the SYSTEM service owns `.old` cleanup).
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return false,
             Err(_) if attempt + 1 < attempts => {
                 std::thread::sleep(Duration::from_millis(OLD_CLEANUP_RETRY_DELAY_MS));
             }
@@ -1944,12 +2524,79 @@ pub fn cleanup_old_executable(exe_path: &Path, retry: bool) -> bool {
     false
 }
 
+/// Best-effort deletion of `<exe_path>.old` as well as any rotated `<exe_path>.old.*` or
+/// `<exe_path>.failed.*` sibling files created by prior locked-binary swaps or rollbacks.
+///
+/// Refuses symlinks/reparse points and never touches unrelated files. Returns the count of files
+/// successfully removed.
+pub fn cleanup_old_executables_for(exe_path: &Path, retry: bool) -> usize {
+    let mut removed = usize::from(cleanup_old_executable(exe_path, retry));
+    let Some(parent) = exe_path.parent() else {
+        return removed;
+    };
+    let Some(base_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return removed;
+    };
+    let old_prefix = format!("{base_name}.old.");
+    let failed_prefix = format!("{base_name}.failed.");
+
+    let Ok(entries) = fs::read_dir(parent) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_rotated = name_str.starts_with(&old_prefix) || name_str.starts_with(&failed_prefix);
+        if !is_rotated {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Returns `true` if `<exe_path>.old` or any `<exe_path>.old.*` / `<exe_path>.failed.*` sibling
+/// files still exist on disk.
+pub fn has_leftover_backup_executables(exe_path: &Path) -> bool {
+    if fs::symlink_metadata(old_executable_path(exe_path)).is_ok() {
+        return true;
+    }
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let Some(base_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let old_prefix = format!("{base_name}.old.");
+    let failed_prefix = format!("{base_name}.failed.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let n = e.file_name();
+        let s = n.to_string_lossy();
+        s.starts_with(&old_prefix) || s.starts_with(&failed_prefix)
+    })
+}
+
 /// Removes stale version staging folders under `<data_dir>/updates/`.
 ///
 /// When `prune_all` is `true` (post-update handoff), removes all staged version directories.
 /// Otherwise removes directories whose SemVer is `<= current_version` as well as leftover `.part`
 /// files inside `<data_dir>/updates/` and inside retained `updates/v*/` subdirectories.
 pub fn prune_stale_staging_dirs(data_dir: &Path, prune_all: bool, current_version: &str) {
+    if reject_ancestors_reparse_points(data_dir).is_err() {
+        return;
+    }
     let updates_root = data_dir.join("updates");
     let Ok(root_meta) = fs::symlink_metadata(&updates_root) else {
         return;
@@ -2004,18 +2651,24 @@ pub fn prune_stale_staging_dirs(data_dir: &Path, prune_all: bool, current_versio
     }
 }
 
-/// Performs post-update handoff and cleanup at application startup (call before binding local
-/// server ports):
+/// Performs post-update handoff and cleanup at application startup using the default desktop app
+/// data directory (`resolve_data_dir()`).
+pub fn handle_startup_update_handoff() -> bool {
+    handle_startup_update_handoff_in_dir(&resolve_data_dir())
+}
+
+/// Performs post-update handoff and cleanup at application startup using `data_dir` (call before
+/// binding local server ports):
 ///
 /// 1. If `--post-update-wait-pid <pid>` was passed, waits up to 10s for the previous process to
-///    exit cleanly so port `4680` and `<current_exe>.old` locks release.
-/// 2. Deletes **only** `<current_exe>.old` derived strictly from `std::env::current_exe()` (never
-///    accepting an arbitrary deletion path from CLI flags).
+///    exit cleanly so sockets and `<current_exe>.old` locks release.
+/// 2. Deletes **only** `<current_exe>.old` (and any rotated `.old.*`/`.failed.*` siblings) derived
+///    strictly from `std::env::current_exe()` (never accepting an arbitrary deletion path from CLI).
 /// 3. Prunes stale staging folders in `<data_dir>/updates/`.
 ///
 /// Returns `true` when this launch was triggered by an in-place update relaunch
 /// (`--post-update-wait-pid` was supplied).
-pub fn handle_startup_update_handoff() -> bool {
+pub fn handle_startup_update_handoff_in_dir(data_dir: &Path) -> bool {
     let wait_pid = parse_post_update_wait_pid(std::env::args());
     let is_post_update = wait_pid.is_some();
 
@@ -2024,14 +2677,10 @@ pub fn handle_startup_update_handoff() -> bool {
     }
 
     if let Ok(exe_path) = std::env::current_exe() {
-        let _ = cleanup_old_executable(&exe_path, is_post_update);
+        let _ = cleanup_old_executables_for(&exe_path, is_post_update);
     }
 
-    prune_stale_staging_dirs(
-        &resolve_data_dir(),
-        is_post_update,
-        env!("CARGO_PKG_VERSION"),
-    );
+    prune_stale_staging_dirs(data_dir, is_post_update, env!("CARGO_PKG_VERSION"));
 
     is_post_update
 }
@@ -2237,10 +2886,21 @@ mod tests {
         );
         assert!(reject_symlink_or_reparse_point(&real_dir).is_ok());
 
+        // Ancestor reparse check & prepare_executable_replacement reject files behind an ancestor junction.
+        let nested_real = real_dir.join("sub").join("VersyxDesk-Host.exe");
+        fs::create_dir_all(nested_real.parent().unwrap()).unwrap();
+        fs::write(&nested_real, b"MZ-nested-staged").unwrap();
+        let nested_via_junction = junction_dir.join("sub").join("VersyxDesk-Host.exe");
+        let target_exe = tmp.join("install").join("VersyxDesk-Host.exe");
+        fs::create_dir_all(target_exe.parent().unwrap()).unwrap();
+        assert!(reject_ancestors_reparse_points(&nested_via_junction).is_err());
+        assert!(prepare_executable_replacement(&target_exe, &nested_via_junction, None).is_err());
+        assert!(!new_executable_path(&target_exe).exists());
+
         // Rollback must also refuse to overwrite a reparse point at `current_exe`.
         let old_backup = tmp.join("VersyxDesk.exe.old");
         fs::write(&old_backup, b"MZ-original-backup").unwrap();
-        let note = rollback_executable_swap(&junction_dir, &old_backup);
+        let note = rollback_executable_swap(&junction_dir, &old_backup, false);
         assert!(
             note.contains("skipped") && note.contains("target path"),
             "expected rollback to skip reparse-point target, got: {note}"
@@ -2296,6 +2956,227 @@ mod tests {
         fs::write(&staged_path, b"MZ\x90\x00tampered-bytes").unwrap();
         assert!(copy_verified_update_to_destination(&staged, &dest).is_err());
         assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sha256_hex_eq_and_official_checksums_url_and_relaunch_arg_filtering() {
+        let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let diff = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        assert!(sha256_hex_eq(lower, upper));
+        assert!(sha256_hex_eq(&format!("  {lower}  "), upper));
+        assert!(!sha256_hex_eq(lower, diff));
+        assert!(!sha256_hex_eq("not-hex", lower));
+        assert!(!sha256_hex_eq("", ""));
+
+        let ver = SemVer::parse("v0.1.5").unwrap();
+        assert_eq!(
+            official_release_checksums_url(&ver),
+            "https://github.com/versyxdigital/versyxdesk/releases/download/v0.1.5/SHA256SUMS.txt"
+        );
+
+        let filtered = filter_relaunch_extra_args(&[
+            OsString::from("--minimized"),
+            OsString::from("--post-update-wait-pid"),
+            OsString::from("1234"),
+            OsString::from("--port"),
+            OsString::from("14685"),
+            OsString::from("--post-update-wait-pid=5678"),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![
+                OsString::from("--minimized"),
+                OsString::from("--port"),
+                OsString::from("14685"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepared_swap_fresh_install_verified_upgrade_raii_drop_rollback_and_rotated_cleanup() {
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-prepared-swap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let install_dir = tmp.join("install");
+        let stage_dir = tmp.join("stage");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let target_exe = install_dir.join("VersyxDesk-Host.exe");
+        let staged_v1 = stage_dir.join("v1.exe");
+        let staged_v2 = stage_dir.join("v2.exe");
+        let v1_bytes = b"MZ\x90\x00host-v1-binary";
+        let v2_bytes = b"MZ\x90\x00host-v2-binary";
+        fs::write(&staged_v1, v1_bytes).unwrap();
+        fs::write(&staged_v2, v2_bytes).unwrap();
+        let v1_hex = bytes_to_hex(Sha256::digest(v1_bytes).as_slice());
+        let v2_hex = bytes_to_hex(Sha256::digest(v2_bytes).as_slice());
+
+        // 1. Dropping PreparedSwap without committing cleans up `.new`.
+        {
+            let prep = prepare_executable_replacement(&target_exe, &staged_v1, Some(&v1_hex))
+                .expect("prepare v1");
+            assert!(prep.new_path().is_file());
+        }
+        assert!(!new_executable_path(&target_exe).exists());
+        assert!(!target_exe.exists());
+
+        // 2. Fresh install (target missing) returns Ok(None) and writes target cleanly.
+        let prep_fresh = prepare_executable_replacement(&target_exe, &staged_v1, Some(&v1_hex))
+            .expect("prepare fresh");
+        let fresh_backup = prep_fresh.commit().expect("commit fresh");
+        assert!(fresh_backup.is_none());
+        assert_eq!(fs::read(&target_exe).unwrap(), v1_bytes);
+        assert!(!new_executable_path(&target_exe).exists());
+
+        // 3. Wrong checksum fails BEFORE modifying target_exe and leaves zero `.new`.
+        let wrong_hex = "0".repeat(64);
+        assert!(
+            prepare_executable_replacement(&target_exe, &staged_v2, Some(&wrong_hex)).is_err()
+        );
+        assert_eq!(fs::read(&target_exe).unwrap(), v1_bytes);
+        assert!(!new_executable_path(&target_exe).exists());
+
+        // 4. Verified swap replaces target_exe and returns `<target>.old`.
+        let old_path = swap_executable_files_verified(&target_exe, &staged_v2, &v2_hex)
+            .expect("verified swap v1 -> v2");
+        assert_eq!(old_path, old_executable_path(&target_exe));
+        assert_eq!(fs::read(&target_exe).unwrap(), v2_bytes);
+        assert_eq!(fs::read(&old_path).unwrap(), v1_bytes);
+
+        // 5. Rollback rejects non-matching backup paths and restores valid `<target>.old`.
+        let rogue = install_dir.join("other.exe");
+        fs::write(&rogue, b"MZ-rogue").unwrap();
+        assert!(rollback_swapped_executable(&target_exe, &rogue).is_err());
+        let rb_note = rollback_swapped_executable(&target_exe, &old_path).expect("rollback ok");
+        assert!(rb_note.contains("rolled back"));
+        assert_eq!(fs::read(&target_exe).unwrap(), v1_bytes);
+        assert!(!old_path.exists());
+
+        // 6. Cleanup removes `.old`, `.old.<uuid>`, and `.failed.<uuid>` without touching unrelated files.
+        fs::write(old_executable_path(&target_exe), b"MZ-old").unwrap();
+        fs::write(install_dir.join("VersyxDesk-Host.exe.old.abc123"), b"MZ-rot").unwrap();
+        fs::write(
+            install_dir.join("VersyxDesk-Host.exe.failed.def456"),
+            b"MZ-fail",
+        )
+        .unwrap();
+        assert!(has_leftover_backup_executables(&target_exe));
+        let removed = cleanup_old_executables_for(&target_exe, false);
+        assert_eq!(removed, 3);
+        assert!(!has_leftover_backup_executables(&target_exe));
+        assert!(rogue.is_file(), "unrelated files must never be deleted");
+        assert_eq!(fs::read(&target_exe).unwrap(), v1_bytes);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn is_local_disk_path_and_locked_old_rotation_and_failed_move_aside() {
+        // 1. Local disk prefix validator rejects UNC, device namespace, and relative paths.
+        assert!(is_local_disk_path(Path::new(r"C:\Temp\VersyxDesk-Host.exe")));
+        assert!(is_local_disk_path(Path::new(r"\\?\C:\Temp\VersyxDesk-Host.exe")));
+        assert!(!is_local_disk_path(Path::new(r"\\attacker\share\host.exe")));
+        assert!(!is_local_disk_path(Path::new(r"\\?\UNC\attacker\share\host.exe")));
+        assert!(!is_local_disk_path(Path::new(r"\\.\pipe\VersyxDeskHostControl")));
+        assert!(!is_local_disk_path(Path::new(r"relative\host.exe")));
+
+        // 2. Simulate an image-locked `.old` file (`remove_file` fails with PermissionDenied
+        //    while NTFS `rename` succeeds -> rotates `.old` to `.old.<uuid>`).
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-locked-rot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let install_dir = tmp.join("install");
+        let stage_dir = tmp.join("stage");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let target_exe = install_dir.join("VersyxDesk-Host.exe");
+        let old_exe = old_executable_path(&target_exe);
+        let staged_v2 = stage_dir.join("v2.exe");
+        let v1_bytes = b"MZ\x90\x00v1-current";
+        let v2_bytes = b"MZ\x90\x00v2-staged";
+        fs::write(&target_exe, v1_bytes).unwrap();
+        fs::write(&old_exe, b"MZ\x90\x00v0-stale-old").unwrap();
+        fs::write(&staged_v2, v2_bytes).unwrap();
+        let v2_hex = bytes_to_hex(Sha256::digest(v2_bytes).as_slice());
+
+        let prep = prepare_executable_replacement(&target_exe, &staged_v2, Some(&v2_hex))
+            .expect("prepare v2");
+        let returned_old = prep
+            .commit_with(
+                |_old| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated mapped-image delete lock",
+                    ))
+                },
+                |src, dst| fs::rename(src, dst),
+            )
+            .expect("swap succeeds by rotating locked .old")
+            .expect("returns old backup path");
+        assert_eq!(returned_old, old_exe);
+        assert_eq!(fs::read(&target_exe).unwrap(), v2_bytes);
+        assert_eq!(fs::read(&old_exe).unwrap(), v1_bytes);
+
+        let rotated_files: Vec<PathBuf> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("VersyxDesk-Host.exe.old."))
+            })
+            .collect();
+        assert_eq!(rotated_files.len(), 1, "expected 1 rotated .old.<uuid>");
+        assert_eq!(fs::read(&rotated_files[0]).unwrap(), b"MZ\x90\x00v0-stale-old");
+
+        // 3. Simulate rollback when failing `target_exe` cannot be overwritten or deleted directly
+        //    -> moves `target_exe` to `.failed.<uuid>` and restores `old_exe -> target_exe`.
+        let rb = rollback_executable_swap_with(
+            &target_exe,
+            &old_exe,
+            false,
+            |_src, _dst| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated busy target replace",
+                ))
+            },
+            |_cur| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated mapped-image delete lock",
+                ))
+            },
+        );
+        assert!(rb.contains("rolled back"), "unexpected rollback note: {rb}");
+        assert_eq!(fs::read(&target_exe).unwrap(), v1_bytes);
+
+        let failed_files: Vec<PathBuf> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("VersyxDesk-Host.exe.failed."))
+            })
+            .collect();
+        assert_eq!(failed_files.len(), 1, "expected 1 moved-aside .failed.<uuid>");
+        assert_eq!(fs::read(&failed_files[0]).unwrap(), v2_bytes);
+
+        // 4. Cleanup removes both `.old.<uuid>` and `.failed.<uuid>`.
+        let removed = cleanup_old_executables_for(&target_exe, false);
+        assert_eq!(removed, 2);
+        assert!(!has_leftover_backup_executables(&target_exe));
 
         let _ = fs::remove_dir_all(&tmp);
     }

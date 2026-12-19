@@ -3,6 +3,8 @@ use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
 use versyxdesk_core::store::config::CONFIG_STORE;
+use versyxdesk_core::types::HostProtocol;
+use versyxdesk_core::updater::SemVer;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -17,6 +19,82 @@ const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
     ("alt+f4", "Alt+F4 (Close)"),
 ];
 
+const REMOTE_HOST_UPDATE_GUIDANCE: &str =
+    "Open VersyxDesk Host on the remote PC to update, or run VersyxDesk-Host.exe --update-service";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHostUpdateNotice {
+    pub title: String,
+    pub host_badge: String,
+    pub target_version: String,
+    pub summary: String,
+    pub legacy_host: bool,
+}
+
+/// Evaluates whether the active remote Native host is behind the current client or latest known
+/// stable GitHub release. Returns `None` for non-Native sessions, disconnected sessions, up-to-date
+/// or newer hosts, or unparseable non-empty host version strings.
+pub fn remote_host_update_notice(
+    protocol: HostProtocol,
+    connected: bool,
+    host_version: Option<&str>,
+    client_version: &str,
+    known_latest_version: Option<&str>,
+) -> Option<RemoteHostUpdateNotice> {
+    if protocol != HostProtocol::Native || !connected {
+        return None;
+    }
+
+    let mut target_ver = SemVer::parse(client_version)?;
+    if let Some(latest_ver) = known_latest_version
+        .and_then(SemVer::parse)
+        .filter(|v| !v.is_prerelease())
+        && latest_ver > target_ver
+    {
+        target_ver = latest_ver;
+    }
+
+    let host_version_intro = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 5,
+        pre: Vec::new(),
+    };
+    let target_label = format!("v{target_ver}");
+    match host_version.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            // `hostVersion` was introduced in v0.1.5. If target is still < 0.1.5, a missing
+            // `hostVersion` is indistinguishable from a current host, so avoid a false-positive
+            // self-referential "Legacy host -> v0.1.4" notice.
+            if target_ver < host_version_intro {
+                return None;
+            }
+            Some(RemoteHostUpdateNotice {
+                title: "Remote host update available".to_string(),
+                host_badge: "< v0.1.5".to_string(),
+                target_version: target_label.clone(),
+                summary: format!("Host < v0.1.5 -> {target_label}"),
+                legacy_host: true,
+            })
+        }
+        Some(raw_host_ver) => {
+            let host_ver = SemVer::parse(raw_host_ver)?;
+            if host_ver < target_ver {
+                let host_label = format!("v{host_ver}");
+                Some(RemoteHostUpdateNotice {
+                    title: "Remote host update available".to_string(),
+                    host_badge: host_label.clone(),
+                    target_version: target_label.clone(),
+                    summary: format!("Host {host_label} -> {target_label}"),
+                    legacy_host: false,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub fn render_controls_tab(
     wb: &VersyxDeskWorkbench,
     window: &mut Window,
@@ -28,8 +106,21 @@ pub fn render_controls_tab(
     let is_native_session = wb
         .active_session
         .as_ref()
-        .map(|s| s.host.protocol == versyxdesk_core::types::HostProtocol::Native)
+        .map(|s| s.host.protocol == HostProtocol::Native)
         .unwrap_or(false);
+    let host_update_notice = wb
+        .active_session_id
+        .as_deref()
+        .and_then(|sid| wb.sessions.iter().find(|s| s.id == sid))
+        .and_then(|info| {
+            remote_host_update_notice(
+                info.protocol,
+                info.connected,
+                info.host_version.as_deref(),
+                versyxdesk_core::core_version(),
+                wb.update_state.known_latest_version(),
+            )
+        });
     let has_recorded = !wb.recorded_actions.is_empty();
 
     // Custom blocked hotkeys not covered by the 3 standard presets (now viewable & removable!)
@@ -64,6 +155,10 @@ pub fn render_controls_tab(
                 .flex()
                 .flex_col()
                 .gap(px(14.))
+                // ---------------- 0. STALE REMOTE HOST NOTICE ----------------
+                .when_some(host_update_notice, |col, notice| {
+                    col.child(render_remote_host_update_card(notice))
+                })
                 // ---------------- 1. WINDOWS KEY DECK ----------------
                 .child(
                     section_card(
@@ -1120,4 +1215,345 @@ fn copy_snippet_row(
                 }))
                 .child(if copied { "Copied" } else { "Copy" }),
         )
+}
+
+fn render_remote_host_update_card(notice: RemoteHostUpdateNotice) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::amber_bg())
+        .border_1()
+        .border_color(theme::amber_border())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(13.))
+                                .flex_none()
+                                .text_color(theme::amber_400()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::TEXT_SM))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::amber_200())
+                                .child(notice.title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::amber_border())
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::amber_200())
+                        .child(notice.host_badge),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::amber_400())
+                .child(notice.summary),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::text_secondary())
+                .child(REMOTE_HOST_UPDATE_GUIDANCE),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RemoteHostUpdateNotice, remote_host_update_notice};
+    use crate::state::UpdateUiState;
+    use std::path::PathBuf;
+    use versyxdesk_core::types::HostProtocol;
+    use versyxdesk_core::updater::{
+        DownloadProgress, DownloadStage, StagedUpdate, UpdateReleaseInfo,
+    };
+
+    fn sample_release(version: &str) -> UpdateReleaseInfo {
+        UpdateReleaseInfo {
+            version: version.to_string(),
+            tag_name: format!("v{version}"),
+            name: format!("VersyxDesk v{version}"),
+            body: String::new(),
+            html_url: "https://github.com/versyxdigital/versyxdesk/releases".to_string(),
+            published_at: None,
+            asset_name: "VersyxDesk.exe".to_string(),
+            asset_size: 1024,
+            asset_download_url: "https://example.invalid/VersyxDesk.exe".to_string(),
+            checksums_download_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
+        }
+    }
+
+    #[test]
+    fn non_native_protocols_return_none() {
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
+            assert_eq!(
+                remote_host_update_notice(proto, true, None, "0.1.5", Some("0.1.6")),
+                None
+            );
+            assert_eq!(
+                remote_host_update_notice(proto, true, Some("0.1.4"), "0.1.5", None),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn disconnected_native_returns_none() {
+        assert_eq!(
+            remote_host_update_notice(HostProtocol::Native, false, None, "0.1.5", Some("0.1.6")),
+            None
+        );
+        assert_eq!(
+            remote_host_update_notice(HostProtocol::Native, false, Some("0.1.4"), "0.1.5", None),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_missing_host_version_returns_notice() {
+        let notice = remote_host_update_notice(HostProtocol::Native, true, None, "0.1.5", None)
+            .expect("legacy pre-0.1.5 host should trigger notice");
+        assert_eq!(
+            notice,
+            RemoteHostUpdateNotice {
+                title: "Remote host update available".to_string(),
+                host_badge: "< v0.1.5".to_string(),
+                target_version: "v0.1.5".to_string(),
+                summary: "Host < v0.1.5 -> v0.1.5".to_string(),
+                legacy_host: true,
+            }
+        );
+
+        let with_release = remote_host_update_notice(
+            HostProtocol::Native,
+            true,
+            Some("   "),
+            "0.1.5",
+            Some("0.1.6"),
+        )
+        .expect("blank host version should behave like legacy host");
+        assert_eq!(with_release.target_version, "v0.1.6");
+        assert_eq!(with_release.summary, "Host < v0.1.5 -> v0.1.6");
+        assert!(with_release.legacy_host);
+
+        // Pre-0.1.5 target (e.g. develop v0.1.4 with no newer known release) suppresses the notice
+        // instead of emitting a misleading self-referential "Legacy host -> v0.1.4" alert.
+        assert_eq!(
+            remote_host_update_notice(HostProtocol::Native, true, None, "0.1.4", None),
+            None
+        );
+
+        // If a >=0.1.5 stable release is known on a 0.1.4 client, "< v0.1.5" is accurate again
+        let pre_intro_with_release =
+            remote_host_update_notice(HostProtocol::Native, true, None, "0.1.4", Some("0.1.5"))
+                .expect("legacy host with 0.1.5 target should show < v0.1.5 badge");
+        assert_eq!(pre_intro_with_release.host_badge, "< v0.1.5");
+        assert_eq!(pre_intro_with_release.summary, "Host < v0.1.5 -> v0.1.5");
+    }
+
+    #[test]
+    fn older_host_vs_client_returns_notice() {
+        let notice =
+            remote_host_update_notice(HostProtocol::Native, true, Some("0.1.4"), "0.1.5", None)
+                .expect("older host should trigger notice");
+        assert_eq!(
+            notice,
+            RemoteHostUpdateNotice {
+                title: "Remote host update available".to_string(),
+                host_badge: "v0.1.4".to_string(),
+                target_version: "v0.1.5".to_string(),
+                summary: "Host v0.1.4 -> v0.1.5".to_string(),
+                legacy_host: false,
+            }
+        );
+
+        let v_prefixed =
+            remote_host_update_notice(HostProtocol::Native, true, Some("v0.1.4"), "0.1.5", None)
+                .expect("leading v prefix should normalize cleanly");
+        assert_eq!(v_prefixed.host_badge, "v0.1.4");
+        assert_eq!(v_prefixed.summary, "Host v0.1.4 -> v0.1.5");
+    }
+
+    #[test]
+    fn host_matching_client_but_behind_github_release_returns_notice() {
+        let notice = remote_host_update_notice(
+            HostProtocol::Native,
+            true,
+            Some("0.1.5"),
+            "0.1.5",
+            Some("0.1.6"),
+        )
+        .expect("host behind latest stable GitHub release should trigger notice");
+        assert_eq!(notice.host_badge, "v0.1.5");
+        assert_eq!(notice.target_version, "v0.1.6");
+        assert_eq!(notice.summary, "Host v0.1.5 -> v0.1.6");
+        assert!(!notice.legacy_host);
+    }
+
+    #[test]
+    fn up_to_date_and_newer_hosts_return_none() {
+        assert_eq!(
+            remote_host_update_notice(HostProtocol::Native, true, Some("0.1.5"), "0.1.5", None),
+            None
+        );
+        assert_eq!(
+            remote_host_update_notice(
+                HostProtocol::Native,
+                true,
+                Some("0.1.5"),
+                "0.1.5",
+                Some("0.1.5")
+            ),
+            None
+        );
+        assert_eq!(
+            remote_host_update_notice(HostProtocol::Native, true, Some("0.2.0"), "0.1.5", None),
+            None
+        );
+        assert_eq!(
+            remote_host_update_notice(
+                HostProtocol::Native,
+                true,
+                Some("0.2.0"),
+                "0.1.5",
+                Some("0.1.6")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prerelease_latest_and_unparseable_host_versions_are_ignored() {
+        assert_eq!(
+            remote_host_update_notice(
+                HostProtocol::Native,
+                true,
+                Some("0.1.5"),
+                "0.1.5",
+                Some("0.2.0-rc.1")
+            ),
+            None
+        );
+
+        let notice = remote_host_update_notice(
+            HostProtocol::Native,
+            true,
+            Some("0.1.4"),
+            "0.1.5",
+            Some("0.2.0-beta.1"),
+        )
+        .expect("host behind client still targets client version, ignoring prerelease");
+        assert_eq!(notice.target_version, "v0.1.5");
+        assert_eq!(notice.summary, "Host v0.1.4 -> v0.1.5");
+
+        assert_eq!(
+            remote_host_update_notice(
+                HostProtocol::Native,
+                true,
+                Some("dev-custom-build"),
+                "0.1.5",
+                Some("0.1.6")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn update_ui_state_known_latest_version_tracks_active_release_states() {
+        let rel = sample_release("0.1.6");
+        assert_eq!(UpdateUiState::Idle.known_latest_version(), None);
+        assert_eq!(UpdateUiState::Checking.known_latest_version(), None);
+        assert_eq!(
+            UpdateUiState::UpToDate {
+                latest_version: Some("0.1.5".to_string())
+            }
+            .known_latest_version(),
+            None
+        );
+        assert_eq!(
+            UpdateUiState::Error {
+                message: "network".to_string(),
+                release: Some(rel.clone()),
+            }
+            .known_latest_version(),
+            None
+        );
+
+        assert_eq!(
+            UpdateUiState::Available {
+                release: rel.clone()
+            }
+            .known_latest_version(),
+            Some("0.1.6")
+        );
+        assert_eq!(
+            UpdateUiState::Downloading {
+                release: rel.clone(),
+                progress: DownloadProgress {
+                    downloaded_bytes: 0,
+                    total_bytes: Some(1024),
+                    stage: DownloadStage::DownloadingBinary,
+                },
+                save_only: false,
+            }
+            .known_latest_version(),
+            Some("0.1.6")
+        );
+        assert_eq!(
+            UpdateUiState::ReadyToInstall {
+                release: rel.clone(),
+                staged: StagedUpdate {
+                    version: "0.1.6".to_string(),
+                    staged_path: PathBuf::from("VersyxDesk.exe"),
+                    sha256_hex: "0".repeat(64),
+                    size_bytes: 1024,
+                },
+            }
+            .known_latest_version(),
+            Some("0.1.6")
+        );
+        assert_eq!(
+            UpdateUiState::Installing { release: rel }.known_latest_version(),
+            Some("0.1.6")
+        );
+    }
 }

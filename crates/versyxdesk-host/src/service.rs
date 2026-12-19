@@ -1,9 +1,196 @@
 use crate::desktop_switch::{is_elevated_admin, restrict_service_data_dir};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use versyxdesk_core::updater::SemVer;
 
 pub const SERVICE_NAME: &str = "VersyxDeskHost";
 pub const SERVICE_DISPLAY_NAME: &str = "VersyxDesk Native Host";
 pub const SERVICE_DESCRIPTION: &str = "Encrypted 60 FPS Windows remote desktop streaming host with UAC and Lock Screen support (Versyx Digital).";
+
+/// Structured exit codes returned by elevated `--update-service` invocations so the unelevated
+/// Host Card can report exact outcomes via `GetExitCodeProcess` without passing writable file paths
+/// across the UAC boundary.
+pub mod update_exit {
+    pub const SUCCESS: u32 = 0;
+    pub const NOT_ADMIN: u32 = 10;
+    pub const INVALID_REQUEST: u32 = 11;
+    pub const VERIFICATION_FAILED: u32 = 12;
+    pub const SWAP_FAILED: u32 = 13;
+    pub const HEALTH_CHECK_ROLLED_BACK: u32 = 14;
+    pub const ROLLBACK_FAILED: u32 = 15;
+
+    pub fn describe(code: u32) -> &'static str {
+        match code {
+            SUCCESS => "SYSTEM service updated and restarted successfully",
+            NOT_ADMIN => "Administrator privileges are required to update the SYSTEM service",
+            INVALID_REQUEST => "Invalid service update request or service is not installed",
+            VERIFICATION_FAILED => {
+                "Update verification failed against GitHub SHA256SUMS.txt (service untouched)"
+            }
+            SWAP_FAILED => "Failed stopping or swapping the SYSTEM service binary (rolled back)",
+            HEALTH_CHECK_ROLLED_BACK => {
+                "Updated service failed health check and was rolled back to the previous version"
+            }
+            ROLLBACK_FAILED => {
+                "Service update and automatic rollback both failed — inspect service.log"
+            }
+            _ => "Elevated service updater exited unexpectedly — inspect service.log",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServiceUpdateRequest {
+    pub target_version: Option<String>,
+    pub staged_path: Option<PathBuf>,
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceUpdateError {
+    pub exit_code: u32,
+    pub message: String,
+}
+
+impl ServiceUpdateError {
+    pub fn new(exit_code: u32, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ServiceUpdateError {}
+
+/// Validates and formats the elevated `--update-service` CLI arguments using Windows
+/// `CommandLineToArgvW` quoting rules.
+pub fn format_update_service_args(
+    version: &str,
+    staged_path: &Path,
+    expected_sha256: &str,
+) -> Result<String, String> {
+    let ver = SemVer::parse(version)
+        .filter(|v| !v.is_prerelease())
+        .ok_or_else(|| format!("Invalid stable target version: {version}"))?;
+    let sha_clean = expected_sha256.trim().to_ascii_lowercase();
+    if sha_clean.len() != 64 || !sha_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Expected SHA-256 digest must be a 64-character hex string".into());
+    }
+    if staged_path.as_os_str().is_empty() {
+        return Err("Staged executable path cannot be empty".into());
+    }
+    let staged_lossy = staged_path.to_string_lossy();
+    if staged_lossy.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err("Staged executable path contains forbidden control characters".into());
+    }
+    if !versyxdesk_core::updater::is_local_disk_path(staged_path) {
+        return Err("Staged executable path must be a local drive path".into());
+    }
+    let quoted_staged = quote_windows_shell_path(staged_path);
+    Ok(format!(
+        "--update-service --target-version {ver} --staged {quoted_staged} --expected-sha256 {sha_clean}"
+    ))
+}
+
+pub(crate) fn quote_windows_shell_path(path: &Path) -> String {
+    let normalized = crate::tray::normalize_shell_path(path);
+    let mut cleaned = normalized
+        .to_string_lossy()
+        .replace(['"', '\0', '\r', '\n'], "");
+    // Strip non-root trailing backslashes so `"<path>\"` never escapes the closing quote.
+    while cleaned.ends_with('\\') && cleaned.len() > 3 && !cleaned.ends_with(r":\") {
+        cleaned.pop();
+    }
+    // If a drive root like `C:\` still ends with `\`, double trailing backslashes per
+    // Windows `CommandLineToArgvW` quoting rules so the closing quote stays a delimiter.
+    if cleaned.ends_with('\\') {
+        let trailing = cleaned.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing {
+            cleaned.push('\\');
+        }
+    }
+    format!("\"{cleaned}\"")
+}
+
+/// Validates `--update-service` CLI flag combinations and enforces anti-downgrade policy.
+pub fn validate_service_update_request_flags(
+    req: &ServiceUpdateRequest,
+    installed: Option<&SemVer>,
+) -> Result<Option<SemVer>, ServiceUpdateError> {
+    if let Some(ref staged) = req.staged_path {
+        let raw_ver = req.target_version.as_deref().ok_or_else(|| {
+            ServiceUpdateError::new(
+                update_exit::INVALID_REQUEST,
+                "--target-version is required when using --update-service --staged",
+            )
+        })?;
+        let target_ver = validate_service_update_version(raw_ver, installed)?;
+        if let Some(ref exp) = req.expected_sha256 {
+            let clean = exp.trim();
+            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ServiceUpdateError::new(
+                    update_exit::INVALID_REQUEST,
+                    "Invalid --expected-sha256 digest format",
+                ));
+            }
+        }
+        let staged_lossy = staged.to_string_lossy();
+        if staged.as_os_str().is_empty()
+            || staged_lossy.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+            || !versyxdesk_core::updater::is_local_disk_path(staged)
+        {
+            return Err(ServiceUpdateError::new(
+                update_exit::INVALID_REQUEST,
+                "Staged executable path must be a local drive path (UNC and device paths are rejected)",
+            ));
+        }
+        Ok(Some(target_ver))
+    } else {
+        if req.target_version.is_some() || req.expected_sha256.is_some() {
+            return Err(ServiceUpdateError::new(
+                update_exit::INVALID_REQUEST,
+                "--target-version and --expected-sha256 require --staged",
+            ));
+        }
+        Ok(None)
+    }
+}
+
+/// Enforces anti-downgrade policy for `--update-service`: `target` must be a stable release
+/// strictly newer than `installed` (when an installed version is known).
+pub fn validate_service_update_version(
+    target_raw: &str,
+    installed: Option<&SemVer>,
+) -> Result<SemVer, ServiceUpdateError> {
+    let target = SemVer::parse(target_raw).ok_or_else(|| {
+        ServiceUpdateError::new(
+            update_exit::INVALID_REQUEST,
+            format!("Invalid target version: {target_raw}"),
+        )
+    })?;
+    if target.is_prerelease() {
+        return Err(ServiceUpdateError::new(
+            update_exit::INVALID_REQUEST,
+            format!("Pre-release versions cannot be installed via --update-service (v{target})"),
+        ));
+    }
+    if let Some(cur) = installed
+        && target <= *cur
+    {
+        return Err(ServiceUpdateError::new(
+            update_exit::INVALID_REQUEST,
+            format!("Refusing to install v{target}: installed service is already v{cur}"),
+        ));
+    }
+    Ok(target)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
@@ -28,25 +215,62 @@ impl ServiceState {
     }
 }
 
-/// Secure admin-only installation directory (`%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe`)
-/// so unprivileged user-session code can never overwrite the `SYSTEM` service binary.
-pub fn service_install_exe_path() -> PathBuf {
-    let base = std::env::var("ProgramFiles")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| r"C:\Program Files".to_string());
-    PathBuf::from(base)
-        .join("VersyxDesk")
-        .join("VersyxDesk-Host.exe")
+#[cfg(target_os = "windows")]
+fn resolve_known_folder(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+        s.map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
 }
 
-/// Shared `SYSTEM`-accessible service data directory (`%ProgramData%\VersyxDesk-Host`).
+/// Secure admin-only installation directory (`%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe`)
+/// resolved via Win32 `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` (never process env vars,
+/// defeating split-token UAC environment injection).
+pub fn service_install_exe_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = resolve_known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    #[cfg(not(target_os = "windows"))]
+    let base = PathBuf::from(r"C:\Program Files");
+    base.join("VersyxDesk").join("VersyxDesk-Host.exe")
+}
+
+/// Shared `SYSTEM`-accessible service data directory (`%ProgramData%\VersyxDesk-Host`) resolved
+/// via Win32 `SHGetKnownFolderPath(FOLDERID_ProgramData)` (never process env vars, defeating
+/// split-token UAC environment injection).
 pub fn service_data_dir() -> PathBuf {
-    let base = std::env::var("ProgramData")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| r"C:\ProgramData".to_string());
-    PathBuf::from(base).join("VersyxDesk-Host")
+    #[cfg(target_os = "windows")]
+    let base = resolve_known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    #[cfg(not(target_os = "windows"))]
+    let base = PathBuf::from(r"C:\ProgramData");
+    base.join("VersyxDesk-Host")
+}
+
+const SERVICE_VERSION_FILE: &str = "service-version";
+const MAX_SERVICE_VERSION_BYTES: u64 = 128;
+
+fn read_recorded_service_version(data_dir: &Path) -> Option<SemVer> {
+    use std::io::Read as _;
+    let ver_path = data_dir.join(SERVICE_VERSION_FILE);
+    versyxdesk_core::updater::reject_symlink_or_reparse_point(&ver_path).ok()?;
+    let meta = std::fs::symlink_metadata(&ver_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SERVICE_VERSION_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(&ver_path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_SERVICE_VERSION_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    SemVer::parse(&raw)
 }
 
 /// Queries the Windows Service Control Manager without requiring Administrator privileges.
@@ -129,6 +353,40 @@ pub fn stop_service() -> anyhow::Result<String> {
     }
 }
 
+/// Updates an already-installed `VersyxDeskHost` `NT AUTHORITY\SYSTEM` Windows Service cleanly:
+///
+/// - Enforces Administrator elevation and verifies the service is installed.
+/// - Re-verifies every binary against official pinned GitHub HTTPS `SHA256SUMS.txt` (ignoring
+///   `VERSYXDESK_UPDATE_URL` to defeat UAC environment injection).
+/// - Copies & cryptographically verifies `<install_exe>.new` inside admin-only `%ProgramFiles%`
+///   **before** stopping the service (zero downtime on failure, zero TOCTOU).
+/// - Stops the service, atomically swaps `<install_exe>` via `.old`/`.new` (succeeding even if an
+///   unelevated Host Card is currently executing from `%ProgramFiles%`), restarts, verifies health,
+///   and automatically rolls back to the previous binary on startup failure.
+pub fn update_installed_service(
+    req: ServiceUpdateRequest,
+) -> Result<String, ServiceUpdateError> {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_elevated_admin() {
+            return Err(ServiceUpdateError::new(
+                update_exit::NOT_ADMIN,
+                "Administrator privileges are required to update the VersyxDeskHost Windows Service. Re-run from an elevated PowerShell window or update via the Host Card.",
+            ));
+        }
+        win_scm::update_installed_service(req)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = req;
+        Err(ServiceUpdateError::new(
+            update_exit::INVALID_REQUEST,
+            "Windows Service updates are only supported on Windows.",
+        ))
+    }
+}
+
 /// Runs the Session-0 `NT AUTHORITY\SYSTEM` Windows Service dispatcher & active-console session
 /// worker supervisor (`versyxdesk-host.exe --service --data-dir ...`).
 pub fn run_windows_service(data_dir: PathBuf) -> anyhow::Result<()> {
@@ -147,6 +405,7 @@ pub fn run_windows_service(data_dir: PathBuf) -> anyhow::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElevatedLaunchError {
     Cancelled,
+    TimedOut,
     Failed(String),
 }
 
@@ -154,8 +413,140 @@ impl std::fmt::Display for ElevatedLaunchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("UAC elevation prompt was cancelled"),
+            Self::TimedOut => f.write_str("Elevated operation timed out waiting for completion"),
             Self::Failed(msg) => f.write_str(msg),
         }
+    }
+}
+
+/// Launches `exe_path` elevated via UAC (`ShellExecuteExW("runas")` with
+/// `SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS`) on a dedicated COM STA
+/// thread, waits up to `timeout` for the elevated child process to exit, and returns its Windows
+/// exit code. Always call from a background executor — never on GPUI's UI thread.
+pub fn launch_elevated_exe_and_wait_sync(
+    exe_path: &Path,
+    args: String,
+    timeout: Duration,
+) -> Result<u32, ElevatedLaunchError> {
+    #[cfg(target_os = "windows")]
+    {
+        let owned_exe = exe_path.to_path_buf();
+        let handle = std::thread::Builder::new()
+            .name("versyxdesk-uac-wait".into())
+            .spawn(move || -> Result<u32, ElevatedLaunchError> {
+                use std::os::windows::ffi::OsStrExt;
+                use windows::Win32::Foundation::{
+                    CloseHandle, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT,
+                };
+                use windows::Win32::System::Com::{
+                    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+                    CoUninitialize,
+                };
+                use windows::Win32::System::Threading::{
+                    GetExitCodeProcess, WaitForSingleObject,
+                };
+                use windows::Win32::UI::Shell::{
+                    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+                    SHELLEXECUTEINFOW, ShellExecuteExW,
+                };
+                use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+                use windows::core::{PCWSTR, w};
+
+                let exe = crate::tray::normalize_shell_path(&owned_exe);
+                let exe_w: Vec<u16> = exe
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+
+                let proc_handle = unsafe {
+                    let hr =
+                        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                    let need_uninit = hr.is_ok();
+
+                    let mut sei = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
+                        hwnd: HWND::default(),
+                        lpVerb: w!("runas"),
+                        lpFile: PCWSTR(exe_w.as_ptr()),
+                        lpParameters: PCWSTR(args_w.as_ptr()),
+                        lpDirectory: PCWSTR::null(),
+                        nShow: SW_HIDE.0,
+                        ..Default::default()
+                    };
+                    let res = ShellExecuteExW(&mut sei);
+
+                    if need_uninit {
+                        CoUninitialize();
+                    }
+
+                    if let Err(err) = res {
+                        let classified = classify_elevated_shell_error(err);
+                        match &classified {
+                            ElevatedLaunchError::Cancelled => {
+                                tracing::info!("Elevated launch cancelled by user (UAC declined)");
+                            }
+                            ElevatedLaunchError::TimedOut => {}
+                            ElevatedLaunchError::Failed(msg) => {
+                                tracing::warn!("Elevated launch failed: {msg}");
+                            }
+                        }
+                        return Err(classified);
+                    }
+                    sei.hProcess
+                };
+
+                if proc_handle.is_invalid() {
+                    return Err(ElevatedLaunchError::Failed(
+                        "Elevated process handle was unavailable".into(),
+                    ));
+                }
+
+                let wait_ms = timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+                let wait_res = unsafe { WaitForSingleObject(proc_handle, wait_ms) };
+                if wait_res == WAIT_OBJECT_0 {
+                    let mut exit_code: u32 = 1;
+                    let ok = unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) }.is_ok();
+                    unsafe {
+                        let _ = CloseHandle(proc_handle);
+                    }
+                    if ok {
+                        Ok(exit_code)
+                    } else {
+                        Err(ElevatedLaunchError::Failed(
+                            "Failed reading elevated process exit code".into(),
+                        ))
+                    }
+                } else {
+                    unsafe {
+                        let _ = CloseHandle(proc_handle);
+                    }
+                    if wait_res == WAIT_TIMEOUT {
+                        Err(ElevatedLaunchError::TimedOut)
+                    } else {
+                        Err(ElevatedLaunchError::Failed(format!(
+                            "WaitForSingleObject returned unexpected status {wait_res:?}"
+                        )))
+                    }
+                }
+            })
+            .map_err(|e| {
+                ElevatedLaunchError::Failed(format!("Failed spawning UAC wait thread: {e}"))
+            })?;
+
+        handle.join().map_err(|_| {
+            ElevatedLaunchError::Failed("UAC wait thread panicked".to_string())
+        })?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (exe_path, args, timeout);
+        Err(ElevatedLaunchError::Failed(
+            "Elevated UAC launch is only supported on Windows".into(),
+        ))
     }
 }
 
@@ -232,6 +623,7 @@ pub fn launch_elevated_self_sync(args: String) -> Result<(), ElevatedLaunchError
                             ElevatedLaunchError::Cancelled => {
                                 tracing::info!("Elevated launch cancelled by user (UAC declined)");
                             }
+                            ElevatedLaunchError::TimedOut => {}
                             ElevatedLaunchError::Failed(msg) => {
                                 tracing::warn!("Elevated launch failed: {msg}");
                             }
@@ -266,9 +658,13 @@ pub fn launch_elevated_self_sync(args: String) -> Result<(), ElevatedLaunchError
 #[cfg(target_os = "windows")]
 mod win_scm {
     use super::{
-        SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceState,
-        restrict_service_data_dir, service_data_dir, service_install_exe_path,
+        SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, SERVICE_VERSION_FILE,
+        ServiceState, ServiceUpdateError, ServiceUpdateRequest, quote_windows_shell_path,
+        read_recorded_service_version, resolve_known_folder, restrict_service_data_dir,
+        service_data_dir, service_install_exe_path, update_exit,
+        validate_service_update_request_flags, validate_service_update_version,
     };
+    use versyxdesk_core::updater::{self, SemVer, UpdateCheckOutcome, UpdateTarget};
     use std::ffi::c_void;
     use std::fs;
     use std::os::windows::process::CommandExt;
@@ -421,10 +817,20 @@ mod win_scm {
             .unwrap_or(versyxdesk_core::desktop::native_proto::NATIVE_DEFAULT_PORT)
     }
 
+    fn resolve_system_netsh_path() -> PathBuf {
+        resolve_known_folder(&windows::Win32::UI::Shell::FOLDERID_System)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+            .join("netsh.exe")
+    }
+
     fn ensure_firewall_rule(installed_exe: &Path, port: u16) {
+        let netsh = resolve_system_netsh_path();
+        if !netsh.is_file() {
+            return;
+        }
         let exe_str = installed_exe.to_string_lossy().to_string();
         let port_arg = format!("localport={port}");
-        let _ = std::process::Command::new("netsh")
+        let _ = std::process::Command::new(&netsh)
             .args([
                 "advfirewall",
                 "firewall",
@@ -438,7 +844,7 @@ mod win_scm {
             .status();
 
         let program_arg = format!("program={exe_str}");
-        let _ = std::process::Command::new("netsh")
+        let _ = std::process::Command::new(&netsh)
             .args([
                 "advfirewall",
                 "firewall",
@@ -466,82 +872,80 @@ mod win_scm {
         if let Some(src) = explicit_source {
             candidates.push(src.to_path_buf());
         }
-        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
-            let trimmed = lad.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed).join("VersyxDesk-Host"));
-            }
+        if let Some(lad) = resolve_known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData) {
+            candidates.push(lad.join("VersyxDesk-Host"));
         }
 
         for src_dir in candidates {
-            if src_dir.join("host.json").is_file() {
-                for fname in ["host.json", "host-cert.der", "host-key.der"] {
-                    let from = src_dir.join(fname);
-                    let to = target_data_dir.join(fname);
-                    if from.is_file() && !to.exists() {
-                        let _ = fs::copy(&from, &to);
-                    }
-                }
-                break;
+            if !updater::is_local_disk_path(&src_dir)
+                || updater::reject_ancestors_reparse_points(&src_dir).is_err()
+            {
+                continue;
             }
+            let host_json = src_dir.join("host.json");
+            if updater::reject_symlink_or_reparse_point(&host_json).is_err()
+                || !fs::symlink_metadata(&host_json).is_ok_and(|m| m.is_file())
+            {
+                continue;
+            }
+            for fname in ["host.json", "host-cert.der", "host-key.der"] {
+                let from = src_dir.join(fname);
+                let to = target_data_dir.join(fname);
+                if updater::reject_symlink_or_reparse_point(&from).is_ok()
+                    && updater::reject_symlink_or_reparse_point(&to).is_ok()
+                    && fs::symlink_metadata(&from).is_ok_and(|m| m.is_file())
+                    && !to.exists()
+                {
+                    let _ = fs::copy(&from, &to);
+                }
+            }
+            break;
         }
     }
 
-    pub fn install_and_start(migrate_from: Option<&Path>) -> anyhow::Result<String> {
-        let current_exe = std::env::current_exe()?;
-        let install_exe = service_install_exe_path();
-        let data_dir = service_data_dir();
+    fn write_installed_service_version(data_dir: &Path, version: &str) -> std::io::Result<()> {
+        let ver_path = data_dir.join(SERVICE_VERSION_FILE);
+        versyxdesk_core::store::config::atomic_write_bytes_system_admins(
+            &ver_path,
+            version.as_bytes(),
+        )
+    }
 
-        if let Some(parent) = install_exe.parent() {
-            fs::create_dir_all(parent)?;
+    fn detect_installed_service_version(install_exe: &Path, data_dir: &Path) -> Option<SemVer> {
+        // Take the maximum across all trusted sources so no single stale/unavailable source can
+        // lower the anti-downgrade baseline.
+        let mut candidates: Vec<SemVer> = Vec::with_capacity(3);
+        if let Some(snap) = crate::ipc::probe_service_ipc()
+            && let Some(ver) = SemVer::parse(&snap.host_version)
+        {
+            candidates.push(ver);
         }
-        fs::create_dir_all(&data_dir)?;
-        migrate_user_config_if_needed(&data_dir, migrate_from);
-        let _ = restrict_service_data_dir(&data_dir);
-
-        // Stop existing service before copying the binary to %ProgramFiles%\VersyxDesk\
-        let _ = stop_existing();
-
-        let same_file = fs::canonicalize(&current_exe)
-            .ok()
-            .zip(fs::canonicalize(&install_exe).ok())
-            .is_some_and(|(a, b)| a == b);
-        if !same_file {
-            // Brief retry loop in case the old worker handle is still closing
-            let mut copied = false;
-            let mut last_err = None;
-            for _ in 0..10 {
-                match fs::copy(&current_exe, &install_exe) {
-                    Ok(_) => {
-                        copied = true;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
-                }
-            }
-            if !copied {
-                anyhow::bail!(
-                    "Failed copying {} -> {}: {}",
-                    current_exe.display(),
-                    install_exe.display(),
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "unknown error".into())
-                );
-            }
+        if let Ok(cur_exe) = std::env::current_exe()
+            && let (Ok(a), Ok(b)) = (fs::canonicalize(&cur_exe), fs::canonicalize(install_exe))
+            && a == b
+            && let Some(ver) = SemVer::parse(env!("CARGO_PKG_VERSION"))
+        {
+            candidates.push(ver);
         }
+        if let Some(ver) = read_recorded_service_version(data_dir) {
+            candidates.push(ver);
+        }
+        candidates.into_iter().max()
+    }
 
+    fn configure_and_start_service(
+        install_exe: &Path,
+        data_dir: &Path,
+        create_if_missing: bool,
+    ) -> anyhow::Result<bool> {
         enable_software_sas_generation();
-        let configured_port = read_configured_port(&data_dir);
-        ensure_firewall_rule(&install_exe, configured_port);
+        let configured_port = read_configured_port(data_dir);
+        ensure_firewall_rule(install_exe, configured_port);
 
         let bin_cmd = format!(
-            "\"{}\" --service --data-dir \"{}\"",
-            install_exe.display(),
-            data_dir.display()
+            "{} --service --data-dir {}",
+            quote_windows_shell_path(install_exe),
+            quote_windows_shell_path(data_dir)
         );
         let name_w = to_wide_null(SERVICE_NAME);
         let display_w = to_wide_null(SERVICE_DISPLAY_NAME);
@@ -569,25 +973,31 @@ mod win_scm {
                     );
                     existing
                 }
-                Err(_) => CreateServiceW(
-                    scm,
-                    PCWSTR(name_w.as_ptr()),
-                    PCWSTR(display_w.as_ptr()),
-                    SERVICE_ALL_ACCESS,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    PCWSTR(bin_w.as_ptr()),
-                    PCWSTR::null(),
-                    None,
-                    PCWSTR::null(),
-                    PCWSTR::null(), // LocalSystem (NT AUTHORITY\SYSTEM)
-                    PCWSTR::null(),
-                )
-                .map_err(|e| {
-                    let _ = CloseServiceHandle(scm);
-                    anyhow::anyhow!("CreateServiceW failed: {e}")
-                })?,
+                Err(open_err) => {
+                    if !create_if_missing {
+                        let _ = CloseServiceHandle(scm);
+                        anyhow::bail!("VersyxDeskHost service not installed: {open_err}");
+                    }
+                    CreateServiceW(
+                        scm,
+                        PCWSTR(name_w.as_ptr()),
+                        PCWSTR(display_w.as_ptr()),
+                        SERVICE_ALL_ACCESS,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR(bin_w.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR::null(),
+                        PCWSTR::null(), // LocalSystem (NT AUTHORITY\SYSTEM)
+                        PCWSTR::null(),
+                    )
+                    .map_err(|e| {
+                        let _ = CloseServiceHandle(scm);
+                        anyhow::anyhow!("CreateServiceW failed: {e}")
+                    })?
+                }
             };
 
             let desc = SERVICE_DESCRIPTIONW {
@@ -626,23 +1036,468 @@ mod win_scm {
                 Some(&failure as *const SERVICE_FAILURE_ACTIONSW as *const c_void),
             );
 
-            let _ = StartServiceW(svc, None);
-            let started = wait_for_service_state(svc, SERVICE_RUNNING, Duration::from_secs(10));
+            let start_res = StartServiceW(svc, None);
+            let started = wait_for_service_state(svc, SERVICE_RUNNING, Duration::from_secs(15));
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
 
-            if started {
-                Ok(format!(
-                    "VersyxDeskHost SYSTEM service installed and running ({}).",
-                    install_exe.display()
-                ))
+            if !started && let Err(err) = start_res {
+                anyhow::bail!("StartServiceW failed: {err}");
+            }
+            Ok(started)
+        }
+    }
+
+    pub fn install_and_start(migrate_from: Option<&Path>) -> anyhow::Result<String> {
+        let current_exe = std::env::current_exe()?;
+        let install_exe = service_install_exe_path();
+        let data_dir = service_data_dir();
+
+        if let Some(parent) = install_exe.parent() {
+            updater::reject_symlink_or_reparse_point(parent).map_err(anyhow::Error::msg)?;
+            fs::create_dir_all(parent)?;
+            updater::reject_symlink_or_reparse_point(parent).map_err(anyhow::Error::msg)?;
+        }
+        updater::reject_symlink_or_reparse_point(&data_dir).map_err(anyhow::Error::msg)?;
+        fs::create_dir_all(&data_dir)?;
+        updater::reject_symlink_or_reparse_point(&data_dir).map_err(anyhow::Error::msg)?;
+        // Lock down `%ProgramData%\VersyxDesk-Host` BEFORE migrating secrets (`host.json`,
+        // `host-key.der`) so migrated files inherit `SYSTEM` + `Administrators` only from creation.
+        restrict_service_data_dir(&data_dir)
+            .map_err(|e| anyhow::anyhow!("Failed hardening service data directory ACL: {e}"))?;
+        migrate_user_config_if_needed(&data_dir, migrate_from);
+        restrict_service_data_dir(&data_dir)
+            .map_err(|e| anyhow::anyhow!("Failed hardening service data directory ACL: {e}"))?;
+
+        let same_file = fs::canonicalize(&current_exe)
+            .ok()
+            .zip(fs::canonicalize(&install_exe).ok())
+            .is_some_and(|(a, b)| a == b);
+
+        // Prepare replacement inside `%ProgramFiles%\VersyxDesk\` BEFORE stopping the running
+        // service, then use an atomic NTFS rename swap (`exe -> exe.old`, `exe.new -> exe`) so
+        // upgrades succeed even while an unelevated Host Card is executing from `%ProgramFiles%`.
+        let prepared = if !same_file {
+            Some(
+                updater::prepare_executable_replacement(&install_exe, &current_exe, None)
+                    .map_err(|e| anyhow::anyhow!("Failed preparing service binary: {e}"))?
+                    .allow_reboot_delete(true),
+            )
+        } else {
+            None
+        };
+
+        // Stop existing service before swapping the binary in `%ProgramFiles%\VersyxDesk\`.
+        let _ = stop_existing();
+
+        if let Some(swap) = prepared {
+            swap.commit()
+                .map_err(|e| anyhow::anyhow!("Failed installing service binary: {e}"))?;
+        }
+
+        let started = configure_and_start_service(&install_exe, &data_dir, true)?;
+        write_installed_service_version(&data_dir, env!("CARGO_PKG_VERSION"))
+            .map_err(|e| anyhow::anyhow!("Failed recording installed service version: {e}"))?;
+        restrict_service_data_dir(&data_dir)
+            .map_err(|e| anyhow::anyhow!("Failed hardening service data directory ACL: {e}"))?;
+        let _ = updater::cleanup_old_executables_for(&install_exe, false);
+
+        if started {
+            Ok(format!(
+                "VersyxDeskHost SYSTEM service installed and running ({}).",
+                install_exe.display()
+            ))
+        } else {
+            Ok(format!(
+                "VersyxDeskHost service installed ({}); start requested.",
+                install_exe.display()
+            ))
+        }
+    }
+
+    fn stop_existing_strict(timeout: Duration) -> Result<(), String> {
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(|e| format!("OpenSCManagerW failed: {e}"))?;
+            let name_w = to_wide_null(SERVICE_NAME);
+            let Ok(svc) = OpenServiceW(
+                scm,
+                PCWSTR(name_w.as_ptr()),
+                SERVICE_STOP | SERVICE_QUERY_STATUS,
+            ) else {
+                let _ = CloseServiceHandle(scm);
+                return Err("VersyxDeskHost service is not installed".into());
+            };
+            let mut st = SERVICE_STATUS::default();
+            if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState == SERVICE_STOPPED {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+                return Ok(());
+            }
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+            let stopped = wait_for_service_state(svc, SERVICE_STOPPED, timeout);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            if stopped {
+                Ok(())
             } else {
-                Ok(format!(
-                    "VersyxDeskHost service installed ({}); start requested.",
-                    install_exe.display()
+                Err(format!(
+                    "Timed out waiting {}s for VersyxDeskHost service to stop",
+                    timeout.as_secs()
                 ))
             }
         }
+    }
+
+    fn verify_started_service_health(target_ver: &SemVer, timeout: Duration) -> Result<(), String> {
+        let active_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        if active_sid == 0xFFFF_FFFF {
+            // Headless / no active interactive console session: confirm the Session-0 supervisor
+            // stays alive and does not immediately crash.
+            std::thread::sleep(Duration::from_secs(2));
+            return match query_state() {
+                ServiceState::Running => Ok(()),
+                other => Err(format!(
+                    "Service failed stability check (state={})",
+                    other.label()
+                )),
+            };
+        }
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let st = query_state();
+            if matches!(st, ServiceState::Stopped | ServiceState::NotInstalled) {
+                return Err(format!(
+                    "Updated service exited unexpectedly during startup (state={})",
+                    st.label()
+                ));
+            }
+            if let Some(snap) = crate::ipc::probe_service_ipc()
+                && let Some(live_ver) = SemVer::parse(&snap.host_version)
+                && live_ver == *target_ver
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+
+        Err(format!(
+            "Timed out waiting for updated worker v{target_ver} to respond on IPC pipe"
+        ))
+    }
+
+    pub fn update_installed_service(
+        req: ServiceUpdateRequest,
+    ) -> Result<String, ServiceUpdateError> {
+        if query_state() == ServiceState::NotInstalled {
+            return Err(ServiceUpdateError::new(
+                update_exit::INVALID_REQUEST,
+                "VersyxDeskHost Windows Service is not installed. Run --install-service first.",
+            ));
+        }
+
+        let install_exe = service_install_exe_path();
+        let data_dir = service_data_dir();
+        if let Some(parent) = install_exe.parent() {
+            updater::reject_symlink_or_reparse_point(parent).map_err(|e| {
+                ServiceUpdateError::new(update_exit::VERIFICATION_FAILED, e)
+            })?;
+            fs::create_dir_all(parent).map_err(|e| {
+                ServiceUpdateError::new(
+                    update_exit::SWAP_FAILED,
+                    format!("Failed creating service install directory: {e}"),
+                )
+            })?;
+            updater::reject_symlink_or_reparse_point(parent).map_err(|e| {
+                ServiceUpdateError::new(update_exit::VERIFICATION_FAILED, e)
+            })?;
+        }
+        updater::reject_symlink_or_reparse_point(&data_dir).map_err(|e| {
+            ServiceUpdateError::new(update_exit::VERIFICATION_FAILED, e)
+        })?;
+        fs::create_dir_all(&data_dir).map_err(|e| {
+            ServiceUpdateError::new(
+                update_exit::SWAP_FAILED,
+                format!("Failed creating service data directory: {e}"),
+            )
+        })?;
+        restrict_service_data_dir(&data_dir).map_err(|e| {
+            ServiceUpdateError::new(
+                update_exit::VERIFICATION_FAILED,
+                format!("Failed hardening service data directory ACL: {e}"),
+            )
+        })?;
+
+        let installed_ver = detect_installed_service_version(&install_exe, &data_dir);
+        let validated_staged_ver =
+            validate_service_update_request_flags(&req, installed_ver.as_ref())?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                ServiceUpdateError::new(
+                    update_exit::VERIFICATION_FAILED,
+                    format!("Failed initializing updater runtime: {e}"),
+                )
+            })?;
+
+        // Resolve `(target_ver, staged_path, official_sha256)` strictly against pinned GitHub
+        // HTTPS (ignoring `VERSYXDESK_UPDATE_URL` to prevent UAC environment-variable injection).
+        let (target_ver, staged_path, official_sha256) = if let Some(staged) = req.staged_path {
+            let target_ver = validated_staged_ver.expect("validated when staged_path is Some");
+            updater::reject_ancestors_reparse_points(&staged).map_err(|e| {
+                ServiceUpdateError::new(update_exit::VERIFICATION_FAILED, e)
+            })?;
+            let staged_meta = fs::symlink_metadata(&staged).map_err(|e| {
+                ServiceUpdateError::new(
+                    update_exit::INVALID_REQUEST,
+                    format!("Staged executable not found ({}): {e}", staged.display()),
+                )
+            })?;
+            if !staged_meta.is_file() {
+                return Err(ServiceUpdateError::new(
+                    update_exit::INVALID_REQUEST,
+                    format!("Staged path is not a regular file: {}", staged.display()),
+                ));
+            }
+
+            let official_sha256 = rt
+                .block_on(updater::fetch_official_release_sha256(
+                    &target_ver,
+                    UpdateTarget::Host,
+                ))
+                .map_err(|e| {
+                    append_service_log(
+                        &data_dir,
+                        &format!("Service update v{target_ver} rejected (GitHub SHA256SUMS.txt): {e}"),
+                    );
+                    ServiceUpdateError::new(
+                        update_exit::VERIFICATION_FAILED,
+                        format!("Failed verifying release checksum against GitHub Releases: {e}"),
+                    )
+                })?;
+
+            if let Some(ref exp) = req.expected_sha256
+                && !updater::sha256_hex_eq(exp, &official_sha256)
+            {
+                append_service_log(
+                    &data_dir,
+                    &format!("Service update v{target_ver} rejected: expected SHA-256 did not match GitHub Releases"),
+                );
+                return Err(ServiceUpdateError::new(
+                    update_exit::VERIFICATION_FAILED,
+                    format!(
+                        "Provided SHA-256 does not match official GitHub SHA256SUMS.txt for v{target_ver}"
+                    ),
+                ));
+            }
+
+            (target_ver, staged, official_sha256)
+        } else {
+            let current_str = installed_ver
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let check = rt
+                .block_on(updater::check_for_official_update(
+                    UpdateTarget::Host,
+                    &current_str,
+                ))
+                .map_err(|e| {
+                    ServiceUpdateError::new(
+                        update_exit::VERIFICATION_FAILED,
+                        format!("Failed checking GitHub Releases for service update: {e}"),
+                    )
+                })?;
+            let release = match check.outcome {
+                UpdateCheckOutcome::UpToDate {
+                    current_version, ..
+                } => {
+                    return Ok(format!(
+                        "VersyxDeskHost SYSTEM service is already up to date (v{current_version})."
+                    ));
+                }
+                UpdateCheckOutcome::UpdateAvailable(r) => r,
+            };
+            let target_ver =
+                validate_service_update_version(&release.version, installed_ver.as_ref())?;
+            let staged = rt
+                .block_on(updater::download_and_verify_official_update_to_dir(
+                    &release,
+                    UpdateTarget::Host,
+                    &data_dir,
+                    |_| {},
+                ))
+                .map_err(|e| {
+                    updater::prune_stale_staging_dirs(&data_dir, true, &current_str);
+                    let _ = restrict_service_data_dir(&data_dir);
+                    append_service_log(
+                        &data_dir,
+                        &format!("Service update v{target_ver} download/verify failed: {e}"),
+                    );
+                    ServiceUpdateError::new(
+                        update_exit::VERIFICATION_FAILED,
+                        format!("Failed downloading/verifying VersyxDesk-Host v{target_ver}: {e}"),
+                    )
+                })?;
+            restrict_service_data_dir(&data_dir).map_err(|e| {
+                ServiceUpdateError::new(
+                    update_exit::VERIFICATION_FAILED,
+                    format!("Failed hardening service data directory ACL after download: {e}"),
+                )
+            })?;
+            (target_ver, staged.staged_path, staged.sha256_hex)
+        };
+
+        // Phase 1 (Zero Downtime / Zero TOCTOU): Copy staged binary into admin-only
+        // `%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe.new` and verify PE `MZ` + SHA-256 on the
+        // exact copied bytes BEFORE touching the running service.
+        let prepared = updater::prepare_executable_replacement(
+            &install_exe,
+            &staged_path,
+            Some(&official_sha256),
+        )
+        .map_err(|e| {
+            append_service_log(
+                &data_dir,
+                &format!("Service update v{target_ver} pre-swap verification failed: {e}"),
+            );
+            ServiceUpdateError::new(
+                update_exit::VERIFICATION_FAILED,
+                format!("Staged binary failed admin-side verification: {e}"),
+            )
+        })?
+        .allow_reboot_delete(true);
+
+        append_service_log(
+            &data_dir,
+            &format!("Applying verified SYSTEM service update to v{target_ver}..."),
+        );
+
+        // Phase 2: Stop running service, commit atomic move-while-running swap.
+        if let Err(stop_err) = stop_existing_strict(Duration::from_secs(15)) {
+            append_service_log(&data_dir, &format!("Service stop failed: {stop_err}"));
+            return Err(ServiceUpdateError::new(update_exit::SWAP_FAILED, stop_err));
+        }
+
+        let backup_old = match prepared.commit() {
+            Ok(old) => old,
+            Err(swap_err) => {
+                append_service_log(
+                    &data_dir,
+                    &format!("Service binary swap failed: {swap_err}; restarting previous service"),
+                );
+                let _ = start_existing();
+                return Err(ServiceUpdateError::new(update_exit::SWAP_FAILED, swap_err));
+            }
+        };
+
+        // Phase 3: Refresh registration/firewall, start updated service, verify health.
+        let start_and_health = configure_and_start_service(&install_exe, &data_dir, false)
+            .map_err(|e| e.to_string())
+            .and_then(|started| {
+                if !started {
+                    return Err("Timed out waiting for updated service to reach SERVICE_RUNNING".into());
+                }
+                verify_started_service_health(&target_ver, Duration::from_secs(18))
+            });
+
+        if let Err(health_err) = start_and_health {
+            append_service_log(
+                &data_dir,
+                &format!(
+                    "Updated service v{target_ver} failed health check ({health_err}); initiating automatic rollback"
+                ),
+            );
+            // Wait up to 15s for the failing service to stop cleanly; proceed with rollback even
+            // if stop times out since `rollback_executable_swap` moves locked EXEs to `.failed.*`.
+            if let Err(stop_err) = stop_existing_strict(Duration::from_secs(15)) {
+                append_service_log(
+                    &data_dir,
+                    &format!("Rollback pre-stop warning (continuing rollback): {stop_err}"),
+                );
+            }
+            if let Some(old_path) = backup_old {
+                match updater::rollback_swapped_executable_with_options(
+                    &install_exe,
+                    &old_path,
+                    true,
+                ) {
+                    Ok(note) => match start_existing() {
+                        Ok(_) => {
+                            append_service_log(
+                                &data_dir,
+                                &format!("Automatic rollback succeeded{note}; previous service restarted"),
+                            );
+                            return Err(ServiceUpdateError::new(
+                                update_exit::HEALTH_CHECK_ROLLED_BACK,
+                                format!(
+                                    "Updated service v{target_ver} failed health check ({health_err}) and was rolled back to the previous version"
+                                ),
+                            ));
+                        }
+                        Err(restart_err) => {
+                            append_service_log(
+                                &data_dir,
+                                &format!(
+                                    "CRITICAL: binary rolled back{note}, but restarting previous service failed: {restart_err}"
+                                ),
+                            );
+                            return Err(ServiceUpdateError::new(
+                                update_exit::ROLLBACK_FAILED,
+                                format!(
+                                    "Updated service failed health check ({health_err}); previous binary was restored but failed to restart ({restart_err})"
+                                ),
+                            ));
+                        }
+                    },
+                    Err(rb_err) => {
+                        append_service_log(
+                            &data_dir,
+                            &format!("CRITICAL: automatic rollback failed: {rb_err}"),
+                        );
+                        return Err(ServiceUpdateError::new(
+                            update_exit::ROLLBACK_FAILED,
+                            format!(
+                                "Updated service failed health check ({health_err}) and automatic rollback failed ({rb_err})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            return Err(ServiceUpdateError::new(
+                update_exit::SWAP_FAILED,
+                format!("Updated service v{target_ver} failed health check: {health_err}"),
+            ));
+        }
+
+        // Phase 4: Record installed version, re-lock `%ProgramData%`, prune staging & `.old`.
+        if let Err(err) = write_installed_service_version(&data_dir, &target_ver.to_string()) {
+            append_service_log(
+                &data_dir,
+                &format!("Warning: failed recording service-version: {err}"),
+            );
+        }
+        updater::prune_stale_staging_dirs(&data_dir, true, &target_ver.to_string());
+        if let Err(err) = restrict_service_data_dir(&data_dir) {
+            append_service_log(
+                &data_dir,
+                &format!("Warning: failed re-locking service data directory ACL: {err}"),
+            );
+        }
+        let _ = updater::cleanup_old_executables_for(&install_exe, false);
+
+        append_service_log(
+            &data_dir,
+            &format!("VersyxDeskHost SYSTEM service updated cleanly to v{target_ver}"),
+        );
+        Ok(format!(
+            "VersyxDeskHost SYSTEM service updated to v{target_ver} and running ({}).",
+            install_exe.display()
+        ))
     }
 
     pub fn start_existing() -> anyhow::Result<String> {
@@ -878,9 +1733,9 @@ mod win_scm {
     fn spawn_worker_in_session(session_id: u32, data_dir: &Path) -> Option<WorkerChild> {
         let exe = std::env::current_exe().ok()?;
         let cmdline = format!(
-            "\"{}\" --session-worker --data-dir \"{}\"",
-            exe.display(),
-            data_dir.display()
+            "{} --session-worker --data-dir {}",
+            quote_windows_shell_path(&exe),
+            quote_windows_shell_path(data_dir)
         );
         let mut cmd_w = to_wide_null(&cmdline);
         let mut desktop_w = to_wide_null(r"winsta0\default");
@@ -988,10 +1843,43 @@ mod win_scm {
     }
 
     fn supervise_session_worker(data_dir: &Path) {
-        append_service_log(data_dir, "VersyxDeskHost SYSTEM service supervisor started");
+        append_service_log(
+            data_dir,
+            &format!(
+                "VersyxDeskHost SYSTEM service supervisor started (v{})",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        let _ = write_installed_service_version(data_dir, env!("CARGO_PKG_VERSION"));
+
+        // Best-effort cleanup of `<exe>.old*` backups left by move-while-running updates (once any
+        // unelevated Host Card exits, `SYSTEM` has Full Control on `%ProgramFiles%\VersyxDesk\`).
+        let self_exe = std::env::current_exe().ok();
+        let cleanup_schedule_secs: [u64; 4] = [0, 5, 25, 60];
+        let mut next_cleanup_idx: usize = 0;
+        let supervisor_started = Instant::now();
+
         let mut child: Option<WorkerChild> = None;
 
         while !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
+            if let Some(ref exe) = self_exe
+                && next_cleanup_idx < cleanup_schedule_secs.len()
+                && supervisor_started.elapsed().as_secs() >= cleanup_schedule_secs[next_cleanup_idx]
+            {
+                let removed = updater::cleanup_old_executables_for(exe, false);
+                if removed > 0 {
+                    append_service_log(
+                        data_dir,
+                        &format!("Cleaned up {removed} previous service executable backup(s)"),
+                    );
+                }
+                if !updater::has_leftover_backup_executables(exe) {
+                    next_cleanup_idx = cleanup_schedule_secs.len();
+                } else {
+                    next_cleanup_idx += 1;
+                }
+            }
+
             let active_sid = unsafe { WTSGetActiveConsoleSessionId() };
             let session_changed = SERVICE_SESSION_CHANGED.swap(false, Ordering::SeqCst);
 
@@ -1038,13 +1926,206 @@ mod win_scm {
     }
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
-    use super::{ElevatedLaunchError, classify_elevated_shell_error};
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED};
+    use super::{
+        SERVICE_VERSION_FILE, ServiceUpdateRequest, format_update_service_args,
+        read_recorded_service_version, update_exit, validate_service_update_request_flags,
+        validate_service_update_version,
+    };
+    use std::path::{Path, PathBuf};
+    use versyxdesk_core::updater::SemVer;
 
     #[test]
+    fn read_recorded_service_version_handles_valid_missing_and_oversized_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "versyxdesk-svc-ver-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(read_recorded_service_version(&tmp), None);
+
+        std::fs::write(tmp.join(SERVICE_VERSION_FILE), "0.1.5\n").unwrap();
+        assert_eq!(
+            read_recorded_service_version(&tmp),
+            SemVer::parse("0.1.5")
+        );
+
+        // Oversized (>128B) file must fail closed without reading unbounded data.
+        std::fs::write(tmp.join(SERVICE_VERSION_FILE), "0.1.5".repeat(60)).unwrap();
+        assert_eq!(read_recorded_service_version(&tmp), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_service_update_request_flags_rejects_invalid_combinations_and_unc() {
+        let installed = SemVer::parse("0.1.4").unwrap();
+        let valid_sha = "a".repeat(64);
+
+        // Standalone CLI mode (all None) is valid.
+        assert_eq!(
+            validate_service_update_request_flags(&ServiceUpdateRequest::default(), Some(&installed))
+                .expect("standalone mode ok"),
+            None
+        );
+
+        // `--target-version` or `--expected-sha256` without `--staged` rejected.
+        let err_tv = validate_service_update_request_flags(
+            &ServiceUpdateRequest {
+                target_version: Some("0.1.5".into()),
+                staged_path: None,
+                expected_sha256: None,
+            },
+            Some(&installed),
+        )
+        .unwrap_err();
+        assert_eq!(err_tv.exit_code, update_exit::INVALID_REQUEST);
+
+        let err_sha = validate_service_update_request_flags(
+            &ServiceUpdateRequest {
+                target_version: None,
+                staged_path: None,
+                expected_sha256: Some(valid_sha.clone()),
+            },
+            Some(&installed),
+        )
+        .unwrap_err();
+        assert_eq!(err_sha.exit_code, update_exit::INVALID_REQUEST);
+
+        // `--staged` without `--target-version` rejected.
+        let err_no_ver = validate_service_update_request_flags(
+            &ServiceUpdateRequest {
+                target_version: None,
+                staged_path: Some(PathBuf::from(r"C:\Temp\VersyxDesk-Host.exe")),
+                expected_sha256: Some(valid_sha.clone()),
+            },
+            Some(&installed),
+        )
+        .unwrap_err();
+        assert_eq!(err_no_ver.exit_code, update_exit::INVALID_REQUEST);
+
+        // Bad `--expected-sha256` rejected.
+        let err_bad_sha = validate_service_update_request_flags(
+            &ServiceUpdateRequest {
+                target_version: Some("0.1.5".into()),
+                staged_path: Some(PathBuf::from(r"C:\Temp\VersyxDesk-Host.exe")),
+                expected_sha256: Some("not-hex".into()),
+            },
+            Some(&installed),
+        )
+        .unwrap_err();
+        assert_eq!(err_bad_sha.exit_code, update_exit::INVALID_REQUEST);
+
+        // UNC / device paths / control characters rejected before touching disk.
+        for bad_path in [
+            r"\\attacker\share\VersyxDesk-Host.exe",
+            r"\\?\UNC\attacker\share\VersyxDesk-Host.exe",
+            r"\\.\pipe\VersyxDeskHostControl",
+            "C:\\Temp\\host.exe\n--extra",
+        ] {
+            let err = validate_service_update_request_flags(
+                &ServiceUpdateRequest {
+                    target_version: Some("0.1.5".into()),
+                    staged_path: Some(PathBuf::from(bad_path)),
+                    expected_sha256: Some(valid_sha.clone()),
+                },
+                Some(&installed),
+            )
+            .expect_err(&format!("expected rejection for {bad_path:?}"));
+            assert_eq!(err.exit_code, update_exit::INVALID_REQUEST);
+        }
+
+        // Valid staged request passes.
+        assert_eq!(
+            validate_service_update_request_flags(
+                &ServiceUpdateRequest {
+                    target_version: Some("0.1.5".into()),
+                    staged_path: Some(PathBuf::from(r"C:\Temp\VersyxDesk-Host.exe")),
+                    expected_sha256: Some(valid_sha),
+                },
+                Some(&installed),
+            )
+            .expect("valid staged request"),
+            SemVer::parse("0.1.5")
+        );
+    }
+
+    #[test]
+    fn validate_service_update_version_enforces_stable_and_anti_downgrade() {
+        let installed = SemVer::parse("0.1.4").unwrap();
+
+        // Strictly newer stable versions pass
+        assert_eq!(
+            validate_service_update_version("v0.1.5", Some(&installed))
+                .expect("0.1.5 > 0.1.4")
+                .to_string(),
+            "0.1.5"
+        );
+        assert_eq!(
+            validate_service_update_version("0.2.0", None)
+                .expect("no installed baseline")
+                .to_string(),
+            "0.2.0"
+        );
+
+        // Equal version, downgrade, pre-release, and invalid versions fail closed with INVALID_REQUEST
+        for bad in ["0.1.4", "v0.1.4", "0.1.3", "0.0.9", "0.2.0-rc.1", "not-a-ver"] {
+            let err = validate_service_update_version(bad, Some(&installed))
+                .expect_err(&format!("expected rejection for {bad}"));
+            assert_eq!(err.exit_code, update_exit::INVALID_REQUEST);
+        }
+    }
+
+    #[test]
+    fn update_exit_describe_covers_all_codes() {
+        for code in [
+            update_exit::SUCCESS,
+            update_exit::NOT_ADMIN,
+            update_exit::INVALID_REQUEST,
+            update_exit::VERIFICATION_FAILED,
+            update_exit::SWAP_FAILED,
+            update_exit::HEALTH_CHECK_ROLLED_BACK,
+            update_exit::ROLLBACK_FAILED,
+            99,
+        ] {
+            assert!(!update_exit::describe(code).is_empty());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn format_update_service_args_quotes_paths_and_rejects_bad_inputs() {
+        let valid_sha = "ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789";
+        let args = format_update_service_args(
+            "v0.1.5",
+            Path::new(r"C:/Users/Test User/AppData/Local/VersyxDesk-Host/updates/v0.1.5/VersyxDesk-Host.exe"),
+            valid_sha,
+        )
+        .expect("valid update service args");
+        assert!(args.starts_with("--update-service --target-version 0.1.5 --staged \""));
+        assert!(args.contains(r"C:\Users\Test User\AppData\Local\VersyxDesk-Host\updates\v0.1.5\VersyxDesk-Host.exe"));
+        assert!(args.ends_with(&format!("--expected-sha256 {}", valid_sha.to_ascii_lowercase())));
+
+        // Drive root trailing backslash is escaped per Windows CommandLineToArgvW rules.
+        let root_args = format_update_service_args("0.2.0", Path::new(r"C:\"), valid_sha)
+            .expect("drive root quoting");
+        assert!(root_args.contains(r#"--staged "C:\\""#));
+
+        // Rejects pre-release, invalid SHA-256, and empty path.
+        assert!(format_update_service_args("0.2.0-rc.1", Path::new(r"C:\a.exe"), valid_sha).is_err());
+        assert!(format_update_service_args("0.2.0", Path::new(r"C:\a.exe"), "abcd").is_err());
+        assert!(format_update_service_args("0.2.0", Path::new(""), valid_sha).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn classify_elevated_shell_error_distinguishes_uac_cancel_from_other_errors() {
+        use super::{ElevatedLaunchError, classify_elevated_shell_error};
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED};
+
         let cancel = windows::core::Error::from_hresult(ERROR_CANCELLED.to_hresult());
         assert_eq!(
             classify_elevated_shell_error(cancel),

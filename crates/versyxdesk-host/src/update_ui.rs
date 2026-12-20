@@ -262,6 +262,33 @@ pub fn service_lacks_ui_automation_ipc(
     SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_uia_ver)
 }
 
+/// Minimum `SYSTEM` service version that supports `PermissionKind::RemoteUpdate` and
+/// `PermissionKind::Discovery` IPC (`v0.1.10`).
+pub fn service_lacks_m4_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    if detect_service_version_mismatch(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let min_m4_ver = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 10,
+        pre: Vec::new(),
+    };
+    SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_m4_ver)
+}
+
 /// Computes the effective current version to compare against GitHub Releases.
 ///
 /// In reachable `RemoteIpc` mode, compares against `min(card_ver, service_ver)` when both parse
@@ -2710,6 +2737,18 @@ mod tests {
         assert!(service_lacks_ui_automation_ipc(true, true, "0.1.8", "0.2.0"));
         assert!(!service_lacks_ui_automation_ipc(true, true, "0.1.9", "0.2.0"));
         assert!(!service_lacks_ui_automation_ipc(true, true, "0.1.9", "0.1.9"));
+    }
+
+    #[test]
+    fn service_lacks_m4_ipc_gates_only_pre_0_1_10_mismatched_services() {
+        assert!(!service_lacks_m4_ipc(false, true, "0.1.9", "0.1.10"));
+        assert!(!service_lacks_m4_ipc(true, false, "0.1.9", "0.1.10"));
+        assert!(!service_lacks_m4_ipc(true, true, "0.1.9", "0.1.9"));
+        assert!(service_lacks_m4_ipc(true, true, "", "0.1.10"));
+        assert!(service_lacks_m4_ipc(true, true, "0.1.9", "0.1.10"));
+        assert!(service_lacks_m4_ipc(true, true, "0.1.9", "0.2.0"));
+        assert!(!service_lacks_m4_ipc(true, true, "0.1.10", "0.2.0"));
+        assert!(!service_lacks_m4_ipc(true, true, "0.1.10", "0.1.10"));
     }
 
     #[test]

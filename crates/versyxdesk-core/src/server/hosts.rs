@@ -1,19 +1,36 @@
 use crate::desktop::direct_vnc::probe_direct_tcp;
+use crate::desktop::discovery::{
+    discover_nearby_hosts, normalize_cert_fingerprint_hex, parse_pairing_uri,
+};
 use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
 use crate::types::{
     HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
 };
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+static DISCOVER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn discover_semaphore() -> &'static Arc<Semaphore> {
+    DISCOVER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
 
 pub fn router() -> Router<()> {
     Router::new()
         .route("/api/hosts", get(list_hosts).post(create_host))
+        .route("/api/hosts/discover", get(discover_hosts))
+        .route(
+            "/api/hosts/parse-pairing-uri",
+            post(parse_pairing_uri_handler).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/hosts/{id}",
             get(get_host).put(update_host).delete(delete_host),
@@ -47,6 +64,9 @@ struct HostBody {
     domain: Option<String>,
     security: Option<RdpSecurity>,
     ignore_cert: Option<bool>,
+    /// Optional 64-hex SHA-256 TLS certificate pin. On `PUT /api/hosts/{id}`: omitted/`null`
+    /// preserves the existing pin, `""` clears it, and a valid 64-hex string replaces it.
+    pinned_cert_sha256: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     dpi: Option<u32>,
@@ -73,6 +93,20 @@ impl HostBody {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Hostname is required.".to_string())?;
 
+        let pinned_cert_sha256 = match self.pinned_cert_sha256 {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(String::new())
+                } else {
+                    Some(normalize_cert_fingerprint_hex(trimmed).ok_or_else(|| {
+                        "Invalid pinnedCertSha256 (expected 64 hex characters).".to_string()
+                    })?)
+                }
+            }
+        };
+
         Ok(UpsertHostInput {
             id: id_override.or(self.id),
             name,
@@ -85,6 +119,7 @@ impl HostBody {
             domain: self.domain,
             security: self.security,
             ignore_cert: self.ignore_cert,
+            pinned_cert_sha256,
             width: self.width,
             height: self.height,
             dpi: self.dpi,
@@ -102,6 +137,40 @@ impl HostBody {
 
 async fn list_hosts() -> impl IntoResponse {
     Json(json!({ "hosts": CONFIG_STORE.list_public_hosts() }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoverHostsQuery {
+    timeout_ms: Option<u64>,
+}
+
+async fn discover_hosts(Query(q): Query<DiscoverHostsQuery>) -> impl IntoResponse {
+    let timeout_ms = q.timeout_ms.unwrap_or(1500).clamp(300, 4000);
+    let timeout = Duration::from_millis(timeout_ms);
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(timeout, discover_semaphore().clone().acquire_owned()).await
+    else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Host discovery scan already in progress; try again shortly." })),
+        );
+    };
+    let hosts = discover_nearby_hosts(timeout).await;
+    (StatusCode::OK, Json(json!({ "hosts": hosts })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParsePairingUriBody {
+    uri: String,
+}
+
+async fn parse_pairing_uri_handler(Json(body): Json<ParsePairingUriBody>) -> impl IntoResponse {
+    match parse_pairing_uri(&body.uri) {
+        Ok(pairing) => (StatusCode::OK, Json(json!({ "pairing": pairing }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
 }
 
 async fn get_host(Path(id): Path<String>) -> impl IntoResponse {

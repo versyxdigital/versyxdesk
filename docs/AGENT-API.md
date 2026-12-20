@@ -124,15 +124,17 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
 | `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery (`GET`), Streamable HTTP JSON-RPC 2.0 (`POST`), session close (`DELETE`) |
-| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
+| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 
 ### Hosts, Regions & Guardrails
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/hosts` | List sanitized hosts / create a new host (`native`, `rdp`, `vnc`, `sandbox`) |
-| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update, or delete a saved host |
+| `GET` / `POST` | `/api/hosts` | List sanitized hosts / create a new host (`native`, `rdp`, `vnc`, `sandbox`, optional `pinnedCertSha256` 64-hex TLS pin) |
+| `GET` | `/api/hosts/discover` | On-demand nearby LAN mDNS (`_versyxdesk._tcp.local.`) and Tailscale peer discovery (`?timeoutMs=300..4000`, capped at 2 concurrent scans) |
+| `POST` | `/api/hosts/parse-pairing-uri` | Parse and validate a `versyxdesk://` pairing URI (`{ uri }`) into structured host, port, name, token, and normalized 64-hex `fingerprint` |
+| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update (`pinnedCertSha256: ""` clears an existing TLS pin; omitting preserves it), or delete a saved host |
 | `POST` | `/api/hosts/{id}/test` | Probe TCP reachability of a host |
 | `GET` / `PUT` | `/api/hosts/{id}/regions` | List or upsert named screen regions |
 | `DELETE` | `/api/hosts/{id}/regions/{name}` | Remove a named region |
@@ -142,8 +144,9 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion`, `audio*`, `clipboardImage*`, live `telemetry`, `uiAutomation*`, and `reconnect` fields) / open a persistent session (`{ hostId, width?, height? }`) |
+| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion`, `audio*`, `clipboardImage*`, live `telemetry`, `uiAutomation*`, `remoteUpdateSupported`/`remoteUpdateAllowed`/`hostInstallMode`/`remoteUpdate`, and `reconnect` fields) / open a persistent session (`{ hostId, width?, height? }`) |
 | `GET` / `DELETE` | `/api/sessions/{id}` | Inspect or terminate a session |
+| `POST` | `/api/sessions/{id}/update-host` | Trigger an opt-in 1-click verified remote host self-update on a connected Versyx Native `v0.1.10+` session (optional `{ targetVersion }`, max `4 KiB` body; returns `202 Accepted` / `400` / `403` / `404` / `409`). Intentionally **excluded from MCP** so autonomous AI agents cannot trigger remote binary upgrades or reboots. |
 | `GET` | `/api/sessions/{id}/screenshot` | Capture PNG screenshot (query params: `withGrid`, `gridStep`, `maxWidth`, `regionName`, `x/y/width/height`) |
 | `GET` / `POST` | `/api/sessions/{id}/ui-tree` | Inspect semantic Windows UI Automation tree + optional local offline Windows OCR (`scope`, `maxDepth`, `maxNodes`, `includeOffscreen`, `pointX`/`pointY`, `region`/`regionName`, `ocrFallback`, `ocrIncludeWords`, `filterText`, `roles`) |
 | `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |

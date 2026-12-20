@@ -29,6 +29,10 @@ pub const MAX_NATIVE_FILE_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// Maximum JSON bytes permitted in a single `0x18 HostTelemetry` packet.
 pub const MAX_NATIVE_TELEMETRY_BYTES: usize = 1024;
+/// Maximum JSON bytes permitted in a single `0x2A HostUpdateRequest` packet.
+pub const MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES: usize = 512;
+/// Maximum JSON bytes permitted in a single `0x1B HostUpdateStatus` packet.
+pub const MAX_NATIVE_HOST_UPDATE_STATUS_BYTES: usize = 4 * 1024;
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
 /// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
 pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
@@ -58,6 +62,7 @@ const TAG_CLIPBOARD_IMAGE_UPDATE: u8 = 0x17;
 const TAG_HOST_TELEMETRY: u8 = 0x18;
 const TAG_DISCONNECT_NOTICE: u8 = 0x19;
 const TAG_UI_TREE_RESPONSE: u8 = 0x1A;
+const TAG_HOST_UPDATE_STATUS: u8 = 0x1B;
 const TAG_MOUSE_EVENT: u8 = 0x20;
 const TAG_KEY_EVENT: u8 = 0x21;
 const TAG_CLIPBOARD_SET: u8 = 0x22;
@@ -68,6 +73,7 @@ const TAG_PING: u8 = 0x26;
 const TAG_SET_AUDIO: u8 = 0x27;
 const TAG_CLIPBOARD_IMAGE_SET: u8 = 0x28;
 const TAG_UI_TREE_REQUEST: u8 = 0x29;
+const TAG_HOST_UPDATE_REQUEST: u8 = 0x2A;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -178,6 +184,153 @@ pub struct DisconnectNoticePayload {
     pub allow_reconnect: bool,
 }
 
+/// Installation mode reported post-auth by `versyxdesk-host` for 1-click remote update UX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostInstallMode {
+    Service,
+    Standalone,
+}
+
+/// Lifecycle phase emitted by `versyxdesk-host` over `0x1B HostUpdateStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUpdatePhase {
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Installing,
+    Restarting,
+    UpToDate,
+    Failed,
+}
+
+impl HostUpdatePhase {
+    pub fn is_in_progress(self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading | Self::Verifying | Self::Installing | Self::Restarting
+        )
+    }
+}
+
+/// Client-to-host request (`0x2A`) asking the remote host to check and install the pinned official
+/// GitHub Release (`VersyxDesk-Host.exe` + `SHA256SUMS.txt`). Never carries URLs or digests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUpdateRequestPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+}
+
+impl HostUpdateRequestPayload {
+    /// Validates and canonicalizes `target_version` as a stable (non-prerelease) SemVer string.
+    pub fn validated(self) -> Result<Self, String> {
+        let clean = match self.target_version {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.len() > 64 || trimmed.contains('+') {
+                        return Err(format!(
+                            "Invalid target version \"{trimmed}\" (expected stable SemVer without build metadata such as 0.1.10)."
+                        ));
+                    }
+                    let sv = crate::updater::SemVer::parse(trimmed).ok_or_else(|| {
+                        format!("Invalid target version \"{trimmed}\" (expected stable SemVer such as 0.1.10).")
+                    })?;
+                    if sv.is_prerelease() {
+                        return Err(format!(
+                            "Refusing prerelease target version \"{trimmed}\" for remote host self-update."
+                        ));
+                    }
+                    Some(sv.to_string())
+                }
+            }
+            None => None,
+        };
+        Ok(Self {
+            target_version: clean,
+        })
+    }
+}
+
+/// Host-to-client progress update (`0x1B`) emitted during 1-click remote host self-updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUpdateStatusPayload {
+    pub phase: HostUpdatePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn sanitize_update_text(raw: Option<String>, max_chars: usize) -> Option<String> {
+    let raw = raw?;
+    let filtered: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let cleaned: String = filtered.trim().chars().take(max_chars).collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn sanitize_update_version(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+impl HostUpdateStatusPayload {
+    /// Bounds sizes and strips control/BiDi characters from untrusted remote status payloads.
+    pub fn sanitized(self) -> Self {
+        let total_bytes = self
+            .total_bytes
+            .filter(|&n| n > 0)
+            .map(|n| n.min(crate::updater::MAX_BINARY_BYTES));
+        let downloaded_bytes = match total_bytes {
+            Some(total) => self.downloaded_bytes.min(total),
+            None => self.downloaded_bytes.min(crate::updater::MAX_BINARY_BYTES),
+        };
+        Self {
+            phase: self.phase,
+            target_version: sanitize_update_version(self.target_version),
+            downloaded_bytes,
+            total_bytes,
+            message: sanitize_update_text(self.message, 240),
+            error: sanitize_update_text(self.error, 240),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveRect {
     pub src_x: i32,
@@ -251,6 +404,10 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.8` clients so hosts never emit unknown tags.
     #[serde(default)]
     pub ui_automation_capable: bool,
+    /// True on clients that understand `0x2A HostUpdateRequest` / `0x1B HostUpdateStatus` packets.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.9` clients so hosts never emit unknown tags.
+    #[serde(default)]
+    pub remote_update_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +451,15 @@ pub struct AuthResultPayload {
     /// Whether host-side UI Automation inspection is currently allowed at auth time.
     #[serde(default)]
     pub ui_automation_allowed: bool,
+    /// Post-auth 1-click remote host self-update capability (`0x2A` / `0x1B`, defaults to false on `<= v0.1.9` hosts).
+    #[serde(default)]
+    pub remote_update_supported: bool,
+    /// Whether the host owner has opted into remote host self-updates (`allowRemoteUpdate`, default false).
+    #[serde(default)]
+    pub remote_update_allowed: bool,
+    /// Optional host runtime mode (`"service"` or `"standalone"`) for UI clarity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_install_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +496,7 @@ pub enum NativeMessage {
     HostTelemetry(HostTelemetryPayload),
     DisconnectNotice(DisconnectNoticePayload),
     UiTreeResponse(UiTreeResponsePayload),
+    HostUpdateStatus(HostUpdateStatusPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -352,6 +519,7 @@ pub enum NativeMessage {
     SetAudio(bool),
     ClipboardImageSet(NativeClipboardImage),
     UiTreeRequest(UiTreeRequestPayload),
+    HostUpdateRequest(HostUpdateRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -858,6 +1026,14 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_UI_TREE_RESPONSE, bytes))
         }
+        NativeMessage::HostUpdateStatus(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_NATIVE_HOST_UPDATE_STATUS_BYTES {
+                return Err("HostUpdateStatus payload exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_HOST_UPDATE_STATUS, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::UiTreeRequest(p) => {
@@ -867,6 +1043,14 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
                 return Err("UiTreeRequest payload exceeds 4 KiB limit".into());
             }
             Ok((TAG_UI_TREE_REQUEST, bytes))
+        }
+        NativeMessage::HostUpdateRequest(p) => {
+            let clean = p.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES {
+                return Err("HostUpdateRequest payload exceeds 512 B limit".into());
+            }
+            Ok((TAG_HOST_UPDATE_REQUEST, bytes))
         }
         NativeMessage::ClipboardImageSet(img) => {
             crate::desktop::clipboard_image::validate_clipboard_png_payload(
@@ -1078,6 +1262,14 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 .map_err(|e| format!("Invalid UiTreeResponse: {e}"))?;
             Ok(NativeMessage::UiTreeResponse(payload.sanitized()))
         }
+        TAG_HOST_UPDATE_STATUS => {
+            if data.len() > MAX_NATIVE_HOST_UPDATE_STATUS_BYTES {
+                return Err("HostUpdateStatus exceeds 4 KiB limit".into());
+            }
+            let payload: HostUpdateStatusPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid HostUpdateStatus: {e}"))?;
+            Ok(NativeMessage::HostUpdateStatus(payload.sanitized()))
+        }
         TAG_UI_TREE_REQUEST => {
             if data.len() > MAX_NATIVE_UI_REQUEST_BYTES {
                 return Err("UiTreeRequest exceeds 4 KiB limit".into());
@@ -1085,6 +1277,14 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: UiTreeRequestPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid UiTreeRequest: {e}"))?;
             Ok(NativeMessage::UiTreeRequest(payload.sanitized()))
+        }
+        TAG_HOST_UPDATE_REQUEST => {
+            if data.len() > MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES {
+                return Err("HostUpdateRequest exceeds 512 B limit".into());
+            }
+            let payload: HostUpdateRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid HostUpdateRequest: {e}"))?;
+            Ok(NativeMessage::HostUpdateRequest(payload.validated()?))
         }
         TAG_PING => {
             if data.len() < 8 {

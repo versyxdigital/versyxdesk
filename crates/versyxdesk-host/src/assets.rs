@@ -17,6 +17,7 @@ const TRASH_2_SVG: &[u8] = include_bytes!("../assets/icons/trash-2.svg");
 const EXTERNAL_LINK_SVG: &[u8] = include_bytes!("../assets/icons/external-link.svg");
 const VOLUME_2_SVG: &[u8] = include_bytes!("../assets/icons/volume-2.svg");
 const SCAN_SEARCH_SVG: &[u8] = include_bytes!("../assets/icons/scan-search.svg");
+const LINK_2_SVG: &[u8] = include_bytes!("../assets/icons/link-2.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -33,6 +34,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/external-link.svg", EXTERNAL_LINK_SVG),
     ("icons/volume-2.svg", VOLUME_2_SVG),
     ("icons/scan-search.svg", SCAN_SEARCH_SVG),
+    ("icons/link-2.svg", LINK_2_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk Host's bundled Lucide SVG icons
@@ -80,6 +82,7 @@ pub enum HostIcon {
     ExternalLink,
     Volume2,
     ScanSearch,
+    Link2,
 }
 
 impl IconNamed for HostIcon {
@@ -99,6 +102,7 @@ impl IconNamed for HostIcon {
             Self::ExternalLink => "icons/external-link.svg".into(),
             Self::Volume2 => "icons/volume-2.svg".into(),
             Self::ScanSearch => "icons/scan-search.svg".into(),
+            Self::Link2 => "icons/link-2.svg".into(),
         }
     }
 }
@@ -124,6 +128,7 @@ mod tests {
             (HostIcon::ExternalLink, "icons/external-link.svg"),
             (HostIcon::Volume2, "icons/volume-2.svg"),
             (HostIcon::ScanSearch, "icons/scan-search.svg"),
+            (HostIcon::Link2, "icons/link-2.svg"),
         ];
 
         for (icon, expected_path) in icons {

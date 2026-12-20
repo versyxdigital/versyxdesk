@@ -4,6 +4,7 @@ pub mod clipboard_image;
 pub mod direct_native;
 pub mod direct_rdp;
 pub mod direct_vnc;
+pub mod discovery;
 pub mod framebuffer;
 pub mod guardrails;
 pub mod keysyms;

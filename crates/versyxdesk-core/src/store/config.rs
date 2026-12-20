@@ -498,6 +498,7 @@ fn default_sandbox_host(now: String) -> HostConfig {
         domain: None,
         security: None,
         ignore_cert: None,
+        pinned_cert_sha256: None,
         width: Some(1280),
         height: Some(720),
         dpi: Some(96),
@@ -535,6 +536,7 @@ fn default_hosts() -> Vec<HostConfig> {
             domain: Some(String::new()),
             security: Some(RdpSecurity::Any),
             ignore_cert: Some(true),
+            pinned_cert_sha256: None,
             width: Some(1280),
             height: Some(720),
             dpi: Some(96),
@@ -762,6 +764,7 @@ pub struct UpsertHostInput {
     pub domain: Option<String>,
     pub security: Option<RdpSecurity>,
     pub ignore_cert: Option<bool>,
+    pub pinned_cert_sha256: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub dpi: Option<u32>,
@@ -989,6 +992,7 @@ impl ConfigStore {
             domain: host.domain.clone(),
             security: host.security,
             ignore_cert: host.ignore_cert,
+            pinned_cert_sha256: host.pinned_cert_sha256.clone(),
             width: host.width,
             height: host.height,
             dpi: host.dpi,
@@ -1030,7 +1034,20 @@ impl ConfigStore {
             let existing = cfg.hosts[idx].clone();
             let next_password = match input.password.as_deref() {
                 None | Some("__UNCHANGED__") => existing.password.clone(),
+                Some("") => None,
                 Some(p) => Some(p.to_string()),
+            };
+            let next_pinned_cert = match input.pinned_cert_sha256.as_deref() {
+                None => existing.pinned_cert_sha256.clone(),
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        crate::desktop::discovery::normalize_cert_fingerprint_hex(trimmed)
+                            .or_else(|| Some(trimmed.to_string()))
+                    }
+                }
             };
             let updated = HostConfig {
                 id: existing.id,
@@ -1044,6 +1061,7 @@ impl ConfigStore {
                 domain: input.domain.or(existing.domain),
                 security: input.security.or(existing.security),
                 ignore_cert: input.ignore_cert.or(existing.ignore_cert),
+                pinned_cert_sha256: next_pinned_cert,
                 width: input.width.or(existing.width),
                 height: input.height.or(existing.height),
                 dpi: input.dpi.or(existing.dpi),
@@ -1086,6 +1104,15 @@ impl ConfigStore {
                     break candidate;
                 }
             });
+        let initial_pinned_cert = input.pinned_cert_sha256.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                crate::desktop::discovery::normalize_cert_fingerprint_hex(trimmed)
+                    .or_else(|| Some(trimmed.to_string()))
+            }
+        });
         let created = HostConfig {
             id: new_id,
             name: input.name,
@@ -1098,6 +1125,7 @@ impl ConfigStore {
             domain: Some(input.domain.unwrap_or_default()),
             security: Some(input.security.unwrap_or(RdpSecurity::Any)),
             ignore_cert: Some(input.ignore_cert.unwrap_or(true)),
+            pinned_cert_sha256: initial_pinned_cert,
             width: Some(input.width.filter(|&w| w > 0).unwrap_or(1280)),
             height: Some(input.height.filter(|&h| h > 0).unwrap_or(720)),
             dpi: Some(input.dpi.filter(|&d| d > 0).unwrap_or(96)),

@@ -915,7 +915,7 @@ fn render_host_card(
         host.width.unwrap_or(1280),
         host.height.unwrap_or(720)
     );
-    let addr = format!("{}:{}", host.hostname, host.port);
+    let addr = crate::state::format_host_port(&host.hostname, host.port);
 
     div()
         .w_full()

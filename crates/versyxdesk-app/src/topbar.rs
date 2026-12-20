@@ -1666,7 +1666,13 @@ pub fn render_topbar_popovers(
                                             {
                                                 "Built-in Windows 11 Simulator".to_string()
                                             } else {
-                                                format!("{}:{} · {proto}", host.hostname, host.port)
+                                                format!(
+                                                    "{} · {proto}",
+                                                    crate::state::format_host_port(
+                                                        &host.hostname,
+                                                        host.port
+                                                    )
+                                                )
                                             };
                                             div()
                                                 .id(("sw-host", ix))
@@ -3414,6 +3420,10 @@ mod tests {
             telemetry: None,
             ui_automation_supported: false,
             ui_automation_allowed: false,
+            remote_update_supported: false,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            remote_update: None,
             reconnect: None,
         }
     }

@@ -34,8 +34,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), native_proto,
-    │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
+    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
+    │   │   │                          # native_proto, ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # direct_native, direct_rdp, direct_vnc, sandbox, framebuffer,
     │   │   │                          # canvas, keysyms, protocol, visual_diff, guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
@@ -47,9 +47,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, assets, audio (WASAPI loopback), capture (DXGI+GDI),
-    │                                  # input (SendInput), ui_automation (COM MTA IUIAutomation),
-    │                                  # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch,
-    │                                  # service, ipc, tray, ui, update_ui
+    │                                  # discovery (IOCP mDNS responder), input (SendInput),
+    │                                  # ui_automation (COM MTA IUIAutomation), clipboard (text+PNG),
+    │                                  # telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
                                        # state, theme, topbar, viewport, launcher, host_modal,

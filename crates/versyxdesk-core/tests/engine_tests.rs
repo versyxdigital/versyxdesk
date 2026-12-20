@@ -1971,6 +1971,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                         telemetry_supported: false,
                         ui_automation_supported: false,
                         ui_automation_allowed: false,
+                        remote_update_supported: false,
+                        remote_update_allowed: false,
+                        host_install_mode: None,
                     }),
                 )
                 .await
@@ -2005,6 +2008,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                     telemetry_supported: false,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -2115,6 +2121,7 @@ async fn direct_native_tls_end_to_end_live_session() {
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(64),
         height: Some(48),
         dpi: Some(96),
@@ -2205,7 +2212,8 @@ async fn direct_native_tls_end_to_end_live_session() {
             }
             DirectNativeEvent::AudioStatus { .. }
             | DirectNativeEvent::ClipboardImage(_)
-            | DirectNativeEvent::Telemetry(_) => {}
+            | DirectNativeEvent::Telemetry(_)
+            | DirectNativeEvent::HostUpdateStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
         }
@@ -2360,6 +2368,9 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 telemetry_supported: false,
                 ui_automation_supported: false,
                 ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
             }),
         )
         .await
@@ -2409,6 +2420,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(w),
         height: Some(h),
         dpi: Some(96),
@@ -4342,6 +4354,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         telemetry_supported: true,
         ui_automation_supported: true,
         ui_automation_allowed: true,
+        remote_update_supported: false,
+        remote_update_allowed: false,
+        host_install_mode: None,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4402,6 +4417,10 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         telemetry: None,
         ui_automation_supported: false,
         ui_automation_allowed: false,
+        remote_update_supported: false,
+        remote_update_allowed: false,
+        host_install_mode: None,
+        remote_update: None,
         reconnect: None,
     };
     let none_val = serde_json::to_value(&info).expect("serialize SessionInfo without hostVersion");
@@ -4519,6 +4538,9 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     telemetry_supported: false,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -4549,6 +4571,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(64),
         height: Some(48),
         dpi: Some(96),
@@ -4808,6 +4831,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         domain: None,
         security: None,
         ignore_cert: None,
+        pinned_cert_sha256: None,
         width: None,
         height: None,
         dpi: None,
@@ -4834,6 +4858,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         domain: None,
         security: None,
         ignore_cert: None,
+        pinned_cert_sha256: None,
         width: None,
         height: None,
         dpi: None,
@@ -4956,6 +4981,9 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     telemetry_supported: false,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -5038,6 +5066,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(64),
         height: Some(48),
         dpi: Some(96),
@@ -5246,6 +5275,9 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     telemetry_supported: false,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -5323,6 +5355,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(64),
         height: Some(48),
         dpi: Some(96),
@@ -5772,6 +5805,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         telemetry_supported: false,
                         ui_automation_supported: false,
                         ui_automation_allowed: false,
+                        remote_update_supported: false,
+                        remote_update_allowed: false,
+                        host_install_mode: None,
                     }),
                 )
                 .await
@@ -5811,6 +5847,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     telemetry_supported: is_v018,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -5917,6 +5956,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(64),
         height: Some(48),
         dpi: Some(96),
@@ -6089,6 +6129,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(64),
         height: Some(48),
         dpi: Some(96),
@@ -6220,6 +6261,9 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     telemetry_supported: true,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -6447,6 +6491,10 @@ fn milestone2_json_camel_case_wire_contract() {
         telemetry: Some(tel),
         ui_automation_supported: true,
         ui_automation_allowed: true,
+        remote_update_supported: false,
+        remote_update_allowed: false,
+        host_install_mode: None,
+        remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
             max_attempts: 22,
@@ -6757,6 +6805,9 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     telemetry_supported: true,
                     ui_automation_supported: is_v019,
                     ui_automation_allowed: is_v019 && server_allow.load(Ordering::Acquire),
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -6888,6 +6939,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(640),
         height: Some(360),
         dpi: Some(96),
@@ -7332,6 +7384,9 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     telemetry_supported: false,
                     ui_automation_supported: true,
                     ui_automation_allowed: true,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await
@@ -7372,6 +7427,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         domain: None,
         security: None,
         ignore_cert: Some(true),
+        pinned_cert_sha256: None,
         width: Some(640),
         height: Some(360),
         dpi: Some(96),
@@ -7654,4 +7710,1007 @@ fn milestone3_local_windows_ocr_and_agent_tool_wiring() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn m4_native_proto_remote_update_wire_round_trip_and_legacy_compat() {
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, HostUpdatePhase, HostUpdateRequestPayload,
+        HostUpdateStatusPayload, MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES,
+        MAX_NATIVE_HOST_UPDATE_STATUS_BYTES, NativeMessage, decode_native_payload,
+        encode_native_payload, read_native_message, write_native_message,
+    };
+
+    // 1. Legacy <= v0.1.9 ClientAuth & AuthResult deserialize safely with M4 defaults false/None
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "VersyxDesk-0.1.9",
+        "preferredQuality": 82,
+        "uiAutomationCapable": true
+    }))
+    .unwrap();
+    assert!(!legacy_auth.remote_update_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "Authenticated",
+        "serverHmac": vec![3u8; 32],
+        "hostVersion": "0.1.9"
+    }))
+    .unwrap();
+    assert!(!legacy_res.remote_update_supported);
+    assert!(!legacy_res.remote_update_allowed);
+    assert_eq!(legacy_res.host_install_mode, None);
+
+    // 2. Round-trip 0x2A HostUpdateRequest & 0x1B HostUpdateStatus over framed duplex stream
+    let (mut client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+    write_native_message(
+        &mut client_io,
+        &NativeMessage::HostUpdateRequest(HostUpdateRequestPayload {
+            target_version: Some("v0.1.10".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    match read_native_message(&mut server_io).await.unwrap() {
+        NativeMessage::HostUpdateRequest(req) => {
+            assert_eq!(req.target_version.as_deref(), Some("0.1.10"));
+        }
+        other => panic!("Expected HostUpdateRequest, got {other:?}"),
+    }
+
+    write_native_message(
+        &mut server_io,
+        &NativeMessage::HostUpdateStatus(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Downloading,
+            target_version: Some("0.1.10\r\n\u{202E}".into()),
+            downloaded_bytes: 999_999,
+            total_bytes: Some(500_000),
+            message: Some("Downloading\x07 update\u{202E}...".into()),
+            error: None,
+        }),
+    )
+    .await
+    .unwrap();
+    match read_native_message(&mut client_io).await.unwrap() {
+        NativeMessage::HostUpdateStatus(st) => {
+            assert_eq!(st.phase, HostUpdatePhase::Downloading);
+            assert_eq!(st.target_version.as_deref(), Some("0.1.10"));
+            assert_eq!(st.downloaded_bytes, 500_000);
+            assert_eq!(st.total_bytes, Some(500_000));
+            assert_eq!(st.message.as_deref(), Some("Downloading update..."));
+        }
+        other => panic!("Expected HostUpdateStatus, got {other:?}"),
+    }
+
+    // 3. Reject invalid/prerelease targetVersion and oversized raw frames
+    assert!(
+        encode_native_payload(&NativeMessage::HostUpdateRequest(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10-rc.1".into()),
+            }
+        ))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::HostUpdateRequest(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10+build.123".into()),
+            }
+        ))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::HostUpdateRequest(
+            HostUpdateRequestPayload {
+                target_version: Some("https://evil.example/a.exe".into()),
+            }
+        ))
+        .is_err()
+    );
+    let huge_req = vec![b' '; MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES + 1];
+    assert!(decode_native_payload(0x2A, &huge_req).is_err());
+    let huge_status = vec![b' '; MAX_NATIVE_HOST_UPDATE_STATUS_BYTES + 1];
+    assert!(decode_native_payload(0x1B, &huge_status).is_err());
+}
+
+#[tokio::test]
+async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::direct_native::{DirectNativeEvent, connect_direct_native};
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, HostInstallMode, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::is_non_recoverable_disconnect_error;
+    use versyxdesk_core::types::{HostConfig, HostProtocol};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m4-pin-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _colon_fp) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&cert_der);
+    let cert_hex: String = cert_sha.iter().map(|b| format!("{b:02x}")).collect();
+    let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-PIN-SECRET".to_string();
+    let client_auth_seen = Arc::new(AtomicUsize::new(0));
+    let seen_srv = client_auth_seen.clone();
+    let srv_secret = secret.clone();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let nonce = [0x42u8; 32];
+            if write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .is_err()
+            {
+                continue;
+            }
+            let Ok(NativeMessage::ClientAuth(ca)) = read_native_message(&mut tls).await else {
+                continue;
+            };
+            seen_srv.fetch_add(1, Ordering::SeqCst);
+            if !verify_client_auth_hmac(&srv_secret, &cert_sha, &nonce, &ca.client_nonce, &ca.hmac_sha256) {
+                continue;
+            }
+            let server_hmac =
+                compute_server_auth_hmac(&srv_secret, &cert_sha, &nonce, &ca.client_nonce);
+            let _ = write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "Authenticated".into(),
+                    server_hmac,
+                    host_name: "PinnedHost".into(),
+                    host_version: "0.1.10".into(),
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
+                    ui_automation_supported: false,
+                    ui_automation_allowed: false,
+                    remote_update_supported: true,
+                    remote_update_allowed: false,
+                    host_install_mode: Some("standalone".into()),
+                }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    });
+
+    let make_host = |pin: Option<String>| HostConfig {
+        id: "pin-test-host".into(),
+        name: "PinnedHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: pin,
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 1. Mismatched pin MUST fail BEFORE sending ClientAuth and be non-recoverable
+    let wrong_pin = "ff".repeat(32);
+    let (_h_bad, mut rx_bad) = connect_direct_native(make_host(Some(wrong_pin)));
+    let mut bad_err = None;
+    while let Some(ev) = rx_bad.recv().await {
+        match ev {
+            DirectNativeEvent::Error(e) => bad_err = Some(e),
+            DirectNativeEvent::Closed => break,
+            DirectNativeEvent::Ready { .. } => panic!("Must NOT succeed with mismatched TLS pin"),
+            _ => {}
+        }
+    }
+    let bad_err = bad_err.expect("expected fingerprint mismatch error");
+    assert!(bad_err.to_ascii_lowercase().contains("fingerprint mismatch"));
+    assert!(is_non_recoverable_disconnect_error(&bad_err));
+    assert_eq!(client_auth_seen.load(Ordering::SeqCst), 0);
+
+    // 2. Malformed pin MUST fail closed BEFORE sending ClientAuth and be non-recoverable
+    let (_h_mal, mut rx_mal) = connect_direct_native(make_host(Some("not-a-valid-hex".into())));
+    let mut mal_err = None;
+    while let Some(ev) = rx_mal.recv().await {
+        match ev {
+            DirectNativeEvent::Error(e) => mal_err = Some(e),
+            DirectNativeEvent::Closed => break,
+            DirectNativeEvent::Ready { .. } => panic!("Must NOT succeed with malformed TLS pin"),
+            _ => {}
+        }
+    }
+    let mal_err = mal_err.expect("expected invalid pin error");
+    assert!(is_non_recoverable_disconnect_error(&mal_err));
+    assert_eq!(client_auth_seen.load(Ordering::SeqCst), 0);
+
+    // 3. Exact matching pin succeeds cleanly
+    let (h_ok, mut rx_ok) = connect_direct_native(make_host(Some(cert_hex)));
+    let mut got_ready = false;
+    while let Some(ev) = rx_ok.recv().await {
+        match ev {
+            DirectNativeEvent::Ready {
+                remote_update_supported,
+                remote_update_allowed,
+                host_install_mode,
+                ..
+            } => {
+                assert!(remote_update_supported);
+                assert!(!remote_update_allowed);
+                assert_eq!(host_install_mode, Some(HostInstallMode::Standalone));
+                got_ready = true;
+                break;
+            }
+            DirectNativeEvent::Error(e) => panic!("Unexpected error with valid pin: {e}"),
+            DirectNativeEvent::Closed => break,
+            _ => {}
+        }
+    }
+    assert!(got_ready);
+    assert_eq!(client_auth_seen.load(Ordering::SeqCst), 1);
+    h_ok.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, DisconnectNoticePayload, HostInstallMode, HostUpdatePhase,
+        HostUpdateStatusPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, SessionStreamEvent};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m4-upd-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&cert_der);
+    let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-UPD-SECRET".to_string();
+    let conn_num = Arc::new(AtomicUsize::new(0));
+    let conn_num_srv = conn_num.clone();
+    let srv_secret = secret.clone();
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let n = conn_num_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let nonce = [0x24u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(ca) = read_native_message(&mut tls).await.unwrap() else {
+                panic!("Expected ClientAuth");
+            };
+            assert!(ca.remote_update_capable);
+            assert!(verify_client_auth_hmac(
+                &srv_secret,
+                &cert_sha,
+                &nonce,
+                &ca.client_nonce,
+                &ca.hmac_sha256
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(&srv_secret, &cert_sha, &nonce, &ca.client_nonce);
+            let ver = if n == 1 { "0.1.9" } else { "0.1.10" };
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "Authenticated".into(),
+                    server_hmac,
+                    host_name: "UpdateHost".into(),
+                    host_version: ver.into(),
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
+                    ui_automation_supported: false,
+                    ui_automation_allowed: false,
+                    remote_update_supported: true,
+                    remote_update_allowed: true,
+                    host_install_mode: Some("service".into()),
+                }),
+            )
+            .await
+            .unwrap();
+
+            if n == 1 {
+                loop {
+                    match read_native_message(&mut tls).await.unwrap() {
+                        NativeMessage::Ping(ts) => {
+                            let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                        }
+                        NativeMessage::HostUpdateRequest(req) => {
+                            assert_eq!(req.target_version.as_deref(), Some("0.1.10"));
+                            for phase in [
+                                HostUpdatePhase::Downloading,
+                                HostUpdatePhase::Verifying,
+                                HostUpdatePhase::Installing,
+                                HostUpdatePhase::Restarting,
+                            ] {
+                                write_native_message(
+                                    &mut tls,
+                                    &NativeMessage::HostUpdateStatus(HostUpdateStatusPayload {
+                                        phase,
+                                        target_version: Some("0.1.10".into()),
+                                        downloaded_bytes: 1024,
+                                        total_bytes: Some(2048),
+                                        message: Some(format!("Phase {phase:?}")),
+                                        error: None,
+                                    }),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::DisconnectNotice(DisconnectNoticePayload {
+                                    reason: "Restarting VersyxDesk-Host to apply v0.1.10".into(),
+                                    allow_reconnect: true,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                // Keep connection 2 alive briefly until test finishes
+                let _ = tokio::time::timeout(Duration::from_secs(2), read_native_message(&mut tls))
+                    .await;
+            }
+        }
+    });
+
+    let host_cfg = HostConfig {
+        id: "m4-upd-host".into(),
+        name: "UpdateHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let sess = DesktopSession::new(host_cfg, Some(64), Some(48));
+    sess.set_reconnect_backoff_override_ms(Some(50));
+    let mut ev_rx = sess.subscribe_events();
+
+    // Wait for initial v0.1.9 Ready
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let info = sess.get_info();
+            if info.connected && info.host_version.as_deref() == Some("0.1.9") {
+                assert!(info.remote_update_supported);
+                assert!(info.remote_update_allowed);
+                assert_eq!(info.host_install_mode, Some(HostInstallMode::Service));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("session should connect to v0.1.9 host");
+
+    // Trigger 1-click remote update
+    let triggered = sess
+        .trigger_remote_host_update(Some("0.1.10".into()))
+        .expect("trigger remote host update");
+    assert_eq!(
+        triggered.remote_update.as_ref().map(|u| u.phase),
+        Some(HostUpdatePhase::Checking)
+    );
+    // Second concurrent trigger MUST fail cleanly while in flight
+    assert!(sess.trigger_remote_host_update(None).is_err());
+
+    let mut saw_downloading = false;
+    let mut saw_restarting = false;
+    let mut saw_restarting_while_disconnected = false;
+    let mut saw_upgraded = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(evt) = ev_rx.recv().await {
+            match evt {
+                SessionStreamEvent::HostUpdateStatus { status } => {
+                    if status.phase == HostUpdatePhase::Downloading {
+                        saw_downloading = true;
+                    }
+                    if status.phase == HostUpdatePhase::Restarting {
+                        saw_restarting = true;
+                    }
+                }
+                SessionStreamEvent::SessionUpdate { session } => {
+                    if !session.connected
+                        && session
+                            .remote_update
+                            .as_deref()
+                            .is_some_and(|u| u.phase == HostUpdatePhase::Restarting)
+                    {
+                        saw_restarting_while_disconnected = true;
+                    }
+                    if session.connected && session.host_version.as_deref() == Some("0.1.10") {
+                        assert!(session.remote_update.is_none());
+                        saw_upgraded = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("session should auto-reconnect onto upgraded v0.1.10 host");
+
+    assert!(saw_downloading);
+    assert!(saw_restarting);
+    assert!(saw_restarting_while_disconnected);
+    assert!(saw_upgraded);
+    sess.dispose();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() {
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, HostUpdatePhase, HostUpdateStatusPayload, NATIVE_PROTOCOL_VERSION,
+        NativeMessage, ServerHelloPayload, build_server_tls_config, cert_sha256_bytes,
+        compute_server_auth_hmac, load_or_generate_host_cert, read_native_message,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{SESSION_MANAGER, TriggerHostUpdateError};
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m4-rest-upd-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&cert_der);
+    let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-POLICY-SECRET".to_string();
+    let legacy_saw_0x2a = Arc::new(AtomicBool::new(false));
+    let legacy_saw_0x2a_srv = legacy_saw_0x2a.clone();
+    let srv_secret = secret.clone();
+
+    // Serve 3 sequential connections:
+    //  1) Legacy <= v0.1.9 (remote_update_supported=false) -> must NEVER receive 0x2A
+    //  2) Modern v0.1.10 with allowRemoteUpdate=false -> REST returns 403 Forbidden
+    //  3) Modern v0.1.10 with allowRemoteUpdate=true -> REST returns 202 Accepted, then 409 Conflict
+    let server_task = tokio::spawn(async move {
+        for mode in 0..3u8 {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let nonce = [0x33u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(ca) = read_native_message(&mut tls).await.unwrap() else {
+                continue;
+            };
+            assert!(verify_client_auth_hmac(
+                &srv_secret,
+                &cert_sha,
+                &nonce,
+                &ca.client_nonce,
+                &ca.hmac_sha256
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(&srv_secret, &cert_sha, &nonce, &ca.client_nonce);
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "Authenticated".into(),
+                    server_hmac,
+                    host_name: "PolicyHost".into(),
+                    host_version: if mode == 0 { "0.1.9".into() } else { "0.1.10".into() },
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
+                    ui_automation_supported: false,
+                    ui_automation_allowed: false,
+                    remote_update_supported: mode >= 1,
+                    remote_update_allowed: mode == 2,
+                    host_install_mode: (mode >= 1).then(|| "standalone".into()),
+                }),
+            )
+            .await
+            .unwrap();
+
+            loop {
+                match tokio::time::timeout(Duration::from_secs(3), read_native_message(&mut tls)).await {
+                    Ok(Ok(NativeMessage::Ping(ts))) => {
+                        let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                    }
+                    Ok(Ok(NativeMessage::HostUpdateRequest(_))) => {
+                        if mode == 0 {
+                            legacy_saw_0x2a_srv.store(true, Ordering::SeqCst);
+                        } else if mode == 2 {
+                            let _ = write_native_message(
+                                &mut tls,
+                                &NativeMessage::HostUpdateStatus(HostUpdateStatusPayload {
+                                    phase: HostUpdatePhase::Downloading,
+                                    target_version: Some("0.1.11".into()),
+                                    downloaded_bytes: 512,
+                                    total_bytes: Some(2048),
+                                    message: Some("Downloading...".into()),
+                                    error: None,
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let srv_handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("bind M4 policy REST server");
+    let base = format!("http://{}", srv_handle.local_addr);
+    let client = reqwest::Client::new();
+
+    // Sandbox session MUST reject update-host with 400 Bad Request
+    let sb = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .unwrap();
+    let sb_resp = client
+        .post(format!("{base}/api/sessions/{}/update-host", sb.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sb_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    SESSION_MANAGER.delete_session(&sb.id);
+
+    let host_id = format!("m4-policy-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(host_id.clone()),
+        name: "PolicyHost".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        password: Some(secret),
+        ..Default::default()
+    });
+
+    // Mode 0: Legacy <= v0.1.9 -> 400 Bad Request and 0x2A NEVER sent on wire
+    let s0 = SESSION_MANAGER
+        .create_session(&host_id, Some(64), Some(48))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !s0.get_info().connected {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s0.trigger_remote_host_update(None).unwrap_err(),
+        TriggerHostUpdateError::UnsupportedHost
+    );
+    let r0 = client
+        .post(format!("{base}/api/sessions/{}/update-host", s0.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status(), reqwest::StatusCode::BAD_REQUEST);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!legacy_saw_0x2a.load(Ordering::SeqCst));
+    SESSION_MANAGER.delete_session(&s0.id);
+
+    // Mode 1: Modern host with allowRemoteUpdate=false -> 403 Forbidden
+    let s1 = SESSION_MANAGER
+        .create_session(&host_id, Some(64), Some(48))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !s1.get_info().connected {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let r1 = client
+        .post(format!("{base}/api/sessions/{}/update-host", s1.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::FORBIDDEN);
+    SESSION_MANAGER.delete_session(&s1.id);
+
+    // Mode 2: Modern host with allowRemoteUpdate=true -> invalid SemVer 400, empty body 202, concurrent 409
+    let s2 = SESSION_MANAGER
+        .create_session(&host_id, Some(64), Some(48))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !s2.get_info().connected {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let bad_ver = client
+        .post(format!("{base}/api/sessions/{}/update-host", s2.id))
+        .json(&json!({ "targetVersion": "0.1.11-beta.1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ver.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let accepted = client
+        .post(format!("{base}/api/sessions/{}/update-host", s2.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+    let accepted_val: Value = accepted.json().await.unwrap();
+    assert_eq!(accepted_val["ok"], true);
+
+    let conflict = client
+        .post(format!("{base}/api/sessions/{}/update-host", s2.id))
+        .json(&json!({ "targetVersion": "0.1.11" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    SESSION_MANAGER.delete_session(&s2.id);
+    CONFIG_STORE.delete_host(&host_id);
+    srv_handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn m4_rest_hosts_discover_pairing_uri_and_update_host_security_guards() {
+    use serde_json::{Value, json};
+    use versyxdesk_core::mcp::mcp_tool_definitions;
+
+    // 1. Remote host self-update MUST NEVER be exposed as an AI agent MCP tool
+    let mcp_tools = mcp_tool_definitions();
+    for tool in mcp_tools.as_array().unwrap() {
+        let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            !name.contains("update_host") && !name.contains("self_update"),
+            "Remote host update must never be exposed via MCP: found {name}"
+        );
+    }
+
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("bind ephemeral M4 test server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    // 2. POST /api/hosts/parse-pairing-uri parses valid links and rejects malformed ones
+    let fp = "a1b2c3d4e5f60718".repeat(4);
+    let uri = format!(
+        "versyxdesk://pair?host=192.0.2.99&port=4685&name=Design%20PC&token=VXD-DEMO-PAIR&fp={fp}"
+    );
+    let resp = client
+        .post(format!("{base}/api/hosts/parse-pairing-uri"))
+        .json(&json!({ "uri": uri }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let parsed: Value = resp.json().await.unwrap();
+    assert_eq!(parsed["pairing"]["host"], "192.0.2.99");
+    assert_eq!(parsed["pairing"]["port"], 4685);
+    assert_eq!(parsed["pairing"]["name"], "Design PC");
+    assert_eq!(parsed["pairing"]["token"], "VXD-DEMO-PAIR");
+    assert_eq!(parsed["pairing"]["fingerprint"], fp);
+
+    let bad_resp = client
+        .post(format!("{base}/api/hosts/parse-pairing-uri"))
+        .json(&json!({ "uri": "http://192.0.2.99" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. POST /api/hosts validates & normalizes pinnedCertSha256 and PUT clears it on empty string
+    let bad_pin_host = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "name": "Bad Pin Host",
+            "protocol": "native",
+            "hostname": "192.0.2.77",
+            "port": 4685,
+            "pinnedCertSha256": "not-valid-hex"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pin_host.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let host_id = format!("m4-pin-rest-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let colon_fp = versyxdesk_core::desktop::discovery::format_cert_fingerprint_colon(&fp).unwrap();
+    let created = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "id": host_id,
+            "name": "Pinned REST Host",
+            "protocol": "native",
+            "hostname": "192.0.2.78",
+            "port": 4685,
+            "pinnedCertSha256": colon_fp
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created_val: Value = created.json().await.unwrap();
+    assert_eq!(created_val["host"]["pinnedCertSha256"], fp);
+
+    let cleared = client
+        .put(format!("{base}/api/hosts/{host_id}"))
+        .json(&json!({
+            "name": "Pinned REST Host",
+            "protocol": "native",
+            "hostname": "192.0.2.78",
+            "port": 4685,
+            "pinnedCertSha256": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+    let cleared_val: Value = cleared.json().await.unwrap();
+    assert!(cleared_val["host"].get("pinnedCertSha256").is_none());
+
+    let _ = client.delete(format!("{base}/api/hosts/{host_id}")).send().await;
+
+    // 4. GET /api/hosts/discover returns 200 with a JSON array within bounded timeout
+    let disc_resp = client
+        .get(format!("{base}/api/hosts/discover?timeoutMs=350"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disc_resp.status(), reqwest::StatusCode::OK);
+    let disc_val: Value = disc_resp.json().await.unwrap();
+    assert!(disc_val["hosts"].is_array());
+
+    // 5. POST /api/sessions/{id}/update-host respects cross-origin guard (403) and returns 404 on unknown session
+    let evil_origin = client
+        .post(format!("{base}/api/sessions/nonexistent/update-host"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let missing_sess = client
+        .post(format!("{base}/api/sessions/nonexistent/update-host"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_sess.status(), reqwest::StatusCode::NOT_FOUND);
+
+    handle.shutdown();
+}
+
+#[test]
+fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_none_or_unchanged() {
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-pw-clear-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+
+    let make_input = |id: Option<&str>, hostname: &str, password: Option<&str>| UpsertHostInput {
+        id: id.map(str::to_string),
+        name: "Studio PC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: hostname.into(),
+        port: Some(4685),
+        username: None,
+        password: password.map(str::to_string),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+    };
+
+    // 1. Create Host A with an access token
+    let created = store.upsert_host(make_input(
+        Some("host-a"),
+        "192.0.2.10",
+        Some("VXD-DEMO-HOST-A-SECRET"),
+    ));
+    assert_eq!(created.password.as_deref(), Some("VXD-DEMO-HOST-A-SECRET"));
+    assert!(ConfigStore::to_public_host(&created).has_password);
+
+    // 2. Edit with password: None preserves the saved token
+    let preserved_none = store.upsert_host(make_input(Some("host-a"), "192.0.2.10", None));
+    assert_eq!(
+        preserved_none.password.as_deref(),
+        Some("VXD-DEMO-HOST-A-SECRET")
+    );
+    assert!(ConfigStore::to_public_host(&preserved_none).has_password);
+
+    // 3. Edit with password: Some("__UNCHANGED__") preserves the saved token
+    let preserved_sentinel = store.upsert_host(make_input(
+        Some("host-a"),
+        "192.0.2.10",
+        Some("__UNCHANGED__"),
+    ));
+    assert_eq!(
+        preserved_sentinel.password.as_deref(),
+        Some("VXD-DEMO-HOST-A-SECRET")
+    );
+    assert!(ConfigStore::to_public_host(&preserved_sentinel).has_password);
+
+    // 4. Repointing edit with password: Some("") explicitly clears Host A's secret
+    let cleared = store.upsert_host(make_input(Some("host-a"), "192.0.2.20", Some("")));
+    assert_eq!(cleared.hostname, "192.0.2.20");
+    assert_eq!(cleared.password, None);
+    assert!(!ConfigStore::to_public_host(&cleared).has_password);
+
+    // Confirm persisted JSON also has the secret cleared across reload
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    let reloaded_host = reloaded.get_host("host-a").expect("reloaded host");
+    assert_eq!(reloaded_host.hostname, "192.0.2.20");
+    assert_eq!(reloaded_host.password, None);
+    assert!(!ConfigStore::to_public_host(&reloaded_host).has_password);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

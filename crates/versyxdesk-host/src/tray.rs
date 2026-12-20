@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 pub enum TrayAction {
     WindowRestored,
     OpenUpdates,
+    CopyPairingLink,
     CopyAddress,
     CopyToken,
     OpenTransfers,
@@ -509,6 +510,7 @@ mod win_tray {
     const MENU_DISCONNECT: usize = 1005;
     const MENU_QUIT: usize = 1006;
     const MENU_CHECK_UPDATES: usize = 1007;
+    const MENU_COPY_PAIRING_LINK: usize = 1008;
 
     struct TrayContext {
         state: Arc<Mutex<TraySharedState>>,
@@ -621,6 +623,7 @@ mod win_tray {
             let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Open VersyxDesk Host"));
             let _ = SetMenuDefaultItem(menu, MENU_SHOW as u32, 0);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_PAIRING_LINK, w!("Copy Pairing Link"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_ADDR, w!("Copy Host Address"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_COPY_TOKEN, w!("Copy Access Token"));
             let _ = AppendMenuW(
@@ -725,6 +728,7 @@ mod win_tray {
                         return LRESULT(0);
                     }
                     let action = match cmd {
+                        MENU_COPY_PAIRING_LINK => Some(TrayAction::CopyPairingLink),
                         MENU_COPY_ADDR => Some(TrayAction::CopyAddress),
                         MENU_COPY_TOKEN => Some(TrayAction::CopyToken),
                         MENU_OPEN_TRANSFERS => Some(TrayAction::OpenTransfers),

@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.9**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.10**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -42,12 +42,12 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 4. 1-Click Remote Host Self-Update & Zero-Typing Discovery *(Up Next)*
+## 4. 1-Click Remote Host Self-Update & Zero-Typing Discovery *(Shipped in v0.1.10)*
 
-- `[ ]` **1-Click Remote Host Self-Update**
+- `[x]` **1-Click Remote Host Self-Update** *(v0.1.10)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Build on the existing `hostVersion` notice in Controls and verified rollback-safe `--update-service` pipeline to let authenticated clients trigger a verified host self-update remotely (opt-in via host permission/policy) and automatically reconnect after restart.
-- `[ ]` **Zero-Typing Host Discovery & Pairing (LAN mDNS, Tailscale & Pairing URIs)**
+- `[x]` **Zero-Typing Host Discovery & Pairing (LAN mDNS, Tailscale & Pairing URIs)** *(v0.1.10)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Surface nearby private-LAN hosts via optional mDNS and local Tailscale peers (`tailscale status --json`) inside the Add Windows PC modal, plus a one-click copyable `versyxdesk://` pairing string from the Host Card.
 

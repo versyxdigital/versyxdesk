@@ -5,6 +5,7 @@ mod audio;
 mod capture;
 mod clipboard;
 mod desktop_switch;
+mod discovery;
 mod input;
 mod ipc;
 mod service;
@@ -28,7 +29,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -42,13 +43,13 @@ use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
     AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DisconnectNoticePayload,
-    FileTransferAckPayload, HostTelemetryPayload, MAX_PREAUTH_PACKET_BYTES,
-    MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeClipboardImage, NativeFrameUpdate, NativeMessage, ServerHelloPayload,
-    build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
-    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message_or_eof,
-    read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
-    write_native_message,
+    FileTransferAckPayload, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
+    HostUpdateStatusPayload, MAX_PREAUTH_PACKET_BYTES, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
+    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
+    NativeMessage, ServerHelloPayload, build_server_tls_config, cert_sha256_bytes,
+    compute_server_auth_hmac, encode_dirty_tile_from_rgba, load_or_generate_host_cert,
+    read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
+    verify_client_auth_hmac, write_native_message,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -82,6 +83,14 @@ struct HostAgentConfig {
     allow_telemetry: bool,
     #[serde(default = "default_true")]
     allow_ui_automation: bool,
+    /// Opt-in policy permitting authenticated remote VersyxDesk clients to trigger pinned
+    /// GitHub Release self-updates (`0x2A HostUpdateRequest`). Defaults to `false`.
+    #[serde(default)]
+    allow_remote_update: bool,
+    /// Enables zero-idle-CPU LAN mDNS discovery (`_versyxdesk._tcp.local.`) on non-loopback binds.
+    /// Defaults to `true` (never advertises tokens or monitors).
+    #[serde(default = "default_true")]
+    allow_discovery: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +115,10 @@ struct CliArgs {
     no_audio: bool,
     no_telemetry: bool,
     no_ui_automation: bool,
+    allow_remote_update: bool,
+    no_remote_update: bool,
+    allow_discovery: bool,
+    no_discovery: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -142,6 +155,10 @@ where
         no_audio: false,
         no_telemetry: false,
         no_ui_automation: false,
+        allow_remote_update: false,
+        no_remote_update: false,
+        allow_discovery: false,
+        no_discovery: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -197,6 +214,22 @@ where
             "--no-audio" => out.no_audio = true,
             "--no-telemetry" => out.no_telemetry = true,
             "--no-ui-automation" => out.no_ui_automation = true,
+            "--allow-remote-update" => {
+                out.allow_remote_update = true;
+                out.no_remote_update = false;
+            }
+            "--no-remote-update" => {
+                out.no_remote_update = true;
+                out.allow_remote_update = false;
+            }
+            "--allow-discovery" => {
+                out.allow_discovery = true;
+                out.no_discovery = false;
+            }
+            "--no-discovery" => {
+                out.no_discovery = true;
+                out.allow_discovery = false;
+            }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
             "--install-service" => out.install_service = true,
@@ -292,6 +325,9 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
         out.push(OsString::from("--transfers-dir"));
         out.push(transfers_dir.as_os_str().to_os_string());
     }
+    if cli.headless {
+        out.push(OsString::from("--headless"));
+    }
     if cli.minimized {
         out.push(OsString::from("--minimized"));
     }
@@ -304,6 +340,9 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
     if cli.no_ui_automation {
         out.push(OsString::from("--no-ui-automation"));
     }
+    // Intentionally omit `--allow-remote-update`/`--no-remote-update`/`--allow-discovery`/
+    // `--no-discovery` from standalone relaunch args so owner changes persisted in `host.json`
+    // via the Host Card Settings menu are never overridden by stale initial CLI flags.
     out
 }
 
@@ -329,6 +368,10 @@ OPTIONS:
   --no-audio              Start with remote system audio streaming disabled
   --no-telemetry          Disable host CPU/RAM telemetry reporting to remote clients
   --no-ui-automation      Start with remote Windows UI Automation inspection disabled
+  --allow-remote-update   Allow authenticated clients to trigger 1-click official self-updates
+  --no-remote-update      Block remote client-triggered host self-updates (default)
+  --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
+  --no-discovery          Disable LAN mDNS discovery broadcasts
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
   --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
   --uninstall-service     Stop & remove the SYSTEM Windows Service
@@ -461,6 +504,8 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_audio: true,
                 allow_telemetry: true,
                 allow_ui_automation: true,
+                allow_remote_update: false,
+                allow_discovery: true,
             })
     } else {
         HostAgentConfig {
@@ -472,6 +517,8 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_audio: true,
             allow_telemetry: true,
             allow_ui_automation: true,
+            allow_remote_update: false,
+            allow_discovery: true,
         }
     };
 
@@ -513,21 +560,74 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         cfg.transfers_dir = Some(dir.to_string_lossy().to_string());
         dirty = true;
     }
+    if cli.no_remote_update {
+        if cfg.allow_remote_update {
+            cfg.allow_remote_update = false;
+            dirty = true;
+        }
+    } else if cli.allow_remote_update && !cfg.allow_remote_update {
+        cfg.allow_remote_update = true;
+        dirty = true;
+    }
+    if cli.no_discovery {
+        if cfg.allow_discovery {
+            cfg.allow_discovery = false;
+            dirty = true;
+        }
+    } else if cli.allow_discovery && !cfg.allow_discovery {
+        cfg.allow_discovery = true;
+        dirty = true;
+    }
 
     if dirty && let Ok(json) = serde_json::to_string_pretty(&cfg) {
-        let _ = atomic_write_file(&cfg_path, json.as_bytes());
-    }
-    if cfg_path.is_file() {
+        let running_as_service = cli.session_worker || cli.run_service;
+        let res = if running_as_service {
+            versyxdesk_core::store::config::atomic_write_bytes_system_admins(
+                &cfg_path,
+                json.as_bytes(),
+            )
+        } else {
+            versyxdesk_core::store::config::atomic_write_bytes(&cfg_path, json.as_bytes())
+        };
+        if let Err(err) = res {
+            tracing::warn!("Failed persisting initial host.json ({}): {err}", cfg_path.display());
+        }
+    } else if cfg_path.is_file() && !(cli.session_worker || cli.run_service) {
         let _ = restrict_path_to_owner(&cfg_path);
     }
 
     Ok(cfg)
 }
 
+/// Detects the best display/pairing IPv4 address for wildcard (`0.0.0.0`) binds.
+/// Prefers a private LAN IPv4 via `detect_primary_lan_ipv4()`, and falls back to the OS default
+/// route (accepting Tailscale Exit Nodes `100.64/10` or public cloud VM IPv4s) so the Host Card
+/// and Copy Pairing Link do not regress to `127.0.0.1` on non-RFC-1918 machines.
+/// (LAN mDNS continues to use strict `detect_primary_lan_ipv4()` so non-LAN IPs are never broadcast.)
 fn detect_primary_lan_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    if let Some(lan) = versyxdesk_core::desktop::discovery::detect_primary_lan_ipv4() {
+        return Some(lan.to_string());
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
-    Some(sock.local_addr().ok()?.ip().to_string())
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast() => {
+            Some(v4.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn compute_remote_update_eligible(running_as_service: bool) -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+    if running_as_service {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| updater::check_install_eligibility(&exe).is_supported())
 }
 
 fn detect_machine_name() -> String {
@@ -631,7 +731,7 @@ pub struct ConnectedClientInfo {
 
 pub struct SharedHostState {
     pub host_name: String,
-    pub connect_ip: String,
+    connect_ip: RwLock<String>,
     pub listen_port: u16,
     pub listen_addr: SocketAddr,
     pub cert_fp: String,
@@ -642,10 +742,14 @@ pub struct SharedHostState {
     pub fps: u32,
     pub monitors: Vec<MonitorInfo>,
     pub running_as_service: bool,
+    pub remote_update_eligible: bool,
+    pub relaunch_args: Vec<OsString>,
+    pub hidden_in_tray: Arc<AtomicBool>,
     pub active_desktop_name: RwLock<String>,
 
     access_token: RwLock<String>,
     config_snapshot: Mutex<HostAgentConfig>,
+    persist_config: bool,
     cert_sha256: [u8; 32],
     default_monitor: u32,
     input: InputThreadHandle,
@@ -662,6 +766,9 @@ pub struct SharedHostState {
     pub telemetry_tx: watch::Sender<Option<HostTelemetryPayload>>,
     pub telemetry_listeners: Arc<AtomicU64>,
     pub telemetry_wake: Arc<(Mutex<()>, Condvar)>,
+    pub remote_update_status_tx: broadcast::Sender<HostUpdateStatusPayload>,
+    pub remote_update_in_progress: Arc<AtomicBool>,
+    pub restart_exit_requested: AtomicBool,
     active_clients: AtomicU64,
     next_client_id: AtomicU64,
     connected_clients: Mutex<Vec<ConnectedClientInfo>>,
@@ -676,10 +783,13 @@ pub struct SharedHostState {
     pub allow_audio: Arc<AtomicBool>,
     pub allow_telemetry: Arc<AtomicBool>,
     pub allow_ui_automation: Arc<AtomicBool>,
+    pub allow_remote_update: Arc<AtomicBool>,
+    pub allow_discovery: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<HostDisconnectKind>,
     shutdown_tx: watch::Sender<bool>,
+    pub discovery_notify: Arc<Notify>,
     pub ui_notify: Arc<Notify>,
 }
 
@@ -711,8 +821,54 @@ impl SharedHostState {
         }
     }
 
+    pub fn current_connect_ip(&self) -> String {
+        let cur = self
+            .connect_ip
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // Self-heal early-boot SYSTEM services that started before Wi-Fi/DHCP/Tailscale came online.
+        if self.listen_addr.ip().is_unspecified()
+            && cur == "127.0.0.1"
+            && let Some(next) = detect_primary_lan_ip()
+        {
+            let mut slot = self.connect_ip.write().unwrap_or_else(|e| e.into_inner());
+            if *slot == "127.0.0.1" {
+                *slot = next.clone();
+                drop(slot);
+                self.ui_notify.notify_waiters();
+                return next;
+            }
+            return slot.clone();
+        }
+        cur
+    }
+
+    pub fn update_connect_ip_if_unspecified(&self, ip: std::net::Ipv4Addr) {
+        if !self.listen_addr.ip().is_unspecified() {
+            return;
+        }
+        let next = ip.to_string();
+        let mut changed = false;
+        {
+            let mut slot = self.connect_ip.write().unwrap_or_else(|e| e.into_inner());
+            if *slot != next {
+                *slot = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.ui_notify.notify_waiters();
+        }
+    }
+
     pub fn connect_address(&self) -> String {
-        format!("{}:{}", self.connect_ip, self.listen_port)
+        let ip = self.current_connect_ip();
+        if ip.contains(':') && !ip.starts_with('[') {
+            format!("[{ip}]:{}", self.listen_port)
+        } else {
+            format!("{ip}:{}", self.listen_port)
+        }
     }
 
     pub fn connected_clients_snapshot(&self) -> Vec<ConnectedClientInfo> {
@@ -808,6 +964,67 @@ impl SharedHostState {
         self.allow_ui_automation.store(allow, Ordering::SeqCst);
     }
 
+    pub fn host_install_mode(&self) -> Option<&'static str> {
+        if self.running_as_service {
+            Some("service")
+        } else if self.remote_update_eligible {
+            Some("standalone")
+        } else {
+            None
+        }
+    }
+
+    fn persist_config_json(&self, json: &[u8]) -> Result<(), String> {
+        if !self.persist_config {
+            return Ok(());
+        }
+        let cfg_path = self.data_dir.join("host.json");
+        if self.running_as_service {
+            versyxdesk_core::store::config::atomic_write_bytes_system_admins(&cfg_path, json)
+                .map_err(|e| format!("Failed saving service host.json: {e}"))?;
+        } else {
+            // `atomic_write_bytes` restricts the temp file ACL BEFORE writing the plaintext token
+            // and calls `sync_all()` before atomically replacing `host.json`.
+            versyxdesk_core::store::config::atomic_write_bytes(&cfg_path, json)
+                .map_err(|e| format!("Failed saving host.json: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Synchronizes `allowRemoteUpdate` and `allowDiscovery` in `host.json` from the latest
+    /// in-memory atomics while holding `config_snapshot` (serializing concurrent disk writes so
+    /// out-of-order background saves can never regress a newer toggle).
+    pub fn persist_policy_from_atomics(&self) -> Result<(), String> {
+        let allow_remote_update = self.allow_remote_update.load(Ordering::Acquire);
+        let allow_discovery = self.allow_discovery.load(Ordering::Acquire);
+        let mut cfg = self
+            .config_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cfg.allow_remote_update = allow_remote_update;
+        cfg.allow_discovery = allow_discovery;
+        let json =
+            serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?;
+        self.persist_config_json(json.as_bytes())
+    }
+
+    pub fn set_allow_remote_update(&self, allow: bool) {
+        self.allow_remote_update.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting allowRemoteUpdate={allow}: {err}");
+        }
+        tracing::info!("Remote host self-update policy set to {allow}");
+    }
+
+    pub fn set_allow_discovery(&self, allow: bool) {
+        self.allow_discovery.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting allowDiscovery={allow}: {err}");
+        }
+        self.discovery_notify.notify_waiters();
+        tracing::info!("LAN mDNS discovery policy set to {allow}");
+    }
+
     pub fn set_pause_screen(&self, paused: bool) {
         self.pause_screen.store(paused, Ordering::SeqCst);
     }
@@ -823,11 +1040,12 @@ impl SharedHostState {
             message: None,
         });
         let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
+        let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
         let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             host_name: "TEST-HOST".into(),
-            connect_ip: "192.0.2.10".into(),
+            connect_ip: RwLock::new("192.0.2.10".into()),
             listen_port: 14685,
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 14685)),
             cert_fp: "AA:BB:CC".into(),
@@ -838,6 +1056,9 @@ impl SharedHostState {
             fps: 60,
             monitors: Vec::new(),
             running_as_service: false,
+            remote_update_eligible: false,
+            relaunch_args: Vec::new(),
+            hidden_in_tray: Arc::new(AtomicBool::new(false)),
             active_desktop_name: RwLock::new("Default".into()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             config_snapshot: Mutex::new(HostAgentConfig {
@@ -849,7 +1070,10 @@ impl SharedHostState {
                 allow_audio: true,
                 allow_telemetry: true,
                 allow_ui_automation: true,
+                allow_remote_update: false,
+                allow_discovery: true,
             }),
+            persist_config: false,
             cert_sha256: [0u8; 32],
             default_monitor: 0,
             input: InputThreadHandle::spawn(false),
@@ -866,6 +1090,9 @@ impl SharedHostState {
             telemetry_tx,
             telemetry_listeners: Arc::new(AtomicU64::new(0)),
             telemetry_wake: Arc::new((Mutex::new(()), Condvar::new())),
+            remote_update_status_tx,
+            remote_update_in_progress: Arc::new(AtomicBool::new(false)),
+            restart_exit_requested: AtomicBool::new(false),
             active_clients: AtomicU64::new(0),
             next_client_id: AtomicU64::new(1),
             connected_clients: Mutex::new(Vec::new()),
@@ -878,9 +1105,12 @@ impl SharedHostState {
             allow_audio: Arc::new(AtomicBool::new(true)),
             allow_telemetry: Arc::new(AtomicBool::new(true)),
             allow_ui_automation: Arc::new(AtomicBool::new(true)),
+            allow_remote_update: Arc::new(AtomicBool::new(false)),
+            allow_discovery: Arc::new(AtomicBool::new(true)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
+            discovery_notify: Arc::new(Notify::new()),
             ui_notify: Arc::new(Notify::new()),
         }
     }
@@ -891,20 +1121,25 @@ impl SharedHostState {
 
     pub fn regenerate_token(&self) -> Result<String, String> {
         let next = generate_readable_token();
-        let cfg_path = self.data_dir.join("host.json");
-        let json = {
-            let mut cfg = self.config_snapshot.lock().unwrap();
-            cfg.token = next.clone();
-            serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?
-        };
-        atomic_write_file(&cfg_path, json.as_bytes())
-            .map_err(|e| format!("Failed saving host.json: {e}"))?;
-        if self.running_as_service {
-            let _ = restrict_service_data_dir(&self.data_dir);
-        } else {
-            let _ = restrict_path_to_owner(&cfg_path);
+        {
+            let mut cfg = self
+                .config_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::replace(&mut cfg.token, next.clone());
+            let json = match serde_json::to_string_pretty(&*cfg) {
+                Ok(j) => j,
+                Err(e) => {
+                    cfg.token = prev;
+                    return Err(format!("Serialize error: {e}"));
+                }
+            };
+            if let Err(err) = self.persist_config_json(json.as_bytes()) {
+                cfg.token = prev;
+                return Err(err);
+            }
         }
-        *self.access_token.write().unwrap() = next.clone();
+        *self.access_token.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
         self.ui_notify.notify_waiters();
         tracing::info!("Regenerated host access token via Host UI");
         Ok(next)
@@ -923,6 +1158,7 @@ impl SharedHostState {
         tracing::info!("Shutting down VersyxDesk Native Host...");
         let _ = self.disconnect_tx.send(HostDisconnectKind::HostShutdown);
         let _ = self.shutdown_tx.send(true);
+        self.discovery_notify.notify_waiters();
         self.wake_clipboard_watcher();
         self.wake_audio_capture();
         self.wake_telemetry_sampler();
@@ -1481,6 +1717,38 @@ fn main() -> anyhow::Result<()> {
                 "Blocked (host.json)"
             }
         );
+        let banner_remote_update = if cli.no_remote_update {
+            false
+        } else if cli.allow_remote_update {
+            true
+        } else {
+            cfg.allow_remote_update
+        };
+        let banner_discovery = if cli.no_discovery {
+            false
+        } else if cli.allow_discovery {
+            true
+        } else {
+            cfg.allow_discovery
+        };
+        println!(
+            "  Remote Updates : {}",
+            if banner_remote_update {
+                "Allowed (pinned GitHub Releases + SHA-256)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-remote-update)"
+            }
+        );
+        println!(
+            "  LAN Discovery  : {}",
+            if local_addr.ip().is_loopback() {
+                "Disabled (loopback bind)"
+            } else if banner_discovery {
+                "Active (mDNS _versyxdesk._tcp.local., 0% idle CPU)"
+            } else {
+                "Disabled"
+            }
+        );
         println!("  Transfers Dir  : {}", transfers_dir.display());
         println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
         println!("  Monitors ({})   :", monitors.len());
@@ -1512,6 +1780,21 @@ fn main() -> anyhow::Result<()> {
     let initial_allow_audio = cfg.allow_audio && !cli.no_audio;
     let initial_allow_telemetry = cfg.allow_telemetry && !cli.no_telemetry;
     let initial_allow_ui_automation = cfg.allow_ui_automation && !cli.no_ui_automation;
+    let initial_allow_remote_update = if cli.no_remote_update {
+        false
+    } else if cli.allow_remote_update {
+        true
+    } else {
+        cfg.allow_remote_update
+    };
+    let initial_allow_discovery = if cli.no_discovery {
+        false
+    } else if cli.allow_discovery {
+        true
+    } else {
+        cfg.allow_discovery
+    };
+    let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
     let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
     let (audio_tx, _) = broadcast::channel::<Arc<NativeAudioFrame>>(16);
@@ -1525,12 +1808,13 @@ fn main() -> anyhow::Result<()> {
         },
     });
     let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
+    let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
     let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let shared = Arc::new(SharedHostState {
         host_name,
-        connect_ip,
+        connect_ip: RwLock::new(connect_ip),
         listen_port: local_addr.port(),
         listen_addr: local_addr,
         cert_fp,
@@ -1541,9 +1825,13 @@ fn main() -> anyhow::Result<()> {
         fps: cfg.fps,
         monitors: monitors.iter().map(|m| m.info.clone()).collect(),
         running_as_service,
+        remote_update_eligible,
+        relaunch_args: launch_ctx.relaunch_args.clone(),
+        hidden_in_tray: Arc::new(AtomicBool::new(cli.minimized)),
         active_desktop_name: RwLock::new("Default".to_string()),
         access_token: RwLock::new(cfg.token.clone()),
         config_snapshot: Mutex::new(cfg),
+        persist_config: true,
         cert_sha256,
         default_monitor: cli.monitor,
         input: InputThreadHandle::spawn(running_as_service),
@@ -1560,6 +1848,9 @@ fn main() -> anyhow::Result<()> {
         telemetry_tx,
         telemetry_listeners: Arc::new(AtomicU64::new(0)),
         telemetry_wake: Arc::new((Mutex::new(()), Condvar::new())),
+        remote_update_status_tx,
+        remote_update_in_progress: Arc::new(AtomicBool::new(false)),
+        restart_exit_requested: AtomicBool::new(false),
         active_clients: AtomicU64::new(0),
         next_client_id: AtomicU64::new(1),
         connected_clients: Mutex::new(Vec::new()),
@@ -1572,9 +1863,12 @@ fn main() -> anyhow::Result<()> {
         allow_audio: Arc::new(AtomicBool::new(initial_allow_audio)),
         allow_telemetry: Arc::new(AtomicBool::new(initial_allow_telemetry)),
         allow_ui_automation: Arc::new(AtomicBool::new(initial_allow_ui_automation)),
+        allow_remote_update: Arc::new(AtomicBool::new(initial_allow_remote_update)),
+        allow_discovery: Arc::new(AtomicBool::new(initial_allow_discovery)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
+        discovery_notify: Arc::new(Notify::new()),
         ui_notify: Arc::new(Notify::new()),
     });
 
@@ -1583,6 +1877,9 @@ fn main() -> anyhow::Result<()> {
     if cli.session_worker {
         ipc::spawn_ipc_server(shared.clone(), shutdown_rx.clone());
     }
+
+    // Zero-idle-CPU LAN mDNS responder (_versyxdesk._tcp.local., skipped on loopback binds)
+    let mdns_task = discovery::spawn_host_mdns_task(&rt, shared.clone(), shutdown_rx.clone());
 
     // Single shared WASAPI loopback capture thread (sleeps at 0.0% CPU when idle or blocked)
     audio::spawn_host_audio_thread(shared.clone(), shutdown_rx.clone());
@@ -1703,6 +2000,9 @@ fn main() -> anyhow::Result<()> {
     if is_headless {
         rt.block_on(async {
             let _ = server_task.await;
+            if let Some(t) = mdns_task {
+                let _ = tokio::time::timeout(Duration::from_millis(400), t).await;
+            }
             // Allow active client tasks to flush `0x19 DisconnectNotice(HostShutdown)` and TLS
             // `close_notify` cleanly before dropping the Tokio runtime.
             wait_for_clients_drain(&shared, Duration::from_millis(800)).await;
@@ -1712,6 +2012,9 @@ fn main() -> anyhow::Result<()> {
         shared.request_shutdown();
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+            if let Some(t) = mdns_task {
+                let _ = tokio::time::timeout(Duration::from_millis(400), t).await;
+            }
             wait_for_clients_drain(&shared, Duration::from_millis(800)).await;
         });
     }
@@ -2081,6 +2384,697 @@ async fn run_client_telemetry_task(
     }
 }
 
+/// RAII lock guard ensuring `SharedHostState::remote_update_in_progress` is always cleared on
+/// early return or panic unless explicitly disarmed right before process/service handoff.
+pub(crate) struct RemoteUpdateInFlightGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl RemoteUpdateInFlightGuard {
+    pub(crate) fn try_acquire(flag: Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag, armed: true })
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoteUpdateInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteUpdateDecision {
+    Proceed,
+    AlreadyUpToDate(String),
+    Rejected(String),
+}
+
+/// Validates an official GitHub Release version against the host's running version and optional
+/// client-requested target version. Enforces strict stable SemVer and anti-downgrade policy.
+fn evaluate_remote_update_release(
+    current_ver: &str,
+    requested: Option<&str>,
+    official_release_ver: &str,
+) -> RemoteUpdateDecision {
+    let Some(cur_sv) = updater::SemVer::parse(current_ver) else {
+        return RemoteUpdateDecision::Rejected(format!(
+            "Current host version \"{current_ver}\" is not valid SemVer."
+        ));
+    };
+    let Some(rel_sv) = updater::SemVer::parse(official_release_ver) else {
+        return RemoteUpdateDecision::Rejected(format!(
+            "Official release version \"{official_release_ver}\" is not valid SemVer."
+        ));
+    };
+    if rel_sv.is_prerelease() {
+        return RemoteUpdateDecision::Rejected(
+            "Refusing prerelease version for remote host self-update.".into(),
+        );
+    }
+    if rel_sv <= cur_sv {
+        return RemoteUpdateDecision::AlreadyUpToDate(format!(
+            "VersyxDesk-Host is already up to date (v{cur_sv})."
+        ));
+    }
+    if let Some(req_raw) = requested {
+        let Some(req_sv) = updater::SemVer::parse(req_raw) else {
+            return RemoteUpdateDecision::Rejected(format!(
+                "Invalid requested target version \"{req_raw}\"."
+            ));
+        };
+        if req_sv.is_prerelease() {
+            return RemoteUpdateDecision::Rejected(
+                "Refusing prerelease target version for remote host self-update.".into(),
+            );
+        }
+        if req_sv <= cur_sv {
+            return RemoteUpdateDecision::AlreadyUpToDate(format!(
+                "VersyxDesk-Host is already at or above v{req_sv} (running v{cur_sv})."
+            ));
+        }
+        if req_sv > rel_sv {
+            return RemoteUpdateDecision::Rejected(format!(
+                "Requested version v{req_sv} is not published on official GitHub Releases yet (latest is v{rel_sv})."
+            ));
+        }
+    }
+    RemoteUpdateDecision::Proceed
+}
+
+/// Per-client subscriber forwarding host-wide `0x1B HostUpdateStatus` broadcasts cleanly to
+/// `remote_update_capable` clients only (legacy `<= v0.1.9` clients NEVER receive `0x1B`).
+async fn run_client_remote_update_status_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut status_rx: broadcast::Receiver<HostUpdateStatusPayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = status_rx.recv() => {
+                match res {
+                    Ok(status) => {
+                        if ctrl_tx.send(NativeMessage::HostUpdateStatus(status)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Classifies an `UpdateCheckOutcome::UpToDate` response so in-progress release publishing
+/// (`latest_version > current_version`) or an unpublished client-requested `target_version`
+/// surfaces a clear `Failed` message rather than falsely claiming the host is up to date.
+fn classify_up_to_date_outcome(
+    current_version: &str,
+    latest_version: Option<&str>,
+    requested_target: Option<&str>,
+) -> HostUpdateStatusPayload {
+    let cur_sv = updater::SemVer::parse(current_version);
+    if let (Some(cur), Some(latest)) = (cur_sv.as_ref(), latest_version)
+        && let Some(lat_sv) = updater::SemVer::parse(latest)
+        && lat_sv > *cur
+    {
+        return HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: Some(latest.to_string()),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some(format!(
+                "Release v{latest} is still publishing its Windows Host binary — please retry in a moment."
+            )),
+        };
+    }
+    if let (Some(cur), Some(req_ver)) = (cur_sv.as_ref(), requested_target)
+        && let Some(req_sv) = updater::SemVer::parse(req_ver)
+        && req_sv > *cur
+    {
+        return HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: Some(req_ver.to_string()),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some(format!(
+                "Requested version v{req_ver} is not available on official GitHub Releases yet (latest published is v{current_version})."
+            )),
+        };
+    }
+    HostUpdateStatusPayload {
+        phase: HostUpdatePhase::UpToDate,
+        target_version: Some(current_version.to_string()),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        message: Some(format!(
+            "VersyxDesk-Host is already up to date (v{current_version})."
+        )),
+        error: None,
+    }
+}
+
+fn dispatch_client_remote_update_request(
+    req: HostUpdateRequestPayload,
+    client_remote_update_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    client_update_fast_err_sem: &Arc<Semaphore>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    // Legacy `<= v0.1.9` clients MUST NEVER receive `0x1B HostUpdateStatus`.
+    if !client_remote_update_capable {
+        return;
+    }
+
+    async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let send_fast_status = |status: HostUpdateStatusPayload| {
+        let msg = NativeMessage::HostUpdateStatus(status.sanitized());
+        if let Err(mpsc::error::TrySendError::Full(msg)) = ctrl_tx.try_send(msg)
+            && let Ok(fast_permit) = client_update_fast_err_sem.clone().try_acquire_owned()
+        {
+            let ctrl_tx = ctrl_tx.clone();
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _fast_permit = fast_permit;
+                tokio::select! {
+                    _ = wait_shutdown(&mut shutdown_rx) => {}
+                    _ = tokio::time::timeout(Duration::from_millis(1_500), ctrl_tx.send(msg)) => {}
+                }
+            });
+        }
+    };
+
+    if !shared.remote_update_eligible {
+        send_fast_status(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: req.target_version,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some(
+                "This host installation does not support in-place remote updates (run as SYSTEM service or writable portable EXE)."
+                    .into(),
+            ),
+        });
+        return;
+    }
+    let validated = match req.validated() {
+        Ok(v) => v,
+        Err(err) => {
+            send_fast_status(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: None,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(err),
+            });
+            return;
+        }
+    };
+    if !shared.allow_remote_update.load(Ordering::Acquire) {
+        send_fast_status(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: validated.target_version,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some(
+                "Remote host updates are disabled on this PC. Enable \"Allow remote updates\" in the Host Card Settings menu."
+                    .into(),
+            ),
+        });
+        return;
+    }
+    let Some(guard) = RemoteUpdateInFlightGuard::try_acquire(shared.remote_update_in_progress.clone())
+    else {
+        send_fast_status(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: validated.target_version,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some("A remote host update is already in progress.".into()),
+        });
+        return;
+    };
+
+    let shared_c = shared.clone();
+    tokio::spawn(async move {
+        run_remote_host_update_task(shared_c, validated, guard).await;
+    });
+}
+
+async fn run_remote_host_update_task(
+    shared: Arc<SharedHostState>,
+    req: HostUpdateRequestPayload,
+    mut guard: RemoteUpdateInFlightGuard,
+) {
+    let mut host_shutdown_rx = shared.shutdown_tx.subscribe();
+    let emit = |status: HostUpdateStatusPayload| {
+        let _ = shared.remote_update_status_tx.send(status.sanitized());
+    };
+    let current_ver = env!("CARGO_PKG_VERSION");
+
+    async fn wait_host_shutdown(rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    if *host_shutdown_rx.borrow() {
+        return;
+    }
+
+    emit(HostUpdateStatusPayload {
+        phase: HostUpdatePhase::Checking,
+        target_version: req.target_version.clone(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        message: Some(format!(
+            "Checking official GitHub Releases (current v{current_ver})…"
+        )),
+        error: None,
+    });
+
+    // Always query pinned official GitHub Releases HTTPS (never client-supplied URLs or env overrides).
+    let check_res = tokio::select! {
+        _ = wait_host_shutdown(&mut host_shutdown_rx) => {
+            tracing::info!("Aborted remote host update check due to host shutdown");
+            return;
+        }
+        res = updater::check_for_official_update(UpdateTarget::Host, current_ver) => res,
+    };
+    let check = match check_res {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!("Remote host update check failed: {err}");
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: req.target_version,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(format!("Update check failed: {err}")),
+            });
+            return;
+        }
+    };
+
+    let release = match check.outcome {
+        UpdateCheckOutcome::UpToDate {
+            current_version,
+            latest_version,
+        } => {
+            emit(classify_up_to_date_outcome(
+                &current_version,
+                latest_version.as_deref(),
+                req.target_version.as_deref(),
+            ));
+            return;
+        }
+        UpdateCheckOutcome::UpdateAvailable(rel) => rel,
+    };
+
+    match evaluate_remote_update_release(
+        current_ver,
+        req.target_version.as_deref(),
+        &release.version,
+    ) {
+        RemoteUpdateDecision::Proceed => {}
+        RemoteUpdateDecision::AlreadyUpToDate(msg) => {
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::UpToDate,
+                target_version: Some(current_ver.to_string()),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: Some(msg),
+                error: None,
+            });
+            return;
+        }
+        RemoteUpdateDecision::Rejected(err) => {
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: Some(release.version),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(err),
+            });
+            return;
+        }
+    }
+
+    let target_ver = release.version.clone();
+    emit(HostUpdateStatusPayload {
+        phase: HostUpdatePhase::Downloading,
+        target_version: Some(target_ver.clone()),
+        downloaded_bytes: 0,
+        total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+        message: Some(format!("Downloading VersyxDesk-Host v{target_ver}…")),
+        error: None,
+    });
+
+    let staging_root = if shared.running_as_service {
+        shared.data_dir.clone()
+    } else {
+        update_ui::resolve_user_data_dir(&shared.data_dir)
+    };
+
+    let status_tx_prog = shared.remote_update_status_tx.clone();
+    let target_ver_prog = target_ver.clone();
+    let last_emit = Mutex::new((Instant::now() - Duration::from_secs(1), None::<updater::DownloadStage>));
+    let on_progress = move |prog: updater::DownloadProgress| {
+        let mut st = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+        let stage_changed = st.1 != Some(prog.stage);
+        if !stage_changed && st.0.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        st.0 = Instant::now();
+        st.1 = Some(prog.stage);
+        let (phase, msg) = match prog.stage {
+            updater::DownloadStage::FetchingChecksums => (
+                HostUpdatePhase::Checking,
+                format!("Fetching SHA256SUMS.txt for v{target_ver_prog}…"),
+            ),
+            updater::DownloadStage::DownloadingBinary => (
+                HostUpdatePhase::Downloading,
+                format!("Downloading VersyxDesk-Host v{target_ver_prog}…"),
+            ),
+            updater::DownloadStage::VerifyingChecksum | updater::DownloadStage::ReadyToInstall => (
+                HostUpdatePhase::Verifying,
+                format!("Verifying SHA-256 & PE signature for v{target_ver_prog}…"),
+            ),
+        };
+        let _ = status_tx_prog.send(
+            HostUpdateStatusPayload {
+                phase,
+                target_version: Some(target_ver_prog.clone()),
+                downloaded_bytes: prog.downloaded_bytes,
+                total_bytes: prog.total_bytes,
+                message: Some(msg),
+                error: None,
+            }
+            .sanitized(),
+        );
+    };
+
+    // Always pin strictly to official GitHub HTTPS (`allow_loopback_http = false`), while choosing
+    // the correct staging ACL policy: `SystemAdminsOnly` for SYSTEM service `%ProgramData%` and
+    // `OwnerOnly` for unelevated standalone `%LOCALAPPDATA%` so the interactive user is never
+    // locked out of their own staging directory.
+    let download_fut = async {
+        if shared.running_as_service {
+            updater::download_and_verify_official_update_to_dir(
+                &release,
+                UpdateTarget::Host,
+                &staging_root,
+                on_progress,
+            )
+            .await
+        } else {
+            updater::download_and_verify_update_to_dir(
+                &release,
+                UpdateTarget::Host,
+                &staging_root,
+                false,
+                on_progress,
+            )
+            .await
+        }
+    };
+    let download_res = tokio::select! {
+        _ = wait_host_shutdown(&mut host_shutdown_rx) => {
+            tracing::info!("Aborted remote host update download due to host shutdown");
+            return;
+        }
+        res = download_fut => res,
+    };
+
+    let staged = match download_res {
+        Ok(s) => s,
+        Err(err) => {
+            let cleanup_staging = staging_root.clone();
+            let cleanup_data_dir = shared.data_dir.clone();
+            let is_service = shared.running_as_service;
+            let _ = tokio::task::spawn_blocking(move || {
+                updater::prune_stale_staging_dirs(&cleanup_staging, is_service, current_ver);
+                if is_service {
+                    let _ = restrict_service_data_dir(&cleanup_data_dir);
+                }
+            })
+            .await;
+            tracing::warn!("Remote host update v{target_ver} download/verify failed: {err}");
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: Some(target_ver),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(format!("Download/verification failed: {err}")),
+            });
+            return;
+        }
+    };
+
+    if *host_shutdown_rx.borrow() {
+        tracing::info!("Skipping remote host update install because host is shutting down");
+        return;
+    }
+
+    if shared.running_as_service {
+        let lock_dir = shared.data_dir.clone();
+        let acl_res = tokio::task::spawn_blocking(move || restrict_service_data_dir(&lock_dir))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(format!("ACL hardening task failed: {e}"))));
+        if let Err(err) = acl_res {
+            tracing::warn!("Failed re-locking service data dir after remote update staging: {err}");
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: Some(target_ver),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(format!("Service directory ACL hardening failed: {err}")),
+            });
+            return;
+        }
+    }
+
+    // Re-check host owner policy right before committing the binary swap.
+    if !shared.allow_remote_update.load(Ordering::Acquire) {
+        emit(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: Some(target_ver),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some("Remote host updates were disabled on the host before installation.".into()),
+        });
+        return;
+    }
+
+    emit(HostUpdateStatusPayload {
+        phase: HostUpdatePhase::Installing,
+        target_version: Some(target_ver.clone()),
+        downloaded_bytes: staged.size_bytes,
+        total_bytes: Some(staged.size_bytes),
+        message: Some(format!("Applying verified update v{target_ver}…")),
+        error: None,
+    });
+
+    if shared.running_as_service {
+        emit(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Restarting,
+            target_version: Some(target_ver.clone()),
+            downloaded_bytes: staged.size_bytes,
+            total_bytes: Some(staged.size_bytes),
+            message: Some(format!(
+                "Restarting VersyxDeskHost SYSTEM service into v{target_ver}…"
+            )),
+            error: None,
+        });
+        // Give connected clients ~150ms to receive `0x1B Restarting` before spawning the detached
+        // breakaway `--update-service` helper. Keep `guard` armed and monitor the helper process
+        // so that if `--update-service` fails before stopping SCM (e.g., GitHub 429 or disk full),
+        // `remote_update_in_progress` is released and connected clients receive `HostUpdatePhase::Failed`.
+        tokio::select! {
+            _ = wait_host_shutdown(&mut host_shutdown_rx) => return,
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+
+        let ver_arg = target_ver.clone();
+        let staged_path = staged.staged_path.clone();
+        let sha_arg = staged.sha256_hex.clone();
+        let spawn_res = tokio::task::spawn_blocking(move || {
+            service::spawn_detached_service_updater(&ver_arg, &staged_path, &sha_arg)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("Updater spawn task failed: {e}")));
+
+        match spawn_res {
+            Ok(child) => {
+                tracing::info!(
+                    "Spawned detached breakaway --update-service helper for remote update to v{target_ver}"
+                );
+                let shared_mon = shared.clone();
+                let ver_mon = target_ver.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let wait_res = tokio::task::spawn_blocking(move || child.wait_for_exit())
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Updater wait task failed: {e}")));
+                    if *shared_mon.shutdown_tx.borrow() {
+                        return;
+                    }
+                    let err_msg = match wait_res {
+                        Ok(0) => {
+                            // Unexpected for `--update-service` to return 0 without stopping this worker.
+                            format!(
+                                "Service updater exited unexpectedly while v{current_ver} was still running."
+                            )
+                        }
+                        Ok(code) => {
+                            let desc = service::update_exit::describe(code);
+                            format!("Service update to v{ver_mon} failed ({desc}, exit code {code}).")
+                        }
+                        Err(err) => {
+                            format!("Failed monitoring detached service updater for v{ver_mon}: {err}")
+                        }
+                    };
+                    tracing::warn!("{err_msg}");
+                    let _ = shared_mon.remote_update_status_tx.send(
+                        HostUpdateStatusPayload {
+                            phase: HostUpdatePhase::Failed,
+                            target_version: Some(ver_mon),
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                            message: None,
+                            error: Some(err_msg),
+                        }
+                        .sanitized(),
+                    );
+                });
+            }
+            Err(err) => {
+                tracing::warn!("Failed spawning detached service updater for v{target_ver}: {err}");
+                emit(HostUpdateStatusPayload {
+                    phase: HostUpdatePhase::Failed,
+                    target_version: Some(target_ver),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    message: None,
+                    error: Some(err),
+                });
+            }
+        }
+        return;
+    }
+
+    // Standalone writable executable path: preflight, swap + relaunch, then request clean shutdown.
+    let preflight_staged = staged.clone();
+    let preflight_res =
+        tokio::task::spawn_blocking(move || updater::preflight_staged_update(&preflight_staged))
+            .await
+            .unwrap_or_else(|e| Err(format!("Update preflight failed: {e}")));
+    if let Err(err) = preflight_res {
+        emit(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: Some(target_ver),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some(err),
+        });
+        return;
+    }
+
+    if *host_shutdown_rx.borrow() {
+        return;
+    }
+
+    emit(HostUpdateStatusPayload {
+        phase: HostUpdatePhase::Restarting,
+        target_version: Some(target_ver.clone()),
+        downloaded_bytes: staged.size_bytes,
+        total_bytes: Some(staged.size_bytes),
+        message: Some(format!(
+            "Replacing VersyxDesk-Host binary and restarting into v{target_ver}…"
+        )),
+        error: None,
+    });
+    tokio::select! {
+        _ = wait_host_shutdown(&mut host_shutdown_rx) => return,
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+
+    let relaunch_args = update_ui::build_relaunch_args(
+        &shared.relaunch_args,
+        shared.hidden_in_tray.load(Ordering::Relaxed),
+    );
+    let swap_res = tokio::task::spawn_blocking(move || {
+        updater::apply_staged_update_and_relaunch_with_args(&staged, &relaunch_args)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Update swap task failed: {e}")));
+
+    match swap_res {
+        Ok(()) => {
+            tracing::info!(
+                "Swapped standalone VersyxDesk-Host to v{target_ver} and spawned replacement; shutting down current process"
+            );
+            guard.disarm();
+            shared.restart_exit_requested.store(true, Ordering::SeqCst);
+            shared.request_shutdown();
+            shared.ui_notify.notify_waiters();
+        }
+        Err(err) => {
+            tracing::warn!("Standalone remote host update swap failed: {err}");
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: Some(target_ver),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(err),
+            });
+        }
+    }
+}
+
 fn disconnect_notice_for_kind(kind: HostDisconnectKind) -> DisconnectNoticePayload {
     match kind {
         HostDisconnectKind::OwnerKicked => DisconnectNoticePayload {
@@ -2208,6 +3202,9 @@ async fn handle_client(
                 telemetry_supported: false,
                 ui_automation_supported: false,
                 ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
             }),
         )
         .await;
@@ -2248,6 +3245,9 @@ async fn handle_client(
                 telemetry_supported: false,
                 ui_automation_supported: false,
                 ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
             }),
         )
         .await;
@@ -2282,6 +3282,9 @@ async fn handle_client(
                     telemetry_supported: false,
                     ui_automation_supported: false,
                     ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
                 }),
             )
             .await;
@@ -2335,12 +3338,20 @@ async fn handle_client(
             ui_automation_supported: host_ui_automation_supported,
             ui_automation_allowed: host_ui_automation_supported
                 && shared.allow_ui_automation.load(Ordering::Acquire),
+            remote_update_supported: shared.remote_update_eligible,
+            remote_update_allowed: shared.remote_update_eligible
+                && shared.allow_remote_update.load(Ordering::Acquire),
+            host_install_mode: shared.host_install_mode().map(String::from),
         }),
     )
     .await?;
 
     let client_ui_automation_capable =
         client_auth.ui_automation_capable && host_ui_automation_supported;
+    let client_remote_update_capable =
+        client_auth.remote_update_capable && shared.remote_update_eligible;
+    let client_remote_update_rx = client_remote_update_capable
+        .then(|| shared.remote_update_status_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -2526,6 +3537,16 @@ async fn handle_client(
         ))
     });
 
+    // Task C4: Per-client subscriber to host-wide `0x1B HostUpdateStatus` broadcasts
+    // Never emits `0x1B` to legacy `<= v0.1.9` clients (`!client_remote_update_capable`).
+    let remote_update_task = client_remote_update_rx.map(|u_rx| {
+        tokio::spawn(run_client_remote_update_status_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            u_rx,
+        ))
+    });
+
     // Task D: Dedicated cancel-safe inbound reader (never cancelled mid-packet!)
     let reader_shared = shared.clone();
     let reader_mon_idx = active_monitor_idx.clone();
@@ -2538,6 +3559,7 @@ async fn handle_client(
     let reader_audio_notify = client_audio_notify.clone();
     let client_uia_sem = Arc::new(Semaphore::new(1));
     let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_update_fast_err_sem = Arc::new(Semaphore::new(4));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
             let next_msg = match tokio::time::timeout(
@@ -2659,6 +3681,16 @@ async fn handle_client(
                         &reader_shutdown_rx,
                     );
                 }
+                Ok(Some(NativeMessage::HostUpdateRequest(req))) => {
+                    dispatch_client_remote_update_request(
+                        req,
+                        client_remote_update_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &client_update_fast_err_sem,
+                        &reader_shutdown_rx,
+                    );
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -2716,6 +3748,9 @@ async fn handle_client(
         t.abort();
     }
     if let Some(t) = telemetry_task {
+        t.abort();
+    }
+    if let Some(t) = remote_update_task {
         t.abort();
     }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
@@ -3973,5 +5008,280 @@ mod tests {
             reacquired.is_ok(),
             "shutdown_rx cancellation must release client_uia_sem promptly"
         );
+    }
+
+    #[test]
+    fn host_m4_config_cli_flags_and_release_evaluation_enforce_policy() {
+        use super::{
+            HostAgentConfig, RemoteUpdateDecision, build_safe_relaunch_args,
+            evaluate_remote_update_release, parse_cli_args_from,
+        };
+
+        // Legacy host.json defaults allowRemoteUpdate=false (opt-in) and allowDiscovery=true
+        let legacy: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60}"#,
+        )
+        .unwrap();
+        assert!(!legacy.allow_remote_update);
+        assert!(legacy.allow_discovery);
+
+        let modern: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60,"allowRemoteUpdate":true,"allowDiscovery":false}"#,
+        )
+        .unwrap();
+        assert!(modern.allow_remote_update);
+        assert!(!modern.allow_discovery);
+
+        // CLI flag precedence + safe relaunch forwarding (including --headless, never secrets)
+        let cli = parse_cli_args_from([
+            "--headless",
+            "--no-remote-update",
+            "--allow-remote-update",
+            "--allow-discovery",
+            "--no-discovery",
+            "--token",
+            "VXD-SECRET-NEVER-FORWARD",
+        ]);
+        assert!(cli.headless);
+        assert!(cli.allow_remote_update);
+        assert!(!cli.no_remote_update);
+        assert!(cli.no_discovery);
+        assert!(!cli.allow_discovery);
+        let relaunch = build_safe_relaunch_args(&cli);
+        assert!(relaunch.iter().any(|a| a == "--headless"));
+        // Persisted policy flags are NOT forwarded in relaunch args so Host Card toggles in host.json win.
+        assert!(!relaunch.iter().any(|a| a == "--allow-remote-update" || a == "--no-remote-update"));
+        assert!(!relaunch.iter().any(|a| a == "--allow-discovery" || a == "--no-discovery"));
+        assert!(!relaunch.iter().any(|a| a == "--token" || a == "VXD-SECRET-NEVER-FORWARD"));
+
+        // UpToDate outcome classification detects publishing-in-progress & unpublished requests
+        let pub_in_progress = super::classify_up_to_date_outcome("0.1.9", Some("0.1.10"), None);
+        assert_eq!(pub_in_progress.phase, versyxdesk_core::desktop::native_proto::HostUpdatePhase::Failed);
+        assert!(pub_in_progress.error.as_deref().unwrap_or("").contains("still publishing"));
+
+        let unpub_req = super::classify_up_to_date_outcome("0.1.9", Some("0.1.9"), Some("0.2.0"));
+        assert_eq!(unpub_req.phase, versyxdesk_core::desktop::native_proto::HostUpdatePhase::Failed);
+        assert!(unpub_req.error.as_deref().unwrap_or("").contains("not available"));
+
+        let ok_cur = super::classify_up_to_date_outcome("0.1.10", Some("0.1.10"), None);
+        assert_eq!(ok_cur.phase, versyxdesk_core::desktop::native_proto::HostUpdatePhase::UpToDate);
+
+        // Release evaluation enforces stable SemVer & anti-downgrade
+        assert_eq!(
+            evaluate_remote_update_release("0.1.9", None, "0.1.10"),
+            RemoteUpdateDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_remote_update_release("0.1.9", Some("0.1.10"), "0.1.10"),
+            RemoteUpdateDecision::Proceed
+        );
+        assert_eq!(
+            evaluate_remote_update_release("0.1.9", Some("0.1.10"), "0.1.11"),
+            RemoteUpdateDecision::Proceed
+        );
+        assert!(matches!(
+            evaluate_remote_update_release("0.1.10", None, "0.1.10"),
+            RemoteUpdateDecision::AlreadyUpToDate(_)
+        ));
+        assert!(matches!(
+            evaluate_remote_update_release("0.1.10", Some("0.1.9"), "0.1.11"),
+            RemoteUpdateDecision::AlreadyUpToDate(_)
+        ));
+        assert!(matches!(
+            evaluate_remote_update_release("0.1.9", Some("0.2.0"), "0.1.10"),
+            RemoteUpdateDecision::Rejected(_)
+        ));
+        assert!(matches!(
+            evaluate_remote_update_release("0.1.9", None, "0.1.10-rc.1"),
+            RemoteUpdateDecision::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn host_policy_persistence_roundtrips_to_host_json_atomically() {
+        use super::{HostAgentConfig, SharedHostState};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m4-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.data_dir = tmp_dir.clone();
+        fixture.persist_config = true;
+
+        fixture.set_allow_remote_update(true);
+        fixture.set_allow_discovery(false);
+
+        let raw = std::fs::read_to_string(tmp_dir.join("host.json")).expect("read persisted host.json");
+        let parsed: HostAgentConfig = serde_json::from_str(&raw).expect("parse persisted host.json");
+        assert!(parsed.allow_remote_update);
+        assert!(!parsed.allow_discovery);
+        assert_eq!(parsed.token, "VXD-DEMO-1111-2222-3333");
+
+        // Startup CLI flags (--allow-remote-update / --no-discovery) also persist into host.json
+        // so standalone self-update relaunches retain them without carrying stale CLI overrides.
+        let cli_dir = tmp_dir.join("cli-persist");
+        let cli = super::parse_cli_args_from([
+            "--allow-remote-update",
+            "--no-discovery",
+            "--token",
+            "VXD-DEMO-AAAA-BBBB-CCCC",
+        ]);
+        let loaded = super::load_or_create_host_config(&cli_dir, &cli).expect("load_or_create");
+        assert!(loaded.allow_remote_update);
+        assert!(!loaded.allow_discovery);
+        let reloaded_raw = std::fs::read_to_string(cli_dir.join("host.json")).expect("read cli host.json");
+        let reloaded: HostAgentConfig = serde_json::from_str(&reloaded_raw).expect("parse cli host.json");
+        assert!(reloaded.allow_remote_update);
+        assert!(!reloaded.allow_discovery);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn remote_update_dispatch_enforces_legacy_policy_and_single_flight_lock() {
+        use super::{
+            RemoteUpdateInFlightGuard, SharedHostState, dispatch_client_remote_update_request,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            HostUpdatePhase, HostUpdateRequestPayload, NativeMessage,
+        };
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.remote_update_eligible = true;
+        let shared = Arc::new(fixture);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let fast_err_sem = Arc::new(Semaphore::new(4));
+        let (_sh_tx, sh_rx) = watch::channel(false);
+
+        // 1. Legacy client (`client_remote_update_capable == false`) MUST receive zero 0x1B messages
+        dispatch_client_remote_update_request(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10".into()),
+            },
+            false,
+            &shared,
+            &ctrl_tx,
+            &fast_err_sem,
+            &sh_rx,
+        );
+        assert!(ctrl_rx.try_recv().is_err());
+        assert!(!shared.remote_update_in_progress.load(Ordering::Acquire));
+
+        // 2. Ineligible install (`remote_update_eligible == false`) notifies capable clients with Failed
+        let ineligible_shared = Arc::new(SharedHostState::new_test_fixture());
+        dispatch_client_remote_update_request(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10".into()),
+            },
+            true,
+            &ineligible_shared,
+            &ctrl_tx,
+            &fast_err_sem,
+            &sh_rx,
+        );
+        match ctrl_rx.try_recv() {
+            Ok(NativeMessage::HostUpdateStatus(st)) => {
+                assert_eq!(st.phase, HostUpdatePhase::Failed);
+                assert!(st.error.as_deref().unwrap_or("").contains("does not support"));
+            }
+            other => panic!("expected Failed status for ineligible host, got {other:?}"),
+        }
+
+        // 3. Invalid target_version rejects with Failed immediately
+        dispatch_client_remote_update_request(
+            HostUpdateRequestPayload {
+                target_version: Some("not-semver!".into()),
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &fast_err_sem,
+            &sh_rx,
+        );
+        match ctrl_rx.try_recv() {
+            Ok(NativeMessage::HostUpdateStatus(st)) => {
+                assert_eq!(st.phase, HostUpdatePhase::Failed);
+                assert!(st.error.is_some());
+            }
+            other => panic!("expected Failed status for invalid target_version, got {other:?}"),
+        }
+
+        // 4. Default opt-in policy (`allow_remote_update == false`) rejects with Failed immediately
+        dispatch_client_remote_update_request(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10".into()),
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &fast_err_sem,
+            &sh_rx,
+        );
+        match ctrl_rx.try_recv() {
+            Ok(NativeMessage::HostUpdateStatus(st)) => {
+                assert_eq!(st.phase, HostUpdatePhase::Failed);
+                assert!(st.error.as_deref().unwrap_or("").contains("disabled"));
+            }
+            other => panic!("expected Failed status for disabled policy, got {other:?}"),
+        }
+        assert!(!shared.remote_update_in_progress.load(Ordering::Acquire));
+
+        // 5. Single-flight lock blocks concurrent update requests and releases cleanly on Drop
+        shared.set_allow_remote_update(true);
+        let held = RemoteUpdateInFlightGuard::try_acquire(shared.remote_update_in_progress.clone())
+            .expect("first lock acquire");
+        assert!(
+            RemoteUpdateInFlightGuard::try_acquire(shared.remote_update_in_progress.clone())
+                .is_none()
+        );
+        dispatch_client_remote_update_request(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10".into()),
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &fast_err_sem,
+            &sh_rx,
+        );
+        match ctrl_rx.try_recv() {
+            Ok(NativeMessage::HostUpdateStatus(st)) => {
+                assert_eq!(st.phase, HostUpdatePhase::Failed);
+                assert!(st.error.as_deref().unwrap_or("").contains("already in progress"));
+            }
+            other => panic!("expected Failed status for single-flight conflict, got {other:?}"),
+        }
+
+        // 6. Full `ctrl_tx` backpressure still delivers immediate Failed via bounded async fallback
+        let (full_tx, mut full_rx) = mpsc::channel::<NativeMessage>(1);
+        full_tx.try_send(NativeMessage::Pong(1)).expect("fill channel");
+        dispatch_client_remote_update_request(
+            HostUpdateRequestPayload {
+                target_version: Some("0.1.10".into()),
+            },
+            true,
+            &shared,
+            &full_tx,
+            &fast_err_sem,
+            &sh_rx,
+        );
+        assert!(matches!(full_rx.recv().await, Some(NativeMessage::Pong(1))));
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(1), full_rx.recv())
+            .await
+            .expect("bounded fallback delivers Failed after channel drains");
+        assert!(matches!(
+            delivered,
+            Some(NativeMessage::HostUpdateStatus(st)) if st.phase == HostUpdatePhase::Failed
+        ));
+
+        drop(held);
+        assert!(!shared.remote_update_in_progress.load(Ordering::Acquire));
     }
 }

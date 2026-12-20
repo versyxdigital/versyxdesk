@@ -13,12 +13,17 @@ const MAX_LOG_IPC_READ_BYTES: usize = 256 * 1024;
 const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_IPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionKind {
     Input,
     Clipboard,
     Files,
+    Audio,
     PauseScreen,
 }
 
@@ -48,6 +53,8 @@ pub struct HostSnapshot {
     pub allow_input: bool,
     pub allow_clipboard: bool,
     pub allow_files: bool,
+    #[serde(default = "default_true")]
+    pub allow_audio: bool,
     pub pause_screen: bool,
     pub running_as_service: bool,
     pub active_desktop: String,
@@ -87,6 +94,7 @@ impl HostSnapshot {
             allow_input: shared.allow_input.load(Ordering::Relaxed),
             allow_clipboard: shared.allow_clipboard.load(Ordering::Relaxed),
             allow_files: shared.allow_files.load(Ordering::Relaxed),
+            allow_audio: shared.allow_audio.load(Ordering::Relaxed),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
             running_as_service: shared.running_as_service,
             active_desktop,
@@ -173,6 +181,7 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::Input => shared.set_allow_input(value),
                 PermissionKind::Clipboard => shared.set_allow_clipboard(value),
                 PermissionKind::Files => shared.set_allow_files(value),
+                PermissionKind::Audio => shared.set_allow_audio(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -966,6 +975,21 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+
+        let audio_req = IpcRequest::SetPermission {
+            kind: PermissionKind::Audio,
+            value: false,
+        };
+        let abytes = encode_framed_json(&audio_req, MAX_IPC_REQUEST_BYTES).expect("encode audio");
+        let adec: IpcRequest =
+            decode_framed_json(&abytes, MAX_IPC_REQUEST_BYTES).expect("decode audio");
+        match adec {
+            IpcRequest::SetPermission { kind, value } => {
+                assert_eq!(kind, PermissionKind::Audio);
+                assert!(!value);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[test]
@@ -1324,10 +1348,12 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy HostSnapshot deserializes");
         assert!(legacy.host_version.is_empty());
         assert_eq!(legacy.host_name, "WORKSTATION-01");
+        assert!(legacy.allow_audio, "legacy snapshot without allowAudio must default to true");
 
-        // Modern payload with `hostVersion` round-trips cleanly via framed IPC.
+        // Modern payload with `hostVersion` and `allowAudio: false` round-trips cleanly via framed IPC.
         let mut modern = legacy;
-        modern.host_version = "0.1.5".to_string();
+        modern.host_version = "0.1.7".to_string();
+        modern.allow_audio = false;
         let resp = IpcResponse::State {
             snapshot: Box::new(modern),
             message: None,
@@ -1337,7 +1363,8 @@ mod tests {
             decode_framed_json(&encoded, MAX_IPC_RESPONSE_BYTES).expect("decode state");
         match decoded {
             IpcResponse::State { snapshot, .. } => {
-                assert_eq!(snapshot.host_version, "0.1.5");
+                assert_eq!(snapshot.host_version, "0.1.7");
+                assert!(!snapshot.allow_audio);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

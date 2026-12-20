@@ -341,6 +341,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_audio_volume_percent() -> u8 {
+    100
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePreferences {
@@ -364,11 +368,19 @@ impl Default for UpdatePreferences {
 pub struct UiPreferences {
     #[serde(default = "default_true")]
     pub show_sandbox: bool,
+    #[serde(default)]
+    pub audio_muted: bool,
+    #[serde(default = "default_audio_volume_percent")]
+    pub audio_volume_percent: u8,
 }
 
 impl Default for UiPreferences {
     fn default() -> Self {
-        Self { show_sandbox: true }
+        Self {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     }
 }
 
@@ -829,6 +841,16 @@ pub struct SessionInfo {
     pub remote_monitors: Vec<MonitorInfo>,
     #[serde(default)]
     pub active_monitor_index: u32,
+    #[serde(default)]
+    pub audio_supported: bool,
+    #[serde(default)]
+    pub audio_allowed: bool,
+    #[serde(default)]
+    pub audio_active: bool,
+    #[serde(default)]
+    pub audio_streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_status_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

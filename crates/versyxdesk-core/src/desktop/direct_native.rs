@@ -1,15 +1,16 @@
 use crate::desktop::native_proto::{
     ClientAuthPayload, FrameDecodeScratch, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
-    MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeMessage,
-    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
-    compute_client_auth_hmac, read_native_message_or_eof, read_native_message_with_limit,
-    verify_server_auth_hmac, write_native_message,
+    MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    NativeMessage, apply_frame_update_to_rgba_with_scratch, build_client_tls_config,
+    cert_sha256_bytes, compute_client_auth_hmac, read_native_message_or_eof,
+    read_native_message_with_limit, verify_server_auth_hmac, write_native_message,
 };
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -18,6 +19,73 @@ use tokio_rustls::TlsConnector;
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 4;
 const MAX_HOST_VERSION_CHARS: usize = 32;
+const MAX_AUDIO_STATUS_MESSAGE_CHARS: usize = 160;
+
+/// Sanitize host-supplied audio status text so untrusted remote hosts cannot inject control chars.
+fn normalize_audio_status_message(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .take(MAX_AUDIO_STATUS_MESSAGE_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Lock-minimal, swappable low-latency sink for incoming `NativeAudioFrame` packets.
+/// Detached/headless sessions leave the slot empty so audio frames drop in O(1) without blocking video.
+/// Optionally gated by `(active_conn_id, expected_conn_id)` so a closing connection during `reconnect()`
+/// can never interleave stale audio packets with the replacement connection.
+#[derive(Clone, Default)]
+pub struct AudioSinkSlot {
+    inner: Arc<Mutex<Option<mpsc::Sender<NativeAudioFrame>>>>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl AudioSinkSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a connection-scoped view sharing the same sink slot that drops frames once
+    /// `active_conn_id` advances past `expected_conn_id`.
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn attach(&self, tx: mpsc::Sender<NativeAudioFrame>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(tx);
+        }
+    }
+
+    pub fn detach(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn try_push(&self, frame: NativeAudioFrame) {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return;
+        }
+        if let Ok(guard) = self.inner.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.try_send(frame);
+        }
+    }
+}
 
 fn normalize_host_version(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -42,6 +110,8 @@ pub enum DirectNativeEvent {
         host_version: Option<String>,
         monitors: Vec<MonitorInfo>,
         active_monitor: u32,
+        audio_supported: bool,
+        audio_allowed: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorsChanged {
@@ -56,6 +126,11 @@ pub enum DirectNativeEvent {
         ok: bool,
         saved_path: Option<String>,
         error: Option<String>,
+    },
+    AudioStatus {
+        allowed: bool,
+        active: bool,
+        message: Option<String>,
     },
     Error(String),
     Closed,
@@ -81,6 +156,7 @@ enum NativeOutbound {
         filename: String,
         data: Vec<u8>,
     },
+    SetAudio(bool),
     Close,
 }
 
@@ -131,6 +207,10 @@ impl DirectNativeHandle {
         let _ = self.tx.send(NativeOutbound::FileUpload { filename, data });
     }
 
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        let _ = self.tx.send(NativeOutbound::SetAudio(enabled));
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -140,12 +220,30 @@ impl DirectNativeHandle {
 pub fn connect_direct_native(
     host: HostConfig,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
+    // No audio sink is attached on this convenience entrypoint, so keep remote audio off (0% host overhead).
+    connect_direct_native_with_audio(host, false, None)
+}
+
+pub fn connect_direct_native_with_audio(
+    host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
+) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     tokio::spawn(async move {
-        if let Err(err) = run_direct_native_loop(host, ev_tx.clone(), out_rx, shutdown_rx).await {
+        if let Err(err) = run_direct_native_loop(
+            host,
+            initial_audio_enabled,
+            audio_sink,
+            ev_tx.clone(),
+            out_rx,
+            shutdown_rx,
+        )
+        .await
+        {
             let _ = ev_tx.send(DirectNativeEvent::Error(err)).await;
         }
         let _ = ev_tx.send(DirectNativeEvent::Closed).await;
@@ -162,6 +260,8 @@ pub fn connect_direct_native(
 
 async fn run_direct_native_loop(
     host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -248,6 +348,8 @@ async fn run_direct_native_loop(
             client_nonce,
             client_name: "VersyxDesk".to_string(),
             preferred_quality: 82,
+            audio_capable: true,
+            enable_audio: initial_audio_enabled,
         }),
     )
     .await?;
@@ -284,6 +386,8 @@ async fn run_direct_native_loop(
     }
 
     let init_host_version = normalize_host_version(&auth.host_version);
+    let host_audio_supported = auth.audio_supported;
+    let host_audio_allowed = auth.audio_supported && auth.audio_allowed;
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -335,6 +439,8 @@ async fn run_direct_native_loop(
             host_version: init_host_version,
             monitors: init_monitors,
             active_monitor: init_active_mon,
+            audio_supported: host_audio_supported,
+            audio_allowed: host_audio_allowed,
         })
         .await;
 
@@ -387,6 +493,13 @@ async fn run_direct_native_loop(
                             NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
                             NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
                             NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
+                            NativeOutbound::SetAudio(enabled) => {
+                                // Never send 0x27 SetAudio to legacy hosts that did not advertise audio support.
+                                if !host_audio_supported {
+                                    continue;
+                                }
+                                NativeMessage::SetAudio(enabled)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -429,7 +542,12 @@ async fn run_direct_native_loop(
                 }
             };
             let msg = match next_msg {
-                Ok(Some(m)) => m,
+                Ok(Some(m)) => {
+                    if *reader_shutdown.borrow() {
+                        return Ok::<(), String>(());
+                    }
+                    m
+                }
                 Ok(None) => return Ok::<(), String>(()),
                 Err(err) => {
                     if *reader_shutdown.borrow() {
@@ -484,6 +602,24 @@ async fn run_direct_native_loop(
                         })
                         .await;
                 }
+                NativeMessage::AudioFrame(audio_frame) => {
+                    if host_audio_supported
+                        && let Some(ref sink) = audio_sink
+                    {
+                        sink.try_push(audio_frame);
+                    }
+                }
+                NativeMessage::AudioStatus(status) => {
+                    if host_audio_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::AudioStatus {
+                                allowed: status.allowed,
+                                active: status.active,
+                                message: normalize_audio_status_message(status.message),
+                            })
+                            .await;
+                    }
+                }
                 NativeMessage::Pong(_) => {}
                 _ => {}
             }
@@ -509,10 +645,11 @@ async fn run_direct_native_loop(
             }
         }
         _ = shutdown_rx.changed() => {
-            // Allow writer_task to flush TLS close_notify cleanly before tearing down.
+            // Abort reader immediately so stale audio/video frames can never race with reconnect(),
+            // then allow writer_task to flush TLS close_notify cleanly before tearing down.
+            reader_task.abort();
             let _ = tokio::time::timeout(Duration::from_millis(300), &mut writer_task).await;
             writer_task.abort();
-            reader_task.abort();
             Ok(())
         }
     };
@@ -522,7 +659,11 @@ async fn run_direct_native_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_host_version;
+    use super::{AudioSinkSlot, normalize_audio_status_message, normalize_host_version};
+    use crate::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+    use crate::desktop::native_proto::{AudioCodec, NativeAudioFrame};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn normalize_host_version_trims_sanitizes_and_bounds() {
@@ -548,5 +689,53 @@ mod tests {
         let normalized = normalize_host_version(&long).expect("should keep bounded version");
         assert_eq!(normalized.chars().count(), 32);
         assert!(normalized.starts_with("0.1.5-"));
+    }
+
+    #[test]
+    fn normalize_audio_status_message_strips_controls_bidi_and_truncates() {
+        assert_eq!(normalize_audio_status_message(None), None);
+        assert_eq!(normalize_audio_status_message(Some("   \r\n\t ".into())), None);
+        assert_eq!(
+            normalize_audio_status_message(Some("\u{202E}\u{2066}\x07\x1b".into())),
+            None
+        );
+        assert_eq!(
+            normalize_audio_status_message(Some("  No\x07 audio\u{202E} device\r\n ".into())),
+            Some("No audio device".into())
+        );
+        let long = "a".repeat(240);
+        let bounded = normalize_audio_status_message(Some(long)).expect("bounded message");
+        assert_eq!(bounded.chars().count(), 160);
+    }
+
+    #[test]
+    fn audio_sink_slot_conn_gate_blocks_stale_connection_frames() {
+        let active_conn = Arc::new(AtomicU64::new(1));
+        let root = AudioSinkSlot::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        root.attach(tx);
+
+        let conn1 = root.scoped(active_conn.clone(), 1);
+        let conn2 = root.scoped(active_conn.clone(), 2);
+
+        let make_frame = |seq| NativeAudioFrame {
+            seq,
+            timestamp_ms: seq * 20,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: AUDIO_CHANNELS,
+            codec: AudioCodec::Opus,
+            payload: vec![1, 2, 3],
+        };
+
+        conn1.try_push(make_frame(1));
+        assert_eq!(rx.try_recv().unwrap().seq, 1);
+
+        // Advance active_conn to 2 (simulating reconnect): conn1 frames MUST be dropped immediately.
+        active_conn.store(2, Ordering::SeqCst);
+        conn1.try_push(make_frame(2));
+        assert!(rx.try_recv().is_err());
+
+        conn2.try_push(make_frame(3));
+        assert_eq!(rx.try_recv().unwrap().seq, 3);
     }
 }

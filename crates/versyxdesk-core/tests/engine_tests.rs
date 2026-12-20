@@ -1947,6 +1947,10 @@ async fn direct_native_tls_end_to_end_live_session() {
                         active_monitor: 0,
                         width: 0,
                         height: 0,
+                        audio_supported: false,
+                        audio_allowed: false,
+                        audio_sample_rate: 0,
+                        audio_channels: 0,
                     }),
                 )
                 .await
@@ -1973,6 +1977,10 @@ async fn direct_native_tls_end_to_end_live_session() {
                     active_monitor: 0,
                     width: 64,
                     height: 48,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
                 }),
             )
             .await
@@ -2171,6 +2179,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                 assert!(ok);
                 got_file_ack = true;
             }
+            DirectNativeEvent::AudioStatus { .. } => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
         }
@@ -2317,6 +2326,10 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 active_monitor: 0,
                 width: w,
                 height: h,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
             }),
         )
         .await
@@ -3892,25 +3905,48 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
     let store = ConfigStore::new_at(tmp_dir.clone());
     assert_eq!(
         store.get_ui_preferences(),
-        UiPreferences { show_sandbox: true }
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
     assert_eq!(
         store.get_sanitized_config().ui,
-        UiPreferences { show_sandbox: true }
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
 
     // 2. Disabling Windows Sandbox persists atomically and preserves the sandbox host entry
     let disabled = store.set_show_sandbox(false);
-    assert_eq!(disabled, UiPreferences { show_sandbox: false });
+    assert_eq!(
+        disabled,
+        UiPreferences {
+            show_sandbox: false,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
+    );
 
     let reloaded = ConfigStore::new_at(tmp_dir.clone());
     assert_eq!(
         reloaded.get_ui_preferences(),
-        UiPreferences { show_sandbox: false }
+        UiPreferences {
+            show_sandbox: false,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
     assert_eq!(
         reloaded.get_sanitized_config().ui,
-        UiPreferences { show_sandbox: false }
+        UiPreferences {
+            show_sandbox: false,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
     assert!(
         reloaded
@@ -3922,11 +3958,22 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
 
     // 3. Re-enabling Windows Sandbox persists across reload
     let enabled = reloaded.set_show_sandbox(true);
-    assert_eq!(enabled, UiPreferences { show_sandbox: true });
+    assert_eq!(
+        enabled,
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
+    );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
     assert_eq!(
         reloaded2.get_ui_preferences(),
-        UiPreferences { show_sandbox: true }
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
 
     // 4. Partial hydration handles missing fields and explicit `false`
@@ -3940,7 +3987,11 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
     let partial_empty_store = ConfigStore::new_at(partial_empty_dir);
     assert_eq!(
         partial_empty_store.get_ui_preferences(),
-        UiPreferences { show_sandbox: true }
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
 
     let partial_false_dir = tmp_dir.join("partial-false");
@@ -3953,7 +4004,11 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
     let partial_false_store = ConfigStore::new_at(partial_false_dir);
     assert_eq!(
         partial_false_store.get_ui_preferences(),
-        UiPreferences { show_sandbox: false }
+        UiPreferences {
+            show_sandbox: false,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
 
     // 5. Malformed `ui` field type falls back to default (`show_sandbox: true`) while preserving sibling keys
@@ -3971,7 +4026,11 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
     let malformed_ui_store = ConfigStore::new_at(malformed_ui_dir);
     assert_eq!(
         malformed_ui_store.get_ui_preferences(),
-        UiPreferences { show_sandbox: true }
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
 
@@ -3986,7 +4045,14 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             .any(|h| h.protocol == HostProtocol::Sandbox)
     );
     let restored_prefs = restore_store.set_show_sandbox(true);
-    assert_eq!(restored_prefs, UiPreferences { show_sandbox: true });
+    assert_eq!(
+        restored_prefs,
+        UiPreferences {
+            show_sandbox: true,
+            audio_muted: false,
+            audio_volume_percent: 100,
+        }
+    );
     let sandbox_count = restore_store
         .list_hosts()
         .iter()
@@ -4227,6 +4293,10 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         active_monitor: 0,
         width: 1920,
         height: 1080,
+        audio_supported: true,
+        audio_allowed: true,
+        audio_sample_rate: 48_000,
+        audio_channels: 2,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4276,6 +4346,11 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         timeline_count: 0,
         remote_monitors: Vec::new(),
         active_monitor_index: 0,
+        audio_supported: false,
+        audio_allowed: false,
+        audio_active: false,
+        audio_streaming: false,
+        audio_status_message: None,
     };
     let none_val = serde_json::to_value(&info).expect("serialize SessionInfo without hostVersion");
     assert!(
@@ -4384,6 +4459,10 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     active_monitor: 0,
                     width: 64,
                     height: 48,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
                 }),
             )
             .await
@@ -4476,6 +4555,823 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
     }
 
     session.dispose();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn native_audio_protocol_roundtrip_validation_and_compat() {
+    use versyxdesk_core::desktop::audio::{
+        AUDIO_CHANNELS, AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioEncoder,
+    };
+    use versyxdesk_core::desktop::native_proto::{
+        AudioCodec, AudioStatusPayload, AuthResultPayload, ClientAuthPayload,
+        MAX_NATIVE_AUDIO_PACKET_BYTES, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeMessage,
+        ServerHelloPayload, decode_native_payload, encode_native_payload,
+    };
+
+    // 1. Valid Opus AudioFrame round-trip
+    let mut enc = NativeAudioEncoder::new().expect("opus encoder");
+    let pcm = vec![0.15f32; AUDIO_FRAME_INTERLEAVED_SAMPLES];
+    let opus_bytes = enc.encode_frame(&pcm).expect("encode opus frame");
+    let frame = NativeAudioFrame {
+        seq: 42,
+        timestamp_ms: 840,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        channels: AUDIO_CHANNELS,
+        codec: AudioCodec::Opus,
+        payload: opus_bytes.clone(),
+    };
+    let (tag, wire) = encode_native_payload(&NativeMessage::AudioFrame(frame.clone())).unwrap();
+    assert_eq!(tag, 0x15);
+    match decode_native_payload(tag, &wire).unwrap() {
+        NativeMessage::AudioFrame(decoded) => assert_eq!(decoded, frame),
+        other => panic!("expected AudioFrame, got {other:?}"),
+    }
+
+    // 2. Reject invalid AudioFrame variants (empty, oversized, bad rate, bad channels, unknown codec)
+    let empty_frame = NativeAudioFrame {
+        payload: Vec::new(),
+        ..frame.clone()
+    };
+    assert!(encode_native_payload(&NativeMessage::AudioFrame(empty_frame)).is_err());
+
+    let oversized_frame = NativeAudioFrame {
+        payload: vec![0xAA; MAX_NATIVE_AUDIO_PACKET_BYTES + 1],
+        ..frame.clone()
+    };
+    assert!(encode_native_payload(&NativeMessage::AudioFrame(oversized_frame)).is_err());
+
+    let oversized_opus = NativeAudioFrame {
+        payload: vec![0xBB; versyxdesk_core::desktop::audio::MAX_AUDIO_OPUS_PACKET_BYTES + 1],
+        ..frame.clone()
+    };
+    assert!(encode_native_payload(&NativeMessage::AudioFrame(oversized_opus)).is_err());
+
+    let bad_rate_frame = NativeAudioFrame {
+        sample_rate: 44_100,
+        ..frame.clone()
+    };
+    assert!(encode_native_payload(&NativeMessage::AudioFrame(bad_rate_frame)).is_err());
+
+    for bad_ch in [0u8, 3u8] {
+        let bad_ch_frame = NativeAudioFrame {
+            channels: bad_ch,
+            ..frame.clone()
+        };
+        assert!(encode_native_payload(&NativeMessage::AudioFrame(bad_ch_frame)).is_err());
+        let mut bad_ch_wire = wire.clone();
+        bad_ch_wire[12] = bad_ch;
+        assert!(decode_native_payload(0x15, &bad_ch_wire).is_err());
+    }
+
+    // Decode-side oversized AudioFrame (> MAX_AUDIO_OPUS_PACKET_BYTES and > MAX_NATIVE_AUDIO_PACKET_BYTES)
+    let mut oversized_wire = wire[..14].to_vec();
+    oversized_wire.extend(std::iter::repeat_n(
+        0xCCu8,
+        versyxdesk_core::desktop::audio::MAX_AUDIO_OPUS_PACKET_BYTES + 1,
+    ));
+    assert!(decode_native_payload(0x15, &oversized_wire).is_err());
+
+    let mut corrupt_wire = wire.clone();
+    corrupt_wire[13] = 99; // unknown codec
+    assert!(decode_native_payload(0x15, &corrupt_wire).is_err());
+    assert!(decode_native_payload(0x15, &wire[..14]).is_err()); // truncated/empty payload
+
+    // 3. AudioStatus & SetAudio round-trips + bounds checks
+    let status = AudioStatusPayload {
+        allowed: false,
+        active: false,
+        message: Some("Blocked on host".into()),
+    };
+    let (stag, swire) = encode_native_payload(&NativeMessage::AudioStatus(status.clone())).unwrap();
+    assert_eq!(stag, 0x16);
+    match decode_native_payload(stag, &swire).unwrap() {
+        NativeMessage::AudioStatus(decoded) => assert_eq!(decoded, status),
+        other => panic!("expected AudioStatus, got {other:?}"),
+    }
+    let oversized_status_json = vec![b' '; versyxdesk_core::desktop::native_proto::MAX_PREAUTH_PACKET_BYTES + 1];
+    assert!(decode_native_payload(0x16, &oversized_status_json).is_err());
+
+    let (ctag, cwire) = encode_native_payload(&NativeMessage::SetAudio(true)).unwrap();
+    assert_eq!(ctag, 0x27);
+    assert!(matches!(
+        decode_native_payload(ctag, &cwire).unwrap(),
+        NativeMessage::SetAudio(true)
+    ));
+    assert!(decode_native_payload(0x27, &[]).is_err());
+    assert!(decode_native_payload(0x27, &[1, 0]).is_err()); // strict 1-byte check
+
+    // 4. Backward compatibility: legacy 0.1.6 ClientAuth/AuthResult deserialize cleanly
+    let legacy_client: ClientAuthPayload = serde_json::from_value(json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "VersyxDesk",
+        "preferredQuality": 82
+    }))
+    .unwrap();
+    assert!(!legacy_client.audio_capable);
+    assert!(!legacy_client.enable_audio);
+
+    let legacy_auth: AuthResultPayload = serde_json::from_value(json!({
+        "ok": true,
+        "message": "Authenticated",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "OldHost",
+        "hostVersion": "0.1.6",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080
+    }))
+    .unwrap();
+    assert!(!legacy_auth.audio_supported);
+    assert!(!legacy_auth.audio_allowed);
+
+    // 5. Pre-auth ServerHelloPayload MUST NOT leak audio capability fields
+    let hello = ServerHelloPayload {
+        version: NATIVE_PROTOCOL_VERSION,
+        host_name: String::new(),
+        nonce: [0x11; 32],
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+    };
+    let hello_json = serde_json::to_value(&hello).unwrap();
+    assert!(hello_json.get("audioSupported").is_none());
+    assert!(hello_json.get("audioAllowed").is_none());
+}
+
+#[test]
+fn config_store_audio_defaults_and_ui_volume_clamping() {
+    use versyxdesk_core::store::config::UpsertHostInput;
+    use versyxdesk_core::types::HostProtocol;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-audio-cfg-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Clamp out-of-range volume persisted in JSON
+    std::fs::write(
+        tmp_dir.join("config.json"),
+        json!({ "ui": { "showSandbox": true, "audioMuted": true, "audioVolumePercent": 240 } })
+            .to_string(),
+    )
+    .unwrap();
+
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    let prefs = store.get_ui_preferences();
+    assert!(prefs.audio_muted);
+    assert_eq!(prefs.audio_volume_percent, 100);
+
+    let updated = store.set_audio_volume_percent(65);
+    assert_eq!(updated.audio_volume_percent, 65);
+    let updated = store.set_audio_muted(false);
+    assert!(!updated.audio_muted);
+    assert_eq!(updated.audio_volume_percent, 65);
+
+    // Verify atomic persistence across ConfigStore reload
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    let reloaded_prefs = reloaded.get_ui_preferences();
+    assert!(!reloaded_prefs.audio_muted);
+    assert_eq!(reloaded_prefs.audio_volume_percent, 65);
+
+    // Newly added Native hosts default enable_audio = true; RDP defaults false
+    let native_host = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "My Native PC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.50".into(),
+        port: Some(4685),
+        username: None,
+        password: Some("VXD-DEMO-1111-2222-3333".into()),
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+    });
+    assert_eq!(native_host.enable_audio, Some(true));
+
+    let rdp_host = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "My RDP PC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "192.0.2.51".into(),
+        port: Some(3389),
+        username: Some("demo".into()),
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+    });
+    assert_eq!(rdp_host.enable_audio, Some(false));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::audio::{
+        AUDIO_CHANNELS, AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioDecoder,
+        NativeAudioEncoder,
+    };
+    use versyxdesk_core::desktop::direct_native::{
+        AudioSinkSlot, DirectNativeEvent, connect_direct_native_with_audio,
+    };
+    use versyxdesk_core::desktop::native_proto::{
+        AudioCodec, AudioStatusPayload, AuthResultPayload, NATIVE_PROTOCOL_VERSION,
+        NativeAudioFrame, NativeMessage, ServerHelloPayload, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message_or_eof, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-audio-loopback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+    let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-AUD1-AUD2-AUD3".to_string();
+
+    // Connection 1: modern audio-capable host; Connection 2: legacy 0.1.6 host without audio support.
+    let server_secret = secret.clone();
+    let (legacy_saw_set_audio_tx, legacy_saw_set_audio_rx) = tokio::sync::oneshot::channel::<bool>();
+    let mut legacy_saw_set_audio_tx = Some(legacy_saw_set_audio_tx);
+    let server_task = tokio::spawn(async move {
+        for conn_idx in 0..2usize {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (r, mut w) = tokio::io::split(tls);
+            let mut reader = BufReader::new(r);
+
+            let nonce = [0x33u8 + conn_idx as u8; 32];
+            write_native_message(
+                &mut w,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let auth = match read_native_message_or_eof(&mut reader).await.unwrap().unwrap() {
+                NativeMessage::ClientAuth(a) => a,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert!(verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256
+            ));
+            assert!(auth.audio_capable);
+
+            let server_hmac =
+                compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            let modern = conn_idx == 0;
+            write_native_message(
+                &mut w,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: if modern { "AudioHost" } else { "LegacyHost" }.into(),
+                    host_version: if modern { "0.1.7" } else { "0.1.6" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1 (Primary)".into(),
+                        width: 64,
+                        height: 48,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: modern,
+                    audio_allowed: modern,
+                    audio_sample_rate: if modern { AUDIO_SAMPLE_RATE } else { 0 },
+                    audio_channels: if modern { AUDIO_CHANNELS } else { 0 },
+                }),
+            )
+            .await
+            .unwrap();
+
+            if modern {
+                assert!(auth.enable_audio);
+                // Stream one real Opus frame right after AuthResult
+                let mut enc = NativeAudioEncoder::new().unwrap();
+                let mut pcm = vec![0.0f32; AUDIO_FRAME_INTERLEAVED_SAMPLES];
+                for i in 0..(AUDIO_FRAME_INTERLEAVED_SAMPLES / 2) {
+                    let s = ((i as f32) * 0.1).sin() * 0.4;
+                    pcm[i * 2] = s;
+                    pcm[i * 2 + 1] = s;
+                }
+                let opus_payload = enc.encode_frame(&pcm).unwrap();
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::AudioFrame(NativeAudioFrame {
+                        seq: 1,
+                        timestamp_ms: 20,
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                        channels: AUDIO_CHANNELS,
+                        codec: AudioCodec::Opus,
+                        payload: opus_payload,
+                    }),
+                )
+                .await
+                .unwrap();
+
+                // Wait for client SetAudio(false), then broadcast AudioStatus(allowed: false)
+                while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+                    match msg {
+                        NativeMessage::SetAudio(false) => {
+                            write_native_message(
+                                &mut w,
+                                &NativeMessage::AudioStatus(AudioStatusPayload {
+                                    allowed: false,
+                                    active: false,
+                                    message: Some("Host muted audio".into()),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        NativeMessage::Ping(seq) => {
+                            let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                // Legacy host MUST NEVER receive SetAudio even when client toggles it
+                let mut saw_set_audio = false;
+                while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+                    match msg {
+                        NativeMessage::SetAudio(_) => saw_set_audio = true,
+                        NativeMessage::Ping(seq) => {
+                            let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(tx) = legacy_saw_set_audio_tx.take() {
+                    let _ = tx.send(saw_set_audio);
+                }
+            }
+        }
+    });
+
+    let make_host = || HostConfig {
+        id: "audio-test-host".into(),
+        name: "AudioTest".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(true),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Part A: Modern host streams Opus frame on dedicated sink and processes SetAudio + AudioStatus
+    let sink = AudioSinkSlot::new();
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(8);
+    sink.attach(audio_tx);
+    let (handle, mut ev_rx) = connect_direct_native_with_audio(make_host(), true, Some(sink));
+
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ready {
+        DirectNativeEvent::Ready {
+            audio_supported,
+            audio_allowed,
+            ..
+        } => {
+            assert!(audio_supported);
+            assert!(audio_allowed);
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+
+    let got_audio = tokio::time::timeout(std::time::Duration::from_secs(5), audio_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_audio.seq, 1);
+    let mut dec = NativeAudioDecoder::new().unwrap();
+    let mut decoded_pcm = Vec::new();
+    assert_eq!(
+        dec.decode_frame(&got_audio.payload, &mut decoded_pcm).unwrap(),
+        AUDIO_FRAME_INTERLEAVED_SAMPLES / 2
+    );
+
+    handle.set_audio_enabled(false);
+    let status_ev = tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match status_ev {
+        DirectNativeEvent::AudioStatus {
+            allowed,
+            active,
+            message,
+        } => {
+            assert!(!allowed);
+            assert!(!active);
+            assert_eq!(message.as_deref(), Some("Host muted audio"));
+        }
+        other => panic!("expected AudioStatus, got {other:?}"),
+    }
+    handle.close();
+
+    // Part B: Legacy host ignores/never receives SetAudio
+    let (legacy_handle, mut legacy_ev_rx) =
+        connect_direct_native_with_audio(make_host(), true, None);
+    let legacy_ready = tokio::time::timeout(std::time::Duration::from_secs(5), legacy_ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match legacy_ready {
+        DirectNativeEvent::Ready {
+            audio_supported,
+            audio_allowed,
+            ..
+        } => {
+            assert!(!audio_supported);
+            assert!(!audio_allowed);
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    legacy_handle.set_audio_enabled(true);
+    legacy_handle.set_audio_enabled(false);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    legacy_handle.close();
+
+    let legacy_saw_set_audio =
+        tokio::time::timeout(std::time::Duration::from_secs(5), legacy_saw_set_audio_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        !legacy_saw_set_audio,
+        "client must never send 0x27 SetAudio to a legacy host without audio_supported"
+    );
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::audio::{
+        AUDIO_CHANNELS, AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_SAMPLE_RATE, NativeAudioEncoder,
+    };
+    use versyxdesk_core::desktop::native_proto::{
+        AudioCodec, AudioStatusPayload, AuthResultPayload, NATIVE_PROTOCOL_VERSION,
+        NativeAudioFrame, NativeMessage, ServerHelloPayload, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message_or_eof, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-sess-audio-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+    let tls_cfg = build_server_tls_config(cert_der, key_der).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-SESS-AUD1-AUD2".to_string();
+
+    // Conn 0: modern host (audio_supported = true);
+    // Conn 1: legacy host (audio_supported = false);
+    // Conn 2: upgraded modern host (verifies reconnect() -> attach_audio_sink() recovers audio).
+    let server_secret = secret.clone();
+    let server_task = tokio::spawn(async move {
+        for conn_idx in 0..3usize {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (r, mut w) = tokio::io::split(tls);
+            let mut reader = BufReader::new(r);
+
+            let nonce = [0x61u8 + conn_idx as u8; 32];
+            write_native_message(
+                &mut w,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let auth = match read_native_message_or_eof(&mut reader).await.unwrap().unwrap() {
+                NativeMessage::ClientAuth(a) => a,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert!(verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256
+            ));
+
+            let modern = conn_idx != 1;
+            let server_hmac =
+                compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut w,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "SessAudioHost".into(),
+                    host_version: if modern { "0.1.7" } else { "0.1.6" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1 (Primary)".into(),
+                        width: 64,
+                        height: 48,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: modern,
+                    audio_allowed: modern,
+                    audio_sample_rate: if modern { AUDIO_SAMPLE_RATE } else { 0 },
+                    audio_channels: if modern { AUDIO_CHANNELS } else { 0 },
+                }),
+            )
+            .await
+            .unwrap();
+
+            if modern {
+                while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+                    match msg {
+                        NativeMessage::SetAudio(true) => {
+                            let mut enc = NativeAudioEncoder::new().unwrap();
+                            let payload = enc
+                                .encode_frame(&vec![0.25f32; AUDIO_FRAME_INTERLEAVED_SAMPLES])
+                                .unwrap();
+                            write_native_message(
+                                &mut w,
+                                &NativeMessage::AudioStatus(AudioStatusPayload {
+                                    allowed: true,
+                                    active: true,
+                                    message: None,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                            write_native_message(
+                                &mut w,
+                                &NativeMessage::AudioFrame(NativeAudioFrame {
+                                    seq: 7,
+                                    timestamp_ms: 140,
+                                    sample_rate: AUDIO_SAMPLE_RATE,
+                                    channels: AUDIO_CHANNELS,
+                                    codec: AudioCodec::Opus,
+                                    payload,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        NativeMessage::SetAudio(false) => {
+                            write_native_message(
+                                &mut w,
+                                &NativeMessage::AudioStatus(AudioStatusPayload {
+                                    allowed: true,
+                                    active: false,
+                                    message: Some("Client muted".into()),
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        NativeMessage::Ping(seq) => {
+                            let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+                    if let NativeMessage::Ping(seq) = msg {
+                        let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let host = HostConfig {
+        id: "sess-audio-host".into(),
+        name: "SessAudioHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(true),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = DesktopSession::new(host, Some(64), Some(48));
+
+    // Wait for initial modern Ready (headless by default: audio_streaming == false)
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected {
+            assert!(info.audio_supported);
+            assert!(info.audio_allowed);
+            assert!(!info.audio_active, "Ready must not speculatively mark audio_active before AudioStatus");
+            assert!(!info.audio_streaming);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Attach audio sink + enable streaming -> receives real AudioFrame & active AudioStatus
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    session.attach_audio_sink(tx, true);
+    assert!(session.is_audio_streaming());
+
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.seq, 7);
+
+    let deadline_active = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if session.get_info().audio_active {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_active);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // Detach audio sink -> stops streaming & host updates audio_active to false
+    session.detach_audio_sink();
+    assert!(!session.is_audio_streaming());
+    let deadline_inactive = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let info = session.get_info();
+        if !info.audio_active && info.audio_status_message.as_deref() == Some("Client muted") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_inactive);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // Reconnect onto Conn 1 (legacy 0.1.6 host without audio support)
+    session.reconnect();
+    let mid = session.get_info();
+    assert!(!mid.audio_supported);
+    assert!(!mid.audio_allowed);
+    assert!(!mid.audio_active);
+    assert!(mid.audio_status_message.is_none());
+
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected {
+            assert!(!info.audio_supported);
+            assert!(!info.audio_allowed);
+            assert!(!info.audio_streaming);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline2);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Attempting to enable audio on a connected legacy host MUST clamp audio_streaming to false
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(4);
+    session.attach_audio_sink(tx2, true);
+    assert!(!session.is_audio_streaming());
+    assert!(!session.get_info().audio_streaming);
+
+    // Reconnect onto Conn 2 (upgraded modern 0.1.7 host): reconnect() clears legacy clamp BEFORE
+    // attach_audio_sink(true), so queued SetAudio(true) resumes streaming cleanly!
+    session.reconnect();
+    let (tx_upgraded, mut rx_upgraded) = tokio::sync::mpsc::channel(8);
+    session.attach_audio_sink(tx_upgraded, true);
+    assert!(session.is_audio_streaming());
+
+    let frame_upgraded = tokio::time::timeout(std::time::Duration::from_secs(5), rx_upgraded.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame_upgraded.seq, 7);
+
+    // Dispose detaches sink and rejects subsequent attach/set calls
+    session.dispose();
+    let (tx3, _rx3) = tokio::sync::mpsc::channel(4);
+    session.attach_audio_sink(tx3, true);
+    assert!(!session.is_audio_streaming());
+
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -3,7 +3,7 @@
 This document is the primary engineering contract for AI coding agents (Claude Code, Codex, Antigravity, OpenCode, Cursor, etc.) and human contributors working on **VersyxDesk** — the native Rust Windows remote desktop & AI co-pilot workbench by **Versyx Digital**.
 
 > **Using an AI agent to *operate* a remote Windows PC through a running VersyxDesk instance?** Read [docs/AGENT-API.md](docs/AGENT-API.md).
-> **Deep dives:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) · [docs/UI-GUIDE.md](docs/UI-GUIDE.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
+> **Deep dives:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) · [docs/UI-GUIDE.md](docs/UI-GUIDE.md) · [docs/ROADMAP.md](docs/ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 
@@ -28,13 +28,14 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   ├── AGENT-API.md                   # MCP server (16 tools), REST API, WebSockets, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
+│   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
 │   └── assets/                        # Sanitized documentation screenshots & app logo
 └── crates/
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # native_proto, direct_native, direct_rdp, direct_vnc,
-    │   │   │                          # sandbox, framebuffer, canvas, keysyms, protocol,
+    │   │   ├── desktop/               # audio (Opus/PCM), native_proto, direct_native, direct_rdp,
+    │   │   │                          # direct_vnc, sandbox, framebuffer, canvas, keysyms, protocol,
     │   │   │                          # visual_diff, guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
     │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (16 tools)
@@ -44,12 +45,13 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
-    │   └── src/                       # main, assets, capture (DXGI+GDI), input (SendInput),
-    │                                  # clipboard, desktop_switch, service, ipc, tray, ui, update_ui
+    │   └── src/                       # main, assets, audio (WASAPI loopback), capture (DXGI+GDI),
+    │                                  # input (SendInput), clipboard, desktop_switch, service, ipc,
+    │                                  # tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
-        └── src/                       # main, assets, state, theme, topbar, viewport, launcher,
-                                       # host_modal, update_modal, color_picker, markdown, mermaid,
-                                       # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
+        └── src/                       # main, assets, audio (cpal), state, theme, topbar, viewport,
+                                       # launcher, host_modal, update_modal, color_picker, markdown,
+                                       # mermaid, sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
 ```
 
 ---
@@ -141,6 +143,7 @@ These invariants were established from real bugs discovered during live Windows 
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` passes with **0 warnings**.
 - [ ] If touching GPUI UI, scaling, keyboard focus, Markdown/Mermaid rendering, or host card: launch `versyxdesk` / `versyxdesk-host` in an isolated temp data dir and visually verify against the built-in Windows 11 Sandbox (check `Fit`/`Fill`/`1:1`, zero console/RefCell errors, and responsive layout).
 - [ ] If touching `mcp/mod.rs` or `server/`: verify `/api/health` and `POST /mcp` (`initialize`, `tools/list`, `tools/call`).
+- [ ] **Roadmap tracking (`docs/ROADMAP.md`):** When `docs/ROADMAP.md` is present, consult it when scoping feature work and update item status checkboxes (`[ ]` → `[~]` → `[x]` with the target/shipped version) as roadmap items are planned, implemented, or released.
 - [ ] **Branching & release flow:** Develop features/fixes on `develop`, bump `[workspace.package].version` in `Cargo.toml` when preparing a release, and merge `develop` → `main` via PR (triggers `.github/workflows/release.yml`). See `.agents/skills/release-versyxdesk/SKILL.md` for the full release runbook.
 - [ ] **Clean borderless screenshots:** When capturing GPUI documentation screenshots (`docs/assets/`), use client-area bounds (`GetClientRect` + `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`) or `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` — never raw `GetWindowRect`, which captures Windows 11's invisible `8px` L/R/B DWM shadow border as black padding. See `.agents/skills/capture-docs-screenshots/SKILL.md`.
 - [ ] For **docs-only** commits merged directly to `main`, include `[skip ci]` in the merge/head commit message if you want to avoid triggering a release build in `.github/workflows/release.yml`.

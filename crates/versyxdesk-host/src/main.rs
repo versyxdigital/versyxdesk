@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod audio;
 mod capture;
 mod clipboard;
 mod desktop_switch;
@@ -26,22 +27,24 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
+use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AuthResultPayload, FileTransferAckPayload, MAX_PREAUTH_PACKET_BYTES, MonitorsChangedPayload,
-    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage,
-    ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
-    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message_or_eof,
-    read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
-    write_native_message,
+    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, FileTransferAckPayload,
+    MAX_PREAUTH_PACKET_BYTES,
+    MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    NativeFrameUpdate, NativeMessage, ServerHelloPayload, build_server_tls_config,
+    cert_sha256_bytes, compute_server_auth_hmac, encode_dirty_tile_from_rgba,
+    load_or_generate_host_cert, read_native_message_or_eof, read_native_message_with_limit,
+    sanitize_native_filename, verify_client_auth_hmac, write_native_message,
 };
 use versyxdesk_core::store::config::restrict_path_to_owner;
 use versyxdesk_core::types::MonitorInfo;
@@ -55,6 +58,10 @@ const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
 const CLIENT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostAgentConfig {
@@ -64,6 +71,8 @@ struct HostAgentConfig {
     fps: u32,
     #[serde(default)]
     transfers_dir: Option<String>,
+    #[serde(default = "default_true")]
+    allow_audio: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +94,7 @@ struct CliArgs {
     reset_token: bool,
     headless: bool,
     minimized: bool,
+    no_audio: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -118,6 +128,7 @@ where
         reset_token: false,
         headless: false,
         minimized: false,
+        no_audio: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -170,6 +181,7 @@ where
             "--reset-token" => out.reset_token = true,
             "--headless" => out.headless = true,
             "--minimized" | "--tray" => out.minimized = true,
+            "--no-audio" => out.no_audio = true,
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
             "--install-service" => out.install_service = true,
@@ -268,6 +280,9 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
     if cli.minimized {
         out.push(OsString::from("--minimized"));
     }
+    if cli.no_audio {
+        out.push(OsString::from("--no-audio"));
+    }
     out
 }
 
@@ -290,6 +305,7 @@ OPTIONS:
   --data-dir <PATH>       Override host config/cert/log directory (default: %LOCALAPPDATA%\VersyxDesk-Host)
   --transfers-dir <PATH>  Directory where incoming uploaded files are saved
   --minimized, --tray     Start minimized to the Windows system tray
+  --no-audio              Start with remote system audio streaming disabled
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
   --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
   --uninstall-service     Stop & remove the SYSTEM Windows Service
@@ -419,6 +435,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 token: String::new(),
                 fps: 60,
                 transfers_dir: None,
+                allow_audio: true,
             })
     } else {
         HostAgentConfig {
@@ -427,6 +444,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             token: String::new(),
             fps: 60,
             transfers_dir: None,
+            allow_audio: true,
         }
     };
 
@@ -598,6 +616,10 @@ pub struct SharedHostState {
     input: InputThreadHandle,
     clipboard: HostClipboardSync,
     clipboard_tx: broadcast::Sender<String>,
+    pub audio_tx: broadcast::Sender<Arc<NativeAudioFrame>>,
+    pub audio_status_tx: watch::Sender<AudioStatusPayload>,
+    pub audio_listeners: Arc<AtomicU64>,
+    pub audio_wake: Arc<(Mutex<()>, Condvar)>,
     active_clients: AtomicU64,
     next_client_id: AtomicU64,
     connected_clients: Mutex<Vec<ConnectedClientInfo>>,
@@ -609,6 +631,7 @@ pub struct SharedHostState {
     pub allow_input: AtomicBool,
     pub allow_clipboard: AtomicBool,
     pub allow_files: AtomicBool,
+    pub allow_audio: Arc<AtomicBool>,
     pub pause_screen: AtomicBool,
 
     disconnect_tx: broadcast::Sender<()>,
@@ -667,6 +690,58 @@ impl SharedHostState {
         self.allow_files.store(allow, Ordering::SeqCst);
     }
 
+    pub fn wake_audio_capture(&self) {
+        let (lock, cvar) = &*self.audio_wake;
+        let _guard = lock.lock();
+        cvar.notify_all();
+    }
+
+    pub fn set_allow_audio(&self, allow: bool) {
+        // Update `allow_audio` inside `audio_status_tx`'s internal lock so `publish_audio_capture_status`
+        // can never overwrite a fresh toggle with a stale `allowed` value (eliminating TOCTOU).
+        self.audio_status_tx.send_if_modified(|cur| {
+            self.allow_audio.store(allow, Ordering::SeqCst);
+            let next = AudioStatusPayload {
+                allowed: allow,
+                active: allow && cur.active,
+                message: if allow {
+                    None
+                } else {
+                    Some("System audio blocked on host".into())
+                },
+            };
+            if *cur == next {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        });
+        self.wake_audio_capture();
+    }
+
+    pub fn publish_audio_capture_status(&self, active: bool, message: Option<String>) {
+        // Read `allow_audio` inside `audio_status_tx`'s lock so status strictly mirrors permission state.
+        self.audio_status_tx.send_if_modified(|cur| {
+            let allowed = self.allow_audio.load(Ordering::Acquire);
+            let next = AudioStatusPayload {
+                allowed,
+                active: allowed && active,
+                message: if allowed {
+                    message.clone()
+                } else {
+                    Some("System audio blocked on host".into())
+                },
+            };
+            if *cur == next {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        });
+    }
+
     pub fn set_pause_screen(&self, paused: bool) {
         self.pause_screen.store(paused, Ordering::SeqCst);
     }
@@ -709,7 +784,189 @@ impl SharedHostState {
         tracing::info!("Shutting down VersyxDesk Native Host...");
         let _ = self.disconnect_tx.send(());
         let _ = self.shutdown_tx.send(true);
+        self.wake_audio_capture();
         self.input.release_all();
+    }
+}
+
+const AUDIO_LISTENER_IDLE: u8 = 0;
+const AUDIO_LISTENER_LISTENING: u8 = 1;
+const AUDIO_LISTENER_CLOSED: u8 = 2;
+
+/// Idempotent 3-state (`IDLE` / `LISTENING` / `CLOSED`) RAII tracker for a client's audio subscription.
+/// Guarantees `audio_listeners` returns cleanly to zero on disconnect, abort, or panic, and once
+/// `close()` runs no late `SetAudio(true)` from a racing reader task can re-wake WASAPI capture.
+struct AudioListenerGuard {
+    audio_listeners: Arc<AtomicU64>,
+    audio_wake: Arc<(Mutex<()>, Condvar)>,
+    state: AtomicU8,
+}
+
+impl AudioListenerGuard {
+    fn new(audio_listeners: Arc<AtomicU64>, audio_wake: Arc<(Mutex<()>, Condvar)>) -> Self {
+        Self {
+            audio_listeners,
+            audio_wake,
+            state: AtomicU8::new(AUDIO_LISTENER_IDLE),
+        }
+    }
+
+    fn is_listening(&self) -> bool {
+        self.state.load(Ordering::Acquire) == AUDIO_LISTENER_LISTENING
+    }
+
+    fn notify_wake(&self) {
+        let (lock, cvar) = &*self.audio_wake;
+        let _guard = lock.lock();
+        cvar.notify_all();
+    }
+
+    fn decrement_saturating(&self) {
+        let mut cur = self.audio_listeners.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.audio_listeners.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn set_listening(&self, enabled: bool) {
+        if enabled {
+            if self
+                .state
+                .compare_exchange(
+                    AUDIO_LISTENER_IDLE,
+                    AUDIO_LISTENER_LISTENING,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                self.audio_listeners.fetch_add(1, Ordering::SeqCst);
+                self.notify_wake();
+            }
+        } else if self
+            .state
+            .compare_exchange(
+                AUDIO_LISTENER_LISTENING,
+                AUDIO_LISTENER_IDLE,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.decrement_saturating();
+            self.notify_wake();
+        }
+    }
+
+    fn close(&self) {
+        let prev = self.state.swap(AUDIO_LISTENER_CLOSED, Ordering::SeqCst);
+        if prev == AUDIO_LISTENER_LISTENING {
+            self.decrement_saturating();
+            self.notify_wake();
+        }
+    }
+}
+
+impl Drop for AudioListenerGuard {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn effective_client_audio_status(
+    raw: &AudioStatusPayload,
+    listening: bool,
+) -> AudioStatusPayload {
+    AudioStatusPayload {
+        allowed: raw.allowed,
+        active: raw.active && listening,
+        message: if raw.allowed {
+            if listening { raw.message.clone() } else { None }
+        } else {
+            raw.message.clone()
+        },
+    }
+}
+
+/// Per-client async subscriber forwarding shared Opus audio frames and coalesced `AudioStatus`
+/// transitions cleanly without dropping status updates on `ctrl_tx` backpressure.
+#[allow(clippy::too_many_arguments)]
+async fn run_client_audio_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    audio_out_tx: mpsc::Sender<NativeMessage>,
+    allow_audio: Arc<AtomicBool>,
+    guard: Arc<AudioListenerGuard>,
+    client_notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut audio_rx: broadcast::Receiver<Arc<NativeAudioFrame>>,
+    mut status_rx: watch::Receiver<AudioStatusPayload>,
+) {
+    let mut last_sent_status: Option<AudioStatusPayload> = None;
+    // Always enqueue an initial effective status snapshot so reconnecting or newly connecting
+    // clients immediately see current host audio state (e.g. headless no-device or host-blocked).
+    let initial_raw = status_rx.borrow_and_update().clone();
+    let mut pending_status: Option<AudioStatusPayload> =
+        Some(effective_client_audio_status(&initial_raw, guard.is_listening()));
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            permit = ctrl_tx.reserve(), if pending_status.is_some() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(status) = pending_status.take() {
+                            last_sent_status = Some(status.clone());
+                            permit.send(NativeMessage::AudioStatus(status));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            res = status_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                let raw = status_rx.borrow_and_update().clone();
+                let eff = effective_client_audio_status(&raw, guard.is_listening());
+                if last_sent_status.as_ref() != Some(&eff) {
+                    pending_status = Some(eff);
+                } else {
+                    pending_status = None;
+                }
+            }
+            _ = client_notify.notified() => {
+                let raw = status_rx.borrow_and_update().clone();
+                let eff = effective_client_audio_status(&raw, guard.is_listening());
+                if last_sent_status.as_ref() != Some(&eff) {
+                    pending_status = Some(eff);
+                } else {
+                    pending_status = None;
+                }
+            }
+            res = audio_rx.recv() => {
+                match res {
+                    Ok(frame) => {
+                        if guard.is_listening() && allow_audio.load(Ordering::Relaxed) {
+                            let _ = audio_out_tx.try_send(NativeMessage::AudioFrame((*frame).clone()));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
     }
 }
 
@@ -1053,6 +1310,16 @@ fn main() -> anyhow::Result<()> {
         println!("  Access Token   : {}", cfg.token);
         println!("  TLS SHA-256    : {cert_fp}");
         println!("  Target FPS     : {} fps  (TLS 1.3 + GPU Dirty-Rects)", cfg.fps);
+        println!(
+            "  System Audio   : {}",
+            if cfg.allow_audio && !cli.no_audio {
+                "Allowed (48 kHz Stereo Opus)"
+            } else if cli.no_audio {
+                "Blocked (--no-audio)"
+            } else {
+                "Blocked (host.json)"
+            }
+        );
         println!("  Transfers Dir  : {}", transfers_dir.display());
         println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
         println!("  Monitors ({})   :", monitors.len());
@@ -1081,7 +1348,18 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    let initial_allow_audio = cfg.allow_audio && !cli.no_audio;
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
+    let (audio_tx, _) = broadcast::channel::<Arc<NativeAudioFrame>>(16);
+    let (audio_status_tx, _) = watch::channel(AudioStatusPayload {
+        allowed: initial_allow_audio,
+        active: false,
+        message: if initial_allow_audio {
+            None
+        } else {
+            Some("System audio blocked on host".into())
+        },
+    });
     let (disconnect_tx, _) = broadcast::channel::<()>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -1106,6 +1384,10 @@ fn main() -> anyhow::Result<()> {
         input: InputThreadHandle::spawn(running_as_service),
         clipboard: HostClipboardSync::new(),
         clipboard_tx,
+        audio_tx,
+        audio_status_tx,
+        audio_listeners: Arc::new(AtomicU64::new(0)),
+        audio_wake: Arc::new((Mutex::new(()), Condvar::new())),
         active_clients: AtomicU64::new(0),
         next_client_id: AtomicU64::new(1),
         connected_clients: Mutex::new(Vec::new()),
@@ -1115,6 +1397,7 @@ fn main() -> anyhow::Result<()> {
         allow_input: AtomicBool::new(true),
         allow_clipboard: AtomicBool::new(true),
         allow_files: AtomicBool::new(true),
+        allow_audio: Arc::new(AtomicBool::new(initial_allow_audio)),
         pause_screen: AtomicBool::new(false),
         disconnect_tx,
         shutdown_tx,
@@ -1126,6 +1409,9 @@ fn main() -> anyhow::Result<()> {
     if cli.session_worker {
         ipc::spawn_ipc_server(shared.clone(), shutdown_rx.clone());
     }
+
+    // Single shared WASAPI loopback capture thread (sleeps at 0.0% CPU when idle or blocked)
+    audio::spawn_host_audio_thread(shared.clone(), shutdown_rx.clone());
 
     // Single shared blocking clipboard watcher so multiple clients all receive local clipboard
     // updates without racing `poll_local_change()` and without calling Win32 OpenClipboard on Tokio.
@@ -1214,6 +1500,37 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct NegotiatedClientAudio {
+    capable: bool,
+    rx: Option<broadcast::Receiver<Arc<NativeAudioFrame>>>,
+    status_rx: Option<watch::Receiver<AudioStatusPayload>>,
+}
+
+/// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
+/// backward compatibility with legacy `<= v0.1.6` clients (`audio_capable == false`):
+/// - Legacy clients NEVER subscribe to `audio_tx` / `audio_status_tx` and NEVER wake WASAPI.
+/// - Capable clients subscribe BEFORE waking WASAPI via `set_listening(true)` so early status
+///   updates cannot be missed.
+fn negotiate_client_audio(
+    client_auth: &ClientAuthPayload,
+    host_audio_supported: bool,
+    audio_tx: &broadcast::Sender<Arc<NativeAudioFrame>>,
+    audio_status_tx: &watch::Sender<AudioStatusPayload>,
+    audio_listener_guard: &AudioListenerGuard,
+) -> NegotiatedClientAudio {
+    let capable = client_auth.audio_capable && host_audio_supported;
+    let rx = capable.then(|| audio_tx.subscribe());
+    let status_rx = capable.then(|| audio_status_tx.subscribe());
+    if capable && client_auth.enable_audio {
+        audio_listener_guard.set_listening(true);
+    }
+    NegotiatedClientAudio {
+        capable,
+        rx,
+        status_rx,
+    }
+}
+
 async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
@@ -1289,6 +1606,10 @@ async fn handle_client(
                 active_monitor: 0,
                 width: 0,
                 height: 0,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
             }),
         )
         .await;
@@ -1321,6 +1642,10 @@ async fn handle_client(
                 active_monitor: 0,
                 width: 0,
                 height: 0,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
             }),
         )
         .await;
@@ -1347,6 +1672,10 @@ async fn handle_client(
                     active_monitor: 0,
                     width: 0,
                     height: 0,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
                 }),
             )
             .await;
@@ -1366,6 +1695,7 @@ async fn handle_client(
         &nonce,
         &client_auth.client_nonce,
     );
+    let host_audio_supported = cfg!(target_os = "windows");
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -1378,9 +1708,38 @@ async fn handle_client(
             active_monitor: initial_mon.info.index,
             width: initial_mon.info.width,
             height: initial_mon.info.height,
+            audio_supported: host_audio_supported,
+            audio_allowed: host_audio_supported && shared.allow_audio.load(Ordering::Acquire),
+            audio_sample_rate: if host_audio_supported {
+                AUDIO_SAMPLE_RATE
+            } else {
+                0
+            },
+            audio_channels: if host_audio_supported {
+                AUDIO_CHANNELS
+            } else {
+                0
+            },
         }),
     )
     .await?;
+
+    let audio_listener_guard = Arc::new(AudioListenerGuard::new(
+        shared.audio_listeners.clone(),
+        shared.audio_wake.clone(),
+    ));
+    let client_audio_notify = Arc::new(Notify::new());
+    let NegotiatedClientAudio {
+        capable: client_audio_capable,
+        rx: client_audio_rx,
+        status_rx: client_audio_status_rx,
+    } = negotiate_client_audio(
+        &client_auth,
+        host_audio_supported,
+        &shared.audio_tx,
+        &shared.audio_status_tx,
+        &audio_listener_guard,
+    );
 
     let quality = client_auth.preferred_quality.clamp(40, 95);
     let client_id = shared.next_client_id.fetch_add(1, Ordering::SeqCst);
@@ -1399,8 +1758,9 @@ async fn handle_client(
         "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
     );
 
-    // Dual priority outbound queues: high-priority control packets never stall behind video frames!
+    // 3-tier priority outbound queues: control > audio > video so 4K frames never stall audio or keepalives!
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
+    let (audio_out_tx, mut audio_out_rx) = mpsc::channel::<NativeMessage>(4);
     let (frame_tx, mut frame_rx) = mpsc::channel::<NativeMessage>(2);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -1408,13 +1768,17 @@ async fn handle_client(
     let active_monitor_info = Arc::new(Mutex::new(initial_mon.info.clone()));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
 
-    // Task A: Outbound TLS writer (biased select prioritizes control messages over video frames)
+    // Task A: Outbound TLS writer (biased select prioritizes control > audio > video frames)
     let writer_shutdown = shutdown_tx.clone();
     let writer_task = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
                 biased;
                 opt = ctrl_rx.recv() => match opt {
+                    Some(m) => m,
+                    None => break,
+                },
+                opt = audio_out_rx.recv() => match opt {
                     Some(m) => m,
                     None => break,
                 },
@@ -1480,6 +1844,24 @@ async fn handle_client(
         }
     });
 
+    // Task C2: Per-client subscriber to the single shared host WASAPI Opus audio broadcast
+    // Never emits `0x15 AudioFrame` or `0x16 AudioStatus` to legacy `<= v0.1.6` clients (`!client_audio_capable`).
+    let audio_task = if let (Some(a_rx), Some(a_status_rx)) = (client_audio_rx, client_audio_status_rx)
+    {
+        Some(tokio::spawn(run_client_audio_task(
+            ctrl_tx.clone(),
+            audio_out_tx.clone(),
+            shared.allow_audio.clone(),
+            audio_listener_guard.clone(),
+            client_audio_notify.clone(),
+            shutdown_rx.clone(),
+            a_rx,
+            a_status_rx,
+        )))
+    } else {
+        None
+    };
+
     // Task D: Dedicated cancel-safe inbound reader (never cancelled mid-packet!)
     let reader_shared = shared.clone();
     let reader_mon_idx = active_monitor_idx.clone();
@@ -1487,6 +1869,8 @@ async fn handle_client(
     let reader_keyframe = keyframe_flag.clone();
     let reader_ctrl_tx = ctrl_tx.clone();
     let reader_shutdown_tx = shutdown_tx.clone();
+    let reader_audio_guard = audio_listener_guard.clone();
+    let reader_audio_notify = client_audio_notify.clone();
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
             let next_msg = match tokio::time::timeout(
@@ -1572,6 +1956,12 @@ async fn handle_client(
                 Ok(Some(NativeMessage::Ping(seq))) => {
                     let _ = reader_ctrl_tx.try_send(NativeMessage::Pong(seq));
                 }
+                Ok(Some(NativeMessage::SetAudio(enabled))) => {
+                    if client_audio_capable {
+                        reader_audio_guard.set_listening(enabled);
+                        reader_audio_notify.notify_one();
+                    }
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -1598,14 +1988,19 @@ async fn handle_client(
         }
         _ = host_disconnect_rx.recv() => {
             let _ = shutdown_tx.send(true);
+            audio_listener_guard.close();
             reader_task.abort();
             drop(ctrl_tx);
+            drop(audio_out_tx);
             drop(frame_tx);
             let _ = tokio::time::timeout(Duration::from_millis(350), &mut writer_task).await;
             writer_task.abort();
             // Return directly through shared cleanup below
             let _ = capture_task.await;
             clip_task.abort();
+            if let Some(t) = audio_task {
+                t.abort();
+            }
             shared.input.release_all();
             shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
             let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
@@ -1615,13 +2010,18 @@ async fn handle_client(
         }
     };
 
-    // Clean teardown: stop capture/clipboard/writer and release any held keys or mouse buttons!
+    // Clean teardown: stop capture/clipboard/audio/writer and release any held keys or mouse buttons!
     let _ = shutdown_tx.send(true);
+    audio_listener_guard.close();
     drop(ctrl_tx);
+    drop(audio_out_tx);
     drop(frame_tx);
     shared.input.release_all();
     let _ = capture_task.await;
     clip_task.abort();
+    if let Some(t) = audio_task {
+        t.abort();
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     shared.ui_notify.notify_waiters();
@@ -2081,6 +2481,7 @@ mod tests {
             "--transfers-dir",
             r"C:\Temp\transfers",
             "--minimized",
+            "--no-audio",
             "--token",
             "VXD-SECRET-TOKEN-DO-NOT-FORWARD",
             "--reset-token",
@@ -2104,6 +2505,7 @@ mod tests {
                 OsString::from("--transfers-dir"),
                 OsString::from(r"C:\Temp\transfers"),
                 OsString::from("--minimized"),
+                OsString::from("--no-audio"),
             ]
         );
         assert!(
@@ -2115,5 +2517,210 @@ mod tests {
                     || a == "--reset-token"
                     || a == "--post-update-wait-pid")
         );
+    }
+
+    #[test]
+    fn audio_listener_guard_is_idempotent_and_cleans_up_on_drop() {
+        use super::AudioListenerGuard;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let listeners = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+
+        {
+            let guard_a = AudioListenerGuard::new(listeners.clone(), wake.clone());
+            let guard_b = AudioListenerGuard::new(listeners.clone(), wake.clone());
+
+            guard_a.set_listening(true);
+            guard_a.set_listening(true); // idempotent
+            assert_eq!(listeners.load(Ordering::SeqCst), 1);
+
+            guard_b.set_listening(true);
+            assert_eq!(listeners.load(Ordering::SeqCst), 2);
+
+            guard_a.set_listening(false);
+            guard_a.set_listening(false); // idempotent
+            assert_eq!(listeners.load(Ordering::SeqCst), 1);
+
+            // Closing prevents late post-teardown SetAudio(true) from re-waking capture.
+            guard_a.close();
+            guard_a.set_listening(true);
+            assert!(!guard_a.is_listening());
+            assert_eq!(listeners.load(Ordering::SeqCst), 1);
+            // guard_b drops while listening == true -> must decrement to 0
+        }
+        assert_eq!(listeners.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn client_audio_task_emits_initial_status_and_coalesces_under_backpressure() {
+        use super::{AudioListenerGuard, run_client_audio_task};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::{Arc, Condvar, Mutex};
+        use tokio::sync::{Notify, broadcast, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            AudioStatusPayload, NativeAudioFrame, NativeMessage,
+        };
+
+        let listeners = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let guard = Arc::new(AudioListenerGuard::new(listeners, wake));
+        guard.set_listening(true);
+
+        let allow_audio = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (audio_tx, audio_rx) = broadcast::channel::<Arc<NativeAudioFrame>>(8);
+        let (status_tx, status_rx) = watch::channel(AudioStatusPayload {
+            allowed: true,
+            active: false,
+            message: Some("No active audio output device on host".into()),
+        });
+        // Tight capacity-1 control channel exercises reliable reserve() delivery under backpressure.
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(1);
+        let (audio_out_tx, _audio_out_rx) = mpsc::channel::<NativeMessage>(4);
+
+        // Pre-fill ctrl_tx so the initial AudioStatus must wait for permit instead of dropping.
+        ctrl_tx.send(NativeMessage::Pong(1)).await.unwrap();
+
+        let task = tokio::spawn(run_client_audio_task(
+            ctrl_tx,
+            audio_out_tx,
+            allow_audio,
+            guard.clone(),
+            notify.clone(),
+            shutdown_rx,
+            audio_rx,
+            status_rx,
+        ));
+
+        // Let the task queue initial status, then publish a newer status while ctrl_tx is still full.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = status_tx.send(AudioStatusPayload {
+            allowed: false,
+            active: false,
+            message: Some("System audio blocked on host".into()),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Drain pre-filled Pong -> should receive coalesced/reliable AudioStatus messages ending with allowed:false.
+        assert!(matches!(ctrl_rx.recv().await, Some(NativeMessage::Pong(1))));
+        let mut last_seen = None;
+        for _ in 0..2 {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), ctrl_rx.recv()).await
+            {
+                Ok(Some(NativeMessage::AudioStatus(s))) => {
+                    let done = !s.allowed;
+                    last_seen = Some(s);
+                    if done {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let final_status = last_seen.expect("must deliver AudioStatus without dropping");
+        assert!(!final_status.allowed);
+        assert_eq!(
+            final_status.message.as_deref(),
+            Some("System audio blocked on host")
+        );
+
+        drop(audio_tx);
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    }
+
+    #[test]
+    fn legacy_client_auth_never_wakes_wasapi_or_subscribes_to_audio() {
+        use super::{AudioListenerGuard, negotiate_client_audio};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use tokio::sync::{broadcast, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            AudioStatusPayload, ClientAuthPayload, NativeAudioFrame,
+        };
+
+        let listeners = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let (audio_tx, _) = broadcast::channel::<Arc<NativeAudioFrame>>(8);
+        let (status_tx, _) = watch::channel(AudioStatusPayload {
+            allowed: true,
+            active: false,
+            message: None,
+        });
+
+        // Raw legacy v0.1.6 ClientAuth JSON omits `audioCapable` and `enableAudio`.
+        let legacy_json = serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "VersyxDesk-0.1.6",
+            "preferredQuality": 80
+        });
+        let legacy_auth: ClientAuthPayload =
+            serde_json::from_value(legacy_json).expect("legacy ClientAuth deserializes");
+        assert!(!legacy_auth.audio_capable);
+        assert!(!legacy_auth.enable_audio);
+
+        let guard_legacy = AudioListenerGuard::new(listeners.clone(), wake.clone());
+        let neg_legacy =
+            negotiate_client_audio(&legacy_auth, true, &audio_tx, &status_tx, &guard_legacy);
+        assert!(!neg_legacy.capable);
+        assert!(neg_legacy.rx.is_none());
+        assert!(neg_legacy.status_rx.is_none());
+        assert_eq!(listeners.load(Ordering::SeqCst), 0);
+
+        // Even if a malformed peer sends enableAudio:true without audioCapable:true, never wake audio.
+        let malformed_auth = ClientAuthPayload {
+            audio_capable: false,
+            enable_audio: true,
+            ..legacy_auth.clone()
+        };
+        let guard_malformed = AudioListenerGuard::new(listeners.clone(), wake.clone());
+        let neg_malformed = negotiate_client_audio(
+            &malformed_auth,
+            true,
+            &audio_tx,
+            &status_tx,
+            &guard_malformed,
+        );
+        assert!(!neg_malformed.capable);
+        assert!(neg_malformed.rx.is_none());
+        assert!(neg_malformed.status_rx.is_none());
+        assert_eq!(listeners.load(Ordering::SeqCst), 0);
+
+        // Modern v0.1.7 client with audioCapable:true & enableAudio:true subscribes and wakes capture.
+        let modern_auth = ClientAuthPayload {
+            audio_capable: true,
+            enable_audio: true,
+            ..legacy_auth
+        };
+        {
+            let guard_modern = AudioListenerGuard::new(listeners.clone(), wake.clone());
+            let neg_modern =
+                negotiate_client_audio(&modern_auth, true, &audio_tx, &status_tx, &guard_modern);
+            assert!(neg_modern.capable);
+            assert!(neg_modern.rx.is_some());
+            assert!(neg_modern.status_rx.is_some());
+            assert_eq!(listeners.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(listeners.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_agent_config_backwards_compat_defaults_allow_audio_true() {
+        use super::HostAgentConfig;
+        let legacy: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60}"#,
+        )
+        .expect("legacy host.json deserializes");
+        assert!(legacy.allow_audio);
+
+        let disabled: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60,"allowAudio":false}"#,
+        )
+        .expect("modern host.json deserializes");
+        assert!(!disabled.allow_audio);
     }
 }

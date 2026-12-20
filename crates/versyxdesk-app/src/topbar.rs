@@ -4,9 +4,9 @@ use crate::state::{UpdateUiState, VersyxDeskWorkbench};
 use crate::theme::{self, ScaleMode};
 use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo};
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
-    div, prelude::FluentBuilder as _, px, rgba,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
+    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, relative, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
@@ -14,6 +14,117 @@ use gpui_component::{Icon, IconName};
 
 pub const TOPBAR_HEIGHT: f32 = 40.0;
 const CTRL_HEIGHT: f32 = 26.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioUiTone {
+    Live,
+    Warn,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioUiSummary {
+    pub badge: &'static str,
+    pub tone: AudioUiTone,
+    pub is_audible: bool,
+    pub legacy_host: bool,
+    pub detail: Option<String>,
+}
+
+/// Computes the presentation state for the TopBar Audio control & popover from live session telemetry.
+pub fn audio_ui_status(
+    info: Option<&SessionInfo>,
+    muted: bool,
+    volume_percent: u8,
+) -> AudioUiSummary {
+    let Some(info) = info else {
+        return AudioUiSummary {
+            badge: "Idle",
+            tone: AudioUiTone::Muted,
+            is_audible: false,
+            legacy_host: false,
+            detail: None,
+        };
+    };
+    if !info.connected {
+        return AudioUiSummary {
+            badge: "Connecting…",
+            tone: AudioUiTone::Muted,
+            is_audible: false,
+            legacy_host: false,
+            detail: None,
+        };
+    }
+    if !info.audio_supported {
+        return AudioUiSummary {
+            badge: "Host < v0.1.7",
+            tone: AudioUiTone::Warn,
+            is_audible: false,
+            legacy_host: true,
+            detail: Some(
+                "Update VersyxDesk-Host to v0.1.7+ on the remote PC to enable system audio."
+                    .to_string(),
+            ),
+        };
+    }
+    if !info.audio_allowed {
+        return AudioUiSummary {
+            badge: "Blocked on host",
+            tone: AudioUiTone::Warn,
+            is_audible: false,
+            legacy_host: false,
+            detail: Some(
+                info.audio_status_message.clone().unwrap_or_else(|| {
+                    "Re-enable System audio in the remote VersyxDesk Host card.".to_string()
+                }),
+            ),
+        };
+    }
+    if !muted && volume_percent == 0 {
+        return AudioUiSummary {
+            badge: "Volume 0%",
+            tone: AudioUiTone::Muted,
+            is_audible: false,
+            legacy_host: false,
+            detail: (!info.audio_streaming)
+                .then(|| "Audio stream paused — zero audio bandwidth used at 0% volume.".into()),
+        };
+    }
+    if muted || !info.audio_streaming {
+        return AudioUiSummary {
+            badge: "Muted",
+            tone: AudioUiTone::Muted,
+            is_audible: false,
+            legacy_host: false,
+            detail: Some("Audio stream paused — zero audio bandwidth used while muted.".into()),
+        };
+    }
+    if !info.audio_active {
+        if let Some(ref msg) = info.audio_status_message {
+            return AudioUiSummary {
+                badge: "Unavailable",
+                tone: AudioUiTone::Warn,
+                is_audible: false,
+                legacy_host: false,
+                detail: Some(msg.clone()),
+            };
+        }
+        return AudioUiSummary {
+            badge: "Starting…",
+            tone: AudioUiTone::Muted,
+            is_audible: false,
+            legacy_host: false,
+            detail: Some("Waiting for remote Windows audio capture to start…".into()),
+        };
+    }
+    AudioUiSummary {
+        badge: "48 kHz Opus",
+        tone: AudioUiTone::Live,
+        is_audible: true,
+        legacy_host: false,
+        detail: None,
+    }
+}
 
 fn toolbar_sep() -> impl IntoElement {
     div()
@@ -37,7 +148,8 @@ pub fn render_topbar(
         .unwrap_or(ControlMode::Copilot);
     let is_maximized = window.is_maximized();
     let is_fullscreen = window.is_fullscreen();
-    let compact_bar = window.viewport_size().width < px(1360.);
+    let compact_bar = window.viewport_size().width < px(1460.);
+    let tight_bar = window.viewport_size().width < px(1240.);
 
     div()
         .h(px(TOPBAR_HEIGHT))
@@ -271,6 +383,7 @@ pub fn render_topbar(
                             theme::text_white(),
                             theme::bg_hover(),
                             &["win"],
+                            tight_bar,
                             cx,
                         ))
                         .child(hotkey_action(
@@ -280,6 +393,7 @@ pub fn render_topbar(
                             theme::text_white(),
                             theme::bg_hover(),
                             &["win", "r"],
+                            tight_bar,
                             cx,
                         ))
                         .child(hotkey_action(
@@ -289,10 +403,11 @@ pub fn render_topbar(
                             theme::amber_300(),
                             theme::amber_hover_bg(),
                             &["ctrl", "alt", "delete"],
+                            tight_bar,
                             cx,
                         ))
                         .child(toolbar_sep())
-                        // Group 2: Clip  Grid ▾
+                        // Group 2: Clip  Grid ▾  [🔊 • | ▾]
                         .child(
                             div()
                                 .id("tb-clipboard")
@@ -301,7 +416,7 @@ pub fn render_topbar(
                                 .items_center()
                                 .justify_center()
                                 .gap(px(5.))
-                                .px(px(7.))
+                                .px(px(if tight_bar { 6. } else { 7. }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if wb.clipboard_popover_open {
                                     theme::bg_selected()
@@ -322,6 +437,11 @@ pub fn render_topbar(
                                     } else {
                                         s.bg(theme::bg_hover()).text_color(theme::text_white())
                                     }
+                                })
+                                .when(tight_bar, |btn| {
+                                    btn.tooltip(|window, cx| {
+                                        Tooltip::new("Clipboard sync").build(window, cx)
+                                    })
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next = !this.clipboard_popover_open;
@@ -350,7 +470,7 @@ pub fn render_topbar(
                                             theme::text_muted()
                                         }),
                                 )
-                                .child("Clip"),
+                                .when(!tight_bar, |btn| btn.child("Clip")),
                         )
                         .child({
                             let (gr, gg, gb) = wb.grid_rgb();
@@ -361,8 +481,8 @@ pub fn render_topbar(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(5.))
-                                .px(px(7.))
+                                .gap(px(if tight_bar { 3. } else { 5. }))
+                                .px(px(if tight_bar { 6. } else { 7. }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if active_btn {
                                     theme::bg_selected()
@@ -383,6 +503,12 @@ pub fn render_topbar(
                                     } else {
                                         s.bg(theme::bg_hover()).text_color(theme::text_white())
                                     }
+                                })
+                                .when(tight_bar, |btn| {
+                                    btn.tooltip(|window, cx| {
+                                        Tooltip::new("Coordinate grid & color picker")
+                                            .build(window, cx)
+                                    })
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next = !this.grid_popover_open;
@@ -415,13 +541,180 @@ pub fn render_topbar(
                                         })
                                         .into_any_element()
                                 })
-                                .child("Grid")
+                                .when(!tight_bar, |btn| btn.child("Grid"))
                                 .child(
                                     Icon::new(IconName::ChevronDown)
                                         .size(px(11.))
                                         .text_color(theme::text_dim()),
                                 )
                         })
+                        // Native Remote System Audio split control ([🔊 • | ▾])
+                        .when(
+                            active_info.is_some_and(|i| i.protocol == HostProtocol::Native),
+                            |r| {
+                                let audio_ui = audio_ui_status(
+                                    active_info,
+                                    wb.audio_muted,
+                                    wb.audio_volume_percent,
+                                );
+                                let open_popover_on_click = audio_ui.tone == AudioUiTone::Warn;
+                                let icon = if audio_ui.is_audible {
+                                    VersyxIcon::Volume2
+                                } else {
+                                    VersyxIcon::VolumeX
+                                };
+                                let icon_color = match audio_ui.tone {
+                                    AudioUiTone::Live => theme::text_white(),
+                                    AudioUiTone::Warn => theme::amber_300(),
+                                    AudioUiTone::Muted => theme::text_muted(),
+                                };
+                                let tip_text = if audio_ui.legacy_host {
+                                    "Remote host update needed for audio (v0.1.7+)".to_string()
+                                } else if audio_ui.tone == AudioUiTone::Warn {
+                                    format!(
+                                        "Remote audio {} — click for details",
+                                        audio_ui.badge.to_ascii_lowercase()
+                                    )
+                                } else if audio_ui.is_audible {
+                                    format!("Mute remote audio ({}%)", wb.audio_volume_percent)
+                                } else if matches!(audio_ui.badge, "Connecting…" | "Starting…") {
+                                    format!("Remote audio: {}", audio_ui.badge)
+                                } else {
+                                    format!("Unmute remote audio ({})", audio_ui.badge)
+                                };
+                                r.child(
+                                    div()
+                                        .h(px(CTRL_HEIGHT))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if wb.audio_popover_open {
+                                            theme::bg_selected()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id("tb-audio-mute")
+                                                .h_full()
+                                                .pl(px(if tight_bar { 5. } else { 7. }))
+                                                .pr(px(4.))
+                                                .rounded_l(px(theme::RADIUS_SM))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if wb.audio_popover_open {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_hover())
+                                                    }
+                                                })
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(tip_text.clone()).build(window, cx)
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if open_popover_on_click {
+                                                        let next = !this.audio_popover_open;
+                                                        this.close_topbar_popovers();
+                                                        this.audio_popover_open = next;
+                                                        if next {
+                                                            this.release_held_modifiers(cx);
+                                                        } else if this.active_session.is_some() {
+                                                            window.focus(&this.viewport_focus);
+                                                        }
+                                                        cx.notify();
+                                                    } else {
+                                                        this.toggle_audio_mute(cx);
+                                                    }
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        let next = !this.audio_popover_open;
+                                                        this.close_topbar_popovers();
+                                                        this.audio_popover_open = next;
+                                                        if next {
+                                                            this.release_held_modifiers(cx);
+                                                        } else if this.active_session.is_some() {
+                                                            window.focus(&this.viewport_focus);
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    Icon::new(icon)
+                                                        .size(px(13.))
+                                                        .text_color(icon_color),
+                                                )
+                                                .when(
+                                                    matches!(
+                                                        audio_ui.tone,
+                                                        AudioUiTone::Live | AudioUiTone::Warn
+                                                    ),
+                                                    |btn| {
+                                                        btn.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .size(px(5.))
+                                                                .rounded_full()
+                                                                .bg(match audio_ui.tone {
+                                                                    AudioUiTone::Live => {
+                                                                        theme::signal_live()
+                                                                    }
+                                                                    AudioUiTone::Warn => {
+                                                                        theme::amber_400()
+                                                                    }
+                                                                    AudioUiTone::Muted => {
+                                                                        theme::text_dim()
+                                                                    }
+                                                                }),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("tb-audio-menu")
+                                                .h_full()
+                                                .px(px(4.))
+                                                .rounded_r(px(theme::RADIUS_SM))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if wb.audio_popover_open {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_hover())
+                                                    }
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Audio volume & status")
+                                                        .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let next = !this.audio_popover_open;
+                                                    this.close_topbar_popovers();
+                                                    this.audio_popover_open = next;
+                                                    if next {
+                                                        this.release_held_modifiers(cx);
+                                                    } else if this.active_session.is_some() {
+                                                        window.focus(&this.viewport_focus);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::ChevronDown)
+                                                        .size(px(10.5))
+                                                        .text_color(theme::text_dim()),
+                                                ),
+                                        ),
+                                )
+                            },
+                        )
                         .child(toolbar_sep())
                         // Group 3: Fit  Fill  1:1 (sentence case, fill reserved for selected!)
                         .child(
@@ -431,13 +724,28 @@ pub fn render_topbar(
                                 .items_center()
                                 .gap(px(2.))
                                 .children([
-                                    scale_mode_item(0, "Fit", ScaleMode::Fit, wb.scale_mode, cx),
-                                    scale_mode_item(1, "Fill", ScaleMode::Fill, wb.scale_mode, cx),
+                                    scale_mode_item(
+                                        0,
+                                        "Fit",
+                                        ScaleMode::Fit,
+                                        wb.scale_mode,
+                                        tight_bar,
+                                        cx,
+                                    ),
+                                    scale_mode_item(
+                                        1,
+                                        "Fill",
+                                        ScaleMode::Fill,
+                                        wb.scale_mode,
+                                        tight_bar,
+                                        cx,
+                                    ),
                                     scale_mode_item(
                                         2,
                                         "1:1",
                                         ScaleMode::Native,
                                         wb.scale_mode,
+                                        tight_bar,
                                         cx,
                                     ),
                                 ]),
@@ -452,7 +760,7 @@ pub fn render_topbar(
                                 .items_center()
                                 .justify_center()
                                 .gap(px(4.))
-                                .px(px(7.))
+                                .px(px(if tight_bar { 5. } else { 7. }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if wb.display_popover_open {
                                     theme::bg_selected()
@@ -474,6 +782,11 @@ pub fn render_topbar(
                                         s.bg(theme::bg_hover()).text_color(theme::text_white())
                                     }
                                 })
+                                .when(tight_bar, |btn| {
+                                    btn.tooltip(|window, cx| {
+                                        Tooltip::new("Display & Multi-Monitor").build(window, cx)
+                                    })
+                                })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next = !this.display_popover_open;
                                     this.close_topbar_popovers();
@@ -494,7 +807,7 @@ pub fn render_topbar(
                                     }
                                     cx.notify();
                                 }))
-                                .child("Display")
+                                .child(if tight_bar { "Disp" } else { "Display" })
                                 .child(
                                     Icon::new(IconName::ChevronDown)
                                         .size(px(11.))
@@ -505,7 +818,7 @@ pub fn render_topbar(
                             div()
                                 .id("tb-snap")
                                 .h(px(CTRL_HEIGHT))
-                                .px(px(7.))
+                                .px(px(if tight_bar { 5. } else { 7. }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .flex()
                                 .items_center()
@@ -763,13 +1076,14 @@ fn scale_mode_item(
     label: &'static str,
     mode: ScaleMode,
     current: ScaleMode,
+    tight: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
     div()
         .id(("tb-scale-opt", ix))
         .h_full()
-        .px(px(8.))
+        .px(px(if tight { 6. } else { 8. }))
         .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
@@ -801,6 +1115,7 @@ fn scale_mode_item(
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hotkey_action(
     id: &'static str,
     label: &'static str,
@@ -808,12 +1123,13 @@ fn hotkey_action(
     hover_fg: gpui::Hsla,
     hover_bg: gpui::Hsla,
     keys: &'static [&'static str],
+    tight: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     div()
         .id(id)
         .h(px(CTRL_HEIGHT))
-        .px(px(7.))
+        .px(px(if tight { 5. } else { 7. }))
         .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
@@ -840,6 +1156,7 @@ pub fn render_topbar_popovers(
         && !wb.clipboard_popover_open
         && !wb.display_popover_open
         && !wb.grid_popover_open
+        && !wb.audio_popover_open
         && !wb.help_popover_open
     {
         return None;
@@ -873,6 +1190,13 @@ pub fn render_topbar_popovers(
             }),
         )
         .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, window, cx| {
+            if this.audio_volume_dragging {
+                if evt.dragging() {
+                    this.update_audio_volume_from_point(evt.position, cx);
+                } else {
+                    this.commit_audio_volume_drag(cx);
+                }
+            }
             match this.grid_dragging {
                 GridColorDrag::Spectrum => {
                     this.update_grid_from_spectrum_point(evt.position, window, cx);
@@ -885,14 +1209,16 @@ pub fn render_topbar_popovers(
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, _, _, _cx| {
+            cx.listener(|this, _, _, cx| {
                 this.grid_dragging = GridColorDrag::None;
+                this.commit_audio_volume_drag(cx);
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|this, _, _, _cx| {
+            cx.listener(|this, _, _, cx| {
                 this.grid_dragging = GridColorDrag::None;
+                this.commit_audio_volume_drag(cx);
             }),
         );
 
@@ -1162,6 +1488,310 @@ pub fn render_topbar_popovers(
     // 2. Grid Overlay & Colour Picker Popover
     if wb.grid_popover_open {
         layer = layer.child(color_picker::render_grid_popover(wb, window, cx));
+    }
+
+    // 2b. Remote System Audio Volume & Status Popover
+    if wb.audio_popover_open {
+        let audio_ui = audio_ui_status(active_info, wb.audio_muted, wb.audio_volume_percent);
+        let pct = wb.audio_volume_percent.min(100);
+        let effective_muted = wb.audio_muted
+            || active_info.is_some_and(|i| i.protocol == HostProtocol::Native && !i.audio_streaming);
+        let fill_frac = if effective_muted {
+            0.0f32
+        } else {
+            f32::from(pct) / 100.0
+        };
+        let slider_bounds = wb.audio_slider_bounds.clone();
+        let audio_right_offset = if window.is_fullscreen() { 220. } else { 360. };
+        let (badge_bg, badge_fg) = match audio_ui.tone {
+            AudioUiTone::Live => (theme::signal_live_bg(), theme::signal_live_text()),
+            AudioUiTone::Warn => (theme::amber_bg(), theme::amber_300()),
+            AudioUiTone::Muted => (theme::bg_pill(), theme::text_muted()),
+        };
+
+        layer = layer.child(
+            div()
+                .id("popover-audio")
+                .absolute()
+                .top(px(6.))
+                .right(px(audio_right_offset))
+                .w(px(276.))
+                .max_w_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::bg_topbar())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .shadow_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(if audio_ui.is_audible {
+                                        VersyxIcon::Volume2
+                                    } else {
+                                        VersyxIcon::VolumeX
+                                    })
+                                    .size(px(13.5))
+                                    .text_color(theme::text_primary())
+                                    .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child("System Audio"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .child(audio_ui.badge),
+                        ),
+                )
+                .when(!audio_ui.legacy_host, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    // Mute / Unmute toggle icon button
+                                    .child(
+                                        div()
+                                            .id("audio-pop-mute")
+                                            .flex_none()
+                                            .size(px(26.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if effective_muted {
+                                                theme::bg_selected()
+                                            } else {
+                                                theme::bg_pill()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_pill_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_audio_mute(cx);
+                                            }))
+                                            .child(
+                                                Icon::new(if effective_muted || pct == 0 {
+                                                    VersyxIcon::VolumeX
+                                                } else {
+                                                    VersyxIcon::Volume2
+                                                })
+                                                .size(px(13.))
+                                                .text_color(if effective_muted {
+                                                    theme::text_muted()
+                                                } else {
+                                                    theme::text_white()
+                                                }),
+                                            ),
+                                    )
+                                    // Interactive horizontal monochrome volume track
+                                    // Drag moves are handled once on `topbar-popover-backdrop` to avoid double notifies.
+                                    .child(
+                                        div()
+                                            .id("audio-volume-slider")
+                                            .relative()
+                                            .flex_1()
+                                            .h(px(22.))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    |this, evt: &MouseDownEvent, _, cx| {
+                                                        this.audio_volume_dragging = true;
+                                                        this.update_audio_volume_from_point(
+                                                            evt.position,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    },
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(4.))
+                                                    .rounded_full()
+                                                    .bg(theme::bg_selected())
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(fill_frac))
+                                                            .bg(if effective_muted {
+                                                                theme::text_dim()
+                                                            } else {
+                                                                theme::text_white()
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(fill_frac))
+                                                    .ml(px(-5.5))
+                                                    .size(px(11.))
+                                                    .rounded_full()
+                                                    .bg(if effective_muted {
+                                                        theme::text_muted()
+                                                    } else {
+                                                        theme::text_white()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(theme::bg_app()),
+                                            )
+                                            .child(
+                                                canvas(
+                                                    |bounds, _, _| bounds,
+                                                    move |bounds, _, _, _| {
+                                                        slider_bounds.set(Some(bounds));
+                                                    },
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            ),
+                                    )
+                                    // Tabular monospace volume readout
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(34.))
+                                            .text_right()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(if effective_muted {
+                                                theme::text_dim()
+                                            } else {
+                                                theme::text_primary()
+                                            })
+                                            .child(if effective_muted {
+                                                "0%".to_string()
+                                            } else {
+                                                format!("{pct}%")
+                                            }),
+                                    ),
+                            )
+                            // Quick volume preset pills
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .children(
+                                        [
+                                            ("Mute", 0u8, true),
+                                            ("25%", 25, false),
+                                            ("50%", 50, false),
+                                            ("75%", 75, false),
+                                            ("100%", 100, false),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (lbl, preset_pct, is_mute_pill))| {
+                                            let selected = if is_mute_pill {
+                                                effective_muted
+                                            } else {
+                                                !effective_muted && pct == preset_pct
+                                            };
+                                            div()
+                                                .id(("audio-preset", ix))
+                                                .flex_1()
+                                                .py(px(4.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if selected {
+                                                    theme::bg_selected()
+                                                } else {
+                                                    theme::bg_pill()
+                                                })
+                                                .text_center()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if selected {
+                                                    theme::text_white()
+                                                } else {
+                                                    theme::text_secondary()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if selected {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if is_mute_pill {
+                                                        this.set_audio_muted_state(true, cx);
+                                                    } else {
+                                                        this.set_audio_volume_live(
+                                                            preset_pct, true, cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(lbl)
+                                        }),
+                                    ),
+                            ),
+                    )
+                })
+                .when_some(audio_ui.detail, |col, msg| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(px(9.))
+                            .py(px(7.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(if audio_ui.tone == AudioUiTone::Warn {
+                                theme::amber_300()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(msg),
+                    )
+                }),
+        );
     }
 
     // 3. Clipboard Sync Popover
@@ -2008,4 +2638,128 @@ pub fn render_topbar_popovers(
     }
 
     Some(layer.into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudioUiTone, audio_ui_status};
+    use versyxdesk_core::types::{
+        ControlMode, HostProtocol, McpApprovalMode, MonitorPreset, SessionInfo,
+    };
+
+    fn make_native_session_info() -> SessionInfo {
+        SessionInfo {
+            id: "sess-1".into(),
+            host_id: "host-1".into(),
+            host_name: "DemoPC".into(),
+            host_version: Some("0.1.7".into()),
+            protocol: HostProtocol::Native,
+            width: 1920,
+            height: 1080,
+            connected: true,
+            browser_attached: false,
+            headless_ready: true,
+            control_mode: ControlMode::Human,
+            mcp_approval_mode: McpApprovalMode::Auto,
+            monitor_preset: MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: true,
+            audio_streaming: true,
+            audio_status_message: None,
+        }
+    }
+
+    #[test]
+    fn audio_ui_status_maps_all_connection_permission_and_mute_states() {
+        let mut info = make_native_session_info();
+
+        // Active streaming
+        let live = audio_ui_status(Some(&info), false, 80);
+        assert_eq!(live.tone, AudioUiTone::Live);
+        assert!(live.is_audible);
+        assert!(!live.legacy_host);
+
+        // Volume 0% while unmuted (mid-drag vs. committed/paused)
+        let zero_live = audio_ui_status(Some(&info), false, 0);
+        assert_eq!(zero_live.badge, "Volume 0%");
+        assert_eq!(zero_live.tone, AudioUiTone::Muted);
+        assert!(!zero_live.is_audible);
+        assert!(zero_live.detail.is_none());
+
+        let mut zero_paused_info = make_native_session_info();
+        zero_paused_info.audio_streaming = false;
+        let zero_paused = audio_ui_status(Some(&zero_paused_info), false, 0);
+        assert_eq!(zero_paused.badge, "Volume 0%");
+        assert_eq!(zero_paused.tone, AudioUiTone::Muted);
+        assert!(!zero_paused.is_audible);
+        assert!(zero_paused.detail.as_deref().is_some_and(|d| d.contains("0%")));
+
+        // Muted locally
+        let muted = audio_ui_status(Some(&info), true, 80);
+        assert_eq!(muted.tone, AudioUiTone::Muted);
+        assert!(!muted.is_audible);
+
+        // Blocked on host
+        info.audio_allowed = false;
+        info.audio_active = false;
+        let blocked = audio_ui_status(Some(&info), false, 80);
+        assert_eq!(blocked.tone, AudioUiTone::Warn);
+        assert!(!blocked.is_audible);
+        assert!(!blocked.legacy_host);
+
+        // Legacy < v0.1.7 host
+        info.audio_supported = false;
+        let legacy = audio_ui_status(Some(&info), false, 80);
+        assert_eq!(legacy.tone, AudioUiTone::Warn);
+        assert!(legacy.legacy_host);
+        assert!(!legacy.is_audible);
+
+        // Headless host with no output device
+        let mut no_dev = make_native_session_info();
+        no_dev.audio_active = false;
+        no_dev.audio_status_message = Some("No active audio output device on host".into());
+        let unavail = audio_ui_status(Some(&no_dev), false, 80);
+        assert_eq!(unavail.tone, AudioUiTone::Warn);
+        assert_eq!(
+            unavail.detail.as_deref(),
+            Some("No active audio output device on host")
+        );
+
+        // Idle (no active session)
+        let idle = audio_ui_status(None, false, 80);
+        assert_eq!(idle.badge, "Idle");
+        assert_eq!(idle.tone, AudioUiTone::Muted);
+        assert!(!idle.is_audible);
+
+        // Per-host audio disabled (`!audio_streaming` while global `muted == false`)
+        let mut host_off = make_native_session_info();
+        host_off.audio_streaming = false;
+        let paused = audio_ui_status(Some(&host_off), false, 80);
+        assert_eq!(paused.badge, "Muted");
+        assert_eq!(paused.tone, AudioUiTone::Muted);
+        assert!(!paused.is_audible);
+
+        // Capture starting (`!audio_active` with no error message) must NOT claim Live 48 kHz Opus
+        let mut starting = make_native_session_info();
+        starting.audio_active = false;
+        let start_ui = audio_ui_status(Some(&starting), false, 80);
+        assert_eq!(start_ui.badge, "Starting…");
+        assert_eq!(start_ui.tone, AudioUiTone::Muted);
+        assert!(!start_ui.is_audible);
+
+        // Connecting
+        let mut connecting = make_native_session_info();
+        connecting.connected = false;
+        let conn = audio_ui_status(Some(&connecting), false, 80);
+        assert_eq!(conn.tone, AudioUiTone::Muted);
+        assert!(!conn.is_audible);
+    }
 }

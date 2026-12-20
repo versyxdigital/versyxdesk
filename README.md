@@ -33,7 +33,7 @@ When you want a hand, switch on the **AI sidebar** to work alongside your prefer
 
 ## Key Features
 
-- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, multi-monitor switching, bidirectional clipboard sync, drag-and-drop file transfer, and optional one-click **Windows Service mode** for full UAC admin prompt, elevated window, `Ctrl+Alt+Del`, and Lock Screen control.
+- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, low-latency **remote system audio** (48 kHz stereo Opus via WASAPI loopback with 1-click TopBar mute/volume controls and a live host-side permission toggle), multi-monitor switching, bidirectional clipboard sync, drag-and-drop file transfer, and optional one-click **Windows Service mode** for full UAC admin prompt, elevated window, `Ctrl+Alt+Del`, and Lock Screen control.
 - **Direct RDP & VNC Included** — Already using Windows Remote Desktop or a VNC server? Connect directly from the same launcher without extra bridges or middleware.
 - **Human + AI Co-Pilot Modes** — Switch instantly between **Human**, **Co-Pilot** (approve sensitive actions before they run), **Auto**, and **Watch** modes. Press **`Esc`** at any time to stop an AI run immediately.
 - **Bring Your Own AI** — Works with **Anthropic Claude**, **OpenAI / ChatGPT**, **Local Ollama**, your installed CLI agents (**Claude Code**, **OpenAI Codex**, **OpenCode**, etc.), or any external **MCP** tool.
@@ -69,7 +69,7 @@ Send Windows shortcuts in one click, paste multi-line text directly, drop files 
 
 ## Security & Privacy
 
-VersyxDesk connects **directly peer-to-peer** between your machines — your screen, keystrokes, clipboard, and files never pass through a cloud relay.
+VersyxDesk connects **directly peer-to-peer** between your machines — your screen, system audio, keystrokes, clipboard, and files never pass through a cloud relay.
 
 | Layer | How VersyxDesk Protects You |
 | :--- | :--- |

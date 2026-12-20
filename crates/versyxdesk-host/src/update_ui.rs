@@ -210,6 +210,32 @@ pub fn detect_service_version_mismatch(
     }
 }
 
+/// Minimum `SYSTEM` service version that supports `PermissionKind::Audio` IPC (`v0.1.7`).
+pub fn service_lacks_audio_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    if detect_service_version_mismatch(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let min_audio_ver = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 7,
+        pre: Vec::new(),
+    };
+    SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_audio_ver)
+}
+
 /// Computes the effective current version to compare against GitHub Releases.
 ///
 /// In reachable `RemoteIpc` mode, compares against `min(card_ver, service_ver)` when both parse
@@ -2630,6 +2656,22 @@ mod tests {
             resolve_install_mode(true, true, "0.1.6", Some("0.1.6"), None, None),
             HostInstallMode::Probing
         );
+    }
+
+    #[test]
+    fn service_lacks_audio_ipc_gates_only_pre_0_1_7_mismatched_services() {
+        // Standalone or unreachable never reports unsupported audio IPC
+        assert!(!service_lacks_audio_ipc(false, true, "0.1.6", "0.1.7"));
+        assert!(!service_lacks_audio_ipc(true, false, "0.1.6", "0.1.7"));
+        // Matching dev/current version (e.g. local 0.1.6 dev service + 0.1.6 dev card) is allowed
+        assert!(!service_lacks_audio_ipc(true, true, "0.1.6", "0.1.6"));
+        // Legacy pre-0.1.5 (empty version) and 0.1.6 services behind a 0.1.7+ card lack audio IPC
+        assert!(service_lacks_audio_ipc(true, true, "", "0.1.7"));
+        assert!(service_lacks_audio_ipc(true, true, "0.1.6", "0.1.7"));
+        assert!(service_lacks_audio_ipc(true, true, "0.1.6", "0.1.8"));
+        // Forward compatibility: a 0.1.7 service behind a future 0.1.8+ card DOES support audio IPC
+        assert!(!service_lacks_audio_ipc(true, true, "0.1.7", "0.1.8"));
+        assert!(!service_lacks_audio_ipc(true, true, "0.1.7", "0.1.7"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.8**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.9**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -34,15 +34,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 3. Windows UI Automation *(In Progress)*
+## 3. Windows UI Automation *(Shipped in v0.1.9)*
 
-- `[~]` **Native Windows UI Automation + Local OCR (`desktop_inspect_ui`)**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
+- `[x]` **Native Windows UI Automation + Local OCR (`desktop_inspect_ui`)** *(v0.1.9)*
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add an opt-in Versyx Native query backed by Win32 `IUIAutomation` (and optional Windows OCR fallback) so built-in agents and external MCP clients can inspect the active window's semantic element tree (names, roles, states, bounding rects) without spending vision tokens on dense UIs.
 
 ---
 
-## 4. 1-Click Remote Host Self-Update & Zero-Typing Discovery
+## 4. 1-Click Remote Host Self-Update & Zero-Typing Discovery *(Up Next)*
 
 - `[ ]` **1-Click Remote Host Self-Update**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`

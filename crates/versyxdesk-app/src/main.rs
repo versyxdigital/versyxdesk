@@ -2,6 +2,7 @@
 
 mod assets;
 mod audio;
+mod clipboard;
 mod color_picker;
 mod host_modal;
 mod launcher;

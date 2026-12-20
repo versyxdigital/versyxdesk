@@ -8,15 +8,16 @@ mod desktop_switch;
 mod input;
 mod ipc;
 mod service;
+mod telemetry;
 mod tray;
 mod ui;
 mod update_ui;
 
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
-use crate::clipboard::HostClipboardSync;
+use crate::clipboard::{HostClipboardChange, HostClipboardSync};
 use crate::desktop_switch::{
-    InputDesktopTracker, is_running_as_system, resolve_active_user_transfers_dir,
-    restrict_service_data_dir,
+    InputDesktopTracker, is_input_desktop_secure, is_running_as_system,
+    resolve_active_user_transfers_dir, restrict_service_data_dir,
 };
 use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
 use rand::RngCore;
@@ -33,18 +34,19 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, FileTransferAckPayload,
-    MAX_PREAUTH_PACKET_BYTES,
+    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DisconnectNoticePayload,
+    FileTransferAckPayload, HostTelemetryPayload, MAX_PREAUTH_PACKET_BYTES,
     MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeFrameUpdate, NativeMessage, ServerHelloPayload, build_server_tls_config,
-    cert_sha256_bytes, compute_server_auth_hmac, encode_dirty_tile_from_rgba,
-    load_or_generate_host_cert, read_native_message_or_eof, read_native_message_with_limit,
-    sanitize_native_filename, verify_client_auth_hmac, write_native_message,
+    NativeClipboardImage, NativeFrameUpdate, NativeMessage, ServerHelloPayload,
+    build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message_or_eof,
+    read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
+    write_native_message,
 };
 use versyxdesk_core::store::config::restrict_path_to_owner;
 use versyxdesk_core::types::MonitorInfo;
@@ -73,6 +75,8 @@ struct HostAgentConfig {
     transfers_dir: Option<String>,
     #[serde(default = "default_true")]
     allow_audio: bool,
+    #[serde(default = "default_true")]
+    allow_telemetry: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +99,7 @@ struct CliArgs {
     headless: bool,
     minimized: bool,
     no_audio: bool,
+    no_telemetry: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -129,6 +134,7 @@ where
         headless: false,
         minimized: false,
         no_audio: false,
+        no_telemetry: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -182,6 +188,7 @@ where
             "--headless" => out.headless = true,
             "--minimized" | "--tray" => out.minimized = true,
             "--no-audio" => out.no_audio = true,
+            "--no-telemetry" => out.no_telemetry = true,
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
             "--install-service" => out.install_service = true,
@@ -283,6 +290,9 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
     if cli.no_audio {
         out.push(OsString::from("--no-audio"));
     }
+    if cli.no_telemetry {
+        out.push(OsString::from("--no-telemetry"));
+    }
     out
 }
 
@@ -306,6 +316,7 @@ OPTIONS:
   --transfers-dir <PATH>  Directory where incoming uploaded files are saved
   --minimized, --tray     Start minimized to the Windows system tray
   --no-audio              Start with remote system audio streaming disabled
+  --no-telemetry          Disable host CPU/RAM telemetry reporting to remote clients
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
   --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
   --uninstall-service     Stop & remove the SYSTEM Windows Service
@@ -436,6 +447,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 fps: 60,
                 transfers_dir: None,
                 allow_audio: true,
+                allow_telemetry: true,
             })
     } else {
         HostAgentConfig {
@@ -445,6 +457,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             fps: 60,
             transfers_dir: None,
             allow_audio: true,
+            allow_telemetry: true,
         }
     };
 
@@ -586,6 +599,14 @@ impl AuthRateLimiter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostDisconnectKind {
+    /// Host owner clicked "Disconnect All Clients" — instruct v0.1.8+ clients not to auto-reconnect.
+    OwnerKicked,
+    /// Host process or Windows service is restarting/shutting down — allow clients to auto-reconnect.
+    HostShutdown,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedClientInfo {
     pub id: u64,
@@ -616,10 +637,16 @@ pub struct SharedHostState {
     input: InputThreadHandle,
     clipboard: HostClipboardSync,
     clipboard_tx: broadcast::Sender<String>,
+    clipboard_image_tx: broadcast::Sender<Arc<NativeClipboardImage>>,
+    pub clipboard_image_listeners: Arc<AtomicU64>,
+    pub clipboard_wake: Arc<(Mutex<()>, Condvar)>,
     pub audio_tx: broadcast::Sender<Arc<NativeAudioFrame>>,
     pub audio_status_tx: watch::Sender<AudioStatusPayload>,
     pub audio_listeners: Arc<AtomicU64>,
     pub audio_wake: Arc<(Mutex<()>, Condvar)>,
+    pub telemetry_tx: watch::Sender<Option<HostTelemetryPayload>>,
+    pub telemetry_listeners: Arc<AtomicU64>,
+    pub telemetry_wake: Arc<(Mutex<()>, Condvar)>,
     active_clients: AtomicU64,
     next_client_id: AtomicU64,
     connected_clients: Mutex<Vec<ConnectedClientInfo>>,
@@ -629,12 +656,13 @@ pub struct SharedHostState {
 
     // Live host-side permissions (toggled instantaneously from the Host Card GUI)
     pub allow_input: AtomicBool,
-    pub allow_clipboard: AtomicBool,
+    pub allow_clipboard: Arc<AtomicBool>,
     pub allow_files: AtomicBool,
     pub allow_audio: Arc<AtomicBool>,
+    pub allow_telemetry: Arc<AtomicBool>,
     pub pause_screen: AtomicBool,
 
-    disconnect_tx: broadcast::Sender<()>,
+    disconnect_tx: broadcast::Sender<HostDisconnectKind>,
     shutdown_tx: watch::Sender<bool>,
     pub ui_notify: Arc<Notify>,
 }
@@ -683,16 +711,34 @@ impl SharedHostState {
     }
 
     pub fn set_allow_clipboard(&self, allow: bool) {
+        if allow {
+            // Discard anything copied locally while clipboard sharing was disabled so it is never
+            // retroactively broadcast when the user re-enables clipboard sharing.
+            self.clipboard.discard_pending_local_change();
+        }
         self.allow_clipboard.store(allow, Ordering::SeqCst);
+        self.wake_clipboard_watcher();
     }
 
     pub fn set_allow_files(&self, allow: bool) {
         self.allow_files.store(allow, Ordering::SeqCst);
     }
 
+    pub fn wake_clipboard_watcher(&self) {
+        let (lock, cvar) = &*self.clipboard_wake;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
+    }
+
     pub fn wake_audio_capture(&self) {
         let (lock, cvar) = &*self.audio_wake;
-        let _guard = lock.lock();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
+    }
+
+    pub fn wake_telemetry_sampler(&self) {
+        let (lock, cvar) = &*self.telemetry_wake;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         cvar.notify_all();
     }
 
@@ -776,15 +822,17 @@ impl SharedHostState {
         if count > 0 {
             tracing::info!("Disconnecting {count} active client(s) via Host UI");
         }
-        let _ = self.disconnect_tx.send(());
+        let _ = self.disconnect_tx.send(HostDisconnectKind::OwnerKicked);
         self.input.release_all();
     }
 
     pub fn request_shutdown(&self) {
         tracing::info!("Shutting down VersyxDesk Native Host...");
-        let _ = self.disconnect_tx.send(());
+        let _ = self.disconnect_tx.send(HostDisconnectKind::HostShutdown);
         let _ = self.shutdown_tx.send(true);
+        self.wake_clipboard_watcher();
         self.wake_audio_capture();
+        self.wake_telemetry_sampler();
         self.input.release_all();
     }
 }
@@ -1320,6 +1368,16 @@ fn main() -> anyhow::Result<()> {
                 "Blocked (host.json)"
             }
         );
+        println!(
+            "  Host Telemetry : {}",
+            if cfg.allow_telemetry && !cli.no_telemetry {
+                "Allowed (CPU & RAM every 2s)"
+            } else if cli.no_telemetry {
+                "Disabled (--no-telemetry)"
+            } else {
+                "Disabled (host.json)"
+            }
+        );
         println!("  Transfers Dir  : {}", transfers_dir.display());
         println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
         println!("  Monitors ({})   :", monitors.len());
@@ -1349,7 +1407,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     let initial_allow_audio = cfg.allow_audio && !cli.no_audio;
+    let initial_allow_telemetry = cfg.allow_telemetry && !cli.no_telemetry;
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
+    let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
     let (audio_tx, _) = broadcast::channel::<Arc<NativeAudioFrame>>(16);
     let (audio_status_tx, _) = watch::channel(AudioStatusPayload {
         allowed: initial_allow_audio,
@@ -1360,7 +1420,8 @@ fn main() -> anyhow::Result<()> {
             Some("System audio blocked on host".into())
         },
     });
-    let (disconnect_tx, _) = broadcast::channel::<()>(8);
+    let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
+    let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let shared = Arc::new(SharedHostState {
@@ -1384,10 +1445,16 @@ fn main() -> anyhow::Result<()> {
         input: InputThreadHandle::spawn(running_as_service),
         clipboard: HostClipboardSync::new(),
         clipboard_tx,
+        clipboard_image_tx,
+        clipboard_image_listeners: Arc::new(AtomicU64::new(0)),
+        clipboard_wake: Arc::new((Mutex::new(()), Condvar::new())),
         audio_tx,
         audio_status_tx,
         audio_listeners: Arc::new(AtomicU64::new(0)),
         audio_wake: Arc::new((Mutex::new(()), Condvar::new())),
+        telemetry_tx,
+        telemetry_listeners: Arc::new(AtomicU64::new(0)),
+        telemetry_wake: Arc::new((Mutex::new(()), Condvar::new())),
         active_clients: AtomicU64::new(0),
         next_client_id: AtomicU64::new(1),
         connected_clients: Mutex::new(Vec::new()),
@@ -1395,9 +1462,10 @@ fn main() -> anyhow::Result<()> {
         client_sem: Arc::new(Semaphore::new(MAX_AUTHENTICATED_CLIENTS)),
         auth_limiter: Mutex::new(AuthRateLimiter::default()),
         allow_input: AtomicBool::new(true),
-        allow_clipboard: AtomicBool::new(true),
+        allow_clipboard: Arc::new(AtomicBool::new(true)),
         allow_files: AtomicBool::new(true),
         allow_audio: Arc::new(AtomicBool::new(initial_allow_audio)),
+        allow_telemetry: Arc::new(AtomicBool::new(initial_allow_telemetry)),
         pause_screen: AtomicBool::new(false),
         disconnect_tx,
         shutdown_tx,
@@ -1413,29 +1481,70 @@ fn main() -> anyhow::Result<()> {
     // Single shared WASAPI loopback capture thread (sleeps at 0.0% CPU when idle or blocked)
     audio::spawn_host_audio_thread(shared.clone(), shutdown_rx.clone());
 
+    // Single shared host CPU/RAM telemetry thread (parks at 0.0% CPU when idle or disabled)
+    telemetry::spawn_host_telemetry_thread(shared.clone(), shutdown_rx.clone());
+
     // Single shared blocking clipboard watcher so multiple clients all receive local clipboard
-    // updates without racing `poll_local_change()` and without calling Win32 OpenClipboard on Tokio.
+    // updates (text + PNG screenshots) without racing `poll_local_change()` and without calling
+    // Win32 OpenClipboard on Tokio. Parks on `clipboard_wake` at 0 wakeups/sec when idle or off.
     {
         let clip_shared = shared.clone();
         let clip_shutdown = shutdown_rx.clone();
         std::thread::Builder::new()
             .name("versyxdesk-host-clipboard".into())
             .spawn(move || {
-                let mut tracker = InputDesktopTracker::new();
+                let mut was_parked = false;
                 while !*clip_shutdown.borrow() {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if clip_shared.active_clients.load(Ordering::Relaxed) == 0
-                        || !clip_shared.allow_clipboard.load(Ordering::Relaxed)
+                    let should_run = clip_shared.active_clients.load(Ordering::Acquire) > 0
+                        && clip_shared.allow_clipboard.load(Ordering::Acquire);
+                    if !should_run {
+                        // Advance sequence without opening the clipboard so anything copied while
+                        // idle or disabled is never retroactively leaked once sync resumes.
+                        clip_shared.clipboard.discard_pending_local_change();
+                        was_parked = true;
+                        let (lock, cvar) = &*clip_shared.clipboard_wake;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        drop(cvar.wait_while(guard, |_| {
+                            !*clip_shutdown.borrow()
+                                && (clip_shared.active_clients.load(Ordering::Acquire) == 0
+                                    || !clip_shared.allow_clipboard.load(Ordering::Acquire))
+                        }));
+                        continue;
+                    }
+                    if was_parked {
+                        clip_shared.clipboard.discard_pending_local_change();
+                        was_parked = false;
+                    }
+                    {
+                        let (lock, cvar) = &*clip_shared.clipboard_wake;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = cvar.wait_timeout_while(guard, Duration::from_millis(200), |_| {
+                            !*clip_shutdown.borrow()
+                                && clip_shared.active_clients.load(Ordering::Acquire) > 0
+                                && clip_shared.allow_clipboard.load(Ordering::Acquire)
+                        });
+                    }
+                    if *clip_shutdown.borrow()
+                        || clip_shared.active_clients.load(Ordering::Acquire) == 0
+                        || !clip_shared.allow_clipboard.load(Ordering::Acquire)
                     {
                         continue;
                     }
-                    let _ = tracker.sync_to_input_desktop();
-                    // Never read or broadcast clipboard while on Secure Desktop (UAC / Lock Screen)
-                    if tracker.is_secure_desktop() {
+                    if is_input_desktop_secure() {
+                        clip_shared.clipboard.discard_pending_local_change();
                         continue;
                     }
-                    if let Some(text) = clip_shared.clipboard.poll_local_change() {
-                        let _ = clip_shared.clipboard_tx.send(text);
+                    let include_images =
+                        clip_shared.clipboard_image_listeners.load(Ordering::Acquire) > 0;
+                    if let Some(change) = clip_shared.clipboard.poll_local_change(include_images) {
+                        match change {
+                            HostClipboardChange::Text(text) => {
+                                let _ = clip_shared.clipboard_tx.send(text);
+                            }
+                            HostClipboardChange::Image(img) => {
+                                let _ = clip_shared.clipboard_image_tx.send(Arc::new(img));
+                            }
+                        }
                     }
                 }
             })
@@ -1488,16 +1597,282 @@ fn main() -> anyhow::Result<()> {
     if is_headless {
         rt.block_on(async {
             let _ = server_task.await;
+            // Allow active client tasks to flush `0x19 DisconnectNotice(HostShutdown)` and TLS
+            // `close_notify` cleanly before dropping the Tokio runtime.
+            wait_for_clients_drain(&shared, Duration::from_millis(800)).await;
         });
     } else {
         ui::run_host_gui_local(shared.clone(), cli.minimized, rt.clone(), launch_ctx);
         shared.request_shutdown();
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+            wait_for_clients_drain(&shared, Duration::from_millis(800)).await;
         });
     }
 
     Ok(())
+}
+
+/// Waits up to `max_wait` for all active client tasks to finish graceful teardown (flushing
+/// `DisconnectNotice` and TLS `close_notify` plus releasing held input keys).
+async fn wait_for_clients_drain(shared: &SharedHostState, max_wait: Duration) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let notified = shared.ui_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if shared.active_clients.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = tokio::time::timeout(remaining, &mut notified).await;
+    }
+}
+
+/// Idempotent RAII active-listener counter guard with optional condvar wakeup.
+/// Guarantees background listener counts (`clipboard_image_listeners`, `telemetry_listeners`)
+/// always return to zero on client disconnect, task abort, or panic.
+struct ActiveListenerGuard {
+    counter: Arc<AtomicU64>,
+    wake: Option<Arc<(Mutex<()>, Condvar)>>,
+    active: AtomicBool,
+}
+
+impl ActiveListenerGuard {
+    fn acquire(counter: Arc<AtomicU64>, wake: Option<Arc<(Mutex<()>, Condvar)>>) -> Self {
+        let prev = counter.fetch_add(1, Ordering::SeqCst);
+        // Only wake the background condvar on the 0 -> 1 idle-to-active transition so additional
+        // clients joining never disturb an active sampling cadence.
+        if prev == 0
+            && let Some(ref w) = wake
+        {
+            let (lock, cvar) = &**w;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_all();
+        }
+        Self {
+            counter,
+            wake,
+            active: AtomicBool::new(true),
+        }
+    }
+
+    fn release(&self) {
+        if self.active.swap(false, Ordering::SeqCst) {
+            let mut transitioned_to_zero = false;
+            let mut cur = self.counter.load(Ordering::SeqCst);
+            while cur > 0 {
+                match self.counter.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {
+                        transitioned_to_zero = cur == 1;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+            if transitioned_to_zero
+                && let Some(ref w) = self.wake
+            {
+                let (lock, cvar) = &**w;
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+impl Drop for ActiveListenerGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct NegotiatedClientM2 {
+    clipboard_image_capable: bool,
+    clipboard_image_rx: Option<broadcast::Receiver<Arc<NativeClipboardImage>>>,
+    clipboard_image_guard: Option<ActiveListenerGuard>,
+    telemetry_capable: bool,
+    telemetry_rx: Option<watch::Receiver<Option<HostTelemetryPayload>>>,
+    telemetry_guard: Option<ActiveListenerGuard>,
+    supports_disconnect_notice: bool,
+}
+
+/// Negotiates Milestone #2 (`v0.1.8+`) per-client capabilities while strictly preserving
+/// 4-way backward compatibility with legacy `<= v0.1.7` clients:
+/// - Legacy clients (`clipboard_image_capable == false && telemetry_capable == false`) NEVER
+///   receive `0x17 ClipboardImageUpdate`, `0x18 HostTelemetry`, or `0x19 DisconnectNotice`, and
+///   NEVER wake the host CPU/RAM telemetry sampler.
+/// - Subscribes to channels BEFORE incrementing listener counters so early updates cannot be missed.
+#[allow(clippy::too_many_arguments)]
+fn negotiate_client_m2(
+    client_auth: &ClientAuthPayload,
+    host_clipboard_image_supported: bool,
+    host_telemetry_supported: bool,
+    clipboard_image_tx: &broadcast::Sender<Arc<NativeClipboardImage>>,
+    clipboard_image_listeners: &Arc<AtomicU64>,
+    telemetry_tx: &watch::Sender<Option<HostTelemetryPayload>>,
+    telemetry_listeners: &Arc<AtomicU64>,
+    telemetry_wake: &Arc<(Mutex<()>, Condvar)>,
+) -> NegotiatedClientM2 {
+    let clipboard_image_capable =
+        client_auth.clipboard_image_capable && host_clipboard_image_supported;
+    let clipboard_image_rx = clipboard_image_capable.then(|| clipboard_image_tx.subscribe());
+    let clipboard_image_guard = clipboard_image_capable
+        .then(|| ActiveListenerGuard::acquire(clipboard_image_listeners.clone(), None));
+
+    let telemetry_capable = client_auth.telemetry_capable && host_telemetry_supported;
+    let telemetry_rx = telemetry_capable.then(|| telemetry_tx.subscribe());
+    let telemetry_guard = telemetry_capable.then(|| {
+        ActiveListenerGuard::acquire(telemetry_listeners.clone(), Some(telemetry_wake.clone()))
+    });
+
+    // Any v0.1.8+ client advertises at least one M2 capability flag and understands 0x19.
+    let supports_disconnect_notice =
+        client_auth.clipboard_image_capable || client_auth.telemetry_capable;
+
+    NegotiatedClientM2 {
+        clipboard_image_capable,
+        clipboard_image_rx,
+        clipboard_image_guard,
+        telemetry_capable,
+        telemetry_rx,
+        telemetry_guard,
+        supports_disconnect_notice,
+    }
+}
+
+/// Per-client clipboard broadcaster forwarding UTF-8 text on `ctrl_tx` and coalescing rich PNG
+/// screenshots onto the dedicated lower-priority `clip_img_tx` tier so large images never stall
+/// `Pong` keepalives or 48 kHz Opus audio.
+async fn run_client_clipboard_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    clip_img_tx: mpsc::Sender<NativeMessage>,
+    allow_clipboard: Arc<AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut clip_rx: broadcast::Receiver<String>,
+    mut clip_img_rx: Option<broadcast::Receiver<Arc<NativeClipboardImage>>>,
+) {
+    let mut pending_img: Option<Arc<NativeClipboardImage>> = None;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            permit = clip_img_tx.reserve(), if pending_img.is_some() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(img) = pending_img.take()
+                            && allow_clipboard.load(Ordering::Acquire)
+                        {
+                            permit.send(NativeMessage::ClipboardImageUpdate((*img).clone()));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            res = clip_rx.recv() => {
+                match res {
+                    Ok(text) => {
+                        if allow_clipboard.load(Ordering::Acquire) {
+                            // Newer plain text supersedes any older backpressured clipboard image.
+                            pending_img = None;
+                            let _ = ctrl_tx.try_send(NativeMessage::ClipboardUpdate(text));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            res = async {
+                match clip_img_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if clip_img_rx.is_some() => {
+                match res {
+                    Ok(img) => {
+                        if allow_clipboard.load(Ordering::Acquire) {
+                            pending_img = Some(img);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        clip_img_rx = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Per-client coalescing subscriber forwarding `0x18 HostTelemetry` snapshots on `ctrl_tx`.
+async fn run_client_telemetry_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    allow_telemetry: Arc<AtomicBool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut telemetry_rx: watch::Receiver<Option<HostTelemetryPayload>>,
+) {
+    let mut pending_tel: Option<HostTelemetryPayload> = if allow_telemetry.load(Ordering::Acquire) {
+        *telemetry_rx.borrow_and_update()
+    } else {
+        None
+    };
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            permit = ctrl_tx.reserve(), if pending_tel.is_some() => {
+                match permit {
+                    Ok(permit) => {
+                        if let Some(tel) = pending_tel.take()
+                            && allow_telemetry.load(Ordering::Acquire)
+                        {
+                            permit.send(NativeMessage::HostTelemetry(tel));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            res = telemetry_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                if allow_telemetry.load(Ordering::Acquire) {
+                    pending_tel = *telemetry_rx.borrow_and_update();
+                } else {
+                    pending_tel = None;
+                }
+            }
+        }
+    }
+}
+
+fn disconnect_notice_for_kind(kind: HostDisconnectKind) -> DisconnectNoticePayload {
+    match kind {
+        HostDisconnectKind::OwnerKicked => DisconnectNoticePayload {
+            reason: "Disconnected by host owner.".into(),
+            allow_reconnect: false,
+        },
+        HostDisconnectKind::HostShutdown => DisconnectNoticePayload {
+            reason: "Host is shutting down or restarting.".into(),
+            allow_reconnect: true,
+        },
+    }
 }
 
 struct NegotiatedClientAudio {
@@ -1610,6 +1985,8 @@ async fn handle_client(
                 audio_allowed: false,
                 audio_sample_rate: 0,
                 audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
             }),
         )
         .await;
@@ -1646,6 +2023,8 @@ async fn handle_client(
                 audio_allowed: false,
                 audio_sample_rate: 0,
                 audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
             }),
         )
         .await;
@@ -1676,6 +2055,8 @@ async fn handle_client(
                     audio_allowed: false,
                     audio_sample_rate: 0,
                     audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
                 }),
             )
             .await;
@@ -1696,6 +2077,9 @@ async fn handle_client(
         &client_auth.client_nonce,
     );
     let host_audio_supported = cfg!(target_os = "windows");
+    let host_clipboard_image_supported = true;
+    let host_telemetry_supported =
+        cfg!(target_os = "windows") && shared.allow_telemetry.load(Ordering::Acquire);
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -1720,6 +2104,8 @@ async fn handle_client(
             } else {
                 0
             },
+            clipboard_image_supported: host_clipboard_image_supported,
+            telemetry_supported: host_telemetry_supported,
         }),
     )
     .await?;
@@ -1741,6 +2127,32 @@ async fn handle_client(
         &audio_listener_guard,
     );
 
+    let NegotiatedClientM2 {
+        clipboard_image_capable: client_clipboard_image_capable,
+        clipboard_image_rx: client_clipboard_image_rx,
+        clipboard_image_guard,
+        telemetry_capable: _client_telemetry_capable,
+        telemetry_rx: client_telemetry_rx,
+        telemetry_guard,
+        supports_disconnect_notice: client_supports_disconnect_notice,
+    } = negotiate_client_m2(
+        &client_auth,
+        host_clipboard_image_supported,
+        host_telemetry_supported,
+        &shared.clipboard_image_tx,
+        &shared.clipboard_image_listeners,
+        &shared.telemetry_tx,
+        &shared.telemetry_listeners,
+        &shared.telemetry_wake,
+    );
+
+    // Subscribe to host-wide disconnect/shutdown BEFORE registering as an active client so a
+    // concurrent "Disconnect All" or host shutdown can never slip through the registration window.
+    let mut host_disconnect_rx = shared.disconnect_tx.subscribe();
+    if *shared.shutdown_tx.borrow() {
+        return Ok(());
+    }
+
     let quality = client_auth.preferred_quality.clamp(40, 95);
     let client_id = shared.next_client_id.fetch_add(1, Ordering::SeqCst);
     {
@@ -1752,33 +2164,57 @@ async fn handle_client(
             connected_at: Instant::now(),
         });
     }
-    let client_num = shared.active_clients.fetch_add(1, Ordering::SeqCst) + 1;
+    let prev_clients = shared.active_clients.fetch_add(1, Ordering::SeqCst);
+    if prev_clients == 0 {
+        // Discard items copied locally while idle and wake the parked clipboard watcher thread.
+        shared.clipboard.discard_pending_local_change();
+        shared.wake_clipboard_watcher();
+    }
+    let client_num = prev_clients + 1;
     shared.ui_notify.notify_waiters();
     tracing::info!(
         "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
     );
 
-    // 3-tier priority outbound queues: control > audio > video so 4K frames never stall audio or keepalives!
+    // 4-tier priority outbound queues: control > audio > clipboard image > video so 4K video and
+    // multi-MB PNG screenshots never stall keepalives or 48 kHz Opus audio!
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
     let (audio_out_tx, mut audio_out_rx) = mpsc::channel::<NativeMessage>(4);
+    let (clip_img_tx, mut clip_img_rx) = mpsc::channel::<NativeMessage>(1);
     let (frame_tx, mut frame_rx) = mpsc::channel::<NativeMessage>(2);
+    let (disconnect_notice_tx, mut disconnect_notice_rx) =
+        oneshot::channel::<Option<NativeMessage>>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let active_monitor_idx = Arc::new(AtomicU32::new(initial_mon.info.index));
     let active_monitor_info = Arc::new(Mutex::new(initial_mon.info.clone()));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
 
-    // Task A: Outbound TLS writer (biased select prioritizes control > audio > video frames)
+    // Task A: Outbound TLS writer (preemptive disconnect notice > control > audio > clipboard image > video)
     let writer_shutdown = shutdown_tx.clone();
     let writer_task = tokio::spawn(async move {
         loop {
             let msg = tokio::select! {
                 biased;
+                res = &mut disconnect_notice_rx => {
+                    if let Ok(Some(notice)) = res {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            write_native_message(&mut writer, &notice),
+                        )
+                        .await;
+                    }
+                    break;
+                }
                 opt = ctrl_rx.recv() => match opt {
                     Some(m) => m,
                     None => break,
                 },
                 opt = audio_out_rx.recv() => match opt {
+                    Some(m) => m,
+                    None => break,
+                },
+                opt = clip_img_rx.recv() => match opt {
                     Some(m) => m,
                     None => break,
                 },
@@ -1819,30 +2255,15 @@ async fn handle_client(
         );
     });
 
-    // Task C: Per-client subscriber to the single shared local Windows clipboard broadcast
-    let clip_ctrl_tx = ctrl_tx.clone();
-    let mut clip_shutdown = shutdown_rx.clone();
-    let mut clip_rx = shared.clipboard_tx.subscribe();
-    let clip_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = clip_shutdown.changed() => {
-                    if *clip_shutdown.borrow() {
-                        break;
-                    }
-                }
-                res = clip_rx.recv() => {
-                    match res {
-                        Ok(text) => {
-                            let _ = clip_ctrl_tx.try_send(NativeMessage::ClipboardUpdate(text));
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
+    // Task C: Per-client subscriber to the single shared local Windows clipboard broadcast (text + optional PNG image)
+    let clip_task = tokio::spawn(run_client_clipboard_task(
+        ctrl_tx.clone(),
+        clip_img_tx.clone(),
+        shared.allow_clipboard.clone(),
+        shutdown_rx.clone(),
+        shared.clipboard_tx.subscribe(),
+        client_clipboard_image_rx,
+    ));
 
     // Task C2: Per-client subscriber to the single shared host WASAPI Opus audio broadcast
     // Never emits `0x15 AudioFrame` or `0x16 AudioStatus` to legacy `<= v0.1.6` clients (`!client_audio_capable`).
@@ -1861,6 +2282,17 @@ async fn handle_client(
     } else {
         None
     };
+
+    // Task C3: Per-client subscriber to shared host CPU/RAM telemetry (`0x18 HostTelemetry`)
+    // Never emits `0x18` to legacy `<= v0.1.7` clients or when `--no-telemetry` is active.
+    let telemetry_task = client_telemetry_rx.map(|t_rx| {
+        tokio::spawn(run_client_telemetry_task(
+            ctrl_tx.clone(),
+            shared.allow_telemetry.clone(),
+            shutdown_rx.clone(),
+            t_rx,
+        ))
+    });
 
     // Task D: Dedicated cancel-safe inbound reader (never cancelled mid-packet!)
     let reader_shared = shared.clone();
@@ -1909,13 +2341,28 @@ async fn handle_client(
                     }
                 }
                 Ok(Some(NativeMessage::ClipboardSet(text))) => {
-                    if reader_shared.allow_clipboard.load(Ordering::Relaxed) {
+                    if reader_shared.allow_clipboard.load(Ordering::Acquire) {
                         let cb = reader_shared.clipboard.clone();
+                        let allow_clip = reader_shared.allow_clipboard.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            let mut tracker = InputDesktopTracker::new();
-                            let _ = tracker.sync_to_input_desktop();
-                            if !tracker.is_secure_desktop() {
-                                cb.set_from_remote(&text);
+                            cb.set_from_remote(&text, || {
+                                allow_clip.load(Ordering::Acquire) && !is_input_desktop_secure()
+                            });
+                        })
+                        .await;
+                    }
+                }
+                Ok(Some(NativeMessage::ClipboardImageSet(img))) => {
+                    if client_clipboard_image_capable
+                        && reader_shared.allow_clipboard.load(Ordering::Acquire)
+                    {
+                        let cb = reader_shared.clipboard.clone();
+                        let allow_clip = reader_shared.allow_clipboard.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = cb.set_image_from_remote(&img, || {
+                                allow_clip.load(Ordering::Acquire) && !is_input_desktop_secure()
+                            }) {
+                                tracing::debug!("Ignored inbound clipboard image: {err}");
                             }
                         })
                         .await;
@@ -1970,51 +2417,47 @@ async fn handle_client(
         last_err
     });
 
-    let mut host_disconnect_rx = shared.disconnect_tx.subscribe();
-
     tokio::pin!(reader_task);
     tokio::pin!(writer_task);
 
-    let read_err = tokio::select! {
+    let (read_err, host_disconnected_kind) = tokio::select! {
         res = &mut reader_task => {
             let _ = shutdown_tx.send(true);
             writer_task.abort();
-            res.ok().flatten()
+            (res.ok().flatten(), None)
         }
         _ = &mut writer_task => {
             let _ = shutdown_tx.send(true);
             reader_task.abort();
-            None
+            (None, None)
         }
-        _ = host_disconnect_rx.recv() => {
+        disc = host_disconnect_rx.recv() => {
+            let kind = match disc {
+                Ok(k) => k,
+                Err(broadcast::error::RecvError::Lagged(_)) => HostDisconnectKind::OwnerKicked,
+                Err(broadcast::error::RecvError::Closed) => HostDisconnectKind::HostShutdown,
+            };
             let _ = shutdown_tx.send(true);
             audio_listener_guard.close();
             reader_task.abort();
-            drop(ctrl_tx);
-            drop(audio_out_tx);
-            drop(frame_tx);
-            let _ = tokio::time::timeout(Duration::from_millis(350), &mut writer_task).await;
+            let notice = client_supports_disconnect_notice
+                .then(|| NativeMessage::DisconnectNotice(disconnect_notice_for_kind(kind)));
+            let _ = disconnect_notice_tx.send(notice);
+            let _ = tokio::time::timeout(Duration::from_millis(600), &mut writer_task).await;
             writer_task.abort();
-            // Return directly through shared cleanup below
-            let _ = capture_task.await;
-            clip_task.abort();
-            if let Some(t) = audio_task {
-                t.abort();
-            }
-            shared.input.release_all();
-            shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
-            let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
-            shared.ui_notify.notify_waiters();
-            tracing::info!("Client {peer} disconnected by host [active clients: {remaining}]");
-            return Ok(());
+            (None, Some(kind))
         }
     };
 
-    // Clean teardown: stop capture/clipboard/audio/writer and release any held keys or mouse buttons!
+    // Unified clean teardown: stop capture/clipboard/audio/telemetry/writer, release all listener
+    // guards so idle CPU returns to 0%, and release any held keys or mouse buttons!
     let _ = shutdown_tx.send(true);
     audio_listener_guard.close();
+    drop(clipboard_image_guard);
+    drop(telemetry_guard);
     drop(ctrl_tx);
     drop(audio_out_tx);
+    drop(clip_img_tx);
     drop(frame_tx);
     shared.input.release_all();
     let _ = capture_task.await;
@@ -2022,13 +2465,27 @@ async fn handle_client(
     if let Some(t) = audio_task {
         t.abort();
     }
+    if let Some(t) = telemetry_task {
+        t.abort();
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+    if remaining == 0 {
+        shared.wake_clipboard_watcher();
+    }
     shared.ui_notify.notify_waiters();
-    match read_err {
-        None => tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]"),
-        Some(err) => {
-            tracing::warn!("Client {peer} disconnected: {err} [active clients: {remaining}]")
+    match (host_disconnected_kind, read_err) {
+        (Some(HostDisconnectKind::OwnerKicked), _) => {
+            tracing::info!("Client {peer} disconnected by host owner [active clients: {remaining}]");
+        }
+        (Some(HostDisconnectKind::HostShutdown), _) => {
+            tracing::info!("Client {peer} closed for host shutdown [active clients: {remaining}]");
+        }
+        (None, None) => {
+            tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]");
+        }
+        (None, Some(err)) => {
+            tracing::warn!("Client {peer} disconnected: {err} [active clients: {remaining}]");
         }
     }
     Ok(())
@@ -2482,6 +2939,7 @@ mod tests {
             r"C:\Temp\transfers",
             "--minimized",
             "--no-audio",
+            "--no-telemetry",
             "--token",
             "VXD-SECRET-TOKEN-DO-NOT-FORWARD",
             "--reset-token",
@@ -2506,6 +2964,7 @@ mod tests {
                 OsString::from(r"C:\Temp\transfers"),
                 OsString::from("--minimized"),
                 OsString::from("--no-audio"),
+                OsString::from("--no-telemetry"),
             ]
         );
         assert!(
@@ -2716,11 +3175,326 @@ mod tests {
         )
         .expect("legacy host.json deserializes");
         assert!(legacy.allow_audio);
+        assert!(legacy.allow_telemetry);
 
         let disabled: HostAgentConfig = serde_json::from_str(
-            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60,"allowAudio":false}"#,
+            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60,"allowAudio":false,"allowTelemetry":false}"#,
         )
         .expect("modern host.json deserializes");
         assert!(!disabled.allow_audio);
+        assert!(!disabled.allow_telemetry);
+    }
+
+    #[test]
+    fn legacy_v017_client_never_receives_m2_tags_or_wakes_telemetry() {
+        use super::{HostDisconnectKind, disconnect_notice_for_kind, negotiate_client_m2};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use tokio::sync::{broadcast, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, HostTelemetryPayload, NativeClipboardImage,
+        };
+
+        let clip_listeners = Arc::new(AtomicU64::new(0));
+        let tel_listeners = Arc::new(AtomicU64::new(0));
+        let tel_wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let (clip_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
+        let (tel_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
+
+        // Legacy v0.1.7 ClientAuth JSON omits clipboardImageCapable and telemetryCapable.
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "VersyxDesk-0.1.7",
+            "preferredQuality": 82,
+            "audioCapable": true,
+            "enableAudio": true
+        }))
+        .unwrap();
+
+        let neg_legacy = negotiate_client_m2(
+            &legacy_auth,
+            true,
+            true,
+            &clip_tx,
+            &clip_listeners,
+            &tel_tx,
+            &tel_listeners,
+            &tel_wake,
+        );
+        assert!(!neg_legacy.clipboard_image_capable);
+        assert!(neg_legacy.clipboard_image_rx.is_none());
+        assert!(!neg_legacy.telemetry_capable);
+        assert!(neg_legacy.telemetry_rx.is_none());
+        assert!(!neg_legacy.supports_disconnect_notice);
+        assert_eq!(clip_listeners.load(Ordering::SeqCst), 0);
+        assert_eq!(tel_listeners.load(Ordering::SeqCst), 0);
+
+        // Modern v0.1.8 client with host `--no-telemetry` (host_telemetry_supported == false):
+        // clipboard image wakes, telemetry stays parked at 0, DisconnectNotice enabled.
+        let modern_auth = ClientAuthPayload {
+            clipboard_image_capable: true,
+            telemetry_capable: true,
+            ..legacy_auth
+        };
+        {
+            let neg_no_tel = negotiate_client_m2(
+                &modern_auth,
+                true,
+                false,
+                &clip_tx,
+                &clip_listeners,
+                &tel_tx,
+                &tel_listeners,
+                &tel_wake,
+            );
+            assert!(neg_no_tel.clipboard_image_capable);
+            assert!(neg_no_tel.clipboard_image_rx.is_some());
+            assert!(!neg_no_tel.telemetry_capable);
+            assert!(neg_no_tel.telemetry_rx.is_none());
+            assert!(neg_no_tel.supports_disconnect_notice);
+            assert_eq!(clip_listeners.load(Ordering::SeqCst), 1);
+            assert_eq!(tel_listeners.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(clip_listeners.load(Ordering::SeqCst), 0);
+
+        // Modern v0.1.8 client with full host capabilities wakes both and RAII drops back to 0.
+        {
+            let neg_full = negotiate_client_m2(
+                &modern_auth,
+                true,
+                true,
+                &clip_tx,
+                &clip_listeners,
+                &tel_tx,
+                &tel_listeners,
+                &tel_wake,
+            );
+            assert!(neg_full.clipboard_image_capable);
+            assert!(neg_full.telemetry_capable);
+            assert!(neg_full.supports_disconnect_notice);
+            assert_eq!(clip_listeners.load(Ordering::SeqCst), 1);
+            assert_eq!(tel_listeners.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(clip_listeners.load(Ordering::SeqCst), 0);
+        assert_eq!(tel_listeners.load(Ordering::SeqCst), 0);
+
+        // DisconnectNotice maps OwnerKicked -> allow_reconnect:false, HostShutdown -> allow_reconnect:true.
+        assert!(!disconnect_notice_for_kind(HostDisconnectKind::OwnerKicked).allow_reconnect);
+        assert!(disconnect_notice_for_kind(HostDisconnectKind::HostShutdown).allow_reconnect);
+    }
+
+    #[tokio::test]
+    async fn client_clipboard_and_telemetry_tasks_coalesce_under_backpressure() {
+        use super::{run_client_clipboard_task, run_client_telemetry_task};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{broadcast, mpsc, watch};
+        use versyxdesk_core::desktop::clipboard_image::encode_rgba_to_clipboard_png;
+        use versyxdesk_core::desktop::native_proto::{
+            HostTelemetryPayload, NativeClipboardImage, NativeMessage,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // 1. Clipboard task coalesces rapid images on tight capacity-1 `clip_img_tx`
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (clip_img_tx, mut clip_img_rx) = mpsc::channel::<NativeMessage>(1);
+        let (clip_tx, clip_rx) = broadcast::channel::<String>(8);
+        let (img_tx, img_rx) = broadcast::channel::<Arc<NativeClipboardImage>>(8);
+
+        let img1 = Arc::new(encode_rgba_to_clipboard_png(2, 2, &[0x11u8; 16]).unwrap());
+        let img2 = Arc::new(encode_rgba_to_clipboard_png(3, 2, &[0x99u8; 24]).unwrap());
+        // Pre-fill clip_img_tx so the task must buffer/coalesce pending_img until drained.
+        clip_img_tx
+            .send(NativeMessage::ClipboardImageUpdate((*img1).clone()))
+            .await
+            .unwrap();
+
+        let allow_clip = Arc::new(AtomicBool::new(true));
+        let clip_task = tokio::spawn(run_client_clipboard_task(
+            ctrl_tx,
+            clip_img_tx.clone(),
+            allow_clip,
+            shutdown_rx.clone(),
+            clip_rx,
+            Some(img_rx),
+        ));
+        let _ = img_tx.send(img1.clone());
+        let _ = img_tx.send(img2.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // First drained item is pre-filled img1; next delivered item must be latest img2 (3x2).
+        assert!(matches!(
+            clip_img_rx.recv().await,
+            Some(NativeMessage::ClipboardImageUpdate(ref m)) if m.width == 2
+        ));
+        let delivered = tokio::time::timeout(std::time::Duration::from_millis(300), clip_img_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match delivered {
+            NativeMessage::ClipboardImageUpdate(m) => assert_eq!((m.width, m.height), (3, 2)),
+            other => panic!("expected ClipboardImageUpdate, got {other:?}"),
+        }
+
+        // 1b. Newer plain text MUST clear any backpressured stale `pending_img` so old image never
+        //     overwrites the newer text on the remote clipboard!
+        clip_img_tx
+            .send(NativeMessage::ClipboardImageUpdate((*img1).clone()))
+            .await
+            .unwrap();
+        let _ = img_tx.send(img2.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = clip_tx.send("newer text wins".into());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(matches!(
+            ctrl_rx.recv().await,
+            Some(NativeMessage::ClipboardUpdate(ref t)) if t == "newer text wins"
+        ));
+        // Drain pre-filled img1; the superseded pending img2 must NOT follow it!
+        assert!(matches!(
+            clip_img_rx.recv().await,
+            Some(NativeMessage::ClipboardImageUpdate(ref m)) if m.width == 2
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), clip_img_rx.recv())
+                .await
+                .is_err(),
+            "stale pending_img must be cleared when newer plain text arrives"
+        );
+        drop(clip_tx);
+        drop(clip_img_tx);
+
+        // 2. Telemetry task delivers latest HostTelemetryPayload without dropping under full ctrl_tx,
+        //    and respects `allow_telemetry == false` before sending.
+        let (tel_ctrl_tx, mut tel_ctrl_rx) = mpsc::channel::<NativeMessage>(1);
+        tel_ctrl_tx.send(NativeMessage::Pong(7)).await.unwrap();
+        let (tel_tx, tel_rx) = watch::channel(Some(HostTelemetryPayload {
+            cpu_percent: 12.5,
+            ram_used_mb: 4096,
+            ram_total_mb: 16384,
+            ram_percent: 25.0,
+        }));
+        let allow_tel = Arc::new(AtomicBool::new(true));
+        let tel_task = tokio::spawn(run_client_telemetry_task(
+            tel_ctrl_tx,
+            allow_tel.clone(),
+            shutdown_rx,
+            tel_rx,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = tel_tx.send(Some(HostTelemetryPayload {
+            cpu_percent: 64.0,
+            ram_used_mb: 8192,
+            ram_total_mb: 16384,
+            ram_percent: 50.0,
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        assert!(matches!(tel_ctrl_rx.recv().await, Some(NativeMessage::Pong(7))));
+        let mut final_cpu = None;
+        for _ in 0..2 {
+            if let Ok(Some(NativeMessage::HostTelemetry(t))) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), tel_ctrl_rx.recv()).await
+            {
+                final_cpu = Some(t.cpu_percent);
+                if t.cpu_percent == 64.0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(final_cpu, Some(64.0));
+
+        // Flipping allow_telemetry=false suppresses subsequent snapshots cleanly.
+        allow_tel.store(false, Ordering::SeqCst);
+        let _ = tel_tx.send(Some(HostTelemetryPayload {
+            cpu_percent: 99.0,
+            ram_used_mb: 8192,
+            ram_total_mb: 16384,
+            ram_percent: 50.0,
+        }));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), tel_ctrl_rx.recv())
+                .await
+                .is_err(),
+            "telemetry must not be sent when allow_telemetry is false"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), clip_task).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), tel_task).await;
+    }
+
+    #[test]
+    fn active_listener_guard_is_idempotent_and_cleans_up_on_drop() {
+        use super::ActiveListenerGuard;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+
+        {
+            let g1 = ActiveListenerGuard::acquire(counter.clone(), Some(wake.clone()));
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            let g2 = ActiveListenerGuard::acquire(counter.clone(), Some(wake.clone()));
+            assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+            // Explicit release is idempotent and does not double-decrement on subsequent Drop.
+            g1.release();
+            g1.release();
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            drop(g1);
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            drop(g2);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_notice_wire_preempts_for_kick_shutdown_and_suppresses_for_legacy() {
+        use super::{HostDisconnectKind, disconnect_notice_for_kind};
+        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::sync::oneshot;
+        use versyxdesk_core::desktop::native_proto::{
+            NativeMessage, read_native_message_or_eof, write_native_message,
+        };
+
+        for (kind, supports_notice, expected_allow_reconnect) in [
+            (HostDisconnectKind::OwnerKicked, true, Some(false)),
+            (HostDisconnectKind::HostShutdown, true, Some(true)),
+            (HostDisconnectKind::OwnerKicked, false, None),
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let (tx, rx) = oneshot::channel::<Option<NativeMessage>>();
+
+            let writer_task = tokio::spawn(async move {
+                if let Ok(Some(notice)) = rx.await {
+                    let _ = write_native_message(&mut server_io, &notice).await;
+                }
+                let _ = server_io.shutdown().await;
+            });
+
+            let notice =
+                supports_notice.then(|| NativeMessage::DisconnectNotice(disconnect_notice_for_kind(kind)));
+            let _ = tx.send(notice);
+            writer_task.await.unwrap();
+
+            let mut reader = BufReader::new(client_io);
+            let received = read_native_message_or_eof(&mut reader).await.unwrap();
+            match expected_allow_reconnect {
+                Some(expected) => match received {
+                    Some(NativeMessage::DisconnectNotice(n)) => {
+                        assert_eq!(n.allow_reconnect, expected);
+                    }
+                    other => panic!("expected DisconnectNotice, got {other:?}"),
+                },
+                None => assert!(
+                    received.is_none(),
+                    "legacy <= v0.1.7 client must receive clean EOF, never 0x19"
+                ),
+            }
+        }
     }
 }

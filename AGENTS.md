@@ -34,9 +34,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     ├── versyxdesk-core/               # Pure-Rust engine (zero GUI dependencies) + headless server
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
-    │   │   ├── desktop/               # audio (Opus/PCM), native_proto, direct_native, direct_rdp,
-    │   │   │                          # direct_vnc, sandbox, framebuffer, canvas, keysyms, protocol,
-    │   │   │                          # visual_diff, guardrails, session_manager
+    │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), native_proto,
+    │   │   │                          # direct_native, direct_rdp, direct_vnc, sandbox, framebuffer,
+    │   │   │                          # canvas, keysyms, protocol, visual_diff, guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
     │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (16 tools)
     │   │   ├── server/                # Axum HTTP/WS router + security_guard_middleware
@@ -46,12 +46,13 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, assets, audio (WASAPI loopback), capture (DXGI+GDI),
-    │                                  # input (SendInput), clipboard, desktop_switch, service, ipc,
-    │                                  # tray, ui, update_ui
+    │                                  # input (SendInput), clipboard (text+PNG), telemetry (CPU/RAM),
+    │                                  # desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
-        └── src/                       # main, assets, audio (cpal), state, theme, topbar, viewport,
-                                       # launcher, host_modal, update_modal, color_picker, markdown,
-                                       # mermaid, sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
+        └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
+                                       # state, theme, topbar, viewport, launcher, host_modal,
+                                       # update_modal, color_picker, markdown, mermaid,
+                                       # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
 ```
 
 ---

@@ -1951,6 +1951,8 @@ async fn direct_native_tls_end_to_end_live_session() {
                         audio_allowed: false,
                         audio_sample_rate: 0,
                         audio_channels: 0,
+                        clipboard_image_supported: false,
+                        telemetry_supported: false,
                     }),
                 )
                 .await
@@ -1981,6 +1983,8 @@ async fn direct_native_tls_end_to_end_live_session() {
                     audio_allowed: false,
                     audio_sample_rate: 0,
                     audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
                 }),
             )
             .await
@@ -2179,7 +2183,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                 assert!(ok);
                 got_file_ack = true;
             }
-            DirectNativeEvent::AudioStatus { .. } => {}
+            DirectNativeEvent::AudioStatus { .. }
+            | DirectNativeEvent::ClipboardImage(_)
+            | DirectNativeEvent::Telemetry(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
         }
@@ -2330,6 +2336,8 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 audio_allowed: false,
                 audio_sample_rate: 0,
                 audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
             }),
         )
         .await
@@ -3909,6 +3917,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
     assert_eq!(
@@ -3917,6 +3926,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
 
@@ -3928,6 +3938,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: false,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
 
@@ -3938,6 +3949,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: false,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
     assert_eq!(
@@ -3946,6 +3958,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: false,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
     assert!(
@@ -3964,6 +3977,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -3973,6 +3987,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
 
@@ -3991,6 +4006,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
 
@@ -4008,6 +4024,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: false,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
 
@@ -4030,6 +4047,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4051,6 +4069,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     );
     let sandbox_count = restore_store
@@ -4297,6 +4316,8 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         audio_allowed: true,
         audio_sample_rate: 48_000,
         audio_channels: 2,
+        clipboard_image_supported: true,
+        telemetry_supported: true,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4351,6 +4372,11 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         audio_active: false,
         audio_streaming: false,
         audio_status_message: None,
+        clipboard_image_supported: false,
+        clipboard_image: None,
+        telemetry_supported: false,
+        telemetry: None,
+        reconnect: None,
     };
     let none_val = serde_json::to_value(&info).expect("serialize SessionInfo without hostVersion");
     assert!(
@@ -4463,6 +4489,8 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     audio_allowed: false,
                     audio_sample_rate: 0,
                     audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
                 }),
             )
             .await
@@ -4896,6 +4924,8 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     audio_allowed: modern,
                     audio_sample_rate: if modern { AUDIO_SAMPLE_RATE } else { 0 },
                     audio_channels: if modern { AUDIO_CHANNELS } else { 0 },
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
                 }),
             )
             .await
@@ -5182,6 +5212,8 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     audio_allowed: modern,
                     audio_sample_rate: if modern { AUDIO_SAMPLE_RATE } else { 0 },
                     audio_channels: if modern { AUDIO_CHANNELS } else { 0 },
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
                 }),
             )
             .await
@@ -5374,4 +5406,1021 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
 
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn native_proto_clipboard_image_telemetry_roundtrip_and_limits() {
+    use versyxdesk_core::desktop::clipboard_image::{
+        decode_clipboard_png_to_rgba, encode_rgba_to_clipboard_png,
+    };
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, DisconnectNoticePayload, HostTelemetryPayload,
+        MAX_NATIVE_TELEMETRY_BYTES, NATIVE_PROTOCOL_VERSION, NativeClipboardImage, NativeMessage,
+        ServerHelloPayload, decode_native_payload, encode_native_payload,
+    };
+    use versyxdesk_core::store::config::ConfigStore;
+
+    // 1. Valid PNG clipboard image round-trip (both 0x17 and 0x28)
+    let rgba = [0x33u8, 0x88, 0xCC, 0xFF].repeat(6 * 4);
+    let img = encode_rgba_to_clipboard_png(6, 4, &rgba).expect("encode clipboard PNG");
+    for msg in [
+        NativeMessage::ClipboardImageUpdate(img.clone()),
+        NativeMessage::ClipboardImageSet(img.clone()),
+    ] {
+        let (tag, payload) = encode_native_payload(&msg).expect("encode clipboard image msg");
+        let decoded = decode_native_payload(tag, &payload).expect("decode clipboard image msg");
+        match decoded {
+            NativeMessage::ClipboardImageUpdate(d) | NativeMessage::ClipboardImageSet(d) => {
+                assert_eq!(d.width, 6);
+                assert_eq!(d.height, 4);
+                let (dw, dh, out_rgba) = decode_clipboard_png_to_rgba(&d).expect("decode png");
+                assert_eq!((dw, dh), (6, 4));
+                assert_eq!(out_rgba, rgba);
+            }
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    // 2. Spoofed IHDR dimensions and bogus magic rejected at wire layer
+    let mut bad_payload = Vec::new();
+    bad_payload.extend_from_slice(&12u32.to_be_bytes());
+    bad_payload.extend_from_slice(&4u32.to_be_bytes());
+    bad_payload.extend_from_slice(&img.png_bytes);
+    assert!(decode_native_payload(0x17, &bad_payload).is_err());
+    assert!(decode_native_payload(0x28, &bad_payload).is_err());
+    assert!(decode_native_payload(0x17, &[0u8; 4]).is_err());
+    assert!(
+        encode_native_payload(&NativeMessage::ClipboardImageSet(NativeClipboardImage {
+            width: 4,
+            height: 4,
+            png_bytes: vec![0u8; 40],
+        }))
+        .is_err()
+    );
+
+    // 3. HostTelemetry roundtrip, NaN/Inf/overflow sanitization, and 1 KiB size cap
+    let hostile = HostTelemetryPayload {
+        cpu_percent: f32::NAN,
+        ram_used_mb: 99_999_999,
+        ram_total_mb: 16_384,
+        ram_percent: 250.0,
+    };
+    let (tel_tag, tel_bytes) =
+        encode_native_payload(&NativeMessage::HostTelemetry(hostile)).expect("encode telemetry");
+    assert_eq!(tel_tag, 0x18);
+    match decode_native_payload(tel_tag, &tel_bytes).expect("decode telemetry") {
+        NativeMessage::HostTelemetry(t) => {
+            assert_eq!(t.cpu_percent, 0.0);
+            assert_eq!(t.ram_total_mb, 16_384);
+            assert_eq!(t.ram_used_mb, 16_384);
+            assert_eq!(t.ram_percent, 100.0);
+        }
+        other => panic!("expected HostTelemetry, got {other:?}"),
+    }
+    assert!(decode_native_payload(0x18, &vec![b' '; MAX_NATIVE_TELEMETRY_BYTES + 1]).is_err());
+
+    // Raw unsanitized HostTelemetry JSON bytes (e.g. from a hostile peer bypassing our encoder)
+    let raw_hostile_json = br#"{"cpuPercent":1e40,"ramUsedMb":32000,"ramTotalMb":0,"ramPercent":-0.0}"#;
+    match decode_native_payload(0x18, raw_hostile_json).expect("decode raw hostile telemetry") {
+        NativeMessage::HostTelemetry(t) => {
+            assert_eq!(t.cpu_percent, 0.0);
+            assert!(!t.cpu_percent.is_sign_negative());
+            assert_eq!(t.ram_total_mb, 0);
+            assert_eq!(t.ram_used_mb, 0);
+            assert_eq!(t.ram_percent, 0.0);
+            assert!(!t.ram_percent.is_sign_negative());
+        }
+        other => panic!("expected HostTelemetry, got {other:?}"),
+    }
+
+    // 3b. DisconnectNotice (0x19) roundtrip & 1 KiB cap
+    let (dn_tag, dn_bytes) = encode_native_payload(&NativeMessage::DisconnectNotice(
+        DisconnectNoticePayload {
+            reason: "Disconnected by host owner.".into(),
+            allow_reconnect: false,
+        },
+    ))
+    .expect("encode DisconnectNotice");
+    assert_eq!(dn_tag, 0x19);
+    match decode_native_payload(dn_tag, &dn_bytes).expect("decode DisconnectNotice") {
+        NativeMessage::DisconnectNotice(n) => {
+            assert_eq!(n.reason, "Disconnected by host owner.");
+            assert!(!n.allow_reconnect);
+        }
+        other => panic!("expected DisconnectNotice, got {other:?}"),
+    }
+    assert!(decode_native_payload(0x19, &vec![b' '; MAX_NATIVE_TELEMETRY_BYTES + 1]).is_err());
+
+    // 3c. ServerHello zero-disclosure invariant: must never expose post-auth capability flags
+    let hello_json = serde_json::to_string(&ServerHelloPayload {
+        version: NATIVE_PROTOCOL_VERSION,
+        host_name: String::new(),
+        nonce: [0x11; 32],
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+    })
+    .unwrap();
+    assert!(!hello_json.contains("clipboardImageSupported"));
+    assert!(!hello_json.contains("telemetrySupported"));
+    assert!(!hello_json.contains("audioSupported"));
+
+    // 4. 4-way backward compat: legacy v0.1.7 JSON defaults new capability flags to false
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "VersyxDesk-0.1.7",
+        "preferredQuality": 82,
+        "audioCapable": true,
+        "enableAudio": true
+    }))
+    .unwrap();
+    assert!(!legacy_auth.clipboard_image_capable);
+    assert!(!legacy_auth.telemetry_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Host017",
+        "hostVersion": "0.1.7",
+        "audioSupported": true,
+        "audioAllowed": true
+    }))
+    .unwrap();
+    assert!(!legacy_res.clipboard_image_supported);
+    assert!(!legacy_res.telemetry_supported);
+
+    // 5. UiPreferences.clipboard_auto_sync defaults true on legacy config and persists false/true
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-clip-pref-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert!(store.get_ui_preferences().clipboard_auto_sync);
+    let updated = store.set_clipboard_auto_sync(false);
+    assert!(!updated.clipboard_auto_sync);
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert!(!reloaded.get_ui_preferences().clipboard_auto_sync);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn reconnect_backoff_schedule_and_error_classifier() {
+    use versyxdesk_core::desktop::session_manager::{
+        compute_reconnect_backoff_ms, is_non_recoverable_disconnect_error,
+    };
+
+    // Exact midpoint (jitter = 0.5 -> 1.0x) matches 1s -> 2s -> 4s -> 8s -> 15s cap
+    assert_eq!(compute_reconnect_backoff_ms(1, 0.5), 1_000);
+    assert_eq!(compute_reconnect_backoff_ms(2, 0.5), 2_000);
+    assert_eq!(compute_reconnect_backoff_ms(3, 0.5), 4_000);
+    assert_eq!(compute_reconnect_backoff_ms(4, 0.5), 8_000);
+    assert_eq!(compute_reconnect_backoff_ms(5, 0.5), 15_000);
+    assert_eq!(compute_reconnect_backoff_ms(22, 0.5), 15_000);
+
+    // ±15% jitter bounds & NaN/Inf resilience
+    assert_eq!(compute_reconnect_backoff_ms(1, 0.0), 850);
+    assert_eq!(compute_reconnect_backoff_ms(1, 1.0), 1_150);
+    assert_eq!(compute_reconnect_backoff_ms(5, 0.0), 12_750);
+    assert_eq!(compute_reconnect_backoff_ms(5, 1.0), 17_250);
+    assert_eq!(compute_reconnect_backoff_ms(2, f64::NAN), 2_000);
+
+    // Non-recoverable security/auth errors halt immediately
+    for fatal in [
+        "Invalid VersyxDesk host access token/password.",
+        "Authentication rejected by VersyxDesk Native host",
+        "Rejected client: IP temporarily locked out",
+        "VersyxDesk Native host failed mutual TLS certificate authentication (possible MITM or mismatched host).",
+        "VersyxDesk Native host presented no TLS certificate.",
+        "Incompatible VersyxDesk Native protocol version 99 (expected 2).",
+        "RDP TLS error: invalid peer certificate: UnknownIssuer",
+        "RDP TLS error: The certificate chain was issued by an authority that is not trusted",
+        "RDP TLS error: The target principal name is incorrect",
+        "RDP TLS error: The received certificate has expired",
+        "RDP TLS error: CN name does not match",
+        "RDP TLS error: CERT_E_UNTRUSTEDROOT",
+        "RDP authentication/finalization failed: unexpected status",
+        "RDP server requires legacy standard RDP security (RC4); refusing insecure downgrade.",
+        "CredSSP logon_failure: wrong password",
+        "RDP authentication error: STATUS_LOGON_FAILURE",
+        "RDP authentication error: SEC_E_LOGON_DENIED",
+        "Authentication rejected by host: Custom enterprise policy denied session",
+        "VNC server offered SecurityType::None when a password was configured — refusing silent downgrade",
+        "VNC server offered SecurityType::None — refusing unauthenticated fallback",
+        "VNC server failed VNCAuth challenge",
+        "VNC server requested unsupported Tight auth subtype",
+        "VNC server rejected connection: Too many authentication failures (blacklisted)",
+        "Host reached maximum of 4 concurrent clients.",
+        "Disconnected by host: Disconnected by host owner.",
+    ] {
+        assert!(
+            is_non_recoverable_disconnect_error(fatal),
+            "expected non-recoverable error: {fatal}"
+        );
+    }
+
+    // Transient network / reboot errors remain recoverable
+    for transient in [
+        "Failed connecting to VersyxDesk Native host at 192.0.2.10:4685: Connection refused",
+        "Connection timed out (host stopped responding to keepalive).",
+        "Native read body failed: connection reset by peer",
+        "TLS handshake timed out with 198.51.100.5:4685",
+        "Native write failed: broken pipe",
+    ] {
+        assert!(
+            !is_non_recoverable_disconnect_error(transient),
+            "expected recoverable transient error: {transient}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::clipboard_image::encode_rgba_to_clipboard_png;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, HostTelemetryPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message_or_eof, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m2-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-M2E2-TEST-9999".to_string();
+
+    let host_img = encode_rgba_to_clipboard_png(4, 3, &[0xAAu8; 4 * 3 * 4]).unwrap();
+    let client_img = encode_rgba_to_clipboard_png(5, 2, &[0x55u8; 5 * 2 * 4]).unwrap();
+    let (got_client_img_tx, got_client_img_rx) = tokio::sync::oneshot::channel();
+    let (drop_conn0_tx, drop_conn0_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drop_conn1_tx, drop_conn1_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drop_conn3_tx, drop_conn3_rx) = tokio::sync::oneshot::channel::<()>();
+    let (legacy_saw_img_tx, legacy_saw_img_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    let server_secret = secret.clone();
+    let server_host_img = host_img.clone();
+    let server_task = tokio::spawn(async move {
+        let mut got_client_img_tx = Some(got_client_img_tx);
+        let mut drop_conn0_rx = Some(drop_conn0_rx);
+        let mut drop_conn1_rx = Some(drop_conn1_rx);
+        let mut drop_conn3_rx = Some(drop_conn3_rx);
+        let mut legacy_saw_img_tx = Some(legacy_saw_img_tx);
+
+        // Conn 0: modern v0.1.8 (rich clipboard + telemetry + ping/pong), dropped cleanly
+        // Conn 1: auto-reconnected modern v0.1.8, dropped cleanly
+        // Conn 2: rejects auth with invalid token -> MUST halt auto-reconnect!
+        // Conn 3: manual reconnect onto legacy v0.1.7 (clipboard_image_supported: false), dropped cleanly -> cancel test
+        for conn_idx in 0..4usize {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (r, mut w) = tokio::io::split(tls);
+            let mut reader = BufReader::new(r);
+
+            let nonce = [0x40u8 + conn_idx as u8; 32];
+            write_native_message(
+                &mut w,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let auth = match read_native_message_or_eof(&mut reader).await.unwrap().unwrap() {
+                NativeMessage::ClientAuth(a) => a,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert!(verify_client_auth_hmac(
+                &server_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256
+            ));
+            assert!(auth.clipboard_image_capable);
+            assert!(auth.telemetry_capable);
+
+            if conn_idx == 2 {
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::AuthResult(AuthResultPayload {
+                        ok: false,
+                        message: "Invalid VersyxDesk host access token/password.".into(),
+                        server_hmac: [0u8; 32],
+                        host_name: String::new(),
+                        host_version: String::new(),
+                        monitors: Vec::new(),
+                        active_monitor: 0,
+                        width: 0,
+                        height: 0,
+                        audio_supported: false,
+                        audio_allowed: false,
+                        audio_sample_rate: 0,
+                        audio_channels: 0,
+                        clipboard_image_supported: false,
+                        telemetry_supported: false,
+                    }),
+                )
+                .await
+                .unwrap();
+                let _ = w.shutdown().await;
+                continue;
+            }
+
+            let is_v018 = conn_idx != 3;
+            let server_hmac =
+                compute_server_auth_hmac(&server_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut w,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "M2Host".into(),
+                    host_version: if is_v018 { "0.1.8" } else { "0.1.7" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1 (Primary)".into(),
+                        width: 64,
+                        height: 48,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: true,
+                    audio_allowed: true,
+                    audio_sample_rate: 48_000,
+                    audio_channels: 2,
+                    clipboard_image_supported: is_v018,
+                    telemetry_supported: is_v018,
+                }),
+            )
+            .await
+            .unwrap();
+
+            if conn_idx == 0 {
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::HostTelemetry(HostTelemetryPayload {
+                        cpu_percent: 23.5,
+                        ram_used_mb: 8192,
+                        ram_total_mb: 16384,
+                        ram_percent: 50.0,
+                    }),
+                )
+                .await
+                .unwrap();
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::ClipboardImageUpdate(server_host_img.clone()),
+                )
+                .await
+                .unwrap();
+
+                let mut drop_rx = drop_conn0_rx.take().unwrap();
+                loop {
+                    tokio::select! {
+                        _ = &mut drop_rx => {
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        msg = read_native_message_or_eof(&mut reader) => {
+                            match msg {
+                                Ok(Some(NativeMessage::Ping(seq))) => {
+                                    let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                                }
+                                Ok(Some(NativeMessage::ClipboardImageSet(img))) => {
+                                    if let Some(tx) = got_client_img_tx.take() {
+                                        let _ = tx.send(img);
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            } else if conn_idx == 1 {
+                let mut drop_rx = drop_conn1_rx.take().unwrap();
+                loop {
+                    tokio::select! {
+                        _ = &mut drop_rx => {
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        msg = read_native_message_or_eof(&mut reader) => {
+                            match msg {
+                                Ok(Some(NativeMessage::Ping(seq))) => {
+                                    let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                                }
+                                Ok(None) | Err(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            } else if conn_idx == 3 {
+                let mut drop_rx = drop_conn3_rx.take().unwrap();
+                let mut saw_img = false;
+                loop {
+                    tokio::select! {
+                        _ = &mut drop_rx => {
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        msg = read_native_message_or_eof(&mut reader) => {
+                            match msg {
+                                Ok(Some(NativeMessage::ClipboardImageSet(_))) => saw_img = true,
+                                Ok(Some(NativeMessage::Ping(seq))) => {
+                                    let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                                }
+                                Ok(None) | Err(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if let Some(tx) = legacy_saw_img_tx.take() {
+                    let _ = tx.send(saw_img);
+                }
+            }
+        }
+    });
+
+    let host = HostConfig {
+        id: "m2-e2e-host".into(),
+        name: "M2Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(true),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = DesktopSession::new(host, Some(64), Some(48));
+    // Fast deterministic backoff (60 ms) so multi-attempt auto-reconnect completes quickly in CI.
+    session.set_reconnect_backoff_override_ms(Some(60));
+
+    // Wait for Conn 0 Ready + live RTT + HostTelemetry + Host ClipboardImageUpdate
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected
+            && info.clipboard_image_supported
+            && info.telemetry_supported
+            && info.clipboard_image.is_some()
+            && info
+                .telemetry
+                .is_some_and(|t| t.rtt_ms.is_some() && t.host_cpu_percent == Some(23.5))
+        {
+            let tel = info.telemetry.unwrap();
+            assert_eq!(tel.host_ram_used_mb, Some(8192));
+            assert_eq!(tel.host_ram_total_mb, Some(16384));
+            assert_eq!(tel.host_ram_percent, Some(50.0));
+            let clip_meta = info.clipboard_image.unwrap();
+            assert_eq!((clip_meta.width, clip_meta.height), (4, 3));
+            assert_eq!(session.clipboard_image().unwrap().png_bytes, host_img.png_bytes);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for Conn 0 telemetry/clipboard");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Calling cancel_auto_reconnect() while already connected MUST NOT drop Conn 0 or poison
+    // subsequent auto-reconnect when Conn 0 later drops.
+    session.cancel_auto_reconnect();
+    assert!(session.get_info().connected);
+
+    // Push client image -> host MUST receive exact 0x28 ClipboardImageSet
+    session.set_clipboard_image(client_img.clone()).unwrap();
+    let received_by_host = tokio::time::timeout(std::time::Duration::from_secs(3), got_client_img_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received_by_host, client_img);
+
+    // Drop Conn 0 cleanly -> auto-reconnect MUST recover automatically onto Conn 1!
+    let _ = drop_conn0_tx.send(());
+    let deadline_drop = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let info = session.get_info();
+        if !info.connected {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_drop);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let deadline_rec1 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected && info.reconnect.is_none() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_rec1, "auto-reconnect failed to recover Conn 1");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // Drop Conn 1 -> auto-reconnect hits Conn 2 (fatal invalid token) -> MUST halt immediately!
+    let _ = drop_conn1_tx.send(());
+    let deadline_fatal = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if !info.connected
+            && !session.is_connecting()
+            && info.reconnect.is_none()
+            && session
+                .last_error()
+                .as_deref()
+                .is_some_and(|e| e.contains("Invalid VersyxDesk host access token"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_fatal, "fatal auth error did not halt auto-reconnect");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    // Manual reconnect onto Conn 3 (legacy v0.1.7 host without clipboard_image_supported):
+    // set_clipboard_image MUST NOT send 0x28 over the wire, and cancel_auto_reconnect MUST stop retries.
+    session.set_reconnect_backoff_override_ms(Some(5_000));
+    session.reconnect();
+    let deadline_c3 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = session.get_info();
+        if info.connected && info.host_version.as_deref() == Some("0.1.7") {
+            assert!(!info.clipboard_image_supported);
+            assert!(!info.telemetry_supported);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_c3);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    session.set_clipboard_image(client_img).unwrap();
+    let _ = drop_conn3_tx.send(());
+
+    let deadline_pending = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let info = session.get_info();
+        if !info.connected && info.reconnect.is_some() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline_pending);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    session.cancel_auto_reconnect();
+    let after_cancel = session.get_info();
+    assert!(after_cancel.reconnect.is_none());
+    assert!(!session.is_connecting());
+
+    let legacy_saw_img = tokio::time::timeout(std::time::Duration::from_secs(3), legacy_saw_img_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!legacy_saw_img, "legacy v0.1.7 host must never receive 0x28 ClipboardImageSet");
+
+    session.dispose();
+    // set_clipboard_image after dispose must fail cleanly
+    let post_dispose_img = encode_rgba_to_clipboard_png(2, 2, &[0xFFu8; 2 * 2 * 4]).unwrap();
+    assert!(session.set_clipboard_image(post_dispose_img).is_err());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exhausts_budget() {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, DisconnectNoticePayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message_or_eof, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{AUTO_RECONNECT_MAX_ATTEMPTS, DesktopSession};
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let make_host = |port: u16, secret: String| HostConfig {
+        id: format!("m2-edge-{port}"),
+        name: "EdgeHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        width: Some(64),
+        height: Some(48),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 1. Initial connection failure (ever_connected == false) MUST NOT schedule auto-reconnect.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let sess_initial = DesktopSession::new(
+        make_host(dead_port, "VXD-DEMO-INIT-FAIL-0001".into()),
+        Some(64),
+        Some(48),
+    );
+    sess_initial.set_reconnect_backoff_override_ms(Some(20));
+    let dl1 = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let info = sess_initial.get_info();
+        if !info.connected && !sess_initial.is_connecting() && sess_initial.last_error().is_some() {
+            assert!(
+                info.reconnect.is_none(),
+                "initial connection failure must never schedule auto-reconnect"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < dl1, "timed out waiting for initial connection failure");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    sess_initial.dispose();
+
+    // 2. DisconnectNotice { allow_reconnect: false } halts immediately;
+    //    DisconnectNotice { allow_reconnect: true } recovers;
+    //    followed by closed port exhausting AUTO_RECONNECT_MAX_ATTEMPTS cleanly.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m2-edge-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(cert_der.as_ref());
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let secret = "VXD-DEMO-EDGE-TEST-0002".to_string();
+
+    let (send_reboot_tx, send_reboot_rx) = tokio::sync::oneshot::channel::<()>();
+    let (send_kick_tx, send_kick_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drop_for_exhaust_tx, drop_for_exhaust_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_secret = secret.clone();
+
+    let server_task = tokio::spawn(async move {
+        let mut send_reboot_rx = Some(send_reboot_rx);
+        let mut send_kick_rx = Some(send_kick_rx);
+        let mut drop_for_exhaust_rx = Some(drop_for_exhaust_rx);
+
+        // Conn 0: sends DisconnectNotice { allow_reconnect: true } -> client auto-reconnects to Conn 1
+        // Conn 1: sends DisconnectNotice { allow_reconnect: false } -> client MUST halt immediately
+        // Conn 2 (manual reconnect): drops and closes listener so client exhausts 22 attempts!
+        for conn_idx in 0..3usize {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (r, mut w) = tokio::io::split(tls);
+            let mut reader = BufReader::new(r);
+
+            let nonce = [0x70u8 + conn_idx as u8; 32];
+            write_native_message(
+                &mut w,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let auth = match read_native_message_or_eof(&mut reader).await.unwrap().unwrap() {
+                NativeMessage::ClientAuth(a) => a,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert!(verify_client_auth_hmac(
+                &srv_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(&srv_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut w,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "EdgeHost".into(),
+                    host_version: "0.1.8".into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 64,
+                        height: 48,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }],
+                    active_monitor: 0,
+                    width: 64,
+                    height: 48,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
+                    clipboard_image_supported: true,
+                    telemetry_supported: true,
+                }),
+            )
+            .await
+            .unwrap();
+
+            if conn_idx == 0 {
+                let _ = send_reboot_rx.take().unwrap().await;
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::DisconnectNotice(DisconnectNoticePayload {
+                        reason: "Host restarting.".into(),
+                        allow_reconnect: true,
+                    }),
+                )
+                .await
+                .unwrap();
+                let _ = w.shutdown().await;
+            } else if conn_idx == 1 {
+                let _ = send_kick_rx.take().unwrap().await;
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::DisconnectNotice(DisconnectNoticePayload {
+                        reason: "Disconnected by host owner.".into(),
+                        allow_reconnect: false,
+                    }),
+                )
+                .await
+                .unwrap();
+                let _ = w.shutdown().await;
+            } else {
+                let _ = drop_for_exhaust_rx.take().unwrap().await;
+                let _ = w.shutdown().await;
+                drop(w);
+                drop(reader);
+                // Accept and immediately close TCP during the retry storm so each attempt hits
+                // an instant recoverable TLS EOF instead of Windows' ~2s SYN-refused backoff.
+                for _ in 0..AUTO_RECONNECT_MAX_ATTEMPTS {
+                    if let Ok(Ok((tcp, _))) =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                            .await
+                    {
+                        drop(tcp);
+                    } else {
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    });
+
+    let sess = DesktopSession::new(make_host(port, secret), Some(64), Some(48));
+    sess.set_reconnect_backoff_override_ms(Some(10));
+
+    // Wait for Conn 0 Ready
+    let dl_c0 = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !sess.get_info().connected {
+        assert!(tokio::time::Instant::now() < dl_c0);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Trigger DisconnectNotice { allow_reconnect: true } -> MUST auto-reconnect to Conn 1
+    let _ = send_reboot_tx.send(());
+    let dl_c1_drop = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sess.get_info().connected {
+        assert!(tokio::time::Instant::now() < dl_c1_drop);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let dl_c1_rec = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !sess.get_info().connected {
+        assert!(tokio::time::Instant::now() < dl_c1_rec, "allow_reconnect=true notice must auto-reconnect");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Trigger DisconnectNotice { allow_reconnect: false } -> MUST halt immediately!
+    let _ = send_kick_tx.send(());
+    let dl_kick = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let info = sess.get_info();
+        if !info.connected
+            && !sess.is_connecting()
+            && info.reconnect.is_none()
+            && sess
+                .last_error()
+                .as_deref()
+                .is_some_and(|e| e.contains("Disconnected by host owner"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < dl_kick, "allow_reconnect=false notice must halt auto-reconnect");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Manual reconnect onto Conn 2, then close listener and verify exhaustion of all 22 attempts!
+    let mut ev_rx = sess.subscribe_events();
+    sess.reconnect();
+    let dl_c2 = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !sess.get_info().connected {
+        assert!(tokio::time::Instant::now() < dl_c2);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = drop_for_exhaust_tx.send(());
+
+    let mut max_attempt_seen = 0u32;
+    let dl_exhaust = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let info = sess.get_info();
+        if let Some(ref rec) = info.reconnect {
+            max_attempt_seen = max_attempt_seen.max(rec.attempt);
+        }
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let versyxdesk_core::types::SessionStreamEvent::SessionUpdate { session } = ev
+                && let Some(rec) = session.reconnect
+            {
+                max_attempt_seen = max_attempt_seen.max(rec.attempt);
+            }
+        }
+        if max_attempt_seen == AUTO_RECONNECT_MAX_ATTEMPTS
+            && !info.connected
+            && !sess.is_connecting()
+            && info.reconnect.is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < dl_exhaust,
+            "timed out waiting for auto-reconnect budget exhaustion (max_attempt_seen={max_attempt_seen})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    sess.dispose();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server_task).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn milestone2_json_camel_case_wire_contract() {
+    use versyxdesk_core::types::{
+        ClipboardImageMeta, ControlMode, HostProtocol, McpApprovalMode, MonitorPreset,
+        ReconnectStatus, SessionInfo, SessionStreamEvent, SessionTelemetry,
+    };
+
+    let clip_text_ev = serde_json::to_value(SessionStreamEvent::ClipboardUpdate {
+        text: "hello".into(),
+        from_remote: true,
+    })
+    .unwrap();
+    assert_eq!(clip_text_ev["type"], "clipboard_update");
+    assert_eq!(clip_text_ev["text"], "hello");
+    assert_eq!(clip_text_ev["fromRemote"], true);
+    assert!(clip_text_ev.get("from_remote").is_none());
+
+    let meta = ClipboardImageMeta {
+        width: 1920,
+        height: 1080,
+        bytes_len: 123_456,
+        sha256_hex: "0123456789abcdef".into(),
+        updated_at: "2026-12-20T00:00:00Z".into(),
+    };
+    let clip_img_ev = serde_json::to_value(SessionStreamEvent::ClipboardImageUpdate {
+        meta: meta.clone(),
+        from_remote: false,
+    })
+    .unwrap();
+    assert_eq!(clip_img_ev["type"], "clipboard_image_update");
+    assert_eq!(clip_img_ev["fromRemote"], false);
+    assert!(clip_img_ev.get("from_remote").is_none());
+    assert_eq!(clip_img_ev["meta"]["width"], 1920);
+    assert_eq!(clip_img_ev["meta"]["height"], 1080);
+    assert_eq!(clip_img_ev["meta"]["bytesLen"], 123_456);
+    assert_eq!(clip_img_ev["meta"]["sha256Hex"], "0123456789abcdef");
+    assert_eq!(clip_img_ev["meta"]["updatedAt"], "2026-12-20T00:00:00Z");
+
+    let tel = SessionTelemetry {
+        rtt_ms: Some(14),
+        fps: 59.8,
+        rx_bytes_per_sec: 1_250_000,
+        audio_bytes_per_sec: 16_000,
+        host_cpu_percent: Some(27.5),
+        host_ram_used_mb: Some(8192),
+        host_ram_total_mb: Some(32768),
+        host_ram_percent: Some(25.0),
+    };
+    let tel_ev = serde_json::to_value(SessionStreamEvent::TelemetryUpdate { telemetry: tel })
+        .unwrap();
+    assert_eq!(tel_ev["type"], "telemetry_update");
+    assert_eq!(tel_ev["telemetry"]["rttMs"], 14);
+    assert_eq!(tel_ev["telemetry"]["rxBytesPerSec"], 1_250_000);
+    assert_eq!(tel_ev["telemetry"]["audioBytesPerSec"], 16_000);
+    assert_eq!(tel_ev["telemetry"]["hostCpuPercent"], 27.5);
+    assert_eq!(tel_ev["telemetry"]["hostRamUsedMb"], 8192);
+    assert_eq!(tel_ev["telemetry"]["hostRamTotalMb"], 32768);
+    assert_eq!(tel_ev["telemetry"]["hostRamPercent"], 25.0);
+
+    let info = SessionInfo {
+        id: "sess-1".into(),
+        host_id: "host-1".into(),
+        host_name: "WORKSTATION-01".into(),
+        host_version: Some("0.1.8".into()),
+        protocol: HostProtocol::Native,
+        width: 1920,
+        height: 1080,
+        connected: false,
+        browser_attached: false,
+        headless_ready: true,
+        control_mode: ControlMode::Human,
+        mcp_approval_mode: McpApprovalMode::Auto,
+        monitor_preset: MonitorPreset::Monitor2,
+        created_at: "2026-12-20T00:00:00Z".into(),
+        last_activity_at: "2026-12-20T00:00:01Z".into(),
+        clipboard_text: String::new(),
+        recorded_action_count: 0,
+        timeline_count: 0,
+        remote_monitors: Vec::new(),
+        active_monitor_index: 0,
+        audio_supported: true,
+        audio_allowed: true,
+        audio_active: false,
+        audio_streaming: false,
+        audio_status_message: None,
+        clipboard_image_supported: true,
+        clipboard_image: Some(meta),
+        telemetry_supported: true,
+        telemetry: Some(tel),
+        reconnect: Some(ReconnectStatus {
+            attempt: 3,
+            max_attempts: 22,
+            next_retry_at_ms: 1_766_200_000_000,
+            last_error: Some("Connection reset by peer".into()),
+        }),
+    };
+    let info_json = serde_json::to_value(&info).unwrap();
+    assert_eq!(info_json["clipboardImageSupported"], true);
+    assert_eq!(info_json["telemetrySupported"], true);
+    assert_eq!(info_json["clipboardImage"]["bytesLen"], 123_456);
+    assert_eq!(info_json["telemetry"]["rttMs"], 14);
+    assert_eq!(info_json["reconnect"]["attempt"], 3);
+    assert_eq!(info_json["reconnect"]["maxAttempts"], 22);
+    assert_eq!(info_json["reconnect"]["nextRetryAtMs"], 1_766_200_000_000i64);
+    assert_eq!(info_json["reconnect"]["lastError"], "Connection reset by peer");
 }

@@ -73,7 +73,7 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **nat
 
 | Tool | Required Args | Optional Args & Notes |
 | :--- | :--- | :--- |
-| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion` and audio stream status fields on Versyx Native sessions), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
+| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
 | `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
 | `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
 | `desktop_action_sequence` | `steps` (1–8 items) | `sessionId`, `pauseBeforeSubmit` (default `true`), `settleMs`, `checkpointWithGrid`, `checkpointRegion`, `checkpointRegionName`, `checkpointMaxWidth`. Stops immediately on error or guardrail block and returns a final checkpoint PNG. |
@@ -122,7 +122,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
 | `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery (`GET`), Streamable HTTP JSON-RPC 2.0 (`POST`), session close (`DELETE`) |
-| `GET` (WS) | `/ws/events` | Real-time JSON event stream (session status, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
+| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 
 ### Hosts, Regions & Guardrails
@@ -140,7 +140,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion` and `audio*` status fields on Versyx Native sessions) / open a persistent session (`{ hostId, width?, height? }`) |
+| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion`, `audio*`, `clipboardImage*`, live `telemetry`, and `reconnect` fields) / open a persistent session (`{ hostId, width?, height? }`) |
 | `GET` / `DELETE` | `/api/sessions/{id}` | Inspect or terminate a session |
 | `GET` | `/api/sessions/{id}/screenshot` | Capture PNG screenshot (query params: `withGrid`, `gridStep`, `maxWidth`, `regionName`, `x/y/width/height`) |
 | `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |

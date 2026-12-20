@@ -109,6 +109,20 @@ pub fn map_canvas_point_to_remote(
     Some((rx, ry))
 }
 
+/// Formats the live auto-reconnect countdown string for the Viewport HUD card.
+pub fn format_reconnect_countdown(next_retry_at_ms: i64, now_ms: i64, is_connecting: bool) -> String {
+    if is_connecting {
+        return "Connecting now…".to_string();
+    }
+    let rem_ms = next_retry_at_ms.saturating_sub(now_ms).max(0);
+    let secs = rem_ms.saturating_add(999) / 1000;
+    if secs == 0 {
+        "Retrying now…".to_string()
+    } else {
+        format!("Retrying in {secs}s…")
+    }
+}
+
 pub fn render_viewport(
     wb: &VersyxDeskWorkbench,
     info: &SessionInfo,
@@ -730,8 +744,162 @@ pub fn render_viewport(
                     ),
             )
         })
+        // ---------------- AUTO-RECONNECT HUD OVERLAY ----------------
+        .when_some(
+            (!info.connected).then_some(info.reconnect.as_ref()).flatten(),
+            |stage, rec| {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let countdown =
+                    format_reconnect_countdown(rec.next_retry_at_ms, now_ms, is_connecting);
+                let detail = rec
+                    .last_error
+                    .as_deref()
+                    .or(last_error.as_deref())
+                    .unwrap_or("Connection interrupted — waiting for host to come back online.")
+                    .to_string();
+            stage.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x060606dc))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(430.))
+                            .max_w_full()
+                            .rounded(px(theme::RADIUS_MD))
+                            .bg(theme::bg_topbar())
+                            .border_1()
+                            .border_color(theme::amber_border())
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Icon::new(IconName::LoaderCircle)
+                                    .size(px(26.))
+                                    .text_color(theme::amber_400()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_center()
+                                    .text_size(px(theme::TEXT_LG))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
+                                    .child(format!("Reconnecting to {}…", info.host_name)),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::amber_bg())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::amber_300())
+                                    .child(format!(
+                                        "Attempt {} of {} · {countdown}",
+                                        rec.attempt, rec.max_attempts
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(96.))
+                                    .overflow_hidden()
+                                    .text_center()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_muted())
+                                    .child(detail),
+                            )
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("vp-retry-now")
+                                            .h(px(32.))
+                                            .px(px(13.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::btn_primary_bg())
+                                            .border_1()
+                                            .border_color(theme::btn_primary_border())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(theme::TEXT_SM))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_white())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::btn_primary_hover())
+                                                    .border_color(theme::btn_primary_border_hover())
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.reconnect_active_session(window, cx);
+                                            }))
+                                            .child("Retry Now"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("vp-cancel-reconnect")
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::rose_bg())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(theme::TEXT_SM))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::rose_300())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xef444438))
+                                                    .text_color(theme::rose_200())
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_active_auto_reconnect(cx);
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("vp-reconnect-mc")
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_pill())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(theme::TEXT_SM))
+                                            .text_color(theme::text_secondary())
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.detach_session(window, cx);
+                                            }))
+                                            .child("Mission Control"),
+                                    ),
+                            ),
+                    ),
+            )
+        })
         // ---------------- CONNECTING OVERLAY ----------------
-        .when(is_connecting && !info.connected, |stage| {
+        .when(is_connecting && !info.connected && info.reconnect.is_none(), |stage| {
             stage.child(
                 div()
                     .absolute()
@@ -789,7 +957,7 @@ pub fn render_viewport(
             )
         })
         // ---------------- DISCONNECTED / ERROR OVERLAY ----------------
-        .when(!is_connecting && !info.connected, |stage| {
+        .when(!is_connecting && !info.connected && info.reconnect.is_none(), |stage| {
             let err_msg = last_error.unwrap_or_else(|| {
                 "Connection closed or host unreachable. Check hostname, port, and credentials."
                     .to_string()
@@ -1252,5 +1420,15 @@ mod tests {
             key_char: None,
         };
         assert_eq!(keystroke_to_x11_keysym(&menu, false), Some(0xFF67));
+    }
+
+    #[test]
+    fn test_reconnect_countdown_formatting() {
+        assert_eq!(format_reconnect_countdown(5_000, 1_000, true), "Connecting now…");
+        assert_eq!(format_reconnect_countdown(4_001, 1_000, false), "Retrying in 4s…");
+        assert_eq!(format_reconnect_countdown(2_000, 1_000, false), "Retrying in 1s…");
+        assert_eq!(format_reconnect_countdown(1_001, 1_000, false), "Retrying in 1s…");
+        assert_eq!(format_reconnect_countdown(1_000, 1_000, false), "Retrying now…");
+        assert_eq!(format_reconnect_countdown(500, 1_000, false), "Retrying now…");
     }
 }

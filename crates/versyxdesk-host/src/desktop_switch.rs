@@ -130,6 +130,47 @@ fn get_desktop_name(
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Non-mutating, fail-closed check for whether the active Windows input desktop is currently a
+/// Secure Desktop (e.g. `Winlogon` for UAC / Lock Screen, or `Screen-saver`).
+///
+/// Unlike `InputDesktopTracker::sync_to_input_desktop()`, this helper NEVER calls
+/// `SetThreadDesktop`, so it is safe to call from reusable `tokio::task::spawn_blocking` pool
+/// threads without leaving them attached to another desktop. If `OpenInputDesktop` fails (such as
+/// `ERROR_ACCESS_DENIED` for an unelevated standalone host during UAC or Lock Screen), it fails
+/// **closed** (`true`).
+pub fn is_input_desktop_secure() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop,
+        };
+
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        let Ok(hdesk) = (unsafe {
+            OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS),
+            )
+        }) else {
+            return true;
+        };
+        let name = get_desktop_name(hdesk);
+        unsafe {
+            let _ = CloseDesktop(hdesk);
+        }
+        match name {
+            Some(n) => !n.eq_ignore_ascii_case("Default"),
+            None => true,
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Triggers the real Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS(FALSE)`.
 /// Works when running as a `SYSTEM` service/worker with `SoftwareSASGeneration` enabled.
 pub fn send_sas_ctrl_alt_del() -> bool {

@@ -24,7 +24,8 @@ This specification documents the **Versyx Native v2** streaming protocol (`crate
 | Max pre-auth packet | `8 KiB` | `MAX_PREAUTH_PACKET_BYTES` |
 | Max post-auth packet | `32 MiB` | `MAX_NATIVE_PACKET_BYTES` |
 | Max file upload | `25 MiB` | `MAX_NATIVE_FILE_BYTES` |
-| Max clipboard payload | `1 MiB` | `MAX_NATIVE_CLIPBOARD_BYTES` |
+| Max clipboard payload | `1 MiB` (UTF-8 text) / `16 MiB` PNG (`64 MiB` decoded RGBA, `7680×4320`) | `MAX_NATIVE_CLIPBOARD_BYTES` / `MAX_NATIVE_CLIPBOARD_IMAGE_BYTES` |
+| Max telemetry / notice JSON | `1 KiB` | `MAX_NATIVE_TELEMETRY_BYTES` |
 | Max audio frame payload | `16 KiB` (`4,000 B` for Opus) | `MAX_NATIVE_AUDIO_PACKET_BYTES` (`native_proto.rs`) / `MAX_AUDIO_OPUS_PACKET_BYTES` (`desktop/audio.rs`) |
 | Max framebuffer size | `7680 × 4320` (8K) | `MAX_NATIVE_FB_WIDTH` / `MAX_NATIVE_FB_HEIGHT` |
 | Max frame moves / tiles | `256` moves, `1024` tiles, `128 MiB` decoded bytes/frame | `MAX_NATIVE_*_PER_FRAME` |
@@ -52,11 +53,11 @@ sequenceDiagram
     H->>C: 0x01 ServerHello { version: 2, nonce: server_nonce[32] }
     Note over H: Pre-auth zero disclosure: hostName, hostVersion, monitors,<br/>and resolutions are left empty until auth succeeds
     C->>C: Generate random client_nonce[32]<br/>client_hmac = HMAC-SHA256(token, "VDXP-AUTH-V2" || cert_sha256 || server_nonce || client_nonce)
-    C->>H: 0x02 ClientAuth { hmacSha256: client_hmac, clientNonce, clientName, preferredQuality, audioCapable, enableAudio }
+    C->>H: 0x02 ClientAuth { hmacSha256: client_hmac, clientNonce, clientName, preferredQuality, audioCapable, enableAudio, clipboardImageCapable, telemetryCapable }
     H->>H: Constant-time verify client_hmac against host cert_sha256
     alt Auth succeeds
         H->>H: server_hmac = HMAC-SHA256(token, "VDXP-SERVER-V2" || cert_sha256 || server_nonce || client_nonce)
-        H->>C: 0x03 AuthResult { ok: true, serverHmac, hostName, hostVersion, monitors, activeMonitor, width, height, audioSupported, audioAllowed }
+        H->>C: 0x03 AuthResult { ok: true, serverHmac, hostName, hostVersion, monitors, activeMonitor, width, height, audioSupported, audioAllowed, clipboardImageSupported, telemetrySupported }
         C->>C: Constant-time verify server_hmac against peer cert_sha256
         Note over C,H: Authenticated! Host wakes DXGI capture loop and streams frames.
     else Auth fails
@@ -82,23 +83,27 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | Tag | Name | Direction | Encoding / Summary |
 | :--- | :--- | :--- | :--- |
 | `0x01` | `ServerHello` | Host → Client | JSON (`version`, `nonce[32]`; post-auth fields empty) |
-| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`, optional `audioCapable`, `enableAudio`) |
-| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `hostVersion`, `monitors`, `activeMonitor`, `width`, `height`, optional `audioSupported`, `audioAllowed`, `audioSampleRate`, `audioChannels`) |
+| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`, optional `audioCapable`, `enableAudio`, `clipboardImageCapable`, `telemetryCapable`) |
+| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `hostVersion`, `monitors`, `activeMonitor`, `width`, `height`, optional `audioSupported`, `audioAllowed`, `audioSampleRate`, `audioChannels`, `clipboardImageSupported`, `telemetrySupported`) |
 | `0x10` | `FrameUpdate` | Host → Client | Binary (`seq`, `width`, `height`, `monitor_index`, `MoveRect[]`, `DirtyTile[]`) |
 | `0x11` | `MonitorsChanged` | Host → Client | JSON (`monitors`, `activeMonitor`, `width`, `height`) |
 | `0x12` | `ClipboardUpdate` | Host → Client | UTF-8 string (up to `1 MiB`) |
 | `0x13` | `FileTransferAck` | Host → Client | JSON (`filename`, `ok`, `savedPath`, `error`) |
-| `0x14` | `Pong` | Host → Client | `u64 BE` echo of `Ping` timestamp/token |
+| `0x14` | `Pong` | Host → Client | `u64 BE` echo of `Ping` monotonic microsecond timestamp (single-use RTT matching) |
 | `0x15` | `AudioFrame` | Host → Client | Binary (`seq: u32 BE`, `timestamp_ms: u32 BE`, `sample_rate: u32 BE`, `channels: u8`, `codec: u8` [`1 = Opus`], Opus bytes ≤ `4,000 B`) — sent only when client negotiated `audioCapable: true` |
 | `0x16` | `AudioStatus` | Host → Client | JSON (`allowed`, `active`, optional `message`; ≤ `8 KiB`) — sent only when client negotiated `audioCapable: true` |
+| `0x17` | `ClipboardImageUpdate` | Host → Client | Binary (`width: u32 BE`, `height: u32 BE`, validated PNG bytes ≤ `16 MiB`, decoded RGBA ≤ `64 MiB`) — sent only when client negotiated `clipboardImageCapable: true` |
+| `0x18` | `HostTelemetry` | Host → Client | JSON (`cpuPercent`, `ramUsedMb`, `ramTotalMb`, `ramPercent`; ≤ `1 KiB`, sampled every 2s) — sent only when client negotiated `telemetryCapable: true` and host telemetry is enabled |
+| `0x19` | `DisconnectNotice` | Host → Client | JSON (`reason`, `allowReconnect`; ≤ `1 KiB`) — sent only to `v0.1.8+` clients so host-owner kicks (`allowReconnect: false`) halt client auto-reconnect while host restarts (`allowReconnect: true`) reconnect automatically |
 | `0x20` | `MouseEvent` | Client → Host | Binary (`x: i32`, `y: i32`, `button_mask: u8`, `wheel_delta_y: i16`, `wheel_delta_x: i16`) |
 | `0x21` | `KeyEvent` | Client → Host | Binary (`keysym: u32`, `pressed: u8`) |
 | `0x22` | `ClipboardSet` | Client → Host | UTF-8 string (up to `1 MiB`) |
 | `0x23` | `SelectMonitor` | Client → Host | `u32 BE` monitor index |
 | `0x24` | `RequestKeyframe` | Client → Host | Empty body; triggers full-frame refresh |
 | `0x25` | `FileUpload` | Client → Host | Binary (`name_len: u16 BE`, UTF-8 filename, raw bytes ≤ `25 MiB`) |
-| `0x26` | `Ping` | Client → Host | `u64 BE` keepalive nonce |
+| `0x26` | `Ping` | Client → Host | `u64 BE` keepalive & RTT probe timestamp |
 | `0x27` | `SetAudio` | Client → Host | 1-byte bool (`0` = stop streaming audio, `1` = resume) — sent only when host negotiated `audioSupported: true` |
+| `0x28` | `ClipboardImageSet` | Client → Host | Binary (`width: u32 BE`, `height: u32 BE`, validated PNG bytes ≤ `16 MiB`, decoded RGBA ≤ `64 MiB`) — sent only when host negotiated `clipboardImageSupported: true` |
 
 ---
 
@@ -121,7 +126,7 @@ Inside each `FrameUpdate` (`0x10`), the host sends GPU-reported `MoveRect` blits
 The host companion exposes five atomic flags toggled instantaneously from the GPUI status card (`ui.rs`) without disconnecting active sessions:
 
 - **`allow_input`**: Drops incoming `MouseEvent` / `KeyEvent` packets when disabled.
-- **`allow_clipboard`**: Suppresses both incoming `ClipboardSet` writes and outgoing `ClipboardUpdate` broadcasts when disabled.
+- **`allow_clipboard`**: Suppresses both incoming `ClipboardSet`/`ClipboardImageSet` writes and outgoing `ClipboardUpdate`/`ClipboardImageUpdate` broadcasts when disabled (and discards changes copied during the disabled or Secure Desktop window so secrets are never retroactively leaked).
 - **`allow_files`**: Rejects incoming `FileUpload` packets with a clear `FileTransferAck` error when disabled.
 - **`allow_audio`**: Halts WASAPI loopback capture and suppresses outgoing `AudioFrame` packets when disabled, broadcasting `AudioStatus { allowed: false }` to audio-capable clients.
 - **`pause_screen`**: Freezes outgoing frame streaming while keeping the connection alive.
@@ -147,6 +152,7 @@ versyxdesk-host [OPTIONS]
   --transfers-dir <PATH>  Override incoming transfers directory
   --minimized, --tray     Start minimized to the Windows system tray
   --no-audio              Start with remote system audio streaming disabled
+  --no-telemetry          Disable host CPU/RAM telemetry reporting to remote clients
   --headless              Run without the GUI card window or tray icon
   --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
   --uninstall-service     Stop & remove the SYSTEM Windows Service

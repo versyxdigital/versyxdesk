@@ -126,6 +126,209 @@ pub fn audio_ui_status(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RttTone {
+    Good,
+    Warn,
+    High,
+    Muted,
+}
+
+/// Classifies RTT latency into visual severity buckets (`<45 ms` good, `45..120 ms` warn, `>=120 ms` high).
+pub fn rtt_tone(rtt_ms: Option<u32>) -> RttTone {
+    match rtt_ms {
+        None => RttTone::Muted,
+        Some(ms) if ms < 45 => RttTone::Good,
+        Some(ms) if ms < 120 => RttTone::Warn,
+        Some(_) => RttTone::High,
+    }
+}
+
+/// Formats stream throughput cleanly (`B/s`, `KB/s`, `MB/s`).
+pub fn format_bandwidth(bytes_per_sec: u64) -> String {
+    if bytes_per_sec < 1024 {
+        format!("{bytes_per_sec} B/s")
+    } else if bytes_per_sec < 1024 * 1024 {
+        format!("{} KB/s", (bytes_per_sec + 512) / 1024)
+    } else {
+        format!("{:.1} MB/s", bytes_per_sec as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Formats live FPS cleanly (`0fps`, `8.5fps`, `60fps`).
+pub fn format_fps(fps: f32) -> String {
+    if !fps.is_finite() || fps <= 0.0 {
+        "0fps".to_string()
+    } else if fps >= 10.0 {
+        format!("{}fps", fps.round() as u32)
+    } else {
+        format!("{fps:.1}fps")
+    }
+}
+
+/// Formats host physical RAM (`used_mb`, `total_mb`) in gigabytes (`8.0 / 16.0 GB`).
+pub fn format_ram_gb(used_mb: u64, total_mb: u64) -> String {
+    format!(
+        "{:.1} / {:.1} GB",
+        used_mb as f64 / 1024.0,
+        total_mb as f64 / 1024.0
+    )
+}
+
+/// Formats clipboard PNG byte length (`312 KB PNG`, `1.8 MB PNG`).
+pub fn format_clipboard_bytes(bytes_len: usize) -> String {
+    if bytes_len < 1024 {
+        format!("{bytes_len} B PNG")
+    } else if bytes_len < 1024 * 1024 {
+        format!("{} KB PNG", (bytes_len + 512) / 1024)
+    } else {
+        format!("{:.1} MB PNG", bytes_len as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryStripDensity {
+    /// `< 1180px` (`1080px` min-width safe): `"12ms"` / `"3/22"` / `"30fps"`
+    Minimal,
+    /// `1180..1480px`: `"12ms · 60fps"` / `"Retry 3/22"` / `"30fps"`
+    Compact,
+    /// `>= 1480px`: `"12ms · 60fps · 1.5 MB/s"` / `"Retry 3/22"` / `"30fps"`
+    Full,
+}
+
+/// Formats the compact inline TopBar telemetry label for the active session across width tiers.
+/// Returns `None` for the local Sandbox or when no live telemetry should be shown.
+pub fn format_telemetry_strip(
+    info: &SessionInfo,
+    density: TelemetryStripDensity,
+) -> Option<String> {
+    if info.protocol == HostProtocol::Sandbox {
+        return None;
+    }
+    if let Some(ref rec) = info.reconnect
+        && !info.connected
+    {
+        return Some(match density {
+            TelemetryStripDensity::Minimal => format!("{}/{}", rec.attempt, rec.max_attempts),
+            TelemetryStripDensity::Compact | TelemetryStripDensity::Full => {
+                format!("Retry {}/{}", rec.attempt, rec.max_attempts)
+            }
+        });
+    }
+    if !info.connected {
+        return None;
+    }
+    match info.protocol {
+        HostProtocol::Native => {
+            let Some(tel) = info.telemetry else {
+                return Some("…".to_string());
+            };
+            let rtt = tel
+                .rtt_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "…".to_string());
+            let fps = format_fps(tel.fps);
+            let bw = format_bandwidth(tel.rx_bytes_per_sec);
+            match density {
+                TelemetryStripDensity::Minimal => Some(rtt),
+                TelemetryStripDensity::Compact => Some(format!("{rtt} · {fps}")),
+                TelemetryStripDensity::Full => Some(format!("{rtt} · {fps} · {bw}")),
+            }
+        }
+        HostProtocol::Vnc | HostProtocol::Rdp => {
+            let fps = info.telemetry.map(|t| t.fps).unwrap_or(0.0);
+            Some(format_fps(fps))
+        }
+        HostProtocol::Sandbox => None,
+    }
+}
+
+fn telemetry_metric_card(
+    label: &'static str,
+    value: String,
+    value_color: gpui::Hsla,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(px(8.))
+        .py(px(7.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_2XS))
+                .text_color(theme::text_dim())
+                .child(label),
+        )
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_SM))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(value_color)
+                .child(value),
+        )
+}
+
+fn telemetry_resource_bar(
+    label: &'static str,
+    value: String,
+    fill_frac: f32,
+    fill_color: gpui::Hsla,
+) -> impl IntoElement {
+    let frac = if fill_frac.is_finite() {
+        fill_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_secondary())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_primary())
+                        .child(value),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(theme::bg_pill())
+                .overflow_hidden()
+                .child(div().h_full().w(relative(frac)).rounded_full().bg(fill_color)),
+        )
+}
+
 fn toolbar_sep() -> impl IntoElement {
     div()
         .flex_none()
@@ -143,13 +346,29 @@ pub fn render_topbar(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let is_connected = active_info.map(|i| i.connected).unwrap_or(false);
+    let is_reconnecting = active_info.is_some_and(|i| !i.connected && i.reconnect.is_some());
     let current_mode = active_info
         .map(|i| i.control_mode)
         .unwrap_or(ControlMode::Copilot);
     let is_maximized = window.is_maximized();
     let is_fullscreen = window.is_fullscreen();
-    let compact_bar = window.viewport_size().width < px(1460.);
-    let tight_bar = window.viewport_size().width < px(1240.);
+    let vp_w = window.viewport_size().width;
+    let ultra_tight_bar = vp_w < px(1180.);
+    let tight_bar = vp_w < px(1360.);
+    let medium_bar = vp_w < px(1480.);
+    let compact_bar = vp_w < px(1660.);
+    let telemetry_density = if ultra_tight_bar {
+        TelemetryStripDensity::Minimal
+    } else if tight_bar || medium_bar {
+        TelemetryStripDensity::Compact
+    } else {
+        TelemetryStripDensity::Full
+    };
+    let telemetry_label = active_info.and_then(|i| format_telemetry_strip(i, telemetry_density));
+    let telemetry_rtt_tone = active_info
+        .and_then(|i| i.telemetry)
+        .map(|t| rtt_tone(t.rtt_ms))
+        .unwrap_or(RttTone::Muted);
 
     div()
         .h(px(TOPBAR_HEIGHT))
@@ -169,6 +388,7 @@ pub fn render_topbar(
                 .items_center()
                 .gap(px(2.))
                 .min_w_0()
+                .overflow_hidden()
                 // Icon-only Versyx cube mark (returns to Mission Control)
                 .child(
                     div()
@@ -199,9 +419,10 @@ pub fn render_topbar(
                         .h(px(CTRL_HEIGHT))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(if ultra_tight_bar { 4. } else { 6. }))
                         .min_w_0()
-                        .px(px(7.))
+                        .overflow_hidden()
+                        .px(px(if ultra_tight_bar { 5. } else { 7. }))
                         .rounded(px(theme::RADIUS_SM))
                         .bg(if wb.host_switcher_open {
                             theme::bg_selected()
@@ -230,7 +451,7 @@ pub fn render_topbar(
                         .child(div().flex_none().size(px(7.)).rounded_full().bg(
                             if is_connected {
                                 theme::signal_live()
-                            } else if is_connecting {
+                            } else if is_connecting || is_reconnecting {
                                 theme::amber_400()
                             } else {
                                 theme::text_dim()
@@ -238,8 +459,18 @@ pub fn render_topbar(
                         ))
                         .child(
                             div()
-                                .min_w(px(68.))
-                                .max_w(px(if compact_bar { 144. } else { 184. }))
+                                .min_w_0()
+                                .max_w(px(if ultra_tight_bar {
+                                    72.
+                                } else if tight_bar {
+                                    132.
+                                } else if medium_bar {
+                                    140.
+                                } else if compact_bar {
+                                    160.
+                                } else {
+                                    176.
+                                }))
                                 .truncate()
                                 .text_size(px(theme::TEXT_SM))
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -296,6 +527,77 @@ pub fn render_topbar(
                             )
                             .into_any_element()
                     })
+                })
+                // Clickable Live Telemetry Strip (RTT · FPS · Bandwidth, or Reconnect status)
+                .when_some(telemetry_label, |left, label| {
+                    let dot_color = if is_reconnecting {
+                        theme::amber_400()
+                    } else {
+                        match telemetry_rtt_tone {
+                            RttTone::Good => theme::signal_live(),
+                            RttTone::Warn => theme::amber_400(),
+                            RttTone::High => theme::rose_400(),
+                            RttTone::Muted => theme::text_dim(),
+                        }
+                    };
+                    let text_col = if is_reconnecting {
+                        theme::amber_300()
+                    } else if wb.telemetry_popover_open {
+                        theme::text_white()
+                    } else {
+                        match telemetry_rtt_tone {
+                            RttTone::High => theme::rose_300(),
+                            RttTone::Warn => theme::amber_300(),
+                            _ => theme::text_muted(),
+                        }
+                    };
+                    left.child(toolbar_sep()).child(
+                        div()
+                            .id("tb-telemetry")
+                            .flex_none()
+                            .h(px(CTRL_HEIGHT))
+                            .px(px(if tight_bar { 5. } else { 7. }))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(if wb.telemetry_popover_open {
+                                theme::bg_selected()
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                if wb.telemetry_popover_open {
+                                    s
+                                } else {
+                                    s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                }
+                            })
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Live stream telemetry & host CPU/RAM")
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let next = !this.telemetry_popover_open;
+                                this.close_topbar_popovers();
+                                this.telemetry_popover_open = next;
+                                if next {
+                                    this.release_held_modifiers(cx);
+                                } else if this.active_session.is_some() {
+                                    window.focus(&this.viewport_focus);
+                                }
+                                cx.notify();
+                            }))
+                            .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(text_col)
+                                    .child(label),
+                            ),
+                    )
                 }),
         )
         // ---------------- DRAG SPACER #1 (Native Windows Title Bar Drag & Snap) ----------------
@@ -323,6 +625,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::bg_selected(),
                             theme::text_white(),
+                            tight_bar,
                             cx,
                         ),
                         control_mode_item(
@@ -332,6 +635,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::amber_bg(),
                             theme::amber_300(),
+                            tight_bar,
                             cx,
                         ),
                         control_mode_item(
@@ -341,6 +645,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::signal_live_bg(),
                             theme::signal_live_text(),
+                            tight_bar,
                             cx,
                         ),
                         control_mode_item(
@@ -350,6 +655,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::bg_selected(),
                             theme::text_white(),
+                            tight_bar,
                             cx,
                         ),
                     ]),
@@ -807,7 +1113,20 @@ pub fn render_topbar(
                                     }
                                     cx.notify();
                                 }))
-                                .child(if tight_bar { "Disp" } else { "Display" })
+                                .child(if ultra_tight_bar {
+                                    Icon::new(IconName::LayoutDashboard)
+                                        .size(px(12.5))
+                                        .text_color(if wb.display_popover_open {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .into_any_element()
+                                } else if tight_bar {
+                                    "Disp".into_any_element()
+                                } else {
+                                    "Display".into_any_element()
+                                })
                                 .child(
                                     Icon::new(IconName::ChevronDown)
                                         .size(px(11.))
@@ -818,7 +1137,13 @@ pub fn render_topbar(
                             div()
                                 .id("tb-snap")
                                 .h(px(CTRL_HEIGHT))
-                                .px(px(if tight_bar { 5. } else { 7. }))
+                                .px(px(if ultra_tight_bar {
+                                    4.
+                                } else if tight_bar {
+                                    5.
+                                } else {
+                                    7.
+                                }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .flex()
                                 .items_center()
@@ -1024,6 +1349,7 @@ fn window_caption_btn(
         .child(Icon::new(icon).size(px(14.)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control_mode_item(
     ix: usize,
     label: &'static str,
@@ -1031,13 +1357,14 @@ fn control_mode_item(
     current: ControlMode,
     active_bg: gpui::Hsla,
     active_text: gpui::Hsla,
+    tight: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let active = mode == current;
     div()
         .id(("tb-mode", ix))
         .h_full()
-        .px(px(8.))
+        .px(px(if tight { 6. } else { 8. }))
         .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
@@ -1153,6 +1480,7 @@ pub fn render_topbar_popovers(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
     if !wb.host_switcher_open
+        && !wb.telemetry_popover_open
         && !wb.clipboard_popover_open
         && !wb.display_popover_open
         && !wb.grid_popover_open
@@ -1485,6 +1813,265 @@ pub fn render_topbar_popovers(
         );
     }
 
+    // 1b. Live Telemetry & Host Resource Popover
+    if wb.telemetry_popover_open
+        && let Some(info) = active_info
+    {
+        let tel = info.telemetry.unwrap_or_default();
+        let proto_label = match info.protocol {
+            HostProtocol::Native => "TLS 1.3 · Native",
+            HostProtocol::Rdp => "Direct RDP",
+            HostProtocol::Vnc => "Direct VNC",
+            HostProtocol::Sandbox => "Sandbox",
+        };
+        let rtt_str = tel
+            .rtt_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".to_string());
+        let rtt_col = match rtt_tone(tel.rtt_ms) {
+            RttTone::Good => theme::signal_live_text(),
+            RttTone::Warn => theme::amber_300(),
+            RttTone::High => theme::rose_300(),
+            RttTone::Muted => theme::text_muted(),
+        };
+        let fps_str = format_fps(tel.fps);
+        let bw_str = if info.protocol == HostProtocol::Native {
+            format_bandwidth(tel.rx_bytes_per_sec)
+        } else {
+            "—".to_string()
+        };
+        let video_bps = tel.rx_bytes_per_sec.saturating_sub(tel.audio_bytes_per_sec);
+        let host_ver = info
+            .host_version
+            .as_deref()
+            .map(|v| format!(" · Host v{v}"))
+            .unwrap_or_default();
+        let compact_left = if window.viewport_size().width < px(1460.) {
+            148.
+        } else {
+            240.
+        };
+
+        layer = layer.child(
+            div()
+                .id("popover-telemetry")
+                .absolute()
+                .top(px(6.))
+                .left(px(compact_left))
+                .w(px(312.))
+                .max_w_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::bg_topbar())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .shadow_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SM))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("Stream Telemetry"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::bg_pill())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_muted())
+                                        .child(proto_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("tel-close")
+                                        .p(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.telemetry_popover_open = false;
+                                            if this.active_session.is_some() {
+                                                window.focus(&this.viewport_focus);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(13.))
+                                                .text_color(theme::text_muted()),
+                                        ),
+                                ),
+                        ),
+                )
+                // 3-card metrics row (flex, never overflow_hidden CSS Grid)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(6.))
+                        .child(telemetry_metric_card("LATENCY", rtt_str, rtt_col))
+                        .child(telemetry_metric_card("FPS", fps_str, theme::text_white()))
+                        .child(telemetry_metric_card("BITRATE", bw_str, theme::text_primary())),
+                )
+                .when(
+                    info.protocol == HostProtocol::Native && tel.audio_bytes_per_sec > 0,
+                    |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_muted())
+                                .child(format!(
+                                    "Video {} · Audio {}",
+                                    format_bandwidth(video_bps),
+                                    format_bandwidth(tel.audio_bytes_per_sec)
+                                )),
+                        )
+                    },
+                )
+                // Remote Host CPU & Memory (Versyx Native v0.1.8+)
+                .when(info.protocol == HostProtocol::Native, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_muted())
+                                    .child("REMOTE HOST RESOURCES"),
+                            )
+                            .when_some(tel.host_cpu_percent, |sec, cpu| {
+                                let clamped = if cpu.is_finite() {
+                                    cpu.clamp(0.0, 100.0)
+                                } else {
+                                    0.0
+                                };
+                                let bar_col = if clamped >= 85.0 {
+                                    theme::rose_400()
+                                } else if clamped >= 65.0 {
+                                    theme::amber_400()
+                                } else {
+                                    theme::text_primary()
+                                };
+                                sec.child(telemetry_resource_bar(
+                                    "Host CPU",
+                                    format!("{clamped:.1}%"),
+                                    clamped / 100.0,
+                                    bar_col,
+                                ))
+                            })
+                            .when(
+                                tel.host_ram_total_mb.is_some_and(|t| t > 0),
+                                |sec| {
+                                    let used = tel.host_ram_used_mb.unwrap_or(0);
+                                    let total = tel.host_ram_total_mb.unwrap_or(1);
+                                    let raw_pct = tel.host_ram_percent.unwrap_or(0.0);
+                                    let pct = if raw_pct.is_finite() {
+                                        raw_pct.clamp(0.0, 100.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let bar_col = if pct >= 90.0 {
+                                        theme::rose_400()
+                                    } else if pct >= 75.0 {
+                                        theme::amber_400()
+                                    } else {
+                                        theme::text_primary()
+                                    };
+                                    sec.child(telemetry_resource_bar(
+                                        "Host RAM",
+                                        format!("{} ({pct:.0}%)", format_ram_gb(used, total)),
+                                        pct / 100.0,
+                                        bar_col,
+                                    ))
+                                },
+                            )
+                            .when(
+                                info.connected
+                                    && tel.host_cpu_percent.is_none()
+                                    && info.telemetry_supported,
+                                |sec| {
+                                    sec.child(
+                                        div()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(theme::text_dim())
+                                            .child("Sampling host CPU & memory…"),
+                                    )
+                                },
+                            )
+                            .when(info.connected && !info.telemetry_supported, |sec| {
+                                sec.child(
+                                    div()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child(
+                                            "Host CPU/RAM telemetry unavailable (disabled via --no-telemetry or host < v0.1.8).",
+                                        ),
+                                )
+                            })
+                            .when(!info.connected, |sec| {
+                                sec.child(
+                                    div()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::amber_300())
+                                        .child(if info.reconnect.is_some() {
+                                            "Reconnecting to host — live metrics will resume automatically."
+                                        } else {
+                                            "Waiting for host connection…"
+                                        }),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_dim())
+                        .truncate()
+                        .child(format!("{}×{}{host_ver}", info.width, info.height)),
+                ),
+        );
+    }
+
     // 2. Grid Overlay & Colour Picker Popover
     if wb.grid_popover_open {
         layer = layer.child(color_picker::render_grid_popover(wb, window, cx));
@@ -1796,13 +2383,17 @@ pub fn render_topbar_popovers(
 
     // 3. Clipboard Sync Popover
     if wb.clipboard_popover_open {
+        let remote_img_meta = active_info.and_then(|i| i.clipboard_image.clone());
+        let is_legacy_native_clip = active_info
+            .is_some_and(|i| i.protocol == HostProtocol::Native && i.connected && !i.clipboard_image_supported);
+        let auto_sync = wb.clipboard_auto_sync;
         layer = layer.child(
             div()
                 .id("popover-clipboard")
                 .absolute()
                 .top(px(6.))
                 .right(px(14.))
-                .w(px(380.))
+                .w(px(396.))
                 .max_w_full()
                 .rounded(px(theme::RADIUS_MD))
                 .bg(theme::bg_topbar())
@@ -1821,6 +2412,7 @@ pub fn render_topbar_popovers(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_size(px(theme::TEXT_SM))
@@ -1830,25 +2422,167 @@ pub fn render_topbar_popovers(
                         )
                         .child(
                             div()
-                                .id("clip-close")
-                                .p(px(4.))
-                                .rounded(px(theme::RADIUS_SM))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clipboard_popover_open = false;
-                                    if this.active_session.is_some() {
-                                        window.focus(&this.viewport_focus);
-                                    }
-                                    cx.notify();
-                                }))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
                                 .child(
-                                    Icon::new(IconName::Close)
-                                        .size(px(14.))
-                                        .text_color(theme::text_muted()),
+                                    div()
+                                        .id("clip-auto-sync")
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if auto_sync {
+                                            theme::signal_live_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .border_1()
+                                        .border_color(if auto_sync {
+                                            theme::signal_live_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if auto_sync {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_pill_hover())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_clipboard_auto_sync(cx);
+                                        }))
+                                        .child(
+                                            div().size(px(5.5)).rounded_full().bg(if auto_sync {
+                                                theme::signal_live()
+                                            } else {
+                                                theme::text_dim()
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if auto_sync {
+                                                    theme::signal_live_text()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(if auto_sync {
+                                                    "Auto-Sync On"
+                                                } else {
+                                                    "Auto-Sync Off"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("clip-close")
+                                        .p(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.clipboard_popover_open = false;
+                                            if this.active_session.is_some() {
+                                                window.focus(&this.viewport_focus);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(14.))
+                                                .text_color(theme::text_muted()),
+                                        ),
                                 ),
                         ),
                 )
+                // Latest Remote Clipboard Image card (PNG screenshots / Copy Image)
+                .when_some(remote_img_meta, |col, meta| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(px(9.))
+                            .py(px(7.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child("Synced Clipboard Image"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_muted())
+                                            .child(format!(
+                                                "{}×{} · {}",
+                                                meta.width,
+                                                meta.height,
+                                                format_clipboard_bytes(meta.bytes_len)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("clip-copy-image")
+                                    .flex_none()
+                                    .px(px(9.))
+                                    .py(px(4.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_remote_image_to_local(cx);
+                                    }))
+                                    .child("Copy Image"),
+                            ),
+                    )
+                })
+                .when(is_legacy_native_clip, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_input())
+                            .text_size(px(theme::TEXT_2XS))
+                            .text_color(theme::text_dim())
+                            .child("Image clipboard sync requires VersyxDesk-Host v0.1.8+."),
+                    )
+                })
                 .child(theme::styled_textarea(&wb.clipboard_input, 114., window, cx))
                 .child(
                     div()
@@ -1890,7 +2624,7 @@ pub fn render_topbar_popovers(
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.pull_remote_clipboard_to_local(window, cx);
                                 }))
-                                .child("Copy Local"),
+                                .child("Copy Text"),
                         )
                         .child(
                             div()
@@ -1907,7 +2641,7 @@ pub fn render_topbar_popovers(
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.sync_clipboard_to_remote(window, cx);
                                 }))
-                                .child("Push to PC"),
+                                .child("Push Text"),
                         ),
                 ),
         );
@@ -2674,6 +3408,11 @@ mod tests {
             audio_active: true,
             audio_streaming: true,
             audio_status_message: None,
+            clipboard_image_supported: false,
+            clipboard_image: None,
+            telemetry_supported: false,
+            telemetry: None,
+            reconnect: None,
         }
     }
 
@@ -2761,5 +3500,95 @@ mod tests {
         let conn = audio_ui_status(Some(&connecting), false, 80);
         assert_eq!(conn.tone, AudioUiTone::Muted);
         assert!(!conn.is_audible);
+    }
+
+    #[test]
+    fn telemetry_formatting_tones_and_responsive_strip_breakpoints() {
+        use super::{
+            RttTone, TelemetryStripDensity, format_bandwidth, format_clipboard_bytes, format_fps,
+            format_ram_gb, format_telemetry_strip, rtt_tone,
+        };
+        use versyxdesk_core::types::{ReconnectStatus, SessionTelemetry};
+
+        assert_eq!(format_bandwidth(0), "0 B/s");
+        assert_eq!(format_bandwidth(512), "512 B/s");
+        assert_eq!(format_bandwidth(420 * 1024), "420 KB/s");
+        assert_eq!(format_bandwidth(1_572_864), "1.5 MB/s");
+
+        assert_eq!(format_fps(0.0), "0fps");
+        assert_eq!(format_fps(f32::NAN), "0fps");
+        assert_eq!(format_fps(6.4), "6.4fps");
+        assert_eq!(format_fps(59.8), "60fps");
+
+        assert_eq!(format_ram_gb(8192, 16384), "8.0 / 16.0 GB");
+        assert_eq!(format_clipboard_bytes(512), "512 B PNG");
+        assert_eq!(format_clipboard_bytes(312 * 1024), "312 KB PNG");
+        assert_eq!(format_clipboard_bytes(2 * 1024 * 1024), "2.0 MB PNG");
+
+        assert_eq!(rtt_tone(None), RttTone::Muted);
+        assert_eq!(rtt_tone(Some(12)), RttTone::Good);
+        assert_eq!(rtt_tone(Some(75)), RttTone::Warn);
+        assert_eq!(rtt_tone(Some(180)), RttTone::High);
+
+        let mut info = make_native_session_info();
+        info.telemetry = Some(SessionTelemetry {
+            rtt_ms: Some(12),
+            fps: 60.0,
+            rx_bytes_per_sec: 1_572_864,
+            audio_bytes_per_sec: 12_288,
+            host_cpu_percent: Some(24.5),
+            host_ram_used_mb: Some(8192),
+            host_ram_total_mb: Some(16384),
+            host_ram_percent: Some(50.0),
+        });
+        assert_eq!(
+            format_telemetry_strip(&info, TelemetryStripDensity::Full).as_deref(),
+            Some("12ms · 60fps · 1.5 MB/s")
+        );
+        assert_eq!(
+            format_telemetry_strip(&info, TelemetryStripDensity::Compact).as_deref(),
+            Some("12ms · 60fps")
+        );
+        assert_eq!(
+            format_telemetry_strip(&info, TelemetryStripDensity::Minimal).as_deref(),
+            Some("12ms")
+        );
+
+        // Reconnecting state displays compact Retry pill (and ultra-compact N/M at 1080px Minimal)
+        info.connected = false;
+        info.reconnect = Some(ReconnectStatus {
+            attempt: 3,
+            max_attempts: 22,
+            next_retry_at_ms: 0,
+            last_error: None,
+        });
+        assert_eq!(
+            format_telemetry_strip(&info, TelemetryStripDensity::Full).as_deref(),
+            Some("Retry 3/22")
+        );
+        assert_eq!(
+            format_telemetry_strip(&info, TelemetryStripDensity::Compact).as_deref(),
+            Some("Retry 3/22")
+        );
+        assert_eq!(
+            format_telemetry_strip(&info, TelemetryStripDensity::Minimal).as_deref(),
+            Some("3/22")
+        );
+
+        // VNC / RDP show FPS cleanly; Sandbox omits strip
+        let mut rdp = make_native_session_info();
+        rdp.protocol = HostProtocol::Rdp;
+        rdp.telemetry = Some(SessionTelemetry {
+            fps: 29.8,
+            ..Default::default()
+        });
+        assert_eq!(
+            format_telemetry_strip(&rdp, TelemetryStripDensity::Full).as_deref(),
+            Some("30fps")
+        );
+
+        let mut sb = make_native_session_info();
+        sb.protocol = HostProtocol::Sandbox;
+        assert_eq!(format_telemetry_strip(&sb, TelemetryStripDensity::Full), None);
     }
 }

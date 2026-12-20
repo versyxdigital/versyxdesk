@@ -1,17 +1,19 @@
 use crate::desktop::native_proto::{
-    ClientAuthPayload, FrameDecodeScratch, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
-    MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeMessage, apply_frame_update_to_rgba_with_scratch, build_client_tls_config,
-    cert_sha256_bytes, compute_client_auth_hmac, read_native_message_or_eof,
-    read_native_message_with_limit, verify_server_auth_hmac, write_native_message,
+    ClientAuthPayload, FrameDecodeScratch, HostTelemetryPayload, MAX_NATIVE_FB_HEIGHT,
+    MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT,
+    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeMessage,
+    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
+    compute_client_auth_hmac, read_native_message_or_eof_with_size,
+    read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
+    write_native_message,
 };
-use crate::types::{HostConfig, MonitorInfo, RgbaFrame};
+use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -112,6 +114,8 @@ pub enum DirectNativeEvent {
         active_monitor: u32,
         audio_supported: bool,
         audio_allowed: bool,
+        clipboard_image_supported: bool,
+        telemetry_supported: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorsChanged {
@@ -121,6 +125,8 @@ pub enum DirectNativeEvent {
         height: u32,
     },
     Clipboard(String),
+    ClipboardImage(NativeClipboardImage),
+    Telemetry(SessionTelemetry),
     FileTransferAck {
         filename: String,
         ok: bool,
@@ -150,6 +156,7 @@ enum NativeOutbound {
         pressed: bool,
     },
     Clipboard(String),
+    ClipboardImage(Arc<NativeClipboardImage>),
     SelectMonitor(u32),
     RequestKeyframe,
     FileUpload {
@@ -193,6 +200,10 @@ impl DirectNativeHandle {
 
     pub fn send_clipboard(&self, text: &str) {
         let _ = self.tx.send(NativeOutbound::Clipboard(text.to_string()));
+    }
+
+    pub fn send_clipboard_image(&self, image: Arc<NativeClipboardImage>) {
+        let _ = self.tx.send(NativeOutbound::ClipboardImage(image));
     }
 
     pub fn select_monitor(&self, monitor_index: u32) {
@@ -350,6 +361,8 @@ async fn run_direct_native_loop(
             preferred_quality: 82,
             audio_capable: true,
             enable_audio: initial_audio_enabled,
+            clipboard_image_capable: true,
+            telemetry_capable: true,
         }),
     )
     .await?;
@@ -366,10 +379,14 @@ async fn run_direct_native_loop(
         other => return Err(format!("Expected AuthResult, got {other:?}")),
     };
     if !auth.ok {
-        return Err(if auth.message.is_empty() {
-            "Authentication rejected by VersyxDesk Native host (check access token/password).".into()
+        let msg = auth.message.trim();
+        return Err(if msg.is_empty() {
+            "Authentication rejected by VersyxDesk Native host (check access token/password)."
+                .into()
+        } else if crate::desktop::session_manager::is_non_recoverable_disconnect_error(msg) {
+            msg.to_string()
         } else {
-            auth.message
+            format!("Authentication rejected by host: {msg}")
         });
     }
     if !verify_server_auth_hmac(
@@ -388,6 +405,8 @@ async fn run_direct_native_loop(
     let init_host_version = normalize_host_version(&auth.host_version);
     let host_audio_supported = auth.audio_supported;
     let host_audio_allowed = auth.audio_supported && auth.audio_allowed;
+    let host_clipboard_image_supported = auth.clipboard_image_supported;
+    let host_telemetry_supported = auth.telemetry_supported;
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -441,15 +460,22 @@ async fn run_direct_native_loop(
             active_monitor: init_active_mon,
             audio_supported: host_audio_supported,
             audio_allowed: host_audio_allowed,
+            clipboard_image_supported: host_clipboard_image_supported,
+            telemetry_supported: host_telemetry_supported,
         })
         .await;
+
+    let conn_epoch = Instant::now();
+    let last_ping_us = Arc::new(AtomicU64::new(0));
 
     // Dedicated writer task (never shares select! with read_native_message so large multi-chunk
     // TLS frames can NEVER be cancelled mid-packet by keepalives or mouse input!).
     let mut writer_shutdown = shutdown_rx.clone();
+    let writer_last_ping_us = last_ping_us.clone();
     let writer_task = tokio::spawn(async move {
-        let first_tick = tokio::time::Instant::now() + Duration::from_secs(5);
-        let mut keepalive = tokio::time::interval_at(first_tick, Duration::from_secs(5));
+        // Send an initial ping quickly (~250ms) so live RTT populates immediately, then every 2s.
+        let first_tick = tokio::time::Instant::now() + Duration::from_millis(250);
+        let mut keepalive = tokio::time::interval_at(first_tick, Duration::from_secs(2));
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
@@ -460,8 +486,9 @@ async fn run_direct_native_loop(
                     }
                 }
                 _ = keepalive.tick() => {
-                    let ts = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    write_native_message(&mut writer, &NativeMessage::Ping(ts)).await?;
+                    let sent_us = (conn_epoch.elapsed().as_micros() as u64).max(1);
+                    writer_last_ping_us.store(sent_us, Ordering::Release);
+                    write_native_message(&mut writer, &NativeMessage::Ping(sent_us)).await?;
                 }
                 maybe_out = out_rx.recv() => {
                     let Some(mut cmd) = maybe_out else {
@@ -490,6 +517,13 @@ async fn run_direct_native_loop(
                             }
                             NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
                             NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
+                            NativeOutbound::ClipboardImage(img) => {
+                                // Never send 0x28 ClipboardImageSet to legacy <= v0.1.7 hosts.
+                                if host_clipboard_image_supported {
+                                    write_clipboard_image_set(&mut writer, &img).await?;
+                                }
+                                continue;
+                            }
                             NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
                             NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
                             NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
@@ -519,17 +553,29 @@ async fn run_direct_native_loop(
         Ok::<(), String>(())
     });
 
-    // Dedicated cancel-safe reader task: ONLY calls read_native_message_or_eof in a tight loop.
-    // Client sends Ping every 5s and host replies Pong immediately, so 30s of total silence indicates
+    // Dedicated cancel-safe reader task: ONLY calls read_native_message_or_eof_with_size in a tight loop.
+    // Client sends Ping every 2s and host replies Pong immediately, so 30s of total silence indicates
     // a dead/half-open TCP link and cleanly drops the stale session instead of hanging forever.
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
+    let reader_last_ping_us = last_ping_us.clone();
     let reader_task = tokio::spawn(async move {
         let mut decode_scratch = FrameDecodeScratch::default();
+        let mut win_start = Instant::now();
+        let mut win_frames: u32 = 0;
+        let mut win_rx_bytes: u64 = 0;
+        let mut win_audio_bytes: u64 = 0;
+        let mut last_fps: f32 = 0.0;
+        let mut last_rx_bps: u64 = 0;
+        let mut last_audio_bps: u64 = 0;
+        let mut has_completed_window = false;
+        let mut last_rtt_ms: Option<u32> = None;
+        let mut last_host_tel: Option<HostTelemetryPayload> = None;
+
         loop {
             let next_msg = match tokio::time::timeout(
                 Duration::from_secs(30),
-                read_native_message_or_eof(&mut reader),
+                read_native_message_or_eof_with_size(&mut reader, MAX_NATIVE_PACKET_BYTES),
             )
             .await
             {
@@ -541,12 +587,12 @@ async fn run_direct_native_loop(
                     return Err("Connection timed out (host stopped responding to keepalive).".into());
                 }
             };
-            let msg = match next_msg {
-                Ok(Some(m)) => {
+            let (msg, wire_bytes) = match next_msg {
+                Ok(Some(pair)) => {
                     if *reader_shutdown.borrow() {
                         return Ok::<(), String>(());
                     }
-                    m
+                    pair
                 }
                 Ok(None) => return Ok::<(), String>(()),
                 Err(err) => {
@@ -556,6 +602,10 @@ async fn run_direct_native_loop(
                     return Err(err);
                 }
             };
+
+            win_rx_bytes = win_rx_bytes.saturating_add(wire_bytes as u64);
+            let mut force_telemetry_emit = false;
+
             match msg {
                 NativeMessage::FrameUpdate(update) => {
                     apply_frame_update_to_rgba_with_scratch(
@@ -566,6 +616,7 @@ async fn run_direct_native_loop(
                         &mut decode_scratch,
                     )?;
                     frame_seq += 1;
+                    win_frames = win_frames.saturating_add(1);
                     // Check channel capacity BEFORE cloning the 8-33 MB RGBA buffer!
                     if let Ok(permit) = reader_ev_tx.try_reserve() {
                         let frame = Arc::new(RgbaFrame {
@@ -592,6 +643,13 @@ async fn run_direct_native_loop(
                 NativeMessage::ClipboardUpdate(text) => {
                     let _ = reader_ev_tx.send(DirectNativeEvent::Clipboard(text)).await;
                 }
+                NativeMessage::ClipboardImageUpdate(img) => {
+                    if host_clipboard_image_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::ClipboardImage(img))
+                            .await;
+                    }
+                }
                 NativeMessage::FileTransferAck(ack) => {
                     let _ = reader_ev_tx
                         .send(DirectNativeEvent::FileTransferAck {
@@ -603,6 +661,7 @@ async fn run_direct_native_loop(
                         .await;
                 }
                 NativeMessage::AudioFrame(audio_frame) => {
+                    win_audio_bytes = win_audio_bytes.saturating_add(wire_bytes as u64);
                     if host_audio_supported
                         && let Some(ref sink) = audio_sink
                     {
@@ -620,8 +679,73 @@ async fn run_direct_native_loop(
                             .await;
                     }
                 }
-                NativeMessage::Pong(_) => {}
+                NativeMessage::HostTelemetry(tel) => {
+                    if host_telemetry_supported {
+                        let had_host_tel = last_host_tel.is_some();
+                        last_host_tel = Some(tel.sanitized());
+                        // Force immediate emit only on the first HostTelemetry packet; subsequent
+                        // updates ride the 1s window so a hostile/noisy host cannot flood repaints.
+                        if !had_host_tel {
+                            force_telemetry_emit = true;
+                        }
+                    }
+                }
+                NativeMessage::DisconnectNotice(notice) => {
+                    let clean_reason = normalize_audio_status_message(Some(notice.reason))
+                        .unwrap_or_else(|| "Session closed by host.".to_string());
+                    if !notice.allow_reconnect {
+                        return Err(format!("Disconnected by host: {clean_reason}"));
+                    }
+                    return Ok::<(), String>(());
+                }
+                NativeMessage::Pong(echo_us) => {
+                    let now_us = conn_epoch.elapsed().as_micros() as u64;
+                    if let Some(rtt) = consume_matching_pong_rtt(&reader_last_ping_us, echo_us, now_us) {
+                        let had_rtt = last_rtt_ms.is_some();
+                        last_rtt_ms = Some(rtt);
+                        if !had_rtt {
+                            force_telemetry_emit = true;
+                        }
+                    }
+                }
                 _ => {}
+            }
+
+            let elapsed = win_start.elapsed();
+            if elapsed >= Duration::from_secs(1) || force_telemetry_emit {
+                let secs = elapsed.as_secs_f64();
+                let (fps, rx_bps, audio_bps) = if secs >= 1.0 {
+                    last_fps = ((win_frames as f64 / secs) * 10.0).round() as f32 / 10.0;
+                    last_rx_bps = (win_rx_bytes as f64 / secs).round() as u64;
+                    last_audio_bps = (win_audio_bytes as f64 / secs).round() as u64;
+                    has_completed_window = true;
+                    win_start = Instant::now();
+                    win_frames = 0;
+                    win_rx_bytes = 0;
+                    win_audio_bytes = 0;
+                    (last_fps, last_rx_bps, last_audio_bps)
+                } else if has_completed_window {
+                    // Preserve the last completed 1s window during an early forced emit so live
+                    // 60 FPS streams never glitch to 0.0 fps right after a window rollover.
+                    (last_fps, last_rx_bps, last_audio_bps)
+                } else {
+                    let denom = secs.max(0.25);
+                    let f = ((win_frames as f64 / denom) * 10.0).round() as f32 / 10.0;
+                    let r = (win_rx_bytes as f64 / denom).round() as u64;
+                    let a = (win_audio_bytes as f64 / denom).round() as u64;
+                    (f, r, a)
+                };
+                let snap = SessionTelemetry {
+                    rtt_ms: last_rtt_ms,
+                    fps,
+                    rx_bytes_per_sec: rx_bps,
+                    audio_bytes_per_sec: audio_bps,
+                    host_cpu_percent: last_host_tel.map(|t| t.cpu_percent),
+                    host_ram_used_mb: last_host_tel.map(|t| t.ram_used_mb),
+                    host_ram_total_mb: last_host_tel.map(|t| t.ram_total_mb),
+                    host_ram_percent: last_host_tel.map(|t| t.ram_percent),
+                };
+                let _ = reader_ev_tx.try_send(DirectNativeEvent::Telemetry(snap));
             }
         }
     });
@@ -657,9 +781,28 @@ async fn run_direct_native_loop(
     outcome
 }
 
+/// Consumes a single-use monotonic ping timestamp and returns rounded RTT in milliseconds.
+/// Rejects zero, mismatched, out-of-order, or replayed `Pong` packets.
+fn consume_matching_pong_rtt(last_ping_us: &AtomicU64, echo_us: u64, now_us: u64) -> Option<u32> {
+    if echo_us == 0 || now_us < echo_us {
+        return None;
+    }
+    if last_ping_us
+        .compare_exchange(echo_us, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let delta_us = now_us - echo_us;
+    Some((delta_us.saturating_add(500) / 1000).clamp(1, 60_000) as u32)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AudioSinkSlot, normalize_audio_status_message, normalize_host_version};
+    use super::{
+        AudioSinkSlot, consume_matching_pong_rtt, normalize_audio_status_message,
+        normalize_host_version,
+    };
     use crate::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
     use crate::desktop::native_proto::{AudioCodec, NativeAudioFrame};
     use std::sync::Arc;
@@ -737,5 +880,26 @@ mod tests {
 
         conn2.try_push(make_frame(3));
         assert_eq!(rx.try_recv().unwrap().seq, 3);
+    }
+
+    #[test]
+    fn pong_rtt_matching_is_single_use_and_rejects_spoofs_or_replays() {
+        let slot = AtomicU64::new(0);
+        // Zero / unsolicited pong rejected
+        assert_eq!(consume_matching_pong_rtt(&slot, 0, 50_000), None);
+        assert_eq!(consume_matching_pong_rtt(&slot, 10_000, 50_000), None);
+
+        // Matching pong consumed once (12.4 ms -> 12 ms)
+        slot.store(100_000, Ordering::Release);
+        assert_eq!(consume_matching_pong_rtt(&slot, 100_000, 112_400), Some(12));
+        // Replayed pong MUST be rejected so hostile peers cannot inflate RTT
+        assert_eq!(consume_matching_pong_rtt(&slot, 100_000, 2_100_000), None);
+
+        // Future/spoofed timestamp (now_us < echo_us) rejected without clearing pending slot
+        slot.store(200_000, Ordering::Release);
+        assert_eq!(consume_matching_pong_rtt(&slot, 200_000, 150_000), None);
+        assert_eq!(consume_matching_pong_rtt(&slot, 999_999, 250_000), None);
+        // Sub-millisecond loopback rounds cleanly to 1 ms
+        assert_eq!(consume_matching_pong_rtt(&slot, 200_000, 200_200), Some(1));
     }
 }

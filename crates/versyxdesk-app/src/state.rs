@@ -1,4 +1,7 @@
 use crate::audio::ClientAudioPlayer;
+use crate::clipboard::{
+    ClientClipboardWatcher, ManualLocalClipboardRead, read_local_clipboard_once,
+};
 use crate::color_picker::{
     ColorInputMode, GridColorDrag, build_hsv_spectrum_image, format_hex, hsv_to_rgb,
     normalized_point_in_bounds, parse_hex_color, rgb_to_hsv,
@@ -336,6 +339,7 @@ pub struct VersyxDeskWorkbench {
     pub providers_subtab: ProvidersSubTab,
     pub sidebar_resizable: Entity<ResizableState>,
     pub clipboard_popover_open: bool,
+    pub telemetry_popover_open: bool,
     pub display_popover_open: bool,
     pub host_switcher_open: bool,
     pub help_popover_open: bool,
@@ -346,6 +350,9 @@ pub struct VersyxDeskWorkbench {
     pub audio_volume_percent: u8,
     pub last_nonzero_audio_volume: u8,
     pub audio_player: ClientAudioPlayer,
+    pub clipboard_auto_sync: bool,
+    pub clipboard_watcher: ClientClipboardWatcher,
+    was_reconnecting: bool,
 
     // Client update system state
     pub update_modal_open: bool,
@@ -655,6 +662,8 @@ impl VersyxDeskWorkbench {
             50
         };
         let audio_player = ClientAudioPlayer::new(initial_audio_muted, initial_audio_volume);
+        let initial_clipboard_auto_sync = cfg.ui.clipboard_auto_sync;
+        let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
 
         let mut wb = Self {
             tokio_rt,
@@ -709,6 +718,7 @@ impl VersyxDeskWorkbench {
             providers_subtab: initial_subtab,
             sidebar_resizable,
             clipboard_popover_open: false,
+            telemetry_popover_open: false,
             display_popover_open: false,
             host_switcher_open: false,
             help_popover_open: false,
@@ -719,6 +729,9 @@ impl VersyxDeskWorkbench {
             audio_volume_percent: initial_audio_volume,
             last_nonzero_audio_volume,
             audio_player,
+            clipboard_auto_sync: initial_clipboard_auto_sync,
+            clipboard_watcher,
+            was_reconnecting: false,
             update_modal_open: false,
             update_state: UpdateUiState::Idle,
             update_etag: None,
@@ -943,17 +956,25 @@ impl VersyxDeskWorkbench {
 
         let rt_handle = rt.spawn(async move {
             let mut last_seq = 0u64;
+            let mut last_frame_ptr = 0usize;
             loop {
                 if img_tx.is_closed() {
                     break;
                 }
                 let frame = frame_rx.borrow_and_update().clone();
-                // Skip seq == 0 blank placeholder frames so the first real remote frame paints cleanly
-                if frame.seq > 0 && frame.seq != last_seq && frame.width > 0 && frame.height > 0 {
+                let frame_ptr = Arc::as_ptr(&frame) as usize;
+                // Skip seq == 0 blank placeholder frames so the first real remote frame paints cleanly.
+                // Compare both seq and Arc pointer so frame #1 after an auto-reconnect always paints.
+                if frame.seq > 0
+                    && (frame.seq != last_seq || frame_ptr != last_frame_ptr)
+                    && frame.width > 0
+                    && frame.height > 0
+                {
                     let seq = frame.seq;
                     let fw = frame.width;
                     let fh = frame.height;
                     last_seq = seq;
+                    last_frame_ptr = frame_ptr;
                     let converted =
                         tokio::task::spawn_blocking(move || rgba_to_render_image(&frame))
                             .await
@@ -1048,9 +1069,17 @@ impl VersyxDeskWorkbench {
                             || a.audio_active != b.audio_active
                             || a.audio_streaming != b.audio_streaming
                             || a.audio_status_message != b.audio_status_message
+                            || a.clipboard_image_supported != b.clipboard_image_supported
+                            || a.clipboard_image != b.clipboard_image
+                            || a.telemetry_supported != b.telemetry_supported
+                            || a.reconnect != b.reconnect
                     })
             {
                 self.sessions = next_sessions;
+                if let Some(ref active) = self.active_session {
+                    self.clipboard_watcher
+                        .set_connected(active.get_info().connected);
+                }
                 self.sync_audio_player_active();
                 changed = true;
             }
@@ -1145,13 +1174,62 @@ impl VersyxDeskWorkbench {
                     if session.timeline_count != self.timeline_frames.len() {
                         need_timeline_refresh = true;
                     }
+                    let is_active = self.active_session_id.as_deref() == Some(session.id.as_str());
+                    let is_connected = session.connected;
+                    let has_reconnect = session.reconnect.is_some();
+                    let host_name = session.host_name.clone();
                     if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                         *existing = session;
                     }
+                    if is_active {
+                        self.clipboard_watcher.set_connected(is_connected);
+                        if has_reconnect {
+                            self.was_reconnecting = true;
+                        } else if is_connected && self.was_reconnecting {
+                            self.was_reconnecting = false;
+                            self.hud_toast = Some(HudToast {
+                                text: format!("Reconnected to {host_name}"),
+                                kind: "info".into(),
+                                expires_at: Instant::now() + Duration::from_millis(3200),
+                            });
+                        } else if !is_connected
+                            && !self.active_session.as_ref().is_some_and(|s| s.is_connecting())
+                        {
+                            self.was_reconnecting = false;
+                        }
+                    }
                     self.sync_audio_player_active();
                 }
-                SessionStreamEvent::ClipboardUpdate { .. } => {
-                    // Lightweight: avoid cloning DVR frames or MCP logs on clipboard events
+                SessionStreamEvent::ClipboardUpdate { text, from_remote } => {
+                    if from_remote
+                        && self.clipboard_auto_sync
+                        && let Some(ref sid) = self.active_session_id
+                    {
+                        self.clipboard_watcher.write_remote_text(sid.clone(), text);
+                    }
+                }
+                SessionStreamEvent::ClipboardImageUpdate { meta, from_remote } => {
+                    if let Some(ref sid) = self.active_session_id
+                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
+                    {
+                        existing.clipboard_image = Some(meta.clone());
+                    }
+                    if from_remote
+                        && self.clipboard_auto_sync
+                        && let Some(ref s) = self.active_session
+                        && let Some((img, cur_meta)) = s.clipboard_image_with_meta()
+                        && cur_meta.sha256_hex == meta.sha256_hex
+                    {
+                        self.clipboard_watcher
+                            .write_remote_image(s.id.clone(), img, &meta.sha256_hex);
+                    }
+                }
+                SessionStreamEvent::TelemetryUpdate { telemetry } => {
+                    if let Some(ref sid) = self.active_session_id
+                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
+                    {
+                        existing.telemetry = Some(telemetry);
+                    }
                 }
             }
         }
@@ -1243,6 +1321,16 @@ impl VersyxDeskWorkbench {
                 }
                 changed = true;
             }
+        }
+
+        // Tick live auto-reconnect countdown ~4 Hz ONLY while a reconnect timer is active.
+        if self.tick_counter.is_multiple_of(5)
+            && self
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.get_info().reconnect.is_some())
+        {
+            changed = true;
         }
 
         if changed {
@@ -1430,7 +1518,10 @@ impl VersyxDeskWorkbench {
         // Avoid dropping GPU texture / reconnect flicker when clicking an already-active live host
         if let Some(ref active) = self.active_session
             && active.host.id == host_id
-            && (active.get_info().connected || active.is_connecting())
+            && {
+                let info = active.get_info();
+                info.connected || info.reconnect.is_some() || active.is_connecting()
+            }
         {
             self.close_topbar_popovers();
             window.focus(&self.viewport_focus);
@@ -1453,7 +1544,7 @@ impl VersyxDeskWorkbench {
                         && sess.host.port == lh.port
                 })
                 .unwrap_or(true);
-            let alive = ex.connected || sess.is_connecting();
+            let alive = ex.connected || ex.reconnect.is_some() || sess.is_connecting();
             if config_matches && alive {
                 Some(sess)
             } else {
@@ -1523,6 +1614,10 @@ impl VersyxDeskWorkbench {
         self.clipboard_input
             .update(cx, |s, cx| s.set_value(clip, window, cx));
         self.active_session = Some(sess.clone());
+        let initial_info = sess.get_info();
+        self.was_reconnecting = initial_info.reconnect.is_some();
+        self.clipboard_watcher
+            .set_active_session(Some(sess.clone()), initial_info.connected);
         self.attach_audio_for_session(&sess);
         self.start_frame_watcher(sess, cx);
         self.refresh_all_snapshots(cx);
@@ -1533,6 +1628,8 @@ impl VersyxDeskWorkbench {
         let _tokio_guard = self.tokio_rt.enter();
         if let Some(s) = self.active_session.clone() {
             self.release_held_modifiers(cx);
+            self.was_reconnecting = false;
+            self.clipboard_watcher.set_connected(false);
             self.frame_watcher_task = None;
             self.desktop_frame_view
                 .update(cx, |fv, cx| fv.clear(window, cx));
@@ -1544,6 +1641,15 @@ impl VersyxDeskWorkbench {
             self.sync_audio_player_active();
             self.event_rx = Some(s.subscribe_events());
             self.start_frame_watcher(s, cx);
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn cancel_active_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref s) = self.active_session {
+            self.was_reconnecting = false;
+            s.cancel_auto_reconnect();
+            self.show_toast("Auto-reconnect cancelled", "info", cx);
             self.refresh_all_snapshots(cx);
         }
     }
@@ -1740,6 +1846,8 @@ impl VersyxDeskWorkbench {
             prev.detach_audio_sink();
         }
         self.audio_player.set_active(false);
+        self.clipboard_watcher.set_active_session(None, false);
+        self.was_reconnecting = false;
         self.release_held_modifiers(cx);
         self.frame_watcher_task = None;
         self.active_session_id = None;
@@ -1828,6 +1936,7 @@ impl VersyxDeskWorkbench {
         }
         let was_focused = self.viewport_focus.is_focused(window);
         let had_popover = self.clipboard_popover_open
+            || self.telemetry_popover_open
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
@@ -1885,6 +1994,7 @@ impl VersyxDeskWorkbench {
             || self.dvr_zoom_open
             || self.host_switcher_open
             || self.clipboard_popover_open
+            || self.telemetry_popover_open
             || self.display_popover_open
             || self.grid_popover_open
             || self.grid_mode_dropdown_open
@@ -1959,6 +2069,7 @@ impl VersyxDeskWorkbench {
             self.grid_mode_dropdown_open = false;
             dismissed = true;
         } else if self.clipboard_popover_open
+            || self.telemetry_popover_open
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
@@ -1984,6 +2095,7 @@ impl VersyxDeskWorkbench {
     pub fn close_topbar_popovers(&mut self) {
         self.host_switcher_open = false;
         self.clipboard_popover_open = false;
+        self.telemetry_popover_open = false;
         self.display_popover_open = false;
         self.grid_popover_open = false;
         self.grid_mode_dropdown_open = false;
@@ -2763,9 +2875,30 @@ impl VersyxDeskWorkbench {
         .detach();
     }
 
+    pub fn toggle_clipboard_auto_sync(&mut self, cx: &mut Context<Self>) {
+        let next = !self.clipboard_auto_sync;
+        self.clipboard_auto_sync = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_clipboard_auto_sync(next);
+        self.clipboard_watcher.set_auto_sync(next);
+        self.show_toast(
+            if next {
+                "Bidirectional clipboard auto-sync enabled"
+            } else {
+                "Clipboard auto-sync paused (manual push/pull still active)"
+            },
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn sync_clipboard_to_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.clipboard_input.read(cx).value().to_string();
         if let Some(ref s) = self.active_session {
+            if !s.get_info().connected {
+                self.show_toast("Session is not connected", "warning", cx);
+                return;
+            }
             s.set_clipboard(&text);
             self.clipboard_popover_open = false;
             window.focus(&self.viewport_focus);
@@ -2784,33 +2917,116 @@ impl VersyxDeskWorkbench {
             self.show_toast("Remote clipboard is currently empty", "warning", cx);
             return;
         }
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
-        self.show_toast("Copied remote clipboard to local PC", "info", cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip.clone()));
+        self.clipboard_watcher.mark_synced_local_text(&clip);
+        self.show_toast("Copied remote text to local clipboard", "info", cx);
+    }
+
+    pub fn copy_remote_image_to_local(&mut self, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let Some(img) = s.clipboard_image() else {
+            self.show_toast("No remote clipboard image available", "warning", cx);
+            return;
+        };
+        let (w, h) = (img.width, img.height);
+        let done_rx = self.clipboard_watcher.copy_image_to_local_now(img);
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(res) = done_rx.await else {
+                // Superseded by a newer copy request or app shutdown; do not flash a false warning.
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.show_toast(
+                        format!("Copied remote image ({w}×{h}) to local clipboard"),
+                        "info",
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    this.show_toast(err, "warning", cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn paste_from_local_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let info = s.get_info();
+        if !info.connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        let expected_sid = s.id.clone();
+        let allow_images = info.clipboard_image_supported;
         let weak = cx.entity().downgrade();
         let win_handle = window.window_handle();
         cx.spawn(async move |_, cx| {
-            let clip_txt = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move {
-                    arboard::Clipboard::new()
-                        .ok()
-                        .and_then(|mut cb| cb.get_text().ok())
-                })
+                .spawn(async move { read_local_clipboard_once(allow_images) })
                 .await;
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if let Some(txt) = clip_txt {
-                        this.clipboard_input
-                            .update(cx, |st, cx| st.set_value(txt.clone(), window, cx));
-                        if let Some(ref s) = this.active_session {
-                            s.set_clipboard(&txt);
+                    let Some(ref active) = this.active_session else {
+                        return;
+                    };
+                    if active.id != expected_sid || !active.get_info().connected {
+                        return;
+                    }
+                    match result {
+                        ManualLocalClipboardRead::Text { text, seq_before } => {
+                            this.clipboard_input
+                                .update(cx, |st, cx| st.set_value(text.clone(), window, cx));
+                            this.clipboard_watcher
+                                .mark_manual_pushed_text(&text, seq_before);
+                            active.set_clipboard(&text);
+                            this.show_toast("Local text → remote PC synced", "info", cx);
                         }
-                        this.show_toast("Local → remote clipboard synced", "info", cx);
-                    } else {
-                        this.show_toast("Local clipboard is empty or unavailable", "warning", cx);
+                        ManualLocalClipboardRead::Image {
+                            image,
+                            rgba_sha256,
+                            png_sha256,
+                            seq_before,
+                        } => {
+                            let (w, h) = (image.width, image.height);
+                            this.clipboard_watcher.mark_manual_pushed_image(
+                                rgba_sha256,
+                                png_sha256,
+                                seq_before,
+                            );
+                            match active.set_clipboard_image(image) {
+                                Ok(_) => {
+                                    this.show_toast(
+                                        format!("Local image ({w}×{h}) → remote PC synced"),
+                                        "info",
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    this.show_toast(err, "warning", cx);
+                                }
+                            }
+                        }
+                        ManualLocalClipboardRead::ImageUnsupportedOnHost => {
+                            this.show_toast(
+                                "Image clipboard sync requires VersyxDesk-Host v0.1.8+",
+                                "warning",
+                                cx,
+                            );
+                        }
+                        ManualLocalClipboardRead::ImageError(err) => {
+                            this.show_toast(err, "warning", cx);
+                        }
+                        ManualLocalClipboardRead::Empty => {
+                            this.show_toast("Local clipboard is empty or unavailable", "warning", cx);
+                        }
                     }
                 });
             });

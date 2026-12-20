@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.7**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.8**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -20,21 +20,21 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 2. Rich Clipboard, Live Telemetry & Auto-Reconnect *(Up Next)*
+## 2. Rich Clipboard, Live Telemetry & Auto-Reconnect *(Shipped in v0.1.8)*
 
-- `[ ]` **Rich Clipboard Sync (Images & Screenshots)**
+- `[x]` **Rich Clipboard Sync (Images & Screenshots)** *(v0.1.8)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Extend clipboard sync beyond UTF-8 text to transfer PNG/DIB images (with size bounds, echo suppression, and Secure Desktop suppression) so `Win+Shift+S` snips paste seamlessly across machines.
-- `[ ]` **Live Telemetry Strip (RTT, FPS, Bandwidth, Optional Host CPU/RAM)**
+- `[x]` **Live Telemetry Strip (RTT, FPS, Bandwidth, Optional Host CPU/RAM)** *(v0.1.8)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Surface live round-trip latency (from existing `Ping`/`Pong` packets), render FPS, stream bitrate (`KB/s`), and optional host CPU/RAM telemetry in the topbar metadata strip.
-- `[ ]` **Auto-Reconnect Across Reboots & Network Blips**
+- `[x]` **Auto-Reconnect Across Reboots & Network Blips** *(v0.1.8)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add exponential-backoff auto-reconnect (with cancel button and clear status HUD) so sessions recover automatically from Wi-Fi drops, Tailscale roaming, or remote Windows reboots straight back onto the Lock Screen.
 
 ---
 
-## 3. Windows UI Automation
+## 3. Windows UI Automation *(Up Next)*
 
 - `[ ]` **Native Windows UI Automation + Local OCR (`desktop_inspect_ui`)**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`

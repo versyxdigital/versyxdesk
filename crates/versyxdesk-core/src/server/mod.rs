@@ -305,12 +305,15 @@ struct McpQuery {
 }
 
 async fn mcp_info_handler() -> impl IntoResponse {
+    let tool_count = crate::mcp::mcp_tool_definitions()
+        .as_array()
+        .map_or(0, Vec::len);
     Json(json!({
         "name": "versyxdesk",
         "version": crate::core_version(),
         "transport": "streamable-http",
         "protocolVersion": "2024-11-05",
-        "tools": 16,
+        "tools": tool_count,
     }))
 }
 

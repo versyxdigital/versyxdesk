@@ -1,3 +1,7 @@
+use crate::desktop::ui_tree::{
+    MAX_NATIVE_UI_REQUEST_BYTES, MAX_NATIVE_UI_RESPONSE_BYTES, UiTreeRequestPayload,
+    UiTreeResponsePayload,
+};
 use crate::types::MonitorInfo;
 use hmac::{Hmac, Mac};
 use image::codecs::jpeg::JpegEncoder;
@@ -53,6 +57,7 @@ const TAG_AUDIO_STATUS: u8 = 0x16;
 const TAG_CLIPBOARD_IMAGE_UPDATE: u8 = 0x17;
 const TAG_HOST_TELEMETRY: u8 = 0x18;
 const TAG_DISCONNECT_NOTICE: u8 = 0x19;
+const TAG_UI_TREE_RESPONSE: u8 = 0x1A;
 const TAG_MOUSE_EVENT: u8 = 0x20;
 const TAG_KEY_EVENT: u8 = 0x21;
 const TAG_CLIPBOARD_SET: u8 = 0x22;
@@ -62,6 +67,7 @@ const TAG_FILE_UPLOAD: u8 = 0x25;
 const TAG_PING: u8 = 0x26;
 const TAG_SET_AUDIO: u8 = 0x27;
 const TAG_CLIPBOARD_IMAGE_SET: u8 = 0x28;
+const TAG_UI_TREE_REQUEST: u8 = 0x29;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -241,6 +247,10 @@ pub struct ClientAuthPayload {
     /// True on clients that understand `0x18 HostTelemetry` packets.
     #[serde(default)]
     pub telemetry_capable: bool,
+    /// True on clients that understand `0x29 UiTreeRequest` / `0x1A UiTreeResponse` packets.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.8` clients so hosts never emit unknown tags.
+    #[serde(default)]
+    pub ui_automation_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +288,12 @@ pub struct AuthResultPayload {
     /// Post-auth optional host CPU/RAM telemetry capability (`0x18`, defaults to false on `<= v0.1.7` or `--no-telemetry` hosts).
     #[serde(default)]
     pub telemetry_supported: bool,
+    /// Post-auth Windows UI Automation capability (`0x29` / `0x1A`, defaults to false on `<= v0.1.8` hosts).
+    #[serde(default)]
+    pub ui_automation_supported: bool,
+    /// Whether host-side UI Automation inspection is currently allowed at auth time.
+    #[serde(default)]
+    pub ui_automation_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +329,7 @@ pub enum NativeMessage {
     ClipboardImageUpdate(NativeClipboardImage),
     HostTelemetry(HostTelemetryPayload),
     DisconnectNotice(DisconnectNoticePayload),
+    UiTreeResponse(UiTreeResponsePayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -334,6 +351,7 @@ pub enum NativeMessage {
     Ping(u64),
     SetAudio(bool),
     ClipboardImageSet(NativeClipboardImage),
+    UiTreeRequest(UiTreeRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -832,8 +850,24 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_DISCONNECT_NOTICE, bytes))
         }
+        NativeMessage::UiTreeResponse(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_NATIVE_UI_RESPONSE_BYTES {
+                return Err("UiTreeResponse payload exceeds 512 KiB limit".into());
+            }
+            Ok((TAG_UI_TREE_RESPONSE, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
+        NativeMessage::UiTreeRequest(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_NATIVE_UI_REQUEST_BYTES {
+                return Err("UiTreeRequest payload exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_UI_TREE_REQUEST, bytes))
+        }
         NativeMessage::ClipboardImageSet(img) => {
             crate::desktop::clipboard_image::validate_clipboard_png_payload(
                 img.width,
@@ -1035,6 +1069,22 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: DisconnectNoticePayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid DisconnectNotice: {e}"))?;
             Ok(NativeMessage::DisconnectNotice(payload))
+        }
+        TAG_UI_TREE_RESPONSE => {
+            if data.len() > MAX_NATIVE_UI_RESPONSE_BYTES {
+                return Err("UiTreeResponse exceeds 512 KiB limit".into());
+            }
+            let payload: UiTreeResponsePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid UiTreeResponse: {e}"))?;
+            Ok(NativeMessage::UiTreeResponse(payload.sanitized()))
+        }
+        TAG_UI_TREE_REQUEST => {
+            if data.len() > MAX_NATIVE_UI_REQUEST_BYTES {
+                return Err("UiTreeRequest exceeds 4 KiB limit".into());
+            }
+            let payload: UiTreeRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid UiTreeRequest: {e}"))?;
+            Ok(NativeMessage::UiTreeRequest(payload.sanitized()))
         }
         TAG_PING => {
             if data.len() < 8 {

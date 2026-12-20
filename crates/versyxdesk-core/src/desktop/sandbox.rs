@@ -5,6 +5,9 @@ use crate::desktop::protocol::{
     DesktopInstruction, InstructionParser, encode_clipboard_stream, encode_image_stream,
     encode_instruction_owned,
 };
+use crate::desktop::ui_tree::{
+    UiElementNode, UiInspectScope, UiRect, UiTreeRequestPayload, UiTreeResponsePayload,
+};
 use crate::types::RgbaFrame;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::collections::{HashMap, HashSet};
@@ -1681,6 +1684,672 @@ impl SandboxDesktopSession {
 
         let now_str = chrono::Local::now().format("%H:%M").to_string();
         canvas.draw_text(&now_str, self.width as i32 - 18, ty + 19, 1, [226, 232, 240, 255], TextAlign::Right);
+    }
+
+    /// Synthesizes a semantic `UiTreeResponsePayload` matching the live Windows 11 Sandbox
+    /// window layout and interactive control rects so `desktop_inspect_ui` works deterministically
+    /// without a remote host.
+    pub fn inspect_ui_tree(&self, req: &UiTreeRequestPayload) -> UiTreeResponsePayload {
+        let req = req.clone().sanitized();
+        let started = std::time::Instant::now();
+        let max_depth = req.max_depth;
+        let max_nodes = req.max_nodes as usize;
+        // For `Point` scope, collect up to the full sandbox desktop cap first so hit-testing
+        // occurs BEFORE applying a small caller `max_nodes` budget.
+        let collect_limit = if req.scope == UiInspectScope::Point {
+            crate::desktop::ui_tree::MAX_UI_NODES as usize
+        } else {
+            max_nodes
+        };
+        let mut nodes: Vec<UiElementNode> = Vec::new();
+        let mut truncated = false;
+        let mut focused_node_id: Option<String> = None;
+
+        #[allow(clippy::too_many_arguments)]
+        let push_node = |nodes: &mut Vec<UiElementNode>,
+                         truncated: &mut bool,
+                         focused_node_id: &mut Option<String>,
+                         parent_id: Option<&str>,
+                         depth: u8,
+                         role: &str,
+                         name: String,
+                         automation_id: Option<&str>,
+                         value: Option<String>,
+                         focused: bool,
+                         selected: Option<bool>,
+                         rect: UiRect|
+         -> Option<String> {
+            if depth > max_depth {
+                return None;
+            }
+            if nodes.len() >= collect_limit {
+                *truncated = true;
+                return None;
+            }
+            let id = format!("n{}", nodes.len());
+            if focused && focused_node_id.is_none() {
+                *focused_node_id = Some(id.clone());
+            }
+            nodes.push(UiElementNode {
+                id: id.clone(),
+                parent_id: parent_id.map(str::to_string),
+                depth,
+                role: role.to_string(),
+                name,
+                automation_id: automation_id.map(str::to_string),
+                class_name: Some("SandboxControl".into()),
+                value,
+                is_password: false,
+                enabled: true,
+                focused,
+                offscreen: false,
+                checked: None,
+                expanded: None,
+                selected,
+                rect,
+            });
+            Some(id)
+        };
+
+        let emit_window = |win: &DesktopWindow,
+                           base_depth: u8,
+                           parent_id: Option<&str>,
+                           nodes: &mut Vec<UiElementNode>,
+                           truncated: &mut bool,
+                           focused_node_id: &mut Option<String>| {
+            let win_focused = self.focused_window_id.as_deref() == Some(win.id.as_str());
+            let Some(win_node_id) = push_node(
+                nodes,
+                truncated,
+                focused_node_id,
+                parent_id,
+                base_depth,
+                "window",
+                win.title.clone(),
+                Some(win.app.as_str()),
+                None,
+                false,
+                None,
+                UiRect::from_xywh(win.x, win.y, win.w.max(0) as u32, win.h.max(0) as u32),
+            ) else {
+                return;
+            };
+            let child_depth = base_depth.saturating_add(1);
+            let min_x = win.x + win.w - 76;
+            let close_x = win.x + win.w - 38;
+            push_node(
+                nodes,
+                truncated,
+                focused_node_id,
+                Some(&win_node_id),
+                child_depth,
+                "button",
+                "Minimize".into(),
+                Some("MinimizeButton"),
+                None,
+                false,
+                None,
+                UiRect::from_xywh(min_x, win.y, 38, 36),
+            );
+            push_node(
+                nodes,
+                truncated,
+                focused_node_id,
+                Some(&win_node_id),
+                child_depth,
+                "button",
+                "Close".into(),
+                Some("CloseButton"),
+                None,
+                false,
+                None,
+                UiRect::from_xywh(close_x, win.y, 38, 36),
+            );
+
+            let bx = win.x + 1;
+            let by = win.y + 36;
+            let bw = (win.w - 2).max(1);
+            let bh = (win.h - 37).max(1);
+
+            match win.app {
+                AppId::Notepad => {
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "button",
+                        "Save".into(),
+                        Some("NotepadSave"),
+                        None,
+                        false,
+                        None,
+                        UiRect::from_xywh(bx + bw - 134, by + 4, 56, 22),
+                    );
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "button",
+                        "Clear".into(),
+                        Some("NotepadClear"),
+                        None,
+                        false,
+                        None,
+                        UiRect::from_xywh(bx + bw - 70, by + 4, 56, 22),
+                    );
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "edit",
+                        self.notepad_file_name.clone(),
+                        Some("NotepadEditor"),
+                        Some(self.notepad_text.clone()),
+                        win_focused,
+                        None,
+                        UiRect::from_xywh(bx, by + 30, bw as u32, (bh - 54).max(1) as u32),
+                    );
+                }
+                AppId::Powershell => {
+                    let tail = self
+                        .ps_history
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    let val = if self.ps_input.is_empty() {
+                        tail
+                    } else {
+                        format!("{tail} > {}", self.ps_input)
+                    };
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "edit",
+                        "Windows PowerShell".into(),
+                        Some("PowerShellTerminal"),
+                        Some(val),
+                        win_focused,
+                        None,
+                        UiRect::from_xywh(bx, by, bw as u32, bh as u32),
+                    );
+                }
+                AppId::Calculator => {
+                    if !self.calc.expression.is_empty() {
+                        push_node(
+                            nodes,
+                            truncated,
+                            focused_node_id,
+                            Some(&win_node_id),
+                            child_depth,
+                            "text",
+                            "Expression".into(),
+                            Some("CalculatorExpression"),
+                            Some(self.calc.expression.clone()),
+                            false,
+                            None,
+                            UiRect::from_xywh(bx + 12, by + 14, (bw - 24).max(1) as u32, 24),
+                        );
+                    }
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "text",
+                        format!("Display is {}", self.calc.display),
+                        Some("CalculatorResults"),
+                        Some(self.calc.display.clone()),
+                        win_focused,
+                        None,
+                        UiRect::from_xywh(bx + 12, by + 44, (bw - 24).max(1) as u32, 56),
+                    );
+                    let grid = [
+                        ["CE", "C", "BK", "÷"],
+                        ["7", "8", "9", "×"],
+                        ["4", "5", "6", "−"],
+                        ["1", "2", "3", "+"],
+                        ["±", "0", ".", "="],
+                    ];
+                    let pad = 10;
+                    let gap = 6;
+                    let top_y = by + 112;
+                    let btn_w = (bw - pad * 2 - gap * 3) / 4;
+                    let btn_h = (bh - 122 - pad - gap * 4) / 5;
+                    for (r_idx, row) in grid.iter().enumerate() {
+                        for (c_idx, &label) in row.iter().enumerate() {
+                            let cx = bx + pad + (c_idx as i32) * (btn_w + gap);
+                            let cy = top_y + (r_idx as i32) * (btn_h + gap);
+                            let name = match label {
+                                "BK" => "Backspace",
+                                "=" => "Equals",
+                                "+" => "Plus",
+                                "−" => "Minus",
+                                "×" => "Multiply",
+                                "÷" => "Divide",
+                                other => other,
+                            };
+                            push_node(
+                                nodes,
+                                truncated,
+                                focused_node_id,
+                                Some(&win_node_id),
+                                child_depth,
+                                "button",
+                                name.into(),
+                                Some(&format!("calc_{label}")),
+                                None,
+                                false,
+                                None,
+                                UiRect::from_xywh(cx, cy, btn_w.max(1) as u32, btn_h.max(1) as u32),
+                            );
+                        }
+                    }
+                }
+                AppId::Explorer => {
+                    let path_val = format!(
+                        "This PC > Users > Agent > {}",
+                        self.active_explorer_folder.as_str()
+                    );
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "edit",
+                        "Address".into(),
+                        Some("ExplorerAddressBar"),
+                        Some(path_val),
+                        false,
+                        None,
+                        UiRect::from_xywh(bx + 14, by + 6, (bw - 28).max(1) as u32, 26),
+                    );
+                    let side_w = 160;
+                    for (i, folder) in [
+                        ExplorerFolder::Desktop,
+                        ExplorerFolder::Documents,
+                        ExplorerFolder::Downloads,
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let fy = by + 52 + (i as i32) * 36;
+                        push_node(
+                            nodes,
+                            truncated,
+                            focused_node_id,
+                            Some(&win_node_id),
+                            child_depth,
+                            "treeitem",
+                            folder.as_str().into(),
+                            Some(&format!("Folder_{}", folder.as_str())),
+                            None,
+                            false,
+                            Some(self.active_explorer_folder == *folder),
+                            UiRect::from_xywh(bx + 10, fy, (side_w - 20) as u32, 30),
+                        );
+                    }
+                    let list_x = bx + side_w;
+                    let folder_files: Vec<&VirtualFile> = self
+                        .files
+                        .iter()
+                        .filter(|f| f.folder == self.active_explorer_folder)
+                        .collect();
+                    for (idx, file) in folder_files.iter().enumerate() {
+                        let row_y = by + 74 + (idx as i32) * 36;
+                        push_node(
+                            nodes,
+                            truncated,
+                            focused_node_id,
+                            Some(&win_node_id),
+                            child_depth,
+                            "listitem",
+                            file.name.clone(),
+                            Some(&format!("File_{}", file.name)),
+                            Some(format!("{} B", file.content.len())),
+                            false,
+                            None,
+                            UiRect::from_xywh(
+                                list_x + 10,
+                                row_y,
+                                (bw - side_w - 20).max(1) as u32,
+                                32,
+                            ),
+                        );
+                    }
+                }
+                AppId::Settings => {
+                    let cards = [
+                        ("Device Name", "WIN11-AGENT-01 (Windows 11 Pro Sandbox)"),
+                        (
+                            "Remote Desktop Engine",
+                            "VersyxDesk Native Direct RDP / VNC (Active)",
+                        ),
+                    ];
+                    for (i, (title, val)) in cards.iter().enumerate() {
+                        let cy = by + 66 + (i as i32) * 64;
+                        push_node(
+                            nodes,
+                            truncated,
+                            focused_node_id,
+                            Some(&win_node_id),
+                            child_depth,
+                            "text",
+                            (*title).into(),
+                            None,
+                            Some((*val).into()),
+                            false,
+                            None,
+                            UiRect::from_xywh(bx + 24, cy, (bw - 48).max(1) as u32, 54),
+                        );
+                    }
+                }
+                AppId::Run => {
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "edit",
+                        "Open".into(),
+                        Some("RunOpenEdit"),
+                        Some(self.run_input.clone()),
+                        win_focused,
+                        None,
+                        UiRect::from_xywh(bx + 64, by + 46, (bw - 82).max(1) as u32, 30),
+                    );
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "button",
+                        "OK".into(),
+                        Some("RunOk"),
+                        None,
+                        false,
+                        None,
+                        UiRect::from_xywh(bx + bw - 156, by + bh - 42, 66, 28),
+                    );
+                    push_node(
+                        nodes,
+                        truncated,
+                        focused_node_id,
+                        Some(&win_node_id),
+                        child_depth,
+                        "button",
+                        "Cancel".into(),
+                        Some("RunCancel"),
+                        None,
+                        false,
+                        None,
+                        UiRect::from_xywh(bx + bw - 82, by + bh - 42, 66, 28),
+                    );
+                }
+            }
+        };
+
+        let emit_desktop_chrome = |nodes: &mut Vec<UiElementNode>,
+                                   truncated: &mut bool,
+                                   focused_node_id: &mut Option<String>,
+                                   root_id: &str| {
+            let desktop_items = [
+                (AppId::Explorer, "File Explorer"),
+                (AppId::Notepad, "Notepad"),
+                (AppId::Powershell, "PowerShell"),
+                (AppId::Calculator, "Calculator"),
+                (AppId::Settings, "Settings"),
+            ];
+            for (idx, (app, label)) in desktop_items.iter().enumerate() {
+                push_node(
+                    nodes,
+                    truncated,
+                    focused_node_id,
+                    Some(root_id),
+                    1,
+                    "listitem",
+                    (*label).into(),
+                    Some(&format!("DesktopIcon_{}", app.as_str())),
+                    None,
+                    false,
+                    Some(self.selected_desktop_icon == Some(*app)),
+                    UiRect::from_xywh(22, 24 + (idx as i32) * 94, 86, 80),
+                );
+            }
+            if self.start_menu_open {
+                let mw = 460;
+                let mh = 340;
+                let mx = (self.width as i32 - mw) / 2;
+                let my = self.height as i32 - 56 - mh;
+                if let Some(menu_id) = push_node(
+                    nodes,
+                    truncated,
+                    focused_node_id,
+                    Some(root_id),
+                    1,
+                    "pane",
+                    "Start".into(),
+                    Some("StartMenu"),
+                    None,
+                    false,
+                    None,
+                    UiRect::from_xywh(mx, my, mw as u32, mh as u32),
+                ) {
+                    let pinned = [
+                        (AppId::Notepad, "Notepad"),
+                        (AppId::Powershell, "PowerShell"),
+                        (AppId::Calculator, "Calculator"),
+                        (AppId::Explorer, "Explorer"),
+                        (AppId::Settings, "Settings"),
+                        (AppId::Run, "Run..."),
+                    ];
+                    for (i, (app, label)) in pinned.iter().enumerate() {
+                        let col = (i % 3) as i32;
+                        let row = (i / 3) as i32;
+                        push_node(
+                            nodes,
+                            truncated,
+                            focused_node_id,
+                            Some(&menu_id),
+                            2,
+                            "button",
+                            (*label).into(),
+                            Some(&format!("StartPin_{}", app.as_str())),
+                            None,
+                            false,
+                            None,
+                            UiRect::from_xywh(mx + 24 + col * 140, my + 56 + row * 100, 124, 84),
+                        );
+                    }
+                }
+            }
+            let th = 48;
+            let ty = self.height as i32 - th;
+            let taskbar_items: [(Option<AppId>, &str); 6] = [
+                (None, "Start"),
+                (Some(AppId::Explorer), "File Explorer"),
+                (Some(AppId::Notepad), "Notepad"),
+                (Some(AppId::Powershell), "PowerShell"),
+                (Some(AppId::Calculator), "Calculator"),
+                (Some(AppId::Settings), "Settings"),
+            ];
+            let btn_w = 42;
+            let gap = 8;
+            let total_w =
+                (taskbar_items.len() as i32) * btn_w + ((taskbar_items.len() as i32) - 1) * gap;
+            let start_x = (self.width as i32 - total_w) / 2;
+            for (idx, (_, label)) in taskbar_items.iter().enumerate() {
+                push_node(
+                    nodes,
+                    truncated,
+                    focused_node_id,
+                    Some(root_id),
+                    1,
+                    "button",
+                    (*label).into(),
+                    Some(&format!("Taskbar_{idx}")),
+                    None,
+                    false,
+                    None,
+                    UiRect::from_xywh(start_x + (idx as i32) * (btn_w + gap), ty + 6, btn_w as u32, 36),
+                );
+            }
+        };
+
+        let active_window = self
+            .focused_window_id
+            .as_deref()
+            .and_then(|fid| self.windows.iter().find(|w| w.id == fid && !w.minimized))
+            .or_else(|| {
+                self.windows
+                    .iter()
+                    .filter(|w| !w.minimized)
+                    .max_by_key(|w| w.z_index)
+            });
+
+        let (window_title, process_name) = match req.scope {
+            UiInspectScope::Foreground => {
+                if let Some(win) = active_window {
+                    emit_window(
+                        win,
+                        0,
+                        None,
+                        &mut nodes,
+                        &mut truncated,
+                        &mut focused_node_id,
+                    );
+                    (
+                        Some(win.title.clone()),
+                        Some(format!("{}.exe", win.app.as_str())),
+                    )
+                } else {
+                    if let Some(root_id) = push_node(
+                        &mut nodes,
+                        &mut truncated,
+                        &mut focused_node_id,
+                        None,
+                        0,
+                        "pane",
+                        "Windows 11 Sandbox Desktop".into(),
+                        Some("SandboxDesktop"),
+                        None,
+                        false,
+                        None,
+                        UiRect::from_xywh(0, 0, self.width, self.height),
+                    ) {
+                        emit_desktop_chrome(
+                            &mut nodes,
+                            &mut truncated,
+                            &mut focused_node_id,
+                            &root_id,
+                        );
+                    }
+                    (
+                        Some("Windows 11 Sandbox Desktop".into()),
+                        Some("explorer.exe".into()),
+                    )
+                }
+            }
+            UiInspectScope::Desktop | UiInspectScope::Point => {
+                if let Some(root_id) = push_node(
+                    &mut nodes,
+                    &mut truncated,
+                    &mut focused_node_id,
+                    None,
+                    0,
+                    "pane",
+                    "Windows 11 Sandbox Desktop".into(),
+                    Some("SandboxDesktop"),
+                    None,
+                    false,
+                    None,
+                    UiRect::from_xywh(0, 0, self.width, self.height),
+                ) {
+                    emit_desktop_chrome(
+                        &mut nodes,
+                        &mut truncated,
+                        &mut focused_node_id,
+                        &root_id,
+                    );
+                    let mut visible: Vec<&DesktopWindow> =
+                        self.windows.iter().filter(|w| !w.minimized).collect();
+                    visible.sort_by_key(|w| w.z_index);
+                    for win in visible {
+                        emit_window(
+                            win,
+                            1,
+                            Some(&root_id),
+                            &mut nodes,
+                            &mut truncated,
+                            &mut focused_node_id,
+                        );
+                    }
+                }
+                if req.scope == UiInspectScope::Point
+                    && let (Some(px), Some(py)) = (req.point_x, req.point_y)
+                {
+                    let pt_region = crate::types::ScreenRegion {
+                        x: px.max(0) as u32,
+                        y: py.max(0) as u32,
+                        width: 1,
+                        height: 1,
+                    };
+                    nodes.retain(|n| n.rect.intersects_region(&pt_region));
+                    truncated = false;
+                    if nodes.len() > max_nodes {
+                        nodes.truncate(max_nodes);
+                        truncated = true;
+                    }
+                    if let Some(ref fid) = focused_node_id
+                        && !nodes.iter().any(|n| n.id == *fid)
+                    {
+                        focused_node_id = None;
+                    }
+                }
+                (
+                    active_window
+                        .map(|w| w.title.clone())
+                        .or_else(|| Some("Windows 11 Sandbox Desktop".into())),
+                    active_window
+                        .map(|w| format!("{}.exe", w.app.as_str()))
+                        .or_else(|| Some("explorer.exe".into())),
+                )
+            }
+        };
+
+        UiTreeResponsePayload {
+            request_id: req.request_id,
+            ok: true,
+            error: None,
+            desktop_name: Some("Default".into()),
+            monitor_index: 0,
+            window_title,
+            process_name,
+            process_id: Some(1000),
+            focused_node_id,
+            truncated,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            nodes,
+        }
+        .sanitized()
     }
 }
 

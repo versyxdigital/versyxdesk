@@ -33,10 +33,10 @@ When you want a hand, switch on the **AI sidebar** to work alongside your prefer
 
 ## Key Features
 
-- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, low-latency **remote system audio** (48 kHz stereo Opus via WASAPI loopback with 1-click TopBar mute/volume controls and a live host-side permission toggle), multi-monitor switching, **bidirectional text & screenshot/image clipboard sync** (`Win+Shift+S` snips paste seamlessly across PCs with a toggleable Auto-Sync switch), **live stream telemetry** (RTT latency, FPS, bitrate, and optional host CPU/RAM popover), **automatic reconnection** across network blips and remote Windows reboots, drag-and-drop file transfer, and optional one-click **Windows Service mode** for full UAC admin prompt, elevated window, `Ctrl+Alt+Del`, and Lock Screen control.
+- **Zero-Config Native Streaming (`Versyx Native`)** — Drop `VersyxDesk-Host.exe` onto any Windows 10/11 Home or Pro PC and connect in seconds. Smooth 60 FPS desktop capture, low-latency **remote system audio** (48 kHz stereo Opus via WASAPI loopback with 1-click TopBar mute/volume controls and a live host-side permission toggle), multi-monitor switching, **bidirectional text & screenshot/image clipboard sync** (`Win+Shift+S` snips paste seamlessly across PCs with a toggleable Auto-Sync switch), **live stream telemetry** (RTT latency, FPS, bitrate, and optional host CPU/RAM popover), **automatic reconnection** across network blips and remote Windows reboots, **native Windows UI Automation + local offline OCR** (semantic button/input coordinates for AI agents with password redaction and a live **UI inspection** host toggle), drag-and-drop file transfer, and optional one-click **Windows Service mode** for full UAC admin prompt, elevated window, `Ctrl+Alt+Del`, and Lock Screen control.
 - **Direct RDP & VNC Included** — Already using Windows Remote Desktop or a VNC server? Connect directly from the same launcher without extra bridges or middleware.
 - **Human + AI Co-Pilot Modes** — Switch instantly between **Human**, **Co-Pilot** (approve sensitive actions before they run), **Auto**, and **Watch** modes. Press **`Esc`** at any time to stop an AI run immediately.
-- **Bring Your Own AI** — Works with **Anthropic Claude**, **OpenAI / ChatGPT**, **Local Ollama**, your installed CLI agents (**Claude Code**, **OpenAI Codex**, **OpenCode**, etc.), or any external **MCP** tool.
+- **Bring Your Own AI** — Works with **Anthropic Claude**, **OpenAI / ChatGPT**, **Local Ollama**, your installed CLI agents (**Claude Code**, **OpenAI Codex**, **OpenCode**, etc.), or any external **MCP** tool (17 tools including read-only `desktop_inspect_ui` with native Windows UI Automation and local offline Windows OCR fallback).
 - **Precision Viewport Tools** — Pixel-exact **FIT / FILL / 1:1** display modes, a live customizable **Coordinate Grid & Color Picker**, **Windows Key Deck** (`Win`, `Win+R`, `Ctrl+Alt+Del`, Task Manager, etc.), **Instant Paste**, and **Session DVR** visual replay.
 - **Built-In Windows 11 Sandbox** — Click **Launch Sandbox** on the home screen to try every feature and test AI workflows offline with zero setup.
 
@@ -160,7 +160,7 @@ Release executables are written to `target\release\`:
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor setup, isolated local testing, and CI/release workflow
 - [AGENTS.md](AGENTS.md) & [CLAUDE.md](CLAUDE.md) — Canonical engineering invariants and instructions for AI coding agents
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 3-crate workspace architecture, threading, storage, and environment variables
-- [docs/AGENT-API.md](docs/AGENT-API.md) — Streamable HTTP MCP server (16 tools), REST API, WebSockets, and AI providers
+- [docs/AGENT-API.md](docs/AGENT-API.md) — Streamable HTTP MCP server (17 tools), REST API, WebSockets, and AI providers
 - [docs/NATIVE-PROTOCOL.md](docs/NATIVE-PROTOCOL.md) — Versyx Native v2 TLS 1.3 + HMAC protocol, hybrid tile codec, and host agent
 - [docs/UI-GUIDE.md](docs/UI-GUIDE.md) — Versyx Digital monochrome design system and GPUI/Taffy layout cookbook
 

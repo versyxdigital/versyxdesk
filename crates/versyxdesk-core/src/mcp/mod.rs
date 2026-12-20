@@ -1,9 +1,10 @@
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER, format_action_label};
+use crate::desktop::ui_tree::{MAX_UI_DEPTH, MAX_UI_NODES};
 use crate::store::config::{CONFIG_STORE, ConfigStore};
 use crate::types::{
     ActionSequenceStepInput, ActionSource, CapturedScreenshot, DesktopAction, MouseButton,
-    NewlineMode, SavedRegion, ScreenRegion, ScreenshotScope, TypeMethod, VisualWaitMode,
-    VisualWaitOptions,
+    NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion, ScreenshotScope, TypeMethod,
+    UiInspectOptions, UiInspectScope, VisualWaitMode, VisualWaitOptions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -42,6 +43,40 @@ pub fn mcp_tool_definitions() -> Value {
                         }
                     },
                     "regionName": { "type": "string", "description": "Saved region name from desktop_regions" }
+                }
+            }
+        },
+        {
+            "name": "desktop_inspect_ui",
+            "description": "Inspect the live Windows UI Automation tree (buttons, inputs, labels, menus, focus, and exact click centers cx/cy) with automatic local offline Windows OCR fallback for RDP/VNC/canvas/DirectX apps. Password field values are always redacted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["foreground", "desktop", "point"], "description": "UI tree root: active window ('foreground', default), top-level windows ('desktop'), or hit-test at pointX/pointY ('point')" },
+                    "maxDepth": { "type": "number", "description": "Maximum tree traversal depth (1..12, default 6)" },
+                    "maxNodes": { "type": "number", "description": "Maximum UI nodes returned (1..600, default 250)" },
+                    "includeOffscreen": { "type": "boolean", "description": "Include offscreen elements (default false)" },
+                    "pointX": { "type": "number", "description": "Desktop X coordinate for scope='point'" },
+                    "pointY": { "type": "number", "description": "Desktop Y coordinate for scope='point'" },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "regionName": { "type": "string", "description": "Saved region name from desktop_regions to filter UI nodes & crop OCR" },
+                    "ocrFallback": { "type": "string", "enum": ["auto", "always", "off"], "description": "Local Windows OCR mode: 'auto' (default, runs when UIA is unavailable or sparse), 'always', or 'off'" },
+                    "ocrIncludeWords": { "type": "boolean", "description": "Include per-word bounding boxes in OCR lines (default false)" },
+                    "filterText": { "type": "string", "description": "Optional case-insensitive substring filter applied to UI nodes and OCR lines" },
+                    "roles": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of control roles to keep (e.g. [\"button\", \"edit\", \"menuitem\"])"
+                    }
                 }
             }
         },
@@ -438,6 +473,86 @@ pub async fn execute_mcp_tool(
                         "withGrid": with_grid,
                     });
                     Ok(mcp_ok(vec![mcp_text(meta), mcp_image(&shot)]))
+                })
+                .await;
+            res.unwrap_or_else(mcp_err)
+        }
+
+        "desktop_inspect_ui" => {
+            let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                Some("foreground") | None => UiInspectScope::Foreground,
+                Some("desktop") => UiInspectScope::Desktop,
+                Some("point") => UiInspectScope::Point,
+                Some(other) => return mcp_err(format!("Invalid scope \"{other}\"")),
+            };
+            let ocr_fallback = match args.get("ocrFallback").and_then(|v| v.as_str()) {
+                Some("auto") | None => OcrFallbackMode::Auto,
+                Some("always") => OcrFallbackMode::Always,
+                Some("off") => OcrFallbackMode::Off,
+                Some(other) => return mcp_err(format!("Invalid ocrFallback \"{other}\"")),
+            };
+            let region = match parse_region_obj(args.get("region")) {
+                Ok(r) => r,
+                Err(e) => return mcp_err(e),
+            };
+            let region_name = args.get("regionName").and_then(|v| v.as_str()).map(String::from);
+            let max_depth =
+                json_finite_u32(args.get("maxDepth")).map(|n| n.clamp(1, MAX_UI_DEPTH as u32) as u8);
+            let max_nodes =
+                json_finite_u32(args.get("maxNodes")).map(|n| n.clamp(1, MAX_UI_NODES as u32) as u16);
+            let include_offscreen = args
+                .get("includeOffscreen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ocr_include_words = args
+                .get("ocrIncludeWords")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let point_x = args
+                .get("pointX")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite())
+                .map(|f| f.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+            let point_y = args
+                .get("pointY")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite())
+                .map(|f| f.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32);
+            let filter_text = args
+                .get("filterText")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let roles = args.get("roles").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            });
+            let opts = UiInspectOptions {
+                scope,
+                max_depth,
+                max_nodes,
+                include_offscreen,
+                point_x,
+                point_y,
+                region,
+                region_name,
+                ocr_fallback,
+                ocr_include_words,
+                filter_text,
+                roles,
+            };
+            let label = format!("Inspect UI ({})", scope.as_str());
+            let res = session
+                .track_mcp_call(name, &label, &summary, None, false, || async {
+                    let result = session.inspect_ui(opts).await?;
+                    let val = serde_json::to_value(&result)
+                        .map_err(|e| format!("Failed to serialize UI inspection result: {e}"))?;
+                    Ok(mcp_ok(vec![mcp_text(val)]))
                 })
                 .await;
             res.unwrap_or_else(mcp_err)

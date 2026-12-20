@@ -564,6 +564,7 @@ fn default_config() -> AppConfig {
             step_delay_ms: 650,
             grid_overlay_for_vision: true,
             screenshot_max_width: 1280,
+            ui_automation_for_agent: true,
         },
         providers: ProvidersConfig {
             anthropic: AnthropicProviderConfig {
@@ -1279,6 +1280,25 @@ impl ConfigStore {
         if let Some(n) = patch.get("screenshotMaxWidth").and_then(|v| v.as_u64()) {
             cfg.agent.screenshot_max_width = (n.clamp(320, 3840)) as u32;
         }
+        if let Some(b) = patch.get("uiAutomationForAgent").and_then(|v| v.as_bool()) {
+            cfg.agent.ui_automation_for_agent = b;
+        }
+        let out = cfg.agent.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn ui_automation_for_agent(&self) -> bool {
+        self.inner
+            .read()
+            .expect("config rwlock")
+            .agent
+            .ui_automation_for_agent
+    }
+
+    pub fn set_ui_automation_for_agent(&self, enabled: bool) -> AgentDefaultsConfig {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.agent.ui_automation_for_agent = enabled;
         let out = cfg.agent.clone();
         self.save_locked(&cfg);
         out

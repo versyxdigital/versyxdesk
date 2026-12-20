@@ -1,6 +1,6 @@
 use crate::agent::tools::{
     ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_turn_user_text,
-    parse_json_action_from_text, to_anthropic_tools, tool_call_to_desktop_action,
+    parse_json_action_from_text, to_anthropic_tools_for, tool_call_to_desktop_action,
 };
 use crate::store::config::CONFIG_STORE;
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,7 @@ pub async fn run_anthropic_step(ctx: &StepTurnContext) -> Result<ProviderTurnRes
         "model": cfg.model,
         "max_tokens": max_tokens,
         "system": system_prompt,
-        "tools": to_anthropic_tools(),
+        "tools": to_anthropic_tools_for(ctx.ui_automation_enabled),
         "messages": [
             {
                 "role": "user",

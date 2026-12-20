@@ -1,7 +1,7 @@
 use crate::agent::providers::anthropic::DiscoveredModel;
 use crate::agent::tools::{
     ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_turn_user_text,
-    parse_json_action_from_text, to_openai_responses_tools, tool_call_to_desktop_action,
+    parse_json_action_from_text, to_openai_responses_tools_for, tool_call_to_desktop_action,
 };
 use crate::store::config::{
     CONFIG_STORE, detect_codex_cli_auth, extract_openai_account_meta,
@@ -833,7 +833,7 @@ pub async fn run_openai_sub_step(ctx: &StepTurnContext) -> Result<ProviderTurnRe
         ctx.ask_only,
     );
     let user_text = build_turn_user_text(ctx);
-    let tools = to_openai_responses_tools();
+    let tools = to_openai_responses_tools_for(ctx.ui_automation_enabled);
     let image_url = format!("data:image/png;base64,{}", ctx.screenshot_base64);
 
     if cfg.mode == OpenAISubMode::ApiKey {

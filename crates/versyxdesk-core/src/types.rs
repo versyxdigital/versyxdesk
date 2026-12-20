@@ -1,3 +1,7 @@
+pub use crate::desktop::ui_tree::{
+    OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
+    UiInspectScope, UiRect,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -324,6 +328,8 @@ pub struct AgentDefaultsConfig {
     pub step_delay_ms: u64,
     pub grid_overlay_for_vision: bool,
     pub screenshot_max_width: u32,
+    #[serde(default = "default_true")]
+    pub ui_automation_for_agent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,6 +729,17 @@ pub enum DesktopAction {
     ClipboardSet { text: String },
     #[serde(rename = "screenshot")]
     Screenshot,
+    #[serde(rename = "inspect_ui", rename_all = "camelCase")]
+    InspectUi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<UiInspectScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roles: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ocr_fallback: Option<OcrFallbackMode>,
+    },
     #[serde(rename = "finish", rename_all = "camelCase")]
     Finish {
         summary: String,
@@ -904,6 +921,10 @@ pub struct SessionInfo {
     pub clipboard_image: Option<ClipboardImageMeta>,
     #[serde(default)]
     pub telemetry_supported: bool,
+    #[serde(default)]
+    pub ui_automation_supported: bool,
+    #[serde(default)]
+    pub ui_automation_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<SessionTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

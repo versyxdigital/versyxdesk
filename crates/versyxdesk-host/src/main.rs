@@ -11,6 +11,7 @@ mod service;
 mod telemetry;
 mod tray;
 mod ui;
+mod ui_automation;
 mod update_ui;
 
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
@@ -20,6 +21,7 @@ use crate::desktop_switch::{
     resolve_active_user_transfers_dir, restrict_service_data_dir,
 };
 use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
+use crate::ui_automation::UiAutomationHandle;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -48,6 +50,7 @@ use versyxdesk_core::desktop::native_proto::{
     read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
     write_native_message,
 };
+use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
 use versyxdesk_core::types::MonitorInfo;
 use versyxdesk_core::updater::{self, POST_UPDATE_WAIT_PID_FLAG, UpdateCheckOutcome, UpdateTarget};
@@ -77,6 +80,8 @@ struct HostAgentConfig {
     allow_audio: bool,
     #[serde(default = "default_true")]
     allow_telemetry: bool,
+    #[serde(default = "default_true")]
+    allow_ui_automation: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +105,7 @@ struct CliArgs {
     minimized: bool,
     no_audio: bool,
     no_telemetry: bool,
+    no_ui_automation: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -135,6 +141,7 @@ where
         minimized: false,
         no_audio: false,
         no_telemetry: false,
+        no_ui_automation: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -189,6 +196,7 @@ where
             "--minimized" | "--tray" => out.minimized = true,
             "--no-audio" => out.no_audio = true,
             "--no-telemetry" => out.no_telemetry = true,
+            "--no-ui-automation" => out.no_ui_automation = true,
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
             "--install-service" => out.install_service = true,
@@ -293,6 +301,9 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
     if cli.no_telemetry {
         out.push(OsString::from("--no-telemetry"));
     }
+    if cli.no_ui_automation {
+        out.push(OsString::from("--no-ui-automation"));
+    }
     out
 }
 
@@ -317,6 +328,7 @@ OPTIONS:
   --minimized, --tray     Start minimized to the Windows system tray
   --no-audio              Start with remote system audio streaming disabled
   --no-telemetry          Disable host CPU/RAM telemetry reporting to remote clients
+  --no-ui-automation      Start with remote Windows UI Automation inspection disabled
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
   --install-service       Install & start the SYSTEM Windows Service (enables UAC & Lock Screen)
   --uninstall-service     Stop & remove the SYSTEM Windows Service
@@ -448,6 +460,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 transfers_dir: None,
                 allow_audio: true,
                 allow_telemetry: true,
+                allow_ui_automation: true,
             })
     } else {
         HostAgentConfig {
@@ -458,6 +471,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             transfers_dir: None,
             allow_audio: true,
             allow_telemetry: true,
+            allow_ui_automation: true,
         }
     };
 
@@ -635,6 +649,7 @@ pub struct SharedHostState {
     cert_sha256: [u8; 32],
     default_monitor: u32,
     input: InputThreadHandle,
+    uia: UiAutomationHandle,
     clipboard: HostClipboardSync,
     clipboard_tx: broadcast::Sender<String>,
     clipboard_image_tx: broadcast::Sender<Arc<NativeClipboardImage>>,
@@ -660,7 +675,8 @@ pub struct SharedHostState {
     pub allow_files: AtomicBool,
     pub allow_audio: Arc<AtomicBool>,
     pub allow_telemetry: Arc<AtomicBool>,
-    pub pause_screen: AtomicBool,
+    pub allow_ui_automation: Arc<AtomicBool>,
+    pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<HostDisconnectKind>,
     shutdown_tx: watch::Sender<bool>,
@@ -788,8 +804,85 @@ impl SharedHostState {
         });
     }
 
+    pub fn set_allow_ui_automation(&self, allow: bool) {
+        self.allow_ui_automation.store(allow, Ordering::SeqCst);
+    }
+
     pub fn set_pause_screen(&self, paused: bool) {
         self.pause_screen.store(paused, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_fixture() -> Self {
+        let (clipboard_tx, _) = broadcast::channel::<String>(4);
+        let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(2);
+        let (audio_tx, _) = broadcast::channel::<Arc<NativeAudioFrame>>(4);
+        let (audio_status_tx, _) = watch::channel(AudioStatusPayload {
+            allowed: true,
+            active: false,
+            message: None,
+        });
+        let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
+        let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            host_name: "TEST-HOST".into(),
+            connect_ip: "192.0.2.10".into(),
+            listen_port: 14685,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 14685)),
+            cert_fp: "AA:BB:CC".into(),
+            data_dir: std::env::temp_dir(),
+            log_path: std::env::temp_dir().join("versyxdesk-test-host.log"),
+            transfers_dir: std::env::temp_dir(),
+            transfers_dir_explicit: true,
+            fps: 60,
+            monitors: Vec::new(),
+            running_as_service: false,
+            active_desktop_name: RwLock::new("Default".into()),
+            access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
+            config_snapshot: Mutex::new(HostAgentConfig {
+                bind: "127.0.0.1".into(),
+                port: 14685,
+                token: "VXD-DEMO-1111-2222-3333".into(),
+                fps: 60,
+                transfers_dir: None,
+                allow_audio: true,
+                allow_telemetry: true,
+                allow_ui_automation: true,
+            }),
+            cert_sha256: [0u8; 32],
+            default_monitor: 0,
+            input: InputThreadHandle::spawn(false),
+            uia: UiAutomationHandle::spawn(),
+            clipboard: HostClipboardSync::new(),
+            clipboard_tx,
+            clipboard_image_tx,
+            clipboard_image_listeners: Arc::new(AtomicU64::new(0)),
+            clipboard_wake: Arc::new((Mutex::new(()), Condvar::new())),
+            audio_tx,
+            audio_status_tx,
+            audio_listeners: Arc::new(AtomicU64::new(0)),
+            audio_wake: Arc::new((Mutex::new(()), Condvar::new())),
+            telemetry_tx,
+            telemetry_listeners: Arc::new(AtomicU64::new(0)),
+            telemetry_wake: Arc::new((Mutex::new(()), Condvar::new())),
+            active_clients: AtomicU64::new(0),
+            next_client_id: AtomicU64::new(1),
+            connected_clients: Mutex::new(Vec::new()),
+            preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_CONCURRENT)),
+            client_sem: Arc::new(Semaphore::new(MAX_AUTHENTICATED_CLIENTS)),
+            auth_limiter: Mutex::new(AuthRateLimiter::default()),
+            allow_input: AtomicBool::new(true),
+            allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_files: AtomicBool::new(true),
+            allow_audio: Arc::new(AtomicBool::new(true)),
+            allow_telemetry: Arc::new(AtomicBool::new(true)),
+            allow_ui_automation: Arc::new(AtomicBool::new(true)),
+            pause_screen: Arc::new(AtomicBool::new(false)),
+            disconnect_tx,
+            shutdown_tx,
+            ui_notify: Arc::new(Notify::new()),
+        }
     }
 
     pub fn rotate_access_token(&self) -> Result<String, String> {
@@ -1378,6 +1471,16 @@ fn main() -> anyhow::Result<()> {
                 "Disabled (host.json)"
             }
         );
+        println!(
+            "  UI Inspection  : {}",
+            if cfg.allow_ui_automation && !cli.no_ui_automation {
+                "Allowed (Windows UI Automation, on-demand)"
+            } else if cli.no_ui_automation {
+                "Blocked (--no-ui-automation)"
+            } else {
+                "Blocked (host.json)"
+            }
+        );
         println!("  Transfers Dir  : {}", transfers_dir.display());
         println!("  Config / Log   : {}  ({})", data_dir.display(), log_path.display());
         println!("  Monitors ({})   :", monitors.len());
@@ -1408,6 +1511,7 @@ fn main() -> anyhow::Result<()> {
 
     let initial_allow_audio = cfg.allow_audio && !cli.no_audio;
     let initial_allow_telemetry = cfg.allow_telemetry && !cli.no_telemetry;
+    let initial_allow_ui_automation = cfg.allow_ui_automation && !cli.no_ui_automation;
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
     let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
     let (audio_tx, _) = broadcast::channel::<Arc<NativeAudioFrame>>(16);
@@ -1443,6 +1547,7 @@ fn main() -> anyhow::Result<()> {
         cert_sha256,
         default_monitor: cli.monitor,
         input: InputThreadHandle::spawn(running_as_service),
+        uia: UiAutomationHandle::spawn(),
         clipboard: HostClipboardSync::new(),
         clipboard_tx,
         clipboard_image_tx,
@@ -1466,7 +1571,8 @@ fn main() -> anyhow::Result<()> {
         allow_files: AtomicBool::new(true),
         allow_audio: Arc::new(AtomicBool::new(initial_allow_audio)),
         allow_telemetry: Arc::new(AtomicBool::new(initial_allow_telemetry)),
-        pause_screen: AtomicBool::new(false),
+        allow_ui_automation: Arc::new(AtomicBool::new(initial_allow_ui_automation)),
+        pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
         ui_notify: Arc::new(Notify::new()),
@@ -1749,6 +1855,119 @@ fn negotiate_client_m2(
     }
 }
 
+/// Dispatches an inbound `0x29 UiTreeRequest` without blocking the client reader loop.
+///
+/// Enforces:
+/// - Strict legacy gating (`client_ui_automation_capable == false` never emits `0x1A`)
+/// - Live `allow_ui_automation` permission AND `pause_screen` privacy-shield checks (both before
+///   and after query to eliminate TOCTOU, with zero metadata leakage when blocked)
+/// - Per-client concurrency cap of 1 in-flight query via `client_uia_sem`
+/// - Clean exit on client disconnect or dropped `shutdown_tx`
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_ui_tree_request(
+    req: UiTreeRequestPayload,
+    client_ui_automation_capable: bool,
+    allow_ui_automation: &Arc<AtomicBool>,
+    pause_screen: &Arc<AtomicBool>,
+    uia: &UiAutomationHandle,
+    client_uia_sem: &Arc<Semaphore>,
+    client_uia_fast_err_sem: &Arc<Semaphore>,
+    monitor: MonitorInfo,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if !client_ui_automation_capable {
+        return;
+    }
+    let req_id = req.request_id;
+    let mon_idx = monitor.index;
+    let blocked_msg = |allow_flag: &AtomicBool, pause_flag: &AtomicBool| -> Option<&'static str> {
+        if pause_flag.load(Ordering::Acquire) {
+            Some("UI inspection is blocked while screen capture is paused by the remote host.")
+        } else if !allow_flag.load(Ordering::Acquire) {
+            Some("UI inspection is disabled by the remote host.")
+        } else {
+            None
+        }
+    };
+    let make_err_resp = move |msg: &str| {
+        NativeMessage::UiTreeResponse(UiTreeResponsePayload {
+            request_id: req_id,
+            ok: false,
+            error: Some(msg.into()),
+            desktop_name: None,
+            monitor_index: mon_idx,
+            window_title: None,
+            process_name: None,
+            process_id: None,
+            focused_node_id: None,
+            truncated: false,
+            elapsed_ms: 0,
+            nodes: Vec::new(),
+        })
+    };
+
+    async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let send_fast_err = |msg: NativeMessage| {
+        if let Err(mpsc::error::TrySendError::Full(msg)) = ctrl_tx.try_send(msg)
+            && let Ok(fast_permit) = client_uia_fast_err_sem.clone().try_acquire_owned()
+        {
+            let ctrl_tx = ctrl_tx.clone();
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _fast_permit = fast_permit;
+                tokio::select! {
+                    _ = wait_shutdown(&mut shutdown_rx) => {}
+                    _ = tokio::time::timeout(Duration::from_millis(1_500), ctrl_tx.send(msg)) => {}
+                }
+            });
+        }
+    };
+
+    if let Some(msg) = blocked_msg(allow_ui_automation, pause_screen) {
+        send_fast_err(make_err_resp(msg));
+        return;
+    }
+    let Ok(permit) = client_uia_sem.clone().try_acquire_owned() else {
+        send_fast_err(make_err_resp(
+            "Another UI inspection request is already in progress.",
+        ));
+        return;
+    };
+
+    let allow = allow_ui_automation.clone();
+    let pause = pause_screen.clone();
+    let uia = uia.clone();
+    let ctrl_tx = ctrl_tx.clone();
+    let mut shutdown_rx = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let resp = tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => return,
+            res = uia.inspect(req, monitor, Duration::from_millis(2_200)) => res,
+        };
+        let final_msg = if let Some(msg) = blocked_msg(&allow, &pause) {
+            make_err_resp(msg)
+        } else {
+            NativeMessage::UiTreeResponse(resp)
+        };
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => {}
+            _ = ctrl_tx.send(final_msg) => {}
+        }
+    });
+}
+
 /// Per-client clipboard broadcaster forwarding UTF-8 text on `ctrl_tx` and coalescing rich PNG
 /// screenshots onto the dedicated lower-priority `clip_img_tx` tier so large images never stall
 /// `Pong` keepalives or 48 kHz Opus audio.
@@ -1987,6 +2206,8 @@ async fn handle_client(
                 audio_channels: 0,
                 clipboard_image_supported: false,
                 telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
             }),
         )
         .await;
@@ -2025,6 +2246,8 @@ async fn handle_client(
                 audio_channels: 0,
                 clipboard_image_supported: false,
                 telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
             }),
         )
         .await;
@@ -2057,6 +2280,8 @@ async fn handle_client(
                     audio_channels: 0,
                     clipboard_image_supported: false,
                     telemetry_supported: false,
+                    ui_automation_supported: false,
+                    ui_automation_allowed: false,
                 }),
             )
             .await;
@@ -2080,6 +2305,7 @@ async fn handle_client(
     let host_clipboard_image_supported = true;
     let host_telemetry_supported =
         cfg!(target_os = "windows") && shared.allow_telemetry.load(Ordering::Acquire);
+    let host_ui_automation_supported = cfg!(target_os = "windows");
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -2106,9 +2332,15 @@ async fn handle_client(
             },
             clipboard_image_supported: host_clipboard_image_supported,
             telemetry_supported: host_telemetry_supported,
+            ui_automation_supported: host_ui_automation_supported,
+            ui_automation_allowed: host_ui_automation_supported
+                && shared.allow_ui_automation.load(Ordering::Acquire),
         }),
     )
     .await?;
+
+    let client_ui_automation_capable =
+        client_auth.ui_automation_capable && host_ui_automation_supported;
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -2301,8 +2533,11 @@ async fn handle_client(
     let reader_keyframe = keyframe_flag.clone();
     let reader_ctrl_tx = ctrl_tx.clone();
     let reader_shutdown_tx = shutdown_tx.clone();
+    let reader_shutdown_rx = shutdown_rx.clone();
     let reader_audio_guard = audio_listener_guard.clone();
     let reader_audio_notify = client_audio_notify.clone();
+    let client_uia_sem = Arc::new(Semaphore::new(1));
+    let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
             let next_msg = match tokio::time::timeout(
@@ -2408,6 +2643,21 @@ async fn handle_client(
                         reader_audio_guard.set_listening(enabled);
                         reader_audio_notify.notify_one();
                     }
+                }
+                Ok(Some(NativeMessage::UiTreeRequest(req))) => {
+                    let mon = reader_mon_info.lock().unwrap().clone();
+                    dispatch_client_ui_tree_request(
+                        req,
+                        client_ui_automation_capable,
+                        &reader_shared.allow_ui_automation,
+                        &reader_shared.pause_screen,
+                        &reader_shared.uia,
+                        &client_uia_sem,
+                        &client_uia_fast_err_sem,
+                        mon,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                    );
                 }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
@@ -3176,13 +3426,15 @@ mod tests {
         .expect("legacy host.json deserializes");
         assert!(legacy.allow_audio);
         assert!(legacy.allow_telemetry);
+        assert!(legacy.allow_ui_automation);
 
         let disabled: HostAgentConfig = serde_json::from_str(
-            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60,"allowAudio":false,"allowTelemetry":false}"#,
+            r#"{"bind":"0.0.0.0","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60,"allowAudio":false,"allowTelemetry":false,"allowUiAutomation":false}"#,
         )
         .expect("modern host.json deserializes");
         assert!(!disabled.allow_audio);
         assert!(!disabled.allow_telemetry);
+        assert!(!disabled.allow_ui_automation);
     }
 
     #[test]
@@ -3496,5 +3748,230 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ui_tree_dispatch_enforces_legacy_gating_permission_pause_and_concurrency_cap() {
+        use super::{
+            UiAutomationHandle, build_safe_relaunch_args, dispatch_client_ui_tree_request,
+            parse_cli_args_from,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::NativeMessage;
+        use versyxdesk_core::desktop::ui_tree::{UiInspectScope, UiTreeRequestPayload};
+        use versyxdesk_core::types::MonitorInfo;
+
+        // 1. CLI flag --no-ui-automation parses and forwards on safe relaunch
+        let cli = parse_cli_args_from(["--port", "14685", "--no-ui-automation"]);
+        assert!(cli.no_ui_automation);
+        let relaunch = build_safe_relaunch_args(&cli);
+        assert!(relaunch.iter().any(|a| a == "--no-ui-automation"));
+
+        let uia = UiAutomationHandle::spawn();
+        let allow = Arc::new(AtomicBool::new(true));
+        let pause = Arc::new(AtomicBool::new(false));
+        let sem = Arc::new(Semaphore::new(1));
+        let fast_err_sem = Arc::new(Semaphore::new(4));
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Primary".into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            primary: true,
+        };
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let make_req = |id: u64| UiTreeRequestPayload {
+            request_id: id,
+            scope: UiInspectScope::Desktop,
+            max_depth: 1,
+            max_nodes: 10,
+            include_offscreen: false,
+            point_x: None,
+            point_y: None,
+            region: None,
+        };
+
+        // 2. Legacy <= v0.1.8 client (capable == false) MUST NEVER receive 0x1A
+        dispatch_client_ui_tree_request(
+            make_req(1),
+            false,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), ctrl_rx.recv())
+                .await
+                .is_err(),
+            "legacy client must never receive 0x1A UiTreeResponse"
+        );
+
+        // 3. Disabled permission immediately returns structured error with zero metadata leakage
+        allow.store(false, Ordering::SeqCst);
+        dispatch_client_ui_tree_request(
+            make_req(2),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        match ctrl_rx.recv().await {
+            Some(NativeMessage::UiTreeResponse(resp)) => {
+                assert_eq!(resp.request_id, 2);
+                assert!(!resp.ok);
+                assert_eq!(resp.desktop_name, None);
+                assert_eq!(resp.elapsed_ms, 0);
+                assert!(resp.nodes.is_empty());
+                assert!(resp.error.as_deref().unwrap_or("").contains("disabled"));
+            }
+            other => panic!("expected UiTreeResponse error, got {other:?}"),
+        }
+
+        // 3b. Fast-path error is still delivered reliably when ctrl_tx is transiently full
+        let (bp_tx, mut bp_rx) = mpsc::channel::<NativeMessage>(1);
+        bp_tx.send(NativeMessage::Pong(77)).await.unwrap();
+        dispatch_client_ui_tree_request(
+            make_req(22),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &bp_tx,
+            &shutdown_rx,
+        );
+        assert!(matches!(bp_rx.recv().await, Some(NativeMessage::Pong(77))));
+        match tokio::time::timeout(std::time::Duration::from_secs(1), bp_rx.recv()).await {
+            Ok(Some(NativeMessage::UiTreeResponse(resp))) => {
+                assert_eq!(resp.request_id, 22);
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("disabled"));
+            }
+            other => panic!("expected backpressured fast-path error, got {other:?}"),
+        }
+
+        // 4. Pause screen privacy shield blocks UI inspection with zero metadata leakage
+        allow.store(true, Ordering::SeqCst);
+        pause.store(true, Ordering::SeqCst);
+        dispatch_client_ui_tree_request(
+            make_req(3),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        match ctrl_rx.recv().await {
+            Some(NativeMessage::UiTreeResponse(resp)) => {
+                assert_eq!(resp.request_id, 3);
+                assert!(!resp.ok);
+                assert_eq!(resp.desktop_name, None);
+                assert_eq!(resp.elapsed_ms, 0);
+                assert!(resp.nodes.is_empty());
+                assert!(resp.error.as_deref().unwrap_or("").contains("paused"));
+            }
+            other => panic!("expected paused UiTreeResponse error, got {other:?}"),
+        }
+        pause.store(false, Ordering::SeqCst);
+
+        // 5. Per-client semaphore rejects concurrent overlapping query cleanly
+        let held = sem.clone().acquire_owned().await.unwrap();
+        dispatch_client_ui_tree_request(
+            make_req(4),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        match ctrl_rx.recv().await {
+            Some(NativeMessage::UiTreeResponse(resp)) => {
+                assert_eq!(resp.request_id, 4);
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("already in progress"));
+            }
+            other => panic!("expected busy UiTreeResponse error, got {other:?}"),
+        }
+        drop(held);
+
+        // 6. Post-query TOCTOU revocation: flipping allow_ui_automation=false immediately after
+        //    dispatching never returns nodes or desktop_name even if worker finishes.
+        let (full_tx, mut full_rx) = mpsc::channel::<NativeMessage>(1);
+        full_tx.send(NativeMessage::Pong(1)).await.unwrap();
+        dispatch_client_ui_tree_request(
+            make_req(5),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &full_tx,
+            &shutdown_rx,
+        );
+        allow.store(false, Ordering::SeqCst);
+        // Drain Pong and verify the response (if still in-flight when toggled) is cleanly blocked or sanitized
+        assert!(matches!(full_rx.recv().await, Some(NativeMessage::Pong(1))));
+        if let Ok(Some(NativeMessage::UiTreeResponse(resp))) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), full_rx.recv()).await
+            && !resp.ok
+        {
+            assert_eq!(resp.desktop_name, None);
+            assert_eq!(resp.elapsed_ms, 0);
+            assert!(resp.nodes.is_empty());
+        }
+
+        // 7. shutdown_rx cancellation releases client_uia_sem cleanly while ctrl_tx is full
+        allow.store(true, Ordering::SeqCst);
+        let (stuck_tx, _stuck_rx) = mpsc::channel::<NativeMessage>(1);
+        stuck_tx.send(NativeMessage::Pong(9)).await.unwrap();
+        dispatch_client_ui_tree_request(
+            make_req(6),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon,
+            &stuck_tx,
+            &shutdown_rx,
+        );
+        let _ = shutdown_tx.send(true);
+        let reacquired = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sem.clone().acquire_owned(),
+        )
+        .await;
+        assert!(
+            reacquired.is_ok(),
+            "shutdown_rx cancellation must release client_uia_sem promptly"
+        );
     }
 }

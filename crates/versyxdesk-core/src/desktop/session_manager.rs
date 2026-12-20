@@ -3,6 +3,7 @@ use crate::desktop::direct_native::{
     AudioSinkSlot, DirectNativeEvent, DirectNativeHandle, connect_direct_native_with_audio,
 };
 use crate::desktop::native_proto::{NativeAudioFrame, NativeClipboardImage};
+use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::framebuffer::{
@@ -13,6 +14,11 @@ use crate::desktop::guardrails::check_action_guardrails;
 use crate::desktop::keysyms::{hotkey_to_key_events, keysym, resolve_keysym, text_to_key_events};
 use crate::desktop::protocol::{InstructionParser, encode_image_stream, encode_instruction_owned};
 use crate::desktop::sandbox::{SandboxDesktopSession, SandboxEvent};
+use crate::desktop::ui_tree::{
+    DEFAULT_UI_MAX_DEPTH, DEFAULT_UI_MAX_NODES, MAX_UI_DEPTH, MAX_UI_NODES, OcrFallbackMode,
+    UiInspectOptions, UiInspectResult, UiInspectScope, UiTreeRequestPayload, filter_ocr_lines,
+    filter_ui_nodes, is_sparse_ui_tree,
+};
 use crate::desktop::visual_diff::{
     FrameDiffOptions, PartialRegion, compare_frame_samples, extract_region_sample_from_rgba,
     normalize_region, offset_bounds_to_desktop,
@@ -358,6 +364,8 @@ struct SessionMutableState {
     pub clipboard_image_meta: Option<ClipboardImageMeta>,
     pub telemetry_supported: bool,
     pub telemetry: Option<SessionTelemetry>,
+    pub ui_automation_supported: bool,
+    pub ui_automation_allowed: bool,
     pub fps_window_start: Instant,
     pub fps_window_frames: u32,
     pub last_frame_at: Option<Instant>,
@@ -432,6 +440,8 @@ impl DesktopSession {
                 clipboard_image_meta: None,
                 telemetry_supported: false,
                 telemetry: None,
+                ui_automation_supported: is_sandbox,
+                ui_automation_allowed: is_sandbox,
                 fps_window_start: Instant::now(),
                 fps_window_frames: 0,
                 last_frame_at: None,
@@ -527,6 +537,8 @@ impl DesktopSession {
             clipboard_image: st.clipboard_image_meta.clone(),
             telemetry_supported: st.telemetry_supported,
             telemetry: st.telemetry,
+            ui_automation_supported: st.ui_automation_supported,
+            ui_automation_allowed: st.ui_automation_allowed,
             reconnect: st.reconnect.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
@@ -551,6 +563,36 @@ impl DesktopSession {
             self.width_atomic.load(Ordering::Relaxed).max(1),
             self.height_atomic.load(Ordering::Relaxed).max(1),
         )
+    }
+
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
+    pub fn ui_automation_ready(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.connected && st.ui_automation_supported && st.ui_automation_allowed
+    }
+
+    fn sync_ui_automation_allowed(&self, conn_id: u64, allowed: bool) {
+        let changed = {
+            let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || self.active_conn_id.load(Ordering::SeqCst) != conn_id
+                || !st.connected
+                || !st.ui_automation_supported
+            {
+                None
+            } else if st.ui_automation_allowed != allowed {
+                st.ui_automation_allowed = allowed;
+                Some(self.build_session_info_locked(&st))
+            } else {
+                None
+            }
+        };
+        if let Some(session) = changed {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate { session });
+        }
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -673,6 +715,8 @@ impl DesktopSession {
             st.clipboard_image_supported = false;
             st.telemetry_supported = false;
             st.telemetry = None;
+            st.ui_automation_supported = false;
+            st.ui_automation_allowed = false;
             st.fps_window_start = Instant::now();
             st.fps_window_frames = 0;
             st.last_frame_at = None;
@@ -714,6 +758,8 @@ impl DesktopSession {
                 st.clipboard_image_supported = false;
                 st.telemetry_supported = false;
                 st.telemetry = None;
+                st.ui_automation_supported = false;
+                st.ui_automation_allowed = false;
                 st.last_frame_at = None;
 
                 let non_recoverable = st
@@ -1189,6 +1235,8 @@ impl DesktopSession {
                         audio_allowed,
                         clipboard_image_supported,
                         telemetry_supported,
+                        ui_automation_supported,
+                        ui_automation_allowed,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1219,6 +1267,9 @@ impl DesktopSession {
                                 st.clipboard_image_supported = clipboard_image_supported;
                                 st.telemetry_supported = telemetry_supported;
                                 st.telemetry = None;
+                                st.ui_automation_supported = ui_automation_supported;
+                                st.ui_automation_allowed =
+                                    ui_automation_supported && ui_automation_allowed;
                                 st.connected = true;
                                 st.connecting = false;
                                 st.last_error = None;
@@ -2182,6 +2233,317 @@ impl DesktopSession {
         .map_err(|e| format!("Screenshot encode task failed: {e}"))?
     }
 
+    /// Inspects the remote desktop's semantic UI tree (Win32 `IUIAutomation` on Versyx Native
+    /// hosts, structured widget tree on Sandbox) and optionally enriches or falls back with local
+    /// offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) against the live in-memory framebuffer.
+    pub async fn inspect_ui(&self, opts: UiInspectOptions) -> Result<UiInspectResult, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is disposed.".into());
+        }
+        let started_at = Instant::now();
+        let (dw, dh) = self.dimensions();
+        let resolved_region = self.resolve_region(opts.region, opts.region_name.as_deref())?;
+        let resolved_region = match resolved_region {
+            Some(r) => Some(normalize_region(
+                PartialRegion {
+                    x: r.x as f64,
+                    y: r.y as f64,
+                    width: r.width as f64,
+                    height: r.height as f64,
+                },
+                dw,
+                dh,
+            )?),
+            None => None,
+        };
+
+        let (point_x, point_y) = if opts.scope == UiInspectScope::Point {
+            let px = opts
+                .point_x
+                .ok_or_else(|| "scope \"point\" requires pointX and pointY coordinates.".to_string())?;
+            let py = opts
+                .point_y
+                .ok_or_else(|| "scope \"point\" requires pointX and pointY coordinates.".to_string())?;
+            let max_x = dw.clamp(1, i32::MAX as u32) as i32 - 1;
+            let max_y = dh.clamp(1, i32::MAX as u32) as i32 - 1;
+            (Some(px.clamp(0, max_x)), Some(py.clamp(0, max_y)))
+        } else {
+            (None, None)
+        };
+
+        let max_depth = opts
+            .max_depth
+            .unwrap_or(DEFAULT_UI_MAX_DEPTH)
+            .clamp(1, MAX_UI_DEPTH);
+        let max_nodes = opts
+            .max_nodes
+            .unwrap_or(DEFAULT_UI_MAX_NODES)
+            .clamp(1, MAX_UI_NODES);
+        let uia_req = UiTreeRequestPayload {
+            request_id: 0,
+            scope: opts.scope,
+            max_depth,
+            max_nodes,
+            include_offscreen: opts.include_offscreen,
+            point_x,
+            point_y,
+            region: resolved_region,
+        }
+        .sanitized();
+
+        let mut uia_source: Option<&'static str> = None;
+        let mut desktop_name: Option<String> = None;
+        let mut window_title: Option<String> = None;
+        let mut process_name: Option<String> = None;
+        let mut focused_node_id: Option<String> = None;
+        let mut truncated = false;
+        let mut raw_nodes = Vec::new();
+        let mut uia_error: Option<String> = None;
+
+        if let Some(ref sb) = self.sandbox {
+            let resp = sb.lock().unwrap().inspect_ui_tree(&uia_req).sanitized();
+            uia_source = Some("sandbox");
+            desktop_name = resp.desktop_name;
+            window_title = resp.window_title;
+            process_name = resp.process_name;
+            focused_node_id = resp.focused_node_id;
+            truncated = resp.truncated;
+            raw_nodes = resp.nodes;
+        } else if self.host.protocol == HostProtocol::Native {
+            let native_handle = self
+                .transport_handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|(cid, h)| match h {
+                    TransportHandle::Native(nh) => Some((*cid, nh.clone())),
+                    _ => None,
+                });
+            let (connected, supported) = {
+                let st = self.state.lock().unwrap();
+                (st.connected, st.ui_automation_supported)
+            };
+            if !connected || native_handle.is_none() {
+                uia_error = Some("Versyx Native session is not connected.".into());
+            } else if !supported {
+                uia_error = Some(
+                    "Remote host does not support native UI Automation (upgrade VersyxDesk-Host to v0.1.9+)."
+                        .into(),
+                );
+            } else if let Some((conn_id, handle)) = native_handle {
+                match handle
+                    .inspect_ui(uia_req, Duration::from_millis(3_500))
+                    .await
+                {
+                    Ok(resp) => {
+                        let resp = resp.sanitized();
+                        desktop_name = resp.desktop_name;
+                        if resp.ok {
+                            self.sync_ui_automation_allowed(conn_id, true);
+                            uia_source = Some("uia");
+                            window_title = resp.window_title;
+                            process_name = resp.process_name;
+                            focused_node_id = resp.focused_node_id;
+                            truncated = resp.truncated;
+                            raw_nodes = resp.nodes;
+                        } else {
+                            let err_msg = resp
+                                .error
+                                .unwrap_or_else(|| "Remote host UI inspection failed.".into());
+                            let lower = err_msg.to_ascii_lowercase();
+                            if lower.contains("disabled")
+                                && (lower.contains("host") || lower.contains("permission"))
+                            {
+                                self.sync_ui_automation_allowed(conn_id, false);
+                            }
+                            uia_error = Some(err_msg);
+                        }
+                    }
+                    Err(err) => {
+                        uia_error = Some(err);
+                    }
+                }
+            }
+        } else {
+            uia_error = Some(
+                "Native UI Automation requires a Versyx Native host (using local Windows OCR fallback)."
+                    .into(),
+            );
+        }
+
+        // Check sparsity against region-scoped nodes (before text/role filtering) so zooming into a
+        // canvas/WebGL region inside a UIA-rich window still triggers Auto OCR without running OCR
+        // spuriously when a text query simply matches zero buttons in a native dialog.
+        // For `scope: "point"`, a successful UIA hit returns 1-3 elements by design, so treat it as
+        // non-sparse whenever at least one informative element matched at the target point.
+        let region_nodes = if resolved_region.is_some() {
+            filter_ui_nodes(raw_nodes, resolved_region.as_ref(), None, None)
+        } else {
+            raw_nodes
+        };
+        let uia_sparse = if uia_source.is_none() {
+            true
+        } else if opts.scope == UiInspectScope::Point {
+            !region_nodes.iter().any(|n| {
+                !matches!(
+                    n.role.as_str(),
+                    "window" | "pane" | "group" | "titlebar" | "scrollbar" | "separator"
+                ) && (!n.name.is_empty()
+                    || n.value.is_some()
+                    || n.focused
+                    || matches!(
+                        n.role.as_str(),
+                        "button" | "edit" | "checkbox" | "radio" | "combobox" | "hyperlink" | "menuitem"
+                    ))
+            })
+        } else {
+            is_sparse_ui_tree(&region_nodes)
+        };
+        let nodes = filter_ui_nodes(
+            region_nodes,
+            None,
+            opts.filter_text.as_deref(),
+            opts.roles.as_deref(),
+        );
+        if let Some(ref fid) = focused_node_id
+            && !nodes.iter().any(|n| n.id == *fid)
+        {
+            focused_node_id = None;
+        }
+
+        // When the host explicitly paused screen capture (privacy shield), do not run Auto OCR
+        // against a stale pre-pause framebuffer (still honor explicit `OcrFallbackMode::Always`).
+        let host_screen_paused = uia_error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("screen capture is paused"));
+        let should_run_ocr = match opts.ocr_fallback {
+            OcrFallbackMode::Always => true,
+            OcrFallbackMode::Off => false,
+            OcrFallbackMode::Auto => uia_sparse && !host_screen_paused,
+        };
+
+        let mut ocr_lines = Vec::new();
+        let mut ocr_language = None;
+        let mut ocr_error = None;
+        let mut ocr_succeeded = false;
+
+        if should_run_ocr {
+            let can_grab_frame = self.sandbox.is_some()
+                || self.has_frame.load(Ordering::Acquire)
+                || self.state.lock().unwrap().connected;
+            if !can_grab_frame {
+                ocr_error = Some("No live framebuffer available for local OCR.".into());
+            } else {
+                match self.capture_raw_rgba().await {
+                    Ok(frame) => {
+                        let include_words = opts.ocr_include_words;
+                        // For `scope: "point"` without an explicit `region`, crop a local
+                        // neighborhood around `(pointX, pointY)` so OCR stays fast and focused
+                        // instead of dumping every line on the entire desktop.
+                        let crop = resolved_region.or_else(|| {
+                            if opts.scope == UiInspectScope::Point
+                                && let (Some(px), Some(py)) = (point_x, point_y)
+                            {
+                                let half_w = 240i32;
+                                let half_h = 100i32;
+                                let x0 = px.saturating_sub(half_w).max(0) as u32;
+                                let y0 = py.saturating_sub(half_h).max(0) as u32;
+                                let x1 = px
+                                    .saturating_add(half_w)
+                                    .min(frame.width.saturating_sub(1) as i32)
+                                    .max(x0 as i32) as u32;
+                                let y1 = py
+                                    .saturating_add(half_h)
+                                    .min(frame.height.saturating_sub(1) as i32)
+                                    .max(y0 as i32) as u32;
+                                Some(ScreenRegion {
+                                    x: x0,
+                                    y: y0,
+                                    width: x1.saturating_sub(x0).saturating_add(1),
+                                    height: y1.saturating_sub(y0).saturating_add(1),
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                        match tokio::task::spawn_blocking(move || {
+                            run_local_windows_ocr(&frame, crop, include_words)
+                        })
+                        .await
+                        {
+                            Ok(Ok(out)) => {
+                                ocr_succeeded = true;
+                                ocr_language = Some(out.language);
+                                let mut lines = filter_ocr_lines(
+                                    out.lines,
+                                    opts.filter_text.as_deref(),
+                                );
+                                if opts.scope == UiInspectScope::Point
+                                    && resolved_region.is_none()
+                                    && let (Some(px), Some(py)) = (point_x, point_y)
+                                {
+                                    let pt_region = ScreenRegion {
+                                        x: px.max(0) as u32,
+                                        y: py.max(0) as u32,
+                                        width: 1,
+                                        height: 1,
+                                    };
+                                    let exact: Vec<_> = lines
+                                        .iter()
+                                        .filter(|l| l.rect.intersects_region(&pt_region))
+                                        .cloned()
+                                        .collect();
+                                    if !exact.is_empty() {
+                                        lines = exact;
+                                    }
+                                }
+                                ocr_lines = lines;
+                            }
+                            Ok(Err(err)) => {
+                                ocr_error = Some(err);
+                            }
+                            Err(err) => {
+                                ocr_error = Some(format!("Local Windows OCR task failed: {err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ocr_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        let source = match (uia_source, ocr_succeeded) {
+            (Some("sandbox"), true) => "sandbox+ocr",
+            (Some("sandbox"), false) => "sandbox",
+            (Some(_), true) => "uia+ocr",
+            (Some(_), false) => "uia",
+            (None, true) => "ocr",
+            (None, false) => "unavailable",
+        }
+        .to_string();
+
+        let (final_dw, final_dh) = self.dimensions();
+        Ok(UiInspectResult {
+            source,
+            desktop_width: final_dw,
+            desktop_height: final_dh,
+            desktop_name,
+            window_title,
+            process_name,
+            focused_node_id,
+            node_count: nodes.len(),
+            truncated,
+            elapsed_ms: started_at.elapsed().as_millis() as u64,
+            nodes,
+            ocr_lines,
+            ocr_language,
+            uia_error,
+            ocr_error,
+        })
+    }
+
     pub async fn wait_for_visual_change(
         &self,
         opts: VisualWaitOptions,
@@ -3018,10 +3380,17 @@ impl DesktopSession {
                 let dur = (*ms).clamp(100, 10_000);
                 tokio::time::sleep(Duration::from_millis(dur)).await;
             }
-            DesktopAction::Screenshot | DesktopAction::Finish { .. } => {}
+            DesktopAction::Screenshot
+            | DesktopAction::InspectUi { .. }
+            | DesktopAction::Finish { .. } => {}
         }
 
-        if !matches!(action, DesktopAction::Screenshot | DesktopAction::Finish { .. }) {
+        if !matches!(
+            action,
+            DesktopAction::Screenshot
+                | DesktopAction::InspectUi { .. }
+                | DesktopAction::Finish { .. }
+        ) {
             let record = RecordedAction {
                 id: format!("act-{}", random_hex(4)),
                 timestamp: Utc::now().to_rfc3339(),
@@ -3768,6 +4137,18 @@ pub fn format_action_label(action: &DesktopAction) -> String {
         DesktopAction::ClipboardSet { text } => format!("Set clipboard ({} chars)", text.chars().count()),
         DesktopAction::Wait { ms } => format!("Wait {ms}ms"),
         DesktopAction::Screenshot => "Inspect screen".into(),
+        DesktopAction::InspectUi {
+            scope, filter_text, ..
+        } => {
+            let scope_str = scope.unwrap_or_default().as_str();
+            if let Some(q) = filter_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let short: String = q.chars().take(28).collect();
+                let ell = if q.chars().count() > 28 { "…" } else { "" };
+                format!("Inspect UI ({scope_str}, \"{short}{ell}\")")
+            } else {
+                format!("Inspect UI ({scope_str})")
+            }
+        }
         DesktopAction::Finish { summary, .. } => {
             let short: String = summary.chars().take(60).collect();
             format!("Done: {short}")

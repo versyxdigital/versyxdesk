@@ -394,6 +394,7 @@ pub struct VersyxDeskWorkbench {
     pub agent_autonomy_mode: AutonomyMode,
     pub agent_max_steps: u32,
     pub agent_grid_overlay: bool,
+    pub agent_ui_automation: bool,
     /// Collapses the Live MCP Stream card (awaiting-approval items always remain visible).
     pub mcp_stream_collapsed: bool,
     /// Run IDs whose entire card is collapsed down to the header bar.
@@ -762,6 +763,7 @@ impl VersyxDeskWorkbench {
             agent_autonomy_mode: cfg.agent.autonomy_mode,
             agent_max_steps: cfg.agent.max_steps,
             agent_grid_overlay: cfg.agent.grid_overlay_for_vision,
+            agent_ui_automation: cfg.agent.ui_automation_for_agent,
             mcp_stream_collapsed: false,
             collapsed_runs: HashSet::new(),
             steps_expanded_overrides: HashMap::new(),
@@ -1072,6 +1074,8 @@ impl VersyxDeskWorkbench {
                             || a.clipboard_image_supported != b.clipboard_image_supported
                             || a.clipboard_image != b.clipboard_image
                             || a.telemetry_supported != b.telemetry_supported
+                            || a.ui_automation_supported != b.ui_automation_supported
+                            || a.ui_automation_allowed != b.ui_automation_allowed
                             || a.reconnect != b.reconnect
                     })
             {
@@ -1081,6 +1085,12 @@ impl VersyxDeskWorkbench {
                         .set_connected(active.get_info().connected);
                 }
                 self.sync_audio_player_active();
+                changed = true;
+            }
+            let store_uia = CONFIG_STORE.ui_automation_for_agent();
+            if store_uia != self.agent_ui_automation {
+                self.agent_ui_automation = store_uia;
+                self.sanitized_config.agent.ui_automation_for_agent = store_uia;
                 changed = true;
             }
         }
@@ -1502,6 +1512,7 @@ impl VersyxDeskWorkbench {
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sessions = SESSION_MANAGER.list_sessions();
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.agent_ui_automation = self.sanitized_config.agent.ui_automation_for_agent;
         self.active_run = AGENT_RUNNER.get_active_run();
         self.run_history = AGENT_RUNNER.get_run_history();
         self.refresh_active_host_cache();
@@ -2731,10 +2742,11 @@ impl VersyxDeskWorkbench {
         if trimmed.is_empty() {
             return;
         }
-        let _ = CONFIG_STORE.update_agent_defaults(json!({
+        self.sanitized_config.agent = CONFIG_STORE.update_agent_defaults(json!({
             "autonomyMode": mode,
             "maxSteps": self.agent_max_steps,
             "gridOverlayForVision": self.agent_grid_overlay,
+            "uiAutomationForAgent": self.agent_ui_automation,
         }));
         match AGENT_RUNNER.start_run(StartAgentRunInput {
             session_id: sess_id.clone(),
@@ -2759,6 +2771,13 @@ impl VersyxDeskWorkbench {
     pub fn start_agent_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let goal = self.agent_goal_input.read(cx).value().to_string();
         self.start_agent_run_with_goal(goal, self.agent_autonomy_mode, Some(window), cx);
+    }
+
+    pub fn toggle_agent_ui_automation(&mut self, cx: &mut Context<Self>) {
+        self.agent_ui_automation = !self.agent_ui_automation;
+        self.sanitized_config.agent =
+            CONFIG_STORE.set_ui_automation_for_agent(self.agent_ui_automation);
+        cx.notify();
     }
 
     pub fn submit_agent_goal_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {

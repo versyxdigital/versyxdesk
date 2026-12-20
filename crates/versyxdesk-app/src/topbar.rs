@@ -1666,7 +1666,13 @@ pub fn render_topbar_popovers(
                                             {
                                                 "Built-in Windows 11 Simulator".to_string()
                                             } else {
-                                                format!("{}:{} · {proto}", host.hostname, host.port)
+                                                format!(
+                                                    "{} · {proto}",
+                                                    crate::state::format_host_port(
+                                                        &host.hostname,
+                                                        host.port
+                                                    )
+                                                )
                                             };
                                             div()
                                                 .id(("sw-host", ix))

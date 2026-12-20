@@ -560,6 +560,24 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         cfg.transfers_dir = Some(dir.to_string_lossy().to_string());
         dirty = true;
     }
+    if cli.no_remote_update {
+        if cfg.allow_remote_update {
+            cfg.allow_remote_update = false;
+            dirty = true;
+        }
+    } else if cli.allow_remote_update && !cfg.allow_remote_update {
+        cfg.allow_remote_update = true;
+        dirty = true;
+    }
+    if cli.no_discovery {
+        if cfg.allow_discovery {
+            cfg.allow_discovery = false;
+            dirty = true;
+        }
+    } else if cli.allow_discovery && !cfg.allow_discovery {
+        cfg.allow_discovery = true;
+        dirty = true;
+    }
 
     if dirty && let Ok(json) = serde_json::to_string_pretty(&cfg) {
         let running_as_service = cli.session_worker || cli.run_service;
@@ -581,8 +599,23 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
     Ok(cfg)
 }
 
+/// Detects the best display/pairing IPv4 address for wildcard (`0.0.0.0`) binds.
+/// Prefers a private LAN IPv4 via `detect_primary_lan_ipv4()`, and falls back to the OS default
+/// route (accepting Tailscale Exit Nodes `100.64/10` or public cloud VM IPv4s) so the Host Card
+/// and Copy Pairing Link do not regress to `127.0.0.1` on non-RFC-1918 machines.
+/// (LAN mDNS continues to use strict `detect_primary_lan_ipv4()` so non-LAN IPs are never broadcast.)
 fn detect_primary_lan_ip() -> Option<String> {
-    versyxdesk_core::desktop::discovery::detect_primary_lan_ipv4().map(|ip| ip.to_string())
+    if let Some(lan) = versyxdesk_core::desktop::discovery::detect_primary_lan_ipv4() {
+        return Some(lan.to_string());
+    }
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast() => {
+            Some(v4.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn compute_remote_update_eligible(running_as_service: bool) -> bool {
@@ -794,12 +827,11 @@ impl SharedHostState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // Self-heal early-boot SYSTEM services that started before Wi-Fi/DHCP came online.
+        // Self-heal early-boot SYSTEM services that started before Wi-Fi/DHCP/Tailscale came online.
         if self.listen_addr.ip().is_unspecified()
             && cur == "127.0.0.1"
-            && let Some(lan_ip) = versyxdesk_core::desktop::discovery::detect_primary_lan_ipv4()
+            && let Some(next) = detect_primary_lan_ip()
         {
-            let next = lan_ip.to_string();
             let mut slot = self.connect_ip.write().unwrap_or_else(|e| e.into_inner());
             if *slot == "127.0.0.1" {
                 *slot = next.clone();
@@ -2815,10 +2847,16 @@ async fn run_remote_host_update_task(
     let staged = match download_res {
         Ok(s) => s,
         Err(err) => {
-            updater::prune_stale_staging_dirs(&staging_root, shared.running_as_service, current_ver);
-            if shared.running_as_service {
-                let _ = restrict_service_data_dir(&shared.data_dir);
-            }
+            let cleanup_staging = staging_root.clone();
+            let cleanup_data_dir = shared.data_dir.clone();
+            let is_service = shared.running_as_service;
+            let _ = tokio::task::spawn_blocking(move || {
+                updater::prune_stale_staging_dirs(&cleanup_staging, is_service, current_ver);
+                if is_service {
+                    let _ = restrict_service_data_dir(&cleanup_data_dir);
+                }
+            })
+            .await;
             tracing::warn!("Remote host update v{target_ver} download/verify failed: {err}");
             emit(HostUpdateStatusPayload {
                 phase: HostUpdatePhase::Failed,
@@ -2837,19 +2875,23 @@ async fn run_remote_host_update_task(
         return;
     }
 
-    if shared.running_as_service
-        && let Err(err) = restrict_service_data_dir(&shared.data_dir)
-    {
-        tracing::warn!("Failed re-locking service data dir after remote update staging: {err}");
-        emit(HostUpdateStatusPayload {
-            phase: HostUpdatePhase::Failed,
-            target_version: Some(target_ver),
-            downloaded_bytes: 0,
-            total_bytes: None,
-            message: None,
-            error: Some(format!("Service directory ACL hardening failed: {err}")),
-        });
-        return;
+    if shared.running_as_service {
+        let lock_dir = shared.data_dir.clone();
+        let acl_res = tokio::task::spawn_blocking(move || restrict_service_data_dir(&lock_dir))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(format!("ACL hardening task failed: {e}"))));
+        if let Err(err) = acl_res {
+            tracing::warn!("Failed re-locking service data dir after remote update staging: {err}");
+            emit(HostUpdateStatusPayload {
+                phase: HostUpdatePhase::Failed,
+                target_version: Some(target_ver),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: Some(format!("Service directory ACL hardening failed: {err}")),
+            });
+            return;
+        }
     }
 
     // Re-check host owner policy right before committing the binary swap.
@@ -5078,6 +5120,23 @@ mod tests {
         assert!(parsed.allow_remote_update);
         assert!(!parsed.allow_discovery);
         assert_eq!(parsed.token, "VXD-DEMO-1111-2222-3333");
+
+        // Startup CLI flags (--allow-remote-update / --no-discovery) also persist into host.json
+        // so standalone self-update relaunches retain them without carrying stale CLI overrides.
+        let cli_dir = tmp_dir.join("cli-persist");
+        let cli = super::parse_cli_args_from([
+            "--allow-remote-update",
+            "--no-discovery",
+            "--token",
+            "VXD-DEMO-AAAA-BBBB-CCCC",
+        ]);
+        let loaded = super::load_or_create_host_config(&cli_dir, &cli).expect("load_or_create");
+        assert!(loaded.allow_remote_update);
+        assert!(!loaded.allow_discovery);
+        let reloaded_raw = std::fs::read_to_string(cli_dir.join("host.json")).expect("read cli host.json");
+        let reloaded: HostAgentConfig = serde_json::from_str(&reloaded_raw).expect("parse cli host.json");
+        assert!(reloaded.allow_remote_update);
+        assert!(!reloaded.allow_discovery);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

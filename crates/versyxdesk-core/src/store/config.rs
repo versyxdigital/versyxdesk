@@ -1034,6 +1034,7 @@ impl ConfigStore {
             let existing = cfg.hosts[idx].clone();
             let next_password = match input.password.as_deref() {
                 None | Some("__UNCHANGED__") => existing.password.clone(),
+                Some("") => None,
                 Some(p) => Some(p.to_string()),
             };
             let next_pinned_cert = match input.pinned_cert_sha256.as_deref() {

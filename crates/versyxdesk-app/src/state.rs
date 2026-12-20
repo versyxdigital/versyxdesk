@@ -1116,6 +1116,7 @@ impl VersyxDeskWorkbench {
             || self.oauth_status.state == "pending";
 
         // Poll global session list at ~4 Hz
+        let mut sessions_polled_changed = false;
         let poll_sessions_every = if has_active_work { 5 } else { 1 };
         if self.tick_counter.is_multiple_of(poll_sessions_every) {
             let next_sessions = SESSION_MANAGER.list_sessions();
@@ -1152,21 +1153,11 @@ impl VersyxDeskWorkbench {
             {
                 self.sessions = next_sessions;
                 if let Some(ref active) = self.active_session {
-                    let active_info = active.get_info();
-                    self.clipboard_watcher.set_connected(active_info.connected);
-                    if let Some(new_ver) = self.reconcile_remote_update_completion(&active_info) {
-                        self.was_reconnecting = false;
-                        self.hud_toast = Some(HudToast {
-                            text: format!(
-                                "Remote host {} updated to v{new_ver}",
-                                active_info.host_name
-                            ),
-                            kind: "info".into(),
-                            expires_at: Instant::now() + Duration::from_millis(4500),
-                        });
-                    }
+                    self.clipboard_watcher
+                        .set_connected(active.get_info().connected);
                 }
                 self.sync_audio_player_active();
+                sessions_polled_changed = true;
                 changed = true;
             }
             let store_uia = CONFIG_STORE.ui_automation_for_agent();
@@ -1374,6 +1365,25 @@ impl VersyxDeskWorkbench {
                         }
                     }
                 }
+            }
+        }
+        // Fallback reconciliation AFTER draining `collected` (handles broadcast `Lagged(_)` without
+        // racing same-tick disconnect + upgraded reconnect events).
+        if sessions_polled_changed
+            && let Some(ref active) = self.active_session
+        {
+            let active_info = active.get_info();
+            if let Some(new_ver) = self.reconcile_remote_update_completion(&active_info) {
+                self.was_reconnecting = false;
+                self.hud_toast = Some(HudToast {
+                    text: format!(
+                        "Remote host {} updated to v{new_ver}",
+                        active_info.host_name
+                    ),
+                    kind: "info".into(),
+                    expires_at: Instant::now() + Duration::from_millis(4500),
+                });
+                changed = true;
             }
         }
         if need_run_refresh {
@@ -3151,12 +3161,14 @@ impl VersyxDeskWorkbench {
             .is_some_and(|orig| !orig.trim().eq_ignore_ascii_case(&hostname));
         let password = {
             let p = get(&self.host_modal_inputs.password, cx);
-            if p.is_empty()
-                && self.host_modal_edit_id.is_some()
-                && !self.host_modal_require_new_password
-                && !hostname_changed_on_edit
-            {
-                Some("__UNCHANGED__".to_string())
+            if p.is_empty() && self.host_modal_edit_id.is_some() {
+                if self.host_modal_require_new_password || hostname_changed_on_edit {
+                    // Explicitly clear the previous host's saved secret in ConfigStore so Host A's
+                    // token is never silently retained and sent to repointed Host B.
+                    Some(String::new())
+                } else {
+                    Some("__UNCHANGED__".to_string())
+                }
             } else if p.is_empty() {
                 None
             } else {

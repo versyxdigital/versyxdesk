@@ -51,7 +51,7 @@ sequenceDiagram
     participant H as VersyxDesk-Host (:4685)
 
     C->>H: TCP connect + TLS 1.3 handshake
-    Note over C,H: Client extracts live peer cert_sha256 = SHA256(peer_cert_der)<br/>and verifies/pins via TOFU in config.json
+    Note over C,H: Client extracts live peer cert_sha256 = SHA256(peer_cert_der)<br/>and verifies optional pinnedCertSha256 (from pairing URI fp=) before ClientAuth
     H->>C: 0x01 ServerHello { version: 2, nonce: server_nonce[32] }
     Note over H: Pre-auth zero disclosure: hostName, hostVersion, monitors,<br/>and resolutions are left empty until auth succeeds
     C->>C: Generate random client_nonce[32]<br/>client_hmac = HMAC-SHA256(token, "VDXP-AUTH-V2" || cert_sha256 || server_nonce || client_nonce)
@@ -71,10 +71,10 @@ sequenceDiagram
 
 ### Why This Defeats Active MITM Relays Without Manual Cert Setup
 
-Even before Trust-On-First-Use (TOFU) certificate pinning is saved on the client, both HMAC proofs bind the shared access token directly to the **exact DER SHA-256 digest of the TLS 1.3 server certificate** observed on the wire (`cert_sha256`):
+Even without an explicit certificate pin saved on the client, both HMAC proofs bind the shared access token directly to the **exact DER SHA-256 digest of the TLS 1.3 server certificate** observed on the wire (`cert_sha256`):
 - If an active proxy terminates TLS with its own certificate, the client computes `client_hmac` using the proxy's `cert_sha256`, which fails constant-time verification on the real host.
 - Because the host returns a domain-separated `server_hmac` (`"VDXP-SERVER-V2"`) bound to both nonces and `cert_sha256`, a rogue server cannot impersonate the host without knowing the access token.
-- On first successful mutual auth, or immediately before sending `ClientAuth` when a `versyxdesk://` pairing link provides `fp=<64-hex>` (`pinnedCertSha256` on the saved host record), the client enforces constant-time `SHA-256(peer_cert_der) == pinned_cert_sha256` verification (`subtle::ConstantTimeEq`) and halts immediately without auto-retrying if a host's certificate ever mismatches.
+- When a `versyxdesk://` pairing link provides `fp=<64-hex>` (or `pinnedCertSha256` is configured on the saved host record), the client additionally enforces constant-time `SHA-256(peer_cert_der) == pinned_cert_sha256` verification (`subtle::ConstantTimeEq`) **before sending `ClientAuth`** and halts immediately without auto-retrying if the certificate ever mismatches.
 
 ---
 

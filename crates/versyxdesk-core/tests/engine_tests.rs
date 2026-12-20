@@ -8632,3 +8632,85 @@ async fn m4_rest_hosts_discover_pairing_uri_and_update_host_security_guards() {
 
     handle.shutdown();
 }
+
+#[test]
+fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_none_or_unchanged() {
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-pw-clear-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+
+    let make_input = |id: Option<&str>, hostname: &str, password: Option<&str>| UpsertHostInput {
+        id: id.map(str::to_string),
+        name: "Studio PC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: hostname.into(),
+        port: Some(4685),
+        username: None,
+        password: password.map(str::to_string),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+    };
+
+    // 1. Create Host A with an access token
+    let created = store.upsert_host(make_input(
+        Some("host-a"),
+        "192.0.2.10",
+        Some("VXD-DEMO-HOST-A-SECRET"),
+    ));
+    assert_eq!(created.password.as_deref(), Some("VXD-DEMO-HOST-A-SECRET"));
+    assert!(ConfigStore::to_public_host(&created).has_password);
+
+    // 2. Edit with password: None preserves the saved token
+    let preserved_none = store.upsert_host(make_input(Some("host-a"), "192.0.2.10", None));
+    assert_eq!(
+        preserved_none.password.as_deref(),
+        Some("VXD-DEMO-HOST-A-SECRET")
+    );
+    assert!(ConfigStore::to_public_host(&preserved_none).has_password);
+
+    // 3. Edit with password: Some("__UNCHANGED__") preserves the saved token
+    let preserved_sentinel = store.upsert_host(make_input(
+        Some("host-a"),
+        "192.0.2.10",
+        Some("__UNCHANGED__"),
+    ));
+    assert_eq!(
+        preserved_sentinel.password.as_deref(),
+        Some("VXD-DEMO-HOST-A-SECRET")
+    );
+    assert!(ConfigStore::to_public_host(&preserved_sentinel).has_password);
+
+    // 4. Repointing edit with password: Some("") explicitly clears Host A's secret
+    let cleared = store.upsert_host(make_input(Some("host-a"), "192.0.2.20", Some("")));
+    assert_eq!(cleared.hostname, "192.0.2.20");
+    assert_eq!(cleared.password, None);
+    assert!(!ConfigStore::to_public_host(&cleared).has_password);
+
+    // Confirm persisted JSON also has the secret cleared across reload
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    let reloaded_host = reloaded.get_host("host-a").expect("reloaded host");
+    assert_eq!(reloaded_host.hostname, "192.0.2.20");
+    assert_eq!(reloaded_host.password, None);
+    assert!(!ConfigStore::to_public_host(&reloaded_host).has_password);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

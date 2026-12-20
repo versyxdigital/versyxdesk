@@ -1609,15 +1609,14 @@ mod win_scm {
             ));
         }
 
-        // Phase 4: Record installed version, refresh firewall rules (including Private mDNS UDP 5353),
-        // re-lock `%ProgramData%`, prune staging & `.old`.
+        // Phase 4: Record installed version, re-lock `%ProgramData%`, prune staging & `.old`.
+        // (Phase 3's `configure_and_start_service` already refreshed both TCP and UDP 5353 firewall rules.)
         if let Err(err) = write_installed_service_version(&data_dir, &target_ver.to_string()) {
             append_service_log(
                 &data_dir,
                 &format!("Warning: failed recording service-version: {err}"),
             );
         }
-        ensure_firewall_rule(&install_exe, read_configured_port(&data_dir));
         updater::prune_stale_staging_dirs(&data_dir, true, &target_ver.to_string());
         if let Err(err) = restrict_service_data_dir(&data_dir) {
             append_service_log(

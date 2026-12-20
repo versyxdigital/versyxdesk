@@ -641,17 +641,18 @@ fn protocol_pill(
                     .port
                     .update(cx, |s, cx| s.set_value(default_port.to_string(), window, cx));
             }
-            let placeholder = if this.host_modal_edit_id.is_some() {
-                if proto == HostProtocol::Native {
-                    "Leave blank to keep saved access token"
+            let placeholder =
+                if this.host_modal_edit_id.is_some() && !this.host_modal_require_new_password {
+                    if proto == HostProtocol::Native {
+                        "Leave blank to keep saved access token"
+                    } else {
+                        "Leave blank to keep saved password"
+                    }
+                } else if proto == HostProtocol::Native {
+                    NATIVE_TOKEN_PLACEHOLDER
                 } else {
-                    "Leave blank to keep saved password"
-                }
-            } else if proto == HostProtocol::Native {
-                NATIVE_TOKEN_PLACEHOLDER
-            } else {
-                "Password"
-            };
+                    "Password"
+                };
             this.host_modal_inputs
                 .password
                 .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));

@@ -16,8 +16,12 @@ use versyxdesk_core::agent::providers::ollama::{self, OllamaDiscoveryResult};
 use versyxdesk_core::agent::providers::openai_sub::{self, DeviceCodeResponse, OAuthFlowStatus};
 use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
 use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
+use versyxdesk_core::desktop::discovery::{
+    DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
+};
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
+use versyxdesk_core::desktop::native_proto::{HostUpdatePhase, HostUpdateStatusPayload};
 use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
@@ -28,8 +32,8 @@ use versyxdesk_core::types::{
     TransferredFileInfo, TypeMethod,
 };
 use versyxdesk_core::updater::{
-    self, DownloadProgress, DownloadStage, InstallEligibility, StagedUpdate, UpdateCheckOutcome,
-    UpdateReleaseInfo, UpdateTarget,
+    self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
+    UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
 };
 use gpui::{
     App, AppContext as _, Bounds, Context, Corners, Entity, FocusHandle, Focusable as _,
@@ -46,6 +50,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
+
+pub const NATIVE_TOKEN_PLACEHOLDER: &str = "VXD-XXXX-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)";
+
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerKind {
@@ -225,6 +240,7 @@ pub struct HudToast {
 }
 
 pub struct HostModalInputs {
+    pub pairing_uri: Entity<InputState>,
     pub name: Entity<InputState>,
     pub description: Entity<InputState>,
     pub hostname: Entity<InputState>,
@@ -353,6 +369,13 @@ pub struct VersyxDeskWorkbench {
     pub clipboard_auto_sync: bool,
     pub clipboard_watcher: ClientClipboardWatcher,
     was_reconnecting: bool,
+    /// Per-session tracking of `(previous_host_version)` while a 1-click remote host update is
+    /// active so switching sessions never leaks/blocks tracking and post-reconnect version bumps
+    /// always show a clean confirmation toast (even if broadcast events lag).
+    pending_remote_updates: HashMap<String, Option<String>>,
+    /// Per-session dismissed terminal (`Failed` / `UpToDate`) remote update payload so operators
+    /// can dismiss stale banners while any new status automatically reappears.
+    pub dismissed_remote_update_status: HashMap<String, HostUpdateStatusPayload>,
 
     // Client update system state
     pub update_modal_open: bool,
@@ -367,7 +390,14 @@ pub struct VersyxDeskWorkbench {
     // Host modal state
     pub host_modal_open: bool,
     pub host_modal_edit_id: Option<String>,
+    /// Original saved hostname when editing an existing host, plus flag set when a pairing link
+    /// or Nearby Hosts selection repoints an edited host to a different target without supplying
+    /// a new token (preventing Host A's stored secret from silently carrying over onto Host B).
+    host_modal_orig_hostname: Option<String>,
+    pub host_modal_require_new_password: bool,
     pub host_modal_error: Option<String>,
+    pub host_modal_pairing_error: Option<String>,
+    pub host_modal_pinned_cert: Option<String>,
     pub host_modal_protocol: HostProtocol,
     pub host_modal_security: RdpSecurity,
     pub host_modal_resize_method: ResizeMethod,
@@ -376,6 +406,12 @@ pub struct VersyxDeskWorkbench {
     pub host_modal_font_smoothing: bool,
     pub host_modal_audio: bool,
     pub host_modal_inputs: HostModalInputs,
+    /// On-demand LAN mDNS + Tailscale nearby hosts discovered inside Add Windows Target modal.
+    pub discovered_hosts: Vec<DiscoveredHost>,
+    pub host_discovery_scanning: bool,
+    pub host_discovery_completed: bool,
+    host_discovery_gen: u64,
+    host_discovery_abort: Option<tokio::task::AbortHandle>,
     /// Two-step delete confirmation for saved hosts (`(host_id, expires_at)`).
     pub pending_delete_host: Option<(String, Instant)>,
 
@@ -495,6 +531,13 @@ impl VersyxDeskWorkbench {
         let sessions = SESSION_MANAGER.list_sessions();
 
         let host_modal_inputs = HostModalInputs {
+            pairing_uri: single_input(
+                "versyxdesk://pair?host=… (paste pairing link)",
+                "",
+                false,
+                window,
+                cx,
+            ),
             name: single_input("e.g. Lab Windows 11 Workstation", "", false, window, cx),
             description: single_input("Optional notes", "", false, window, cx),
             hostname: single_input("192.168.1.50", "", false, window, cx),
@@ -733,6 +776,8 @@ impl VersyxDeskWorkbench {
             clipboard_auto_sync: initial_clipboard_auto_sync,
             clipboard_watcher,
             was_reconnecting: false,
+            pending_remote_updates: HashMap::new(),
+            dismissed_remote_update_status: HashMap::new(),
             update_modal_open: false,
             update_state: UpdateUiState::Idle,
             update_etag: None,
@@ -743,7 +788,11 @@ impl VersyxDeskWorkbench {
             update_download_generation: 0,
             host_modal_open: false,
             host_modal_edit_id: None,
+            host_modal_orig_hostname: None,
+            host_modal_require_new_password: false,
             host_modal_error: None,
+            host_modal_pairing_error: None,
+            host_modal_pinned_cert: None,
             host_modal_protocol: HostProtocol::Rdp,
             host_modal_security: RdpSecurity::Any,
             host_modal_resize_method: ResizeMethod::DisplayUpdate,
@@ -752,6 +801,11 @@ impl VersyxDeskWorkbench {
             host_modal_font_smoothing: true,
             host_modal_audio: false,
             host_modal_inputs,
+            discovered_hosts: Vec::new(),
+            host_discovery_scanning: false,
+            host_discovery_completed: false,
+            host_discovery_gen: 0,
+            host_discovery_abort: None,
             pending_delete_host: None,
             clipboard_input,
             resize_w_input,
@@ -864,6 +918,19 @@ impl VersyxDeskWorkbench {
         cx.on_blur(&wb.viewport_focus, window, |this, _, cx| {
             this.release_held_modifiers(cx);
         })
+        .detach();
+
+        // Apply Quick Pair URI immediately on Enter inside the Add Windows Target modal
+        cx.subscribe_in(
+            &wb.host_modal_inputs.pairing_uri,
+            window,
+            |this, ent, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. }) {
+                    let raw = ent.read(cx).value().to_string();
+                    this.apply_pairing_uri_str(&raw, window, cx);
+                }
+            },
+        )
         .detach();
 
         // Keep Harness custom timeout summary label live as minutes are typed
@@ -1076,13 +1143,28 @@ impl VersyxDeskWorkbench {
                             || a.telemetry_supported != b.telemetry_supported
                             || a.ui_automation_supported != b.ui_automation_supported
                             || a.ui_automation_allowed != b.ui_automation_allowed
+                            || a.remote_update_supported != b.remote_update_supported
+                            || a.remote_update_allowed != b.remote_update_allowed
+                            || a.host_install_mode != b.host_install_mode
+                            || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
             {
                 self.sessions = next_sessions;
                 if let Some(ref active) = self.active_session {
-                    self.clipboard_watcher
-                        .set_connected(active.get_info().connected);
+                    let active_info = active.get_info();
+                    self.clipboard_watcher.set_connected(active_info.connected);
+                    if let Some(new_ver) = self.reconcile_remote_update_completion(&active_info) {
+                        self.was_reconnecting = false;
+                        self.hud_toast = Some(HudToast {
+                            text: format!(
+                                "Remote host {} updated to v{new_ver}",
+                                active_info.host_name
+                            ),
+                            kind: "info".into(),
+                            expires_at: Instant::now() + Duration::from_millis(4500),
+                        });
+                    }
                 }
                 self.sync_audio_player_active();
                 changed = true;
@@ -1188,6 +1270,12 @@ impl VersyxDeskWorkbench {
                     let is_connected = session.connected;
                     let has_reconnect = session.reconnect.is_some();
                     let host_name = session.host_name.clone();
+                    let session_id = session.id.clone();
+                    let updated_to = if is_active {
+                        self.reconcile_remote_update_completion(&session)
+                    } else {
+                        None
+                    };
                     if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                         *existing = session;
                     }
@@ -1195,17 +1283,26 @@ impl VersyxDeskWorkbench {
                         self.clipboard_watcher.set_connected(is_connected);
                         if has_reconnect {
                             self.was_reconnecting = true;
-                        } else if is_connected && self.was_reconnecting {
+                        } else if is_connected {
+                            if let Some(new_ver) = updated_to {
+                                self.was_reconnecting = false;
+                                self.hud_toast = Some(HudToast {
+                                    text: format!("Remote host {host_name} updated to v{new_ver}"),
+                                    kind: "info".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(4500),
+                                });
+                            } else if self.was_reconnecting {
+                                self.was_reconnecting = false;
+                                self.pending_remote_updates.remove(&session_id);
+                                self.hud_toast = Some(HudToast {
+                                    text: format!("Reconnected to {host_name}"),
+                                    kind: "info".into(),
+                                    expires_at: Instant::now() + Duration::from_millis(3200),
+                                });
+                            }
+                        } else if !self.active_session.as_ref().is_some_and(|s| s.is_connecting()) {
                             self.was_reconnecting = false;
-                            self.hud_toast = Some(HudToast {
-                                text: format!("Reconnected to {host_name}"),
-                                kind: "info".into(),
-                                expires_at: Instant::now() + Duration::from_millis(3200),
-                            });
-                        } else if !is_connected
-                            && !self.active_session.as_ref().is_some_and(|s| s.is_connecting())
-                        {
-                            self.was_reconnecting = false;
+                            self.pending_remote_updates.remove(&session_id);
                         }
                     }
                     self.sync_audio_player_active();
@@ -1239,6 +1336,42 @@ impl VersyxDeskWorkbench {
                         && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
                     {
                         existing.telemetry = Some(telemetry);
+                    }
+                }
+                SessionStreamEvent::HostUpdateStatus { status } => {
+                    if let Some(ref sid) = self.active_session_id {
+                        match status.phase {
+                            HostUpdatePhase::Restarting | HostUpdatePhase::Installing => {
+                                if !self.pending_remote_updates.contains_key(sid) {
+                                    let prev = self
+                                        .sessions
+                                        .iter()
+                                        .find(|s| &s.id == sid)
+                                        .and_then(|s| s.host_version.clone());
+                                    self.pending_remote_updates.insert(sid.clone(), prev);
+                                }
+                                self.dismissed_remote_update_status.remove(sid);
+                            }
+                            HostUpdatePhase::Failed | HostUpdatePhase::UpToDate => {
+                                self.pending_remote_updates.remove(sid);
+                                if self
+                                    .dismissed_remote_update_status
+                                    .get(sid)
+                                    .is_some_and(|prev| prev != &status)
+                                {
+                                    self.dismissed_remote_update_status.remove(sid);
+                                }
+                            }
+                            HostUpdatePhase::Idle
+                            | HostUpdatePhase::Checking
+                            | HostUpdatePhase::Downloading
+                            | HostUpdatePhase::Verifying => {
+                                self.dismissed_remote_update_status.remove(sid);
+                            }
+                        }
+                        if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid) {
+                            existing.remote_update = Some(Box::new(status));
+                        }
                     }
                 }
             }
@@ -1526,9 +1659,24 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn launch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let latest_host = CONFIG_STORE.get_host(host_id);
+        let matches_latest = |sess: &DesktopSession| -> bool {
+            latest_host
+                .as_ref()
+                .map(|lh| {
+                    sess.host.protocol == lh.protocol
+                        && sess.host.hostname == lh.hostname
+                        && sess.host.port == lh.port
+                        && sess.host.pinned_cert_sha256 == lh.pinned_cert_sha256
+                })
+                .unwrap_or(true)
+        };
+
         // Avoid dropping GPU texture / reconnect flicker when clicking an already-active live host
+        // ONLY if its saved config (including TLS certificate pin!) still matches the live session.
         if let Some(ref active) = self.active_session
             && active.host.id == host_id
+            && matches_latest(active)
             && {
                 let info = active.get_info();
                 info.connected || info.reconnect.is_some() || active.is_connecting()
@@ -1540,27 +1688,25 @@ impl VersyxDeskWorkbench {
             return;
         }
         let _tokio_guard = self.tokio_rt.enter();
-        let latest_host = CONFIG_STORE.get_host(host_id);
         let existing = SESSION_MANAGER
             .list_sessions()
             .into_iter()
             .find(|s| s.host_id == host_id);
         let reusable = existing.and_then(|ex| {
             let sess = SESSION_MANAGER.get_session(&ex.id)?;
-            let config_matches = latest_host
-                .as_ref()
-                .map(|lh| {
-                    sess.host.protocol == lh.protocol
-                        && sess.host.hostname == lh.hostname
-                        && sess.host.port == lh.port
-                })
-                .unwrap_or(true);
+            let config_matches = matches_latest(&sess);
             let alive = ex.connected || ex.reconnect.is_some() || sess.is_connecting();
             if config_matches && alive {
                 Some(sess)
             } else {
-                // Dispose stale/disconnected or protocol-changed session so Connect uses fresh settings!
-                SESSION_MANAGER.delete_session(&ex.id);
+                // Dispose stale/disconnected or protocol/TLS-pin-changed session so Connect uses fresh settings!
+                if self.active_session_id.as_deref() == Some(ex.id.as_str()) {
+                    self.end_session(&ex.id, window, cx);
+                } else {
+                    self.pending_remote_updates.remove(&ex.id);
+                    self.dismissed_remote_update_status.remove(&ex.id);
+                    SESSION_MANAGER.delete_session(&ex.id);
+                }
                 None
             }
         });
@@ -1640,6 +1786,13 @@ impl VersyxDeskWorkbench {
         if let Some(s) = self.active_session.clone() {
             self.release_held_modifiers(cx);
             self.was_reconnecting = false;
+            if s.get_info()
+                .remote_update
+                .as_ref()
+                .is_none_or(|u| !matches!(u.phase, HostUpdatePhase::Installing | HostUpdatePhase::Restarting))
+            {
+                self.pending_remote_updates.remove(&s.id);
+            }
             self.clipboard_watcher.set_connected(false);
             self.frame_watcher_task = None;
             self.desktop_frame_view
@@ -1904,6 +2057,8 @@ impl VersyxDeskWorkbench {
             AGENT_RUNNER.stop_run();
         }
         let is_active = self.active_session_id.as_deref() == Some(session_id);
+        self.pending_remote_updates.remove(session_id);
+        self.dismissed_remote_update_status.remove(session_id);
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
             self.detach_session(window, cx);
@@ -2073,8 +2228,7 @@ impl VersyxDeskWorkbench {
             self.dvr_zoom_open = false;
             dismissed = true;
         } else if self.host_modal_open {
-            self.host_modal_open = false;
-            self.host_modal_error = None;
+            self.reset_and_close_host_modal(window, cx);
             dismissed = true;
         } else if self.grid_mode_dropdown_open {
             self.grid_mode_dropdown_open = false;
@@ -2463,9 +2617,373 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.host_modal_edit_id = None;
+    fn reconcile_remote_update_completion(&mut self, session: &SessionInfo) -> Option<String> {
+        let sid = session.id.as_str();
+        if !self.pending_remote_updates.contains_key(sid) {
+            return None;
+        }
+        if !session.connected || session.reconnect.is_some() {
+            return None;
+        }
+        let prev_ver = self.pending_remote_updates.get(sid).cloned().flatten();
+        let upgraded_ver = session.host_version.as_deref().and_then(|next_v| {
+            let new_sv = SemVer::parse(next_v)?;
+            let is_newer = match prev_ver.as_deref().and_then(SemVer::parse) {
+                Some(old_sv) => new_sv > old_sv,
+                None => true,
+            };
+            is_newer.then(|| new_sv.to_string())
+        });
+        if let Some(new_ver) = upgraded_ver {
+            self.pending_remote_updates.remove(sid);
+            self.dismissed_remote_update_status.remove(sid);
+            return Some(new_ver);
+        }
+        // If the host reconnected cleanly with `remote_update == None` on the same/older version
+        // (e.g., rollback or manual reconnect), clear pending state so it never lingers.
+        if session.remote_update.is_none() && self.was_reconnecting {
+            self.pending_remote_updates.remove(sid);
+        }
+        None
+    }
+
+    pub fn trigger_remote_host_update(
+        &mut self,
+        target_version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows host first", "warning", cx);
+            return;
+        };
+        let info = sess.get_info();
+        if info
+            .remote_update
+            .as_ref()
+            .is_some_and(|u| u.phase.is_in_progress())
+        {
+            return;
+        }
+        match sess.trigger_remote_host_update(target_version) {
+            Ok(_) => {
+                self.pending_remote_updates
+                    .insert(sess.id.clone(), info.host_version);
+                self.dismissed_remote_update_status.remove(&sess.id);
+                self.refresh_all_snapshots(cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), "warning", cx);
+            }
+        }
+    }
+
+    pub fn dismiss_remote_host_update_status(&mut self, cx: &mut Context<Self>) {
+        let Some(ref sid) = self.active_session_id else {
+            return;
+        };
+        if let Some(status) = self
+            .sessions
+            .iter()
+            .find(|s| &s.id == sid)
+            .and_then(|s| s.remote_update.as_deref())
+            .cloned()
+        {
+            self.dismissed_remote_update_status
+                .insert(sid.clone(), status);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_host_discovery(&mut self) {
+        self.host_discovery_gen = self.host_discovery_gen.wrapping_add(1);
+        if let Some(abort) = self.host_discovery_abort.take() {
+            abort.abort();
+        }
+        self.host_discovery_scanning = false;
+    }
+
+    fn reset_and_close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_modal_open = false;
+        self.host_modal_orig_hostname = None;
+        self.host_modal_require_new_password = false;
         self.host_modal_error = None;
+        self.host_modal_pairing_error = None;
+        self.host_modal_pinned_cert = None;
+        self.discovered_hosts.clear();
+        self.host_discovery_completed = false;
+        self.cancel_host_discovery();
+        // Scrub any unapplied plaintext pairing token or typed password from InputStates on close.
+        self.host_modal_inputs
+            .pairing_uri
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .password
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+    }
+
+    pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_and_close_host_modal(window, cx);
+        if self.active_session.is_some() {
+            window.focus(&self.viewport_focus);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_pairing_uri_str(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.host_modal_pairing_error =
+                Some("Paste a versyxdesk://pair?... link from VersyxDesk Host.".into());
+            cx.notify();
+            return;
+        }
+        match parse_pairing_uri(trimmed) {
+            Ok(parsed) => {
+                let prev_hostname = self
+                    .host_modal_inputs
+                    .hostname
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let prev_name = self
+                    .host_modal_inputs
+                    .name
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let switching_host = !prev_hostname.eq_ignore_ascii_case(&parsed.host);
+
+                self.host_modal_pairing_error = None;
+                self.host_modal_error = None;
+                self.host_modal_protocol = HostProtocol::Native;
+                if self.host_modal_edit_id.is_none() {
+                    self.host_modal_audio = true;
+                }
+                let display_name = parsed
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if !prev_name.is_empty() {
+                            prev_name
+                        } else {
+                            parsed.host.clone()
+                        }
+                    });
+                let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
+                    ent.update(cx, |s, cx| s.set_value(v, w, cx));
+                };
+                set(&self.host_modal_inputs.name, display_name, window, cx);
+                set(&self.host_modal_inputs.hostname, parsed.host, window, cx);
+                set(
+                    &self.host_modal_inputs.port,
+                    parsed.port.to_string(),
+                    window,
+                    cx,
+                );
+                let has_token = if let Some(tok) = parsed.token {
+                    set(&self.host_modal_inputs.password, tok, window, cx);
+                    self.host_modal_require_new_password = false;
+                    true
+                } else {
+                    // Never allow a previously pasted/typed or saved token from Host A to linger
+                    // onto a tokenless pairing link for Host B (or a new host).
+                    if self.host_modal_edit_id.is_none() || switching_host {
+                        set(&self.host_modal_inputs.password, String::new(), window, cx);
+                    }
+                    if self.host_modal_edit_id.is_some() && switching_host {
+                        self.host_modal_require_new_password = true;
+                    }
+                    false
+                };
+                let has_pin = parsed.fingerprint.is_some();
+                self.host_modal_pinned_cert = parsed.fingerprint;
+                let placeholder =
+                    if self.host_modal_edit_id.is_some() && !self.host_modal_require_new_password {
+                        "Leave blank to keep saved access token"
+                    } else {
+                        NATIVE_TOKEN_PLACEHOLDER
+                    };
+                self.host_modal_inputs
+                    .password
+                    .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+                // Clear the raw pairing URI input immediately so the access token is not left
+                // visible in plaintext outside the masked password input.
+                set(&self.host_modal_inputs.pairing_uri, String::new(), window, cx);
+                if !has_token {
+                    self.host_modal_inputs
+                        .password
+                        .update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    // Move focus out of the emptied pairing URI field so a second Enter does not
+                    // immediately show a validation error on the empty pairing box.
+                    self.host_modal_inputs
+                        .name
+                        .update(cx, |s, cx| s.focus(window, cx));
+                }
+                self.show_toast(
+                    if has_pin {
+                        "Pairing link applied (TLS fingerprint pinned)"
+                    } else {
+                        "Pairing link applied"
+                    },
+                    "info",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.host_modal_pairing_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn paste_pairing_link_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text().map(|s| s.to_string()))
+        else {
+            self.host_modal_pairing_error = Some("Clipboard does not contain a pairing link.".into());
+            cx.notify();
+            return;
+        };
+        self.apply_pairing_uri_str(&text, window, cx);
+    }
+
+    pub fn clear_host_modal_pinned_cert(&mut self, cx: &mut Context<Self>) {
+        self.host_modal_pinned_cert = None;
+        cx.notify();
+    }
+
+    pub fn trigger_host_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.host_discovery_scanning {
+            return;
+        }
+        self.host_discovery_gen = self.host_discovery_gen.wrapping_add(1);
+        let scan_gen = self.host_discovery_gen;
+        self.host_discovery_scanning = true;
+        cx.notify();
+
+        let join_handle = self
+            .tokio_rt
+            .spawn(async { discover_nearby_hosts(Duration::from_millis(1500)).await });
+        self.host_discovery_abort = Some(join_handle.abort_handle());
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let found = join_handle.await.unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                if this.host_discovery_gen != scan_gen || !this.host_modal_open {
+                    return;
+                }
+                this.host_discovery_abort = None;
+                this.discovered_hosts = found;
+                this.host_discovery_scanning = false;
+                this.host_discovery_completed = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_discovered_host(
+        &mut self,
+        host: DiscoveredHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_modal_error = None;
+        self.host_modal_pairing_error = None;
+        let prev_hostname = self
+            .host_modal_inputs
+            .hostname
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let prev_port = self
+            .host_modal_inputs
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let next_port = host.port.to_string();
+        let same_host = prev_hostname.eq_ignore_ascii_case(&host.ip);
+        let fp_prefix_mismatch = match (
+            self.host_modal_pinned_cert.as_deref(),
+            host.cert_fp_prefix.as_deref(),
+        ) {
+            (Some(pinned), Some(pref)) if !pref.is_empty() => {
+                !pinned.to_ascii_lowercase().starts_with(&pref.to_ascii_lowercase())
+            }
+            _ => false,
+        };
+        if !same_host || prev_port != next_port || fp_prefix_mismatch {
+            self.host_modal_pinned_cert = None;
+        }
+        self.host_modal_protocol = HostProtocol::Native;
+        if self.host_modal_edit_id.is_none() {
+            self.host_modal_audio = true;
+        }
+        let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
+            ent.update(cx, |s, cx| s.set_value(v, w, cx));
+        };
+        set(&self.host_modal_inputs.name, host.name.clone(), window, cx);
+        set(&self.host_modal_inputs.hostname, host.ip.clone(), window, cx);
+        set(&self.host_modal_inputs.port, next_port, window, cx);
+        if self.host_modal_edit_id.is_none() || !same_host {
+            set(&self.host_modal_inputs.password, String::new(), window, cx);
+        }
+        if self.host_modal_edit_id.is_some() && !same_host {
+            self.host_modal_require_new_password = true;
+        }
+        let placeholder =
+            if self.host_modal_edit_id.is_some() && !self.host_modal_require_new_password {
+                "Leave blank to keep saved access token"
+            } else {
+                NATIVE_TOKEN_PLACEHOLDER
+            };
+        self.host_modal_inputs
+            .password
+            .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        self.host_modal_inputs
+            .password
+            .update(cx, |s, cx| s.focus(window, cx));
+        let addr_display = format_host_port(&host.ip, host.port);
+        self.show_toast(
+            format!(
+                "Filled {} ({addr_display}) — paste Access Token to connect",
+                host.name
+            ),
+            "info",
+            cx,
+        );
+    }
+
+    pub fn open_new_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_host_discovery();
+        self.host_modal_edit_id = None;
+        self.host_modal_orig_hostname = None;
+        self.host_modal_require_new_password = false;
+        self.host_modal_error = None;
+        self.host_modal_pairing_error = None;
+        self.host_modal_pinned_cert = None;
+        self.discovered_hosts.clear();
+        self.host_discovery_completed = false;
         self.host_modal_protocol = HostProtocol::Native;
         self.host_modal_security = RdpSecurity::Any;
         self.host_modal_resize_method = ResizeMethod::DisplayUpdate;
@@ -2477,6 +2995,7 @@ impl VersyxDeskWorkbench {
         let set = |ent: &Entity<InputState>, v: &str, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v.to_string(), w, cx));
         };
+        set(&self.host_modal_inputs.pairing_uri, "", window, cx);
         set(&self.host_modal_inputs.name, "", window, cx);
         set(&self.host_modal_inputs.description, "", window, cx);
         set(&self.host_modal_inputs.hostname, "", window, cx);
@@ -2484,11 +3003,7 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.username, "", window, cx);
         set(&self.host_modal_inputs.password, "", window, cx);
         self.host_modal_inputs.password.update(cx, |s, cx| {
-            s.set_placeholder(
-                "VXD-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)",
-                window,
-                cx,
-            );
+            s.set_placeholder(NATIVE_TOKEN_PLACEHOLDER, window, cx);
         });
         set(&self.host_modal_inputs.domain, "", window, cx);
         set(&self.host_modal_inputs.width, "1280", window, cx);
@@ -2501,7 +3016,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_inputs
             .name
             .update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
+        self.trigger_host_discovery(cx);
     }
 
     pub fn open_edit_host_modal(
@@ -2513,8 +3028,15 @@ impl VersyxDeskWorkbench {
         let Some(h) = CONFIG_STORE.get_host(host_id) else {
             return;
         };
+        self.cancel_host_discovery();
         self.host_modal_edit_id = Some(h.id.clone());
+        self.host_modal_orig_hostname = Some(h.hostname.clone());
+        self.host_modal_require_new_password = false;
         self.host_modal_error = None;
+        self.host_modal_pairing_error = None;
+        self.host_modal_pinned_cert = h.pinned_cert_sha256.clone();
+        self.discovered_hosts.clear();
+        self.host_discovery_completed = false;
         self.host_modal_protocol = h.protocol;
         self.host_modal_security = h.security.unwrap_or(RdpSecurity::Any);
         self.host_modal_resize_method = h.resize_method.unwrap_or(ResizeMethod::DisplayUpdate);
@@ -2528,6 +3050,7 @@ impl VersyxDeskWorkbench {
         let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v, w, cx));
         };
+        set(&self.host_modal_inputs.pairing_uri, String::new(), window, cx);
         set(&self.host_modal_inputs.name, h.name, window, cx);
         set(
             &self.host_modal_inputs.description,
@@ -2622,9 +3145,17 @@ impl VersyxDeskWorkbench {
         } else {
             None
         };
+        let hostname_changed_on_edit = self
+            .host_modal_orig_hostname
+            .as_deref()
+            .is_some_and(|orig| !orig.trim().eq_ignore_ascii_case(&hostname));
         let password = {
             let p = get(&self.host_modal_inputs.password, cx);
-            if p.is_empty() && self.host_modal_edit_id.is_some() {
+            if p.is_empty()
+                && self.host_modal_edit_id.is_some()
+                && !self.host_modal_require_new_password
+                && !hostname_changed_on_edit
+            {
                 Some("__UNCHANGED__".to_string())
             } else if p.is_empty() {
                 None
@@ -2654,6 +3185,18 @@ impl VersyxDeskWorkbench {
             .ok()
             .map(|v| v.clamp(72, 288));
 
+        let pinned_cert_sha256 = if self.host_modal_protocol == HostProtocol::Native {
+            match &self.host_modal_pinned_cert {
+                Some(fp) => Some(fp.clone()),
+                None if self.host_modal_edit_id.is_some() => Some(String::new()),
+                None => None,
+            }
+        } else if self.host_modal_edit_id.is_some() {
+            Some(String::new())
+        } else {
+            None
+        };
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -2666,6 +3209,7 @@ impl VersyxDeskWorkbench {
             domain,
             security: Some(self.host_modal_security),
             ignore_cert: Some(self.host_modal_ignore_cert),
+            pinned_cert_sha256,
             width,
             height,
             dpi,
@@ -2679,7 +3223,7 @@ impl VersyxDeskWorkbench {
             tags: None,
         });
 
-        // Dispose any stale or protocol/port-changed sessions for the edited host cleanly via end_session
+        // Dispose any stale or protocol/port/TLS-pin-changed sessions for the edited host cleanly via end_session
         // (stops active agent runs, releases held keys, frees GPU textures, and deletes session).
         let stale_ids: Vec<String> = SESSION_MANAGER
             .list_sessions()
@@ -2692,6 +3236,7 @@ impl VersyxDeskWorkbench {
                         sess.host.protocol != saved.protocol
                             || sess.host.hostname != saved.hostname
                             || sess.host.port != saved.port
+                            || sess.host.pinned_cert_sha256 != saved.pinned_cert_sha256
                             || !ex.connected
                     })
                     .unwrap_or(false)
@@ -2718,8 +3263,7 @@ impl VersyxDeskWorkbench {
             self.sync_audio_player_active();
         }
 
-        self.host_modal_open = false;
-        self.host_modal_error = None;
+        self.reset_and_close_host_modal(window, cx);
         if self.active_session.is_some() {
             window.focus(&self.viewport_focus);
         }

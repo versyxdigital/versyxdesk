@@ -1,5 +1,9 @@
-use crate::state::VersyxDeskWorkbench;
+use crate::assets::VersyxIcon;
+use crate::state::{NATIVE_TOKEN_PLACEHOLDER, VersyxDeskWorkbench, format_host_port};
 use crate::theme;
+use versyxdesk_core::desktop::discovery::{
+    DiscoveredHost, DiscoverySource, format_short_fingerprint,
+};
 use versyxdesk_core::types::{HostProtocol, RdpSecurity};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -42,23 +46,13 @@ pub fn render_host_modal(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.host_modal_open = false;
-                    this.host_modal_error = None;
-                    if this.active_session.is_some() {
-                        window.focus(&this.viewport_focus);
-                    }
-                    cx.notify();
+                    this.close_host_modal(window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
-                    this.host_modal_open = false;
-                    this.host_modal_error = None;
-                    if this.active_session.is_some() {
-                        window.focus(&this.viewport_focus);
-                    }
-                    cx.notify();
+                    this.close_host_modal(window, cx);
                 }),
             )
             .child(
@@ -136,12 +130,7 @@ pub fn render_host_modal(
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_hover()))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.host_modal_open = false;
-                                        this.host_modal_error = None;
-                                        if this.active_session.is_some() {
-                                            window.focus(&this.viewport_focus);
-                                        }
-                                        cx.notify();
+                                        this.close_host_modal(window, cx);
                                     }))
                                     .child(
                                         Icon::new(IconName::Close)
@@ -230,35 +219,8 @@ pub fn render_host_modal(
                                                     )),
                                             ))
                                             .when(is_native, |col| {
-                                                col.child(
-                                                    div()
-                                                        .px(px(10.))
-                                                        .py(px(8.))
-                                                        .rounded(px(theme::RADIUS_SM))
-                                                        .bg(theme::signal_live_bg())
-                                                        .border_1()
-                                                        .border_color(theme::signal_live_border())
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .size(px(7.))
-                                                                .rounded_full()
-                                                                .bg(theme::signal_live()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .text_size(px(theme::TEXT_XS))
-                                                                .text_color(theme::signal_live_text())
-                                                                .child(
-                                                                    "Run VersyxDesk-Host.exe on the target Windows PC and paste its Access Token below. Streams at 60 FPS over TLS 1.3 with zero VNC/RDP setup.",
-                                                                ),
-                                                        ),
-                                                )
+                                                col.child(render_quick_pair_card(wb, cx))
+                                                    .child(render_nearby_hosts_card(wb, cx))
                                             })
                                             .child(
                                                 div()
@@ -558,12 +520,7 @@ pub fn render_host_modal(
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.host_modal_open = false;
-                                        this.host_modal_error = None;
-                                        if this.active_session.is_some() {
-                                            window.focus(&this.viewport_focus);
-                                        }
-                                        cx.notify();
+                                        this.close_host_modal(window, cx);
                                     }))
                                     .child("Cancel"),
                             )
@@ -666,6 +623,14 @@ fn protocol_pill(
                 .to_string();
             let proto_changed = this.host_modal_protocol != proto;
             this.host_modal_protocol = proto;
+            if proto != HostProtocol::Native {
+                this.host_modal_pairing_error = None;
+                this.cancel_host_discovery();
+                // Scrub any unapplied plaintext pairing token when leaving Native protocol.
+                this.host_modal_inputs
+                    .pairing_uri
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            }
             if this.host_modal_edit_id.is_none() && proto_changed {
                 this.host_modal_audio = proto == HostProtocol::Native;
             }
@@ -683,7 +648,7 @@ fn protocol_pill(
                     "Leave blank to keep saved password"
                 }
             } else if proto == HostProtocol::Native {
-                "VXD-XXXX-XXXX-XXXX-XXXX (from VersyxDesk-Host.exe)"
+                NATIVE_TOKEN_PLACEHOLDER
             } else {
                 "Password"
             };
@@ -734,4 +699,590 @@ fn security_pill(
             cx.notify();
         }))
         .child(label)
+}
+
+fn discovery_source_label(source: DiscoverySource) -> &'static str {
+    match source {
+        DiscoverySource::Lan => "LAN",
+        DiscoverySource::Tailscale => "Tailscale",
+    }
+}
+
+fn discovered_host_subtitle(host: &DiscoveredHost) -> String {
+    let mut parts = vec![format_host_port(&host.ip, host.port)];
+    let trimmed = host.hostname.trim().trim_end_matches('.');
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case(&host.name)
+        && !trimmed.eq_ignore_ascii_case(&host.ip)
+    {
+        parts.push(trimmed.to_string());
+    }
+    if let Some(ref ver) = host.host_version {
+        let clean = ver.trim().trim_start_matches(['v', 'V']);
+        if !clean.is_empty() {
+            parts.push(format!("v{clean}"));
+        }
+    }
+    parts.join(" · ")
+}
+
+fn render_quick_pair_card(
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let pinned_short = wb
+        .host_modal_pinned_cert
+        .as_deref()
+        .and_then(format_short_fingerprint);
+
+    div()
+        .w_full()
+        .min_w_0()
+        .p(px(10.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            Icon::new(VersyxIcon::Link2)
+                                .size(px(13.))
+                                .flex_none()
+                                .text_color(theme::signal_live_text()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("Quick Pair (versyxdesk://)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_dim())
+                        .child("Copy link from Host Card"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(theme::styled_input(&wb.host_modal_inputs.pairing_uri)),
+                )
+                .child(
+                    div()
+                        .id("hm-paste-pairing")
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(9.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::btn_elevated_bg())
+                        .border_1()
+                        .border_color(theme::border_hairline())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::btn_elevated_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.paste_pairing_link_from_clipboard(window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Copy)
+                                .size(px(12.))
+                                .text_color(theme::text_secondary()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("Paste Link"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("hm-apply-pairing")
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::btn_primary_bg())
+                        .border_1()
+                        .border_color(theme::btn_primary_border())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::btn_primary_hover())
+                                .border_color(theme::btn_primary_border_hover())
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let raw = this
+                                .host_modal_inputs
+                                .pairing_uri
+                                .read(cx)
+                                .value()
+                                .to_string();
+                            this.apply_pairing_uri_str(&raw, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
+                                .child("Apply"),
+                        ),
+                ),
+        )
+        .when_some(wb.host_modal_pairing_error.as_ref(), |card, err| {
+            card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::rose_bg())
+                    .border_1()
+                    .border_color(theme::rose_border())
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(theme::rose_200())
+                    .child(err.clone()),
+            )
+        })
+        .when_some(pinned_short, |card, fp_short| {
+            card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::signal_live_bg())
+                    .border_1()
+                    .border_color(theme::signal_live_border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::CircleCheck)
+                                    .size(px(12.))
+                                    .flex_none()
+                                    .text_color(theme::signal_live_text()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::signal_live_text())
+                                    .child("TLS Pinned"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_secondary())
+                                    .child(fp_short),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("hm-clear-tls-pin")
+                            .flex_none()
+                            .p(px(2.))
+                            .rounded(px(theme::RADIUS_XS))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_host_modal_pinned_cert(cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Close)
+                                    .size(px(11.))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    ),
+            )
+        })
+}
+
+fn render_nearby_hosts_card(
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let scanning = wb.host_discovery_scanning;
+    let hosts = &wb.discovered_hosts;
+
+    div()
+        .w_full()
+        .min_w_0()
+        .p(px(10.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if !hosts.is_empty() {
+                                    theme::signal_live()
+                                } else {
+                                    theme::text_dim()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("Nearby Hosts (LAN & Tailscale)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("hm-scan-nearby")
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_pill())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .when(!scanning, |btn| {
+                            btn.cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_host_discovery(cx);
+                                }))
+                        })
+                        .child(
+                            Icon::new(VersyxIcon::RefreshCw)
+                                .size(px(11.))
+                                .text_color(if scanning {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::text_muted()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if scanning {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(if scanning { "Scanning…" } else { "Scan" }),
+                        ),
+                ),
+        )
+        .when(scanning && hosts.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::bg_input())
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(theme::text_muted())
+                    .child("Scanning local network (mDNS) and Tailscale peers…"),
+            )
+        })
+        .when(!scanning && hosts.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(theme::text_dim())
+                    .child(if wb.host_discovery_completed {
+                        "No nearby LAN or Tailscale hosts detected — click Scan to retry or paste a pairing link above."
+                    } else {
+                        "Click Scan to discover LAN mDNS and Tailscale hosts running VersyxDesk Host."
+                    }),
+            )
+        })
+        .when(!hosts.is_empty(), |card| {
+            let needs_scroll = hosts.len() > 3;
+            let list_inner = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(hosts.iter().enumerate().map(|(ix, host)| {
+                    let host_click = host.clone();
+                    let subtitle = discovered_host_subtitle(host);
+                    let source_lbl = discovery_source_label(host.source);
+                    let is_ready = host.host_ready;
+                    let is_online = host.online;
+                    div()
+                        .id(("hm-disc-host", ix))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_input())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::bg_card_hover())
+                                .border_color(theme::border_hairline())
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_discovered_host(host_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(if is_ready {
+                                            theme::signal_live()
+                                        } else if is_online {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::text_dim()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if is_online {
+                                                    theme::text_primary()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(host.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_dim())
+                                                .child(subtitle),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .px(px(5.))
+                                        .py(px(1.5))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(theme::bg_pill())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_secondary())
+                                        .child(source_lbl),
+                                )
+                                .when(is_ready, |r| {
+                                    r.child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .px(px(5.))
+                                            .py(px(1.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::signal_live_bg())
+                                            .border_1()
+                                            .border_color(theme::signal_live_border())
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::signal_live_text())
+                                            .child("Ready"),
+                                    )
+                                })
+                                .when(!is_ready && !is_online, |r| {
+                                    r.child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .px(px(5.))
+                                            .py(px(1.5))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(theme::bg_pill())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child("Offline"),
+                                    )
+                                }),
+                        )
+                }));
+
+            // Cap list height to ~168px inside a Flex wrapper when > 3 peers are discovered so the
+            // core form fields stay visible on 1080p screens without being pushed below the fold.
+            if needs_scroll {
+                card.child(
+                    div()
+                        .w_full()
+                        .h(px(168.))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("hm-disc-scroll")
+                                .size_full()
+                                .overflow_y_scrollbar()
+                                .child(list_inner),
+                        ),
+                )
+            } else {
+                card.child(list_inner)
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discovered_host_subtitle, discovery_source_label};
+    use versyxdesk_core::desktop::discovery::{DiscoveredHost, DiscoverySource};
+
+    #[test]
+    fn discovered_host_labels_and_subtitles_format_cleanly() {
+        assert_eq!(discovery_source_label(DiscoverySource::Lan), "LAN");
+        assert_eq!(discovery_source_label(DiscoverySource::Tailscale), "Tailscale");
+
+        let lan = DiscoveredHost {
+            name: "STUDIO-PC".into(),
+            ip: "192.0.2.25".into(),
+            port: 4685,
+            source: DiscoverySource::Lan,
+            hostname: "STUDIO-PC".into(),
+            host_version: Some("V0.1.10".into()),
+            cert_fp_prefix: Some("aabbccddeeff0011".into()),
+            online: true,
+            host_ready: true,
+        };
+        assert_eq!(discovered_host_subtitle(&lan), "192.0.2.25:4685 · v0.1.10");
+
+        let ts = DiscoveredHost {
+            name: "lab-win11".into(),
+            ip: "100.64.0.12".into(),
+            port: 4685,
+            source: DiscoverySource::Tailscale,
+            hostname: "lab-win11.tailnet.ts.net.".into(),
+            host_version: Some("v".into()),
+            cert_fp_prefix: None,
+            online: true,
+            host_ready: false,
+        };
+        assert_eq!(
+            discovered_host_subtitle(&ts),
+            "100.64.0.12:4685 · lab-win11.tailnet.ts.net"
+        );
+
+        let ts_v6 = DiscoveredHost {
+            name: "v6-peer".into(),
+            ip: "fd7a:115c:a1e0::12".into(),
+            port: 4685,
+            source: DiscoverySource::Tailscale,
+            hostname: "v6-peer".into(),
+            host_version: None,
+            cert_fp_prefix: None,
+            online: false,
+            host_ready: false,
+        };
+        assert_eq!(
+            discovered_host_subtitle(&ts_v6),
+            "[fd7a:115c:a1e0::12]:4685"
+        );
+    }
 }

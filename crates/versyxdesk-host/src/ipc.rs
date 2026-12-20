@@ -25,6 +25,8 @@ pub enum PermissionKind {
     Files,
     Audio,
     UiAutomation,
+    RemoteUpdate,
+    Discovery,
     PauseScreen,
 }
 
@@ -58,6 +60,14 @@ pub struct HostSnapshot {
     pub allow_audio: bool,
     #[serde(default = "default_true")]
     pub allow_ui_automation: bool,
+    #[serde(default)]
+    pub allow_remote_update: bool,
+    #[serde(default = "default_true")]
+    pub allow_discovery: bool,
+    #[serde(default)]
+    pub remote_update_eligible: bool,
+    #[serde(default)]
+    pub listen_is_loopback: bool,
     pub pause_screen: bool,
     pub running_as_service: bool,
     pub active_desktop: String,
@@ -86,7 +96,7 @@ impl HostSnapshot {
         Self {
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             host_name: shared.host_name.clone(),
-            connect_ip: shared.connect_ip.clone(),
+            connect_ip: shared.current_connect_ip(),
             listen_port: shared.listen_port,
             cert_fp: shared.cert_fp.clone(),
             access_token: shared.current_token(),
@@ -99,6 +109,10 @@ impl HostSnapshot {
             allow_files: shared.allow_files.load(Ordering::Relaxed),
             allow_audio: shared.allow_audio.load(Ordering::Relaxed),
             allow_ui_automation: shared.allow_ui_automation.load(Ordering::Relaxed),
+            allow_remote_update: shared.allow_remote_update.load(Ordering::Relaxed),
+            allow_discovery: shared.allow_discovery.load(Ordering::Relaxed),
+            remote_update_eligible: shared.remote_update_eligible,
+            listen_is_loopback: shared.listen_addr.ip().is_loopback(),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
             running_as_service: shared.running_as_service,
             active_desktop,
@@ -107,7 +121,26 @@ impl HostSnapshot {
     }
 
     pub fn connect_address(&self) -> String {
-        format!("{}:{}", self.connect_ip, self.listen_port)
+        if self.connect_ip.contains(':') && !self.connect_ip.starts_with('[') {
+            format!("[{}]:{}", self.connect_ip, self.listen_port)
+        } else {
+            format!("{}:{}", self.connect_ip, self.listen_port)
+        }
+    }
+
+    /// Formats a full 1-click `versyxdesk://pair?...` link containing the host address, port,
+    /// display name, current Access Token, and pinned TLS SHA-256 certificate fingerprint.
+    pub fn pairing_uri(&self) -> Result<String, String> {
+        use versyxdesk_core::desktop::discovery::{
+            PairingUri, format_pairing_uri, normalize_cert_fingerprint_hex,
+        };
+        format_pairing_uri(&PairingUri {
+            host: self.connect_ip.clone(),
+            port: self.listen_port,
+            name: Some(self.host_name.clone()),
+            token: Some(self.access_token.clone()),
+            fingerprint: normalize_cert_fingerprint_hex(&self.cert_fp),
+        })
     }
 }
 
@@ -187,6 +220,8 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::Files => shared.set_allow_files(value),
                 PermissionKind::Audio => shared.set_allow_audio(value),
                 PermissionKind::UiAutomation => shared.set_allow_ui_automation(value),
+                PermissionKind::RemoteUpdate => shared.set_allow_remote_update(value),
+                PermissionKind::Discovery => shared.set_allow_discovery(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -1358,6 +1393,22 @@ mod tests {
             legacy.allow_ui_automation,
             "legacy snapshot without allowUiAutomation must default to true"
         );
+        assert!(
+            !legacy.allow_remote_update,
+            "legacy snapshot without allowRemoteUpdate must default to false (opt-in)"
+        );
+        assert!(
+            legacy.allow_discovery,
+            "legacy snapshot without allowDiscovery must default to true"
+        );
+        assert!(
+            !legacy.remote_update_eligible,
+            "legacy snapshot without remoteUpdateEligible must default to false"
+        );
+        assert!(
+            !legacy.listen_is_loopback,
+            "legacy snapshot without listenIsLoopback must default to false"
+        );
 
         // Modern payload with `hostVersion`, `allowAudio: false`, and `allowUiAutomation: false` round-trips cleanly.
         let mut modern = legacy;
@@ -1426,6 +1477,62 @@ mod tests {
             IpcResponse::State { snapshot, .. } => {
                 assert!(snapshot.allow_ui_automation);
                 assert!(shared.allow_ui_automation.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_ipc_request_toggles_remote_update_discovery_and_builds_pairing_uri() {
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.cert_fp = vec!["AB"; 32].join(":");
+        let snap0 = HostSnapshot::from_shared(&fixture);
+        assert!(!snap0.allow_remote_update);
+        assert!(snap0.allow_discovery);
+
+        let uri = snap0.pairing_uri().expect("format pairing uri");
+        let parsed = versyxdesk_core::desktop::discovery::parse_pairing_uri(&uri)
+            .expect("parse host snapshot pairing uri");
+        assert_eq!(parsed.host, "192.0.2.10");
+        assert_eq!(parsed.port, 14685);
+        assert_eq!(parsed.name.as_deref(), Some("TEST-HOST"));
+        assert_eq!(parsed.token.as_deref(), Some("VXD-DEMO-1111-2222-3333"));
+        assert_eq!(parsed.fingerprint.as_deref(), Some("ab".repeat(32).as_str()));
+
+        // IPv6 connect_ip round-trips cleanly through pairing_uri() and bracketed connect_address()
+        let mut ipv6_snap = snap0.clone();
+        ipv6_snap.connect_ip = "2001:db8::42".to_string();
+        assert_eq!(ipv6_snap.connect_address(), "[2001:db8::42]:14685");
+        let v6_uri = ipv6_snap.pairing_uri().expect("format IPv6 pairing uri");
+        let parsed_v6 = versyxdesk_core::desktop::discovery::parse_pairing_uri(&v6_uri)
+            .expect("parse IPv6 pairing uri");
+        assert_eq!(parsed_v6.host, "2001:db8::42");
+        assert_eq!(parsed_v6.port, 14685);
+
+        match dispatch_ipc_request(
+            &fixture,
+            IpcRequest::SetPermission {
+                kind: PermissionKind::RemoteUpdate,
+                value: true,
+            },
+        ) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(snapshot.allow_remote_update);
+                assert!(fixture.allow_remote_update.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
+        }
+
+        match dispatch_ipc_request(
+            &fixture,
+            IpcRequest::SetPermission {
+                kind: PermissionKind::Discovery,
+                value: false,
+            },
+        ) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(!snapshot.allow_discovery);
+                assert!(!fixture.allow_discovery.load(Ordering::Acquire));
             }
             other => panic!("expected State response, got {other:?}"),
         }

@@ -1,11 +1,11 @@
 use crate::desktop::native_proto::{
-    ClientAuthPayload, FrameDecodeScratch, HostTelemetryPayload, MAX_NATIVE_FB_HEIGHT,
-    MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT,
-    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeMessage,
-    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
-    compute_client_auth_hmac, read_native_message_or_eof_with_size,
-    read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
-    write_native_message,
+    ClientAuthPayload, FrameDecodeScratch, HostInstallMode, HostTelemetryPayload,
+    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES,
+    MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    NativeClipboardImage, NativeMessage, apply_frame_update_to_rgba_with_scratch,
+    build_client_tls_config, cert_sha256_bytes, compute_client_auth_hmac,
+    read_native_message_or_eof_with_size, read_native_message_with_limit, verify_server_auth_hmac,
+    write_clipboard_image_set, write_native_message,
 };
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
@@ -105,6 +105,14 @@ fn normalize_host_version(raw: &str) -> Option<String> {
     }
 }
 
+fn normalize_host_install_mode(raw: Option<&str>) -> Option<HostInstallMode> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("service") => Some(HostInstallMode::Service),
+        Some("standalone") => Some(HostInstallMode::Standalone),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DirectNativeEvent {
     Ready {
@@ -120,6 +128,9 @@ pub enum DirectNativeEvent {
         telemetry_supported: bool,
         ui_automation_supported: bool,
         ui_automation_allowed: bool,
+        remote_update_supported: bool,
+        remote_update_allowed: bool,
+        host_install_mode: Option<HostInstallMode>,
     },
     Frame(Arc<RgbaFrame>),
     MonitorsChanged {
@@ -131,6 +142,7 @@ pub enum DirectNativeEvent {
     Clipboard(String),
     ClipboardImage(NativeClipboardImage),
     Telemetry(SessionTelemetry),
+    HostUpdateStatus(HostUpdateStatusPayload),
     FileTransferAck {
         filename: String,
         ok: bool,
@@ -169,6 +181,7 @@ enum NativeOutbound {
     },
     SetAudio(bool),
     UiTreeRequest(UiTreeRequestPayload),
+    HostUpdateRequest(HostUpdateRequestPayload),
     Close,
 }
 
@@ -195,6 +208,7 @@ pub struct DirectNativeHandle {
     tx: mpsc::UnboundedSender<NativeOutbound>,
     shutdown_tx: watch::Sender<bool>,
     ui_automation_supported: Arc<AtomicBool>,
+    remote_update_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
 }
@@ -292,6 +306,21 @@ impl DirectNativeHandle {
         }
     }
 
+    /// Requests a pinned official GitHub Release self-update on the remote host (`0x2A`).
+    /// Never transmits `0x2A` to legacy `<= v0.1.9` hosts that did not advertise capability.
+    pub fn request_host_update(&self, target_version: Option<String>) -> Result<(), String> {
+        if !self.remote_update_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support 1-click remote updates (upgrade VersyxDesk-Host to v0.1.10+)."
+                    .into(),
+            );
+        }
+        let validated = HostUpdateRequestPayload { target_version }.validated()?;
+        self.tx
+            .send(NativeOutbound::HostUpdateRequest(validated))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -314,10 +343,12 @@ pub fn connect_direct_native_with_audio(
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ui_automation_supported = Arc::new(AtomicBool::new(false));
+    let remote_update_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
 
     let loop_ui_supported = ui_automation_supported.clone();
+    let loop_remote_update_supported = remote_update_supported.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     tokio::spawn(async move {
         if let Err(err) = run_direct_native_loop(
@@ -328,14 +359,16 @@ pub fn connect_direct_native_with_audio(
             out_rx,
             shutdown_rx,
             loop_ui_supported.clone(),
+            loop_remote_update_supported.clone(),
             loop_pending_ui.clone(),
         )
         .await
         {
             let _ = ev_tx.send(DirectNativeEvent::Error(err)).await;
         }
-        // Mark UI Automation unsupported and wake any in-flight UI queries immediately on disconnect.
+        // Mark negotiated capabilities unsupported and wake any in-flight UI queries immediately on disconnect.
         loop_ui_supported.store(false, Ordering::Release);
+        loop_remote_update_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -348,6 +381,7 @@ pub fn connect_direct_native_with_audio(
             tx: out_tx,
             shutdown_tx,
             ui_automation_supported,
+            remote_update_supported,
             next_ui_req_id,
             pending_ui_reqs,
         },
@@ -364,6 +398,7 @@ async fn run_direct_native_loop(
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut shutdown_rx: watch::Receiver<bool>,
     ui_automation_supported_flag: Arc<AtomicBool>,
+    remote_update_supported_flag: Arc<AtomicBool>,
     pending_ui_reqs: PendingUiReqMap,
 ) -> Result<(), String> {
     let port = if host.port == 0 {
@@ -371,7 +406,16 @@ async fn run_direct_native_loop(
     } else {
         host.port
     };
-    let addr = format!("{}:{}", host.hostname, port);
+    let clean_host = host
+        .hostname
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.hostname.trim());
+    let addr = match clean_host.parse::<IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{clean_host}:{port}"),
+    };
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
         .await
         .map_err(|_| format!("Timed out connecting to VersyxDesk Native host at {addr}"))?
@@ -380,10 +424,10 @@ async fn run_direct_native_loop(
 
     let tls_cfg = build_client_tls_config();
     let connector = TlsConnector::from(tls_cfg);
-    let server_name = if let Ok(ip) = host.hostname.parse::<IpAddr>() {
+    let server_name = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         ServerName::IpAddress(ip.into())
     } else {
-        ServerName::try_from(host.hostname.clone())
+        ServerName::try_from(clean_host.to_string())
             .unwrap_or_else(|_| ServerName::try_from("versyxdesk.local".to_string()).unwrap())
     };
 
@@ -395,7 +439,7 @@ async fn run_direct_native_loop(
     .map_err(|_| format!("TLS handshake timed out with {addr}"))?
     .map_err(|e| format!("TLS handshake failed with {addr}: {e}"))?;
 
-    // Extract exact negotiated TLS server certificate SHA-256 for channel-bound mutual auth
+    // Extract exact negotiated TLS server certificate SHA-256 for pinning & channel-bound mutual auth
     let server_cert_sha256 = {
         let (_, tls_conn) = tls_stream.get_ref();
         let leaf = tls_conn
@@ -404,6 +448,13 @@ async fn run_direct_native_loop(
             .ok_or_else(|| "VersyxDesk Native host presented no TLS certificate".to_string())?;
         cert_sha256_bytes(leaf.as_ref())
     };
+
+    // Enforce pre-auth TLS certificate pinning (e.g. from versyxdesk:// pairing URI) BEFORE sending ClientAuth.
+    if let Some(ref pinned) = host.pinned_cert_sha256
+        && !pinned.trim().is_empty()
+    {
+        crate::desktop::discovery::verify_pinned_cert_sha256(pinned, &server_cert_sha256)?;
+    }
 
     let (raw_reader, mut writer) = tokio::io::split(tls_stream);
     let mut reader = BufReader::with_capacity(64 * 1024, raw_reader);
@@ -453,6 +504,7 @@ async fn run_direct_native_loop(
             clipboard_image_capable: true,
             telemetry_capable: true,
             ui_automation_capable: true,
+            remote_update_capable: true,
         }),
     )
     .await?;
@@ -499,7 +551,11 @@ async fn run_direct_native_loop(
     let host_telemetry_supported = auth.telemetry_supported;
     let host_ui_automation_supported = auth.ui_automation_supported;
     let host_ui_automation_allowed = auth.ui_automation_supported && auth.ui_automation_allowed;
+    let host_remote_update_supported = auth.remote_update_supported;
+    let host_remote_update_allowed = auth.remote_update_supported && auth.remote_update_allowed;
+    let host_install_mode = normalize_host_install_mode(auth.host_install_mode.as_deref());
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
+    remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -557,6 +613,9 @@ async fn run_direct_native_loop(
             telemetry_supported: host_telemetry_supported,
             ui_automation_supported: host_ui_automation_supported,
             ui_automation_allowed: host_ui_automation_allowed,
+            remote_update_supported: host_remote_update_supported,
+            remote_update_allowed: host_remote_update_allowed,
+            host_install_mode,
         })
         .await;
 
@@ -635,6 +694,13 @@ async fn run_direct_native_loop(
                                     continue;
                                 }
                                 NativeMessage::UiTreeRequest(req)
+                            }
+                            NativeOutbound::HostUpdateRequest(req) => {
+                                // Never send 0x2A HostUpdateRequest to legacy <= v0.1.9 hosts.
+                                if !host_remote_update_supported {
+                                    continue;
+                                }
+                                NativeMessage::HostUpdateRequest(req)
                             }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
@@ -810,6 +876,13 @@ async fn run_direct_native_loop(
                         if let Some(tx) = tx {
                             let _ = tx.send(resp.sanitized());
                         }
+                    }
+                }
+                NativeMessage::HostUpdateStatus(status) => {
+                    if host_remote_update_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::HostUpdateStatus(status.sanitized()))
+                            .await;
                     }
                 }
                 NativeMessage::Pong(echo_us) => {

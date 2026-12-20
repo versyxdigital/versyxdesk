@@ -99,6 +99,103 @@ pub fn format_update_service_args(
     ))
 }
 
+/// Owned handle to a detached `--update-service` child process spawned via
+/// [`spawn_detached_service_updater`]. Dropping without awaiting cleanly closes the Win32 handle
+/// without terminating the child; calling [`wait_for_exit`] blocks until the helper exits and
+/// returns its Windows exit code so the caller can detect pre-stop failures and release its
+/// single-flight update lock.
+pub struct DetachedUpdaterProcess {
+    #[cfg(target_os = "windows")]
+    raw_handle: usize,
+}
+
+impl DetachedUpdaterProcess {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn from_raw(handle: windows::Win32::Foundation::HANDLE) -> Self {
+        Self {
+            raw_handle: handle.0 as usize,
+        }
+    }
+
+    /// Waits until the detached `--update-service` helper exits and returns its Windows exit code.
+    /// Must only be called on a blocking worker thread (e.g., `tokio::task::spawn_blocking`).
+    pub fn wait_for_exit(mut self) -> Result<u32, String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, INFINITE, WaitForSingleObject,
+            };
+
+            let raw = std::mem::take(&mut self.raw_handle);
+            if raw == 0 {
+                return Err("Detached updater handle was already closed".into());
+            }
+            let h = HANDLE(raw as *mut c_void);
+            let wait_res = unsafe { WaitForSingleObject(h, INFINITE) };
+            let mut exit_code: u32 = 1;
+            let code_ok = if wait_res == WAIT_OBJECT_0 {
+                unsafe { GetExitCodeProcess(h, &mut exit_code) }.is_ok()
+            } else {
+                false
+            };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            if wait_res != WAIT_OBJECT_0 {
+                return Err(format!(
+                    "WaitForSingleObject on detached updater returned {wait_res:?}"
+                ));
+            }
+            if !code_ok {
+                return Err("Failed reading detached updater exit code".into());
+            }
+            Ok(exit_code)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("Detached Windows Service updates are only supported on Windows.".into())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DetachedUpdaterProcess {
+    fn drop(&mut self) {
+        if self.raw_handle != 0 {
+            let h = windows::Win32::Foundation::HANDLE(self.raw_handle as *mut std::ffi::c_void);
+            self.raw_handle = 0;
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Spawns a detached, Job-Object-broken-away `VersyxDesk-Host.exe --update-service ...` child
+/// process from inside the `NT AUTHORITY\SYSTEM` session worker so that stopping `VersyxDeskHost`
+/// mid-swap closes the supervisor Job Object without killing the updater.
+pub fn spawn_detached_service_updater(
+    version: &str,
+    staged_path: &Path,
+    expected_sha256: &str,
+) -> Result<DetachedUpdaterProcess, String> {
+    let args = format_update_service_args(version, staged_path, expected_sha256)?;
+    #[cfg(target_os = "windows")]
+    {
+        if !is_elevated_admin() {
+            return Err("SYSTEM or Administrator privileges are required to spawn the service updater.".into());
+        }
+        win_scm::spawn_detached_updater(&args)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = args;
+        Err("Detached Windows Service updates are only supported on Windows.".into())
+    }
+}
+
 pub(crate) fn quote_windows_shell_path(path: &Path) -> String {
     let normalized = crate::tray::normalize_shell_path(path);
     let mut cleaned = normalized
@@ -658,30 +755,33 @@ pub fn launch_elevated_self_sync(args: String) -> Result<(), ElevatedLaunchError
 #[cfg(target_os = "windows")]
 mod win_scm {
     use super::{
-        SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, SERVICE_VERSION_FILE,
-        ServiceState, ServiceUpdateError, ServiceUpdateRequest, quote_windows_shell_path,
-        read_recorded_service_version, resolve_known_folder, restrict_service_data_dir,
-        service_data_dir, service_install_exe_path, update_exit,
+        DetachedUpdaterProcess, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME,
+        SERVICE_VERSION_FILE, ServiceState, ServiceUpdateError, ServiceUpdateRequest,
+        quote_windows_shell_path, read_recorded_service_version, resolve_known_folder,
+        restrict_service_data_dir, service_data_dir, service_install_exe_path, update_exit,
         validate_service_update_request_flags, validate_service_update_version,
     };
     use versyxdesk_core::updater::{self, SemVer, UpdateCheckOutcome, UpdateTarget};
     use std::ffi::c_void;
     use std::fs;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+    };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
         SE_PRIVILEGE_ENABLED, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES,
         TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TokenPrimary, TokenSessionId,
     };
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
@@ -703,9 +803,9 @@ mod win_scm {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess,
-        OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
-        WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateProcessAsUserW, CreateProcessW,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION,
+        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR, w};
 
@@ -823,38 +923,73 @@ mod win_scm {
             .join("netsh.exe")
     }
 
+    const FIREWALL_RULE_TCP_NAME: &str = "VersyxDesk Native Host (Service)";
+    const FIREWALL_RULE_MDNS_NAME: &str = "VersyxDesk Native Host mDNS (Service)";
+
+    fn remove_firewall_rules() {
+        let netsh = resolve_system_netsh_path();
+        if !netsh.is_file() {
+            return;
+        }
+        for rule_name in [FIREWALL_RULE_TCP_NAME, FIREWALL_RULE_MDNS_NAME] {
+            let name_arg = format!("name={rule_name}");
+            let _ = std::process::Command::new(&netsh)
+                .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+                .creation_flags(CREATE_NO_WINDOW_U32)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
     fn ensure_firewall_rule(installed_exe: &Path, port: u16) {
         let netsh = resolve_system_netsh_path();
         if !netsh.is_file() {
             return;
         }
+        remove_firewall_rules();
+
         let exe_str = installed_exe.to_string_lossy().to_string();
         let port_arg = format!("localport={port}");
-        let _ = std::process::Command::new(&netsh)
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                "name=VersyxDesk Native Host (Service)",
-            ])
-            .creation_flags(CREATE_NO_WINDOW_U32)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-
         let program_arg = format!("program={exe_str}");
+        let tcp_name_arg = format!("name={FIREWALL_RULE_TCP_NAME}");
         let _ = std::process::Command::new(&netsh)
             .args([
                 "advfirewall",
                 "firewall",
                 "add",
                 "rule",
-                "name=VersyxDesk Native Host (Service)",
+                &tcp_name_arg,
                 "dir=in",
                 "action=allow",
                 "protocol=TCP",
                 &port_arg,
+                "profile=private",
+                &program_arg,
+            ])
+            .creation_flags(CREATE_NO_WINDOW_U32)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        // Companion Private-profile inbound rule for LAN mDNS discovery (`_versyxdesk._tcp.local.`)
+        // so non-interactive SYSTEM services can reply to LAN discovery queries on UDP 5353.
+        let mdns_name_arg = format!("name={FIREWALL_RULE_MDNS_NAME}");
+        let mdns_port_arg = format!(
+            "localport={}",
+            versyxdesk_core::desktop::discovery::MDNS_PORT
+        );
+        let _ = std::process::Command::new(&netsh)
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &mdns_name_arg,
+                "dir=in",
+                "action=allow",
+                "protocol=UDP",
+                &mdns_port_arg,
                 "profile=private",
                 &program_arg,
             ])
@@ -1474,13 +1609,15 @@ mod win_scm {
             ));
         }
 
-        // Phase 4: Record installed version, re-lock `%ProgramData%`, prune staging & `.old`.
+        // Phase 4: Record installed version, refresh firewall rules (including Private mDNS UDP 5353),
+        // re-lock `%ProgramData%`, prune staging & `.old`.
         if let Err(err) = write_installed_service_version(&data_dir, &target_ver.to_string()) {
             append_service_log(
                 &data_dir,
                 &format!("Warning: failed recording service-version: {err}"),
             );
         }
+        ensure_firewall_rule(&install_exe, read_configured_port(&data_dir));
         updater::prune_stale_staging_dirs(&data_dir, true, &target_ver.to_string());
         if let Err(err) = restrict_service_data_dir(&data_dir) {
             append_service_log(
@@ -1498,6 +1635,59 @@ mod win_scm {
             "VersyxDeskHost SYSTEM service updated to v{target_ver} and running ({}).",
             install_exe.display()
         ))
+    }
+
+    pub fn spawn_detached_updater(args: &str) -> Result<DetachedUpdaterProcess, String> {
+        let install_exe = service_install_exe_path();
+        let exe = if install_exe.is_file() {
+            install_exe
+        } else {
+            std::env::current_exe()
+                .map_err(|e| format!("Failed resolving host executable path: {e}"))?
+        };
+        let exe = crate::tray::normalize_shell_path(&exe);
+        updater::reject_ancestors_reparse_points(&exe)?;
+        updater::reject_symlink_or_reparse_point(&exe)?;
+
+        let app_w: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let cmdline = format!("{} {args}", quote_windows_shell_path(&exe));
+        let mut cmd_w = to_wide_null(&cmdline);
+
+        unsafe {
+            let si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+            let flags = CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW;
+            let res = CreateProcessW(
+                PCWSTR(app_w.as_ptr()),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            );
+            match res {
+                Ok(()) => {
+                    let _ = CloseHandle(pi.hThread);
+                    Ok(DetachedUpdaterProcess::from_raw(pi.hProcess))
+                }
+                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => Err(
+                    "Cannot detach service updater from the active Job Object. Upgrade once from the Host Card so the breakaway-capable service supervisor is running."
+                        .to_string(),
+                ),
+                Err(err) => Err(format!("Failed spawning detached service updater: {err}")),
+            }
+        }
     }
 
     pub fn start_existing() -> anyhow::Result<String> {
@@ -1565,6 +1755,7 @@ mod win_scm {
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
             del.map_err(|e| anyhow::anyhow!("DeleteService failed: {e}"))?;
+            remove_firewall_rules();
             Ok("VersyxDeskHost service uninstalled (config preserved in C:\\ProgramData\\VersyxDesk-Host).".into())
         }
     }
@@ -1780,11 +1971,13 @@ mod win_scm {
                 return None;
             }
 
-            // Create a Job Object with KILL_ON_JOB_CLOSE so the worker never outlives the service.
+            // Create a Job Object with KILL_ON_JOB_CLOSE so the worker never outlives the service,
+            // plus BREAKAWAY_OK so a verified remote self-update can spawn `--update-service` detached.
             let job = CreateJobObjectW(None, PCWSTR::null()).unwrap_or(HANDLE::default());
             if !job.is_invalid() {
                 let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                limits.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
                 let _ = SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,

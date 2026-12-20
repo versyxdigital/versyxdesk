@@ -386,6 +386,7 @@ enum CopiedField {
     Address,
     Token,
     Fingerprint,
+    PairingLink,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -544,13 +545,22 @@ impl HostCardView {
         })
         .detach();
 
-        // Task 2 (Local Mode): Event-driven in-process host state watcher
+        // Task 2 (Local Mode): Event-driven in-process host state watcher.
+        // Pin & `.enable()` `ui_notify.notified()` BEFORE checking `restart_exit_requested` so a
+        // standalone remote self-update signaling shutdown while `sync_local_state` runs can NEVER
+        // be missed as a lost wakeup.
         if let HostBackend::Local(ref shared) = backend {
             let weak_ev = cx.entity().downgrade();
             let ui_notify = shared.ui_notify.clone();
+            let shared_ev = shared.clone();
             cx.spawn(async move |_, cx| {
                 loop {
-                    ui_notify.notified().await;
+                    let notified = ui_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !shared_ev.restart_exit_requested.load(Ordering::Acquire) {
+                        notified.await;
+                    }
                     if weak_ev
                         .update(cx, |this, cx| this.sync_local_state(cx))
                         .is_err()
@@ -750,6 +760,22 @@ impl HostCardView {
         self.show_toast(format!("Copied {label}"), false, cx);
     }
 
+    fn copy_pairing_link(&mut self, cx: &mut Context<Self>) {
+        match self.snapshot.pairing_uri() {
+            Ok(uri) => {
+                self.copy_field(
+                    CopiedField::PairingLink,
+                    uri,
+                    "pairing link (includes token & TLS pin)",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(format!("Could not build pairing link: {err}"), true, cx);
+            }
+        }
+    }
+
     fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.hidden_in_tray.store(true, Ordering::SeqCst);
@@ -879,6 +905,12 @@ impl HostCardView {
 
     fn sync_local_state(&mut self, cx: &mut Context<Self>) {
         if let HostBackend::Local(ref shared) = self.backend {
+            if shared.restart_exit_requested.load(Ordering::Acquire) {
+                self.quitting.store(true, Ordering::SeqCst);
+                self.tray.shutdown();
+                cx.quit();
+                return;
+            }
             let snap = HostSnapshot::from_shared(shared);
             self.apply_snapshot(snap, cx);
         }
@@ -937,13 +969,16 @@ impl HostCardView {
                     }
                 }
                 Ok(IpcResponse::Error { message }) => {
+                    this.open_menu = None;
                     this.show_toast(message, true, cx);
                 }
                 Ok(IpcResponse::Log { .. }) => {
+                    this.open_menu = None;
                     this.show_toast("Unexpected service response", true, cx);
                 }
                 Err(err) => {
                     this.backend = HostBackend::RemoteIpc { unreachable: true };
+                    this.open_menu = None;
                     this.show_toast(err, true, cx);
                 }
             });
@@ -1013,6 +1048,30 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::RemoteUpdate => {
+                let next = !self.snapshot.allow_remote_update;
+                (
+                    next,
+                    if next {
+                        "Remote host updates enabled"
+                    } else {
+                        "Remote host updates disabled"
+                    },
+                    false,
+                )
+            }
+            PermissionKind::Discovery => {
+                let next = !self.snapshot.allow_discovery;
+                (
+                    next,
+                    if next {
+                        "LAN discovery (mDNS) enabled"
+                    } else {
+                        "LAN discovery (mDNS) disabled"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1035,6 +1094,45 @@ impl HostCardView {
                     PermissionKind::Files => shared.set_allow_files(next),
                     PermissionKind::Audio => shared.set_allow_audio(next),
                     PermissionKind::UiAutomation => shared.set_allow_ui_automation(next),
+                    PermissionKind::RemoteUpdate => {
+                        shared.allow_remote_update.store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            if let Err(err) = res {
+                                tracing::warn!("Failed persisting allowRemoteUpdate={next}: {err}");
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_menu = None;
+                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    PermissionKind::Discovery => {
+                        shared.allow_discovery.store(next, Ordering::SeqCst);
+                        shared.discovery_notify.notify_waiters();
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            if let Err(err) = res {
+                                tracing::warn!("Failed persisting allowDiscovery={next}: {err}");
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_menu = None;
+                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -1042,6 +1140,7 @@ impl HostCardView {
             }
             HostBackend::RemoteIpc { .. } => {
                 if kind == PermissionKind::Audio && self.service_lacks_audio_ipc() {
+                    self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to toggle System audio",
                         true,
@@ -1050,8 +1149,20 @@ impl HostCardView {
                     return;
                 }
                 if kind == PermissionKind::UiAutomation && self.service_lacks_ui_automation_ipc() {
+                    self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to toggle UI inspection",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if matches!(kind, PermissionKind::RemoteUpdate | PermissionKind::Discovery)
+                    && self.service_lacks_m4_ipc()
+                {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to change this setting",
                         true,
                         cx,
                     );
@@ -1618,6 +1729,15 @@ impl HostCardView {
         )
     }
 
+    pub(crate) fn service_lacks_m4_ipc(&self) -> bool {
+        update_ui::service_lacks_m4_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     pub(crate) fn effective_version(&self) -> String {
         update_ui::effective_current_version(
             self.backend.is_remote(),
@@ -1856,6 +1976,13 @@ impl HostCardView {
         if self.update_prefs.is_version_skipped(&release.version) {
             self.update_prefs.set_skipped_version(None);
             self.persist_update_prefs_async(cx);
+        }
+
+        if let HostBackend::Local(ref shared) = self.backend
+            && shared.remote_update_in_progress.load(Ordering::Acquire)
+        {
+            self.show_toast("A remote host update is already in progress", true, cx);
+            return;
         }
 
         if let Some(prev_abort) = self.update_download_abort.take() {
@@ -2425,6 +2552,12 @@ impl HostCardView {
             return;
         };
         let shared = shared.clone();
+        let Some(mut update_guard) =
+            crate::RemoteUpdateInFlightGuard::try_acquire(shared.remote_update_in_progress.clone())
+        else {
+            self.show_toast("A remote host update is already in progress", true, cx);
+            return;
+        };
 
         self.update_state = HostUpdateState::Installing {
             release: release.clone(),
@@ -2478,6 +2611,7 @@ impl HostCardView {
                     // Only shut down the live TCP server & clipboard thread once the replacement
                     // EXE has already been swapped and spawned (the new process waits for our PID
                     // via `--post-update-wait-pid` before binding the port).
+                    update_guard.disarm();
                     shared.request_shutdown();
                     this.quitting.store(true, Ordering::SeqCst);
                     this.tray.shutdown();
@@ -2500,6 +2634,7 @@ impl HostCardView {
         match action {
             TrayAction::WindowRestored => self.on_restored_from_tray(cx),
             TrayAction::OpenUpdates => self.open_update_overlay(cx),
+            TrayAction::CopyPairingLink => self.copy_pairing_link(cx),
             TrayAction::CopyAddress => {
                 let addr = self.snapshot.connect_address();
                 self.copy_field(CopiedField::Address, addr, "host address", cx);
@@ -2515,6 +2650,14 @@ impl HostCardView {
     }
 
     fn tick_timers(&mut self, cx: &mut Context<Self>) {
+        if let HostBackend::Local(ref shared) = self.backend
+            && shared.restart_exit_requested.load(Ordering::Acquire)
+        {
+            self.quitting.store(true, Ordering::SeqCst);
+            self.tray.shutdown();
+            cx.quit();
+            return;
+        }
         let now = Instant::now();
         let mut need_repaint = false;
         if let Some((_, exp)) = self.copied
@@ -2572,6 +2715,7 @@ impl Render for HostCardView {
         let copied_addr = matches!(self.copied, Some((CopiedField::Address, _)));
         let copied_tok = matches!(self.copied, Some((CopiedField::Token, _)));
         let copied_fp = matches!(self.copied, Some((CopiedField::Fingerprint, _)));
+        let copied_link = matches!(self.copied, Some((CopiedField::PairingLink, _)));
 
         let display_summary = format_display_summary(&self.snapshot.monitors);
         let inline_banner = update_ui::render_inline_banner(self, cx);
@@ -2748,7 +2892,77 @@ impl Render for HostCardView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.))
-                                            .child(section_eyebrow("CONNECTION"))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(section_eyebrow("CONNECTION"))
+                                                    .child(
+                                                        div()
+                                                            .id("copy-pairing-link-btn")
+                                                            .flex_none()
+                                                            .h(px(22.))
+                                                            .px(px(7.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(if copied_link {
+                                                                live_bg()
+                                                            } else {
+                                                                bg_card()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if copied_link {
+                                                                live_border()
+                                                            } else {
+                                                                border_hairline()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.))
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                if copied_link {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(bg_card_hover())
+                                                                        .border_color(border_strong())
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.copy_pairing_link(cx);
+                                                                },
+                                                            ))
+                                                            .child(if copied_link {
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(11.5))
+                                                                    .text_color(live_text())
+                                                                    .into_any_element()
+                                                            } else {
+                                                                Icon::new(HostIcon::Link2)
+                                                                    .size(px(11.5))
+                                                                    .text_color(text_secondary())
+                                                                    .into_any_element()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if copied_link {
+                                                                        live_text()
+                                                                    } else {
+                                                                        text_primary()
+                                                                    })
+                                                                    .child(if copied_link {
+                                                                        "Copied link"
+                                                                    } else {
+                                                                        "Copy pairing link"
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            )
                                             // Host address
                                             .child(
                                                 div()
@@ -3862,6 +4076,10 @@ impl HostCardView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let auto_check = self.update_prefs.check_on_launch;
+        let allow_remote_update = self.snapshot.allow_remote_update;
+        let allow_discovery = self.snapshot.allow_discovery;
+        let m4_ipc_unsupported = self.service_lacks_m4_ipc();
+        let host_policy_disabled = unreachable || m4_ipc_unsupported;
         let busy = self.service_busy;
         let any_disabled = busy.is_some() || self.is_installing_update();
         let can_start = unreachable
@@ -3876,7 +4094,7 @@ impl HostCardView {
             .absolute()
             .bottom(px(36.))
             .right(px(16.))
-            .w(px(236.))
+            .w(px(256.))
             .rounded(px(RADIUS_MD))
             .bg(bg_elevated())
             .border_1()
@@ -3913,6 +4131,138 @@ impl HostCardView {
                             .child("Auto-check updates"),
                     )
                     .child(toggle_switch(auto_check, false, false)),
+            )
+            // Row 2: Opt-in 1-click remote host self-update policy (default Off)
+            .child(
+                div()
+                    .id("settings-allow-remote-update")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::RemoteUpdate, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if host_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("Allow remote updates"),
+                            )
+                            .when(m4_ipc_unsupported, |c| {
+                                c.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(amber_text())
+                                        .child("Update SYSTEM service"),
+                                )
+                            })
+                            .when(
+                                !m4_ipc_unsupported
+                                    && !unreachable
+                                    && !self.snapshot.remote_update_eligible,
+                                |c| {
+                                    c.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(text_dim())
+                                            .child("Requires service or portable EXE"),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_remote_update && !m4_ipc_unsupported,
+                        m4_ipc_unsupported,
+                        unreachable,
+                    )),
+            )
+            // Row 3: Zero-idle-CPU LAN mDNS discovery policy (default On)
+            .child(
+                div()
+                    .id("settings-allow-discovery")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::Discovery, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if host_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("LAN discovery (mDNS)"),
+                            )
+                            .when(m4_ipc_unsupported, |c| {
+                                c.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(amber_text())
+                                        .child("Update SYSTEM service"),
+                                )
+                            })
+                            .when(
+                                !m4_ipc_unsupported
+                                    && !unreachable
+                                    && self.snapshot.listen_is_loopback,
+                                |c| {
+                                    c.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(text_dim())
+                                            .child("Inactive on loopback bind"),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_discovery && !m4_ipc_unsupported,
+                        m4_ipc_unsupported,
+                        unreachable,
+                    )),
             )
             .child(popover_divider())
             // Service lifecycle actions
@@ -4640,7 +4990,13 @@ fn run_host_gui_inner(
     let tray_for_cleanup = tray_handle.clone();
 
     let quitting = Arc::new(AtomicBool::new(false));
-    let hidden_in_tray = Arc::new(AtomicBool::new(start_minimized));
+    let hidden_in_tray = match &backend {
+        HostBackend::Local(shared) => {
+            shared.hidden_in_tray.store(start_minimized, Ordering::SeqCst);
+            shared.hidden_in_tray.clone()
+        }
+        HostBackend::RemoteIpc { .. } => Arc::new(AtomicBool::new(start_minimized)),
+    };
 
     Application::new()
         .with_assets(HostAssets)

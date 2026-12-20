@@ -3,12 +3,16 @@ use crate::state::VersyxDeskWorkbench;
 use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
+use versyxdesk_core::desktop::native_proto::{
+    HostInstallMode, HostUpdatePhase, HostUpdateStatusPayload,
+};
 use versyxdesk_core::store::config::CONFIG_STORE;
 use versyxdesk_core::types::{HostProtocol, SessionInfo};
 use versyxdesk_core::updater::SemVer;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    relative,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
@@ -22,6 +26,8 @@ const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
 
 const REMOTE_HOST_UPDATE_GUIDANCE: &str =
     "Open VersyxDesk Host on the remote PC to update, or run VersyxDesk-Host.exe --update-service";
+const REMOTE_HOST_UPDATE_OPT_IN_GUIDANCE: &str =
+    "Enable \"Allow remote updates\" in the remote Host Card Settings (⚙) menu for 1-click remote updates.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostUpdateNotice {
@@ -30,6 +36,256 @@ pub struct RemoteHostUpdateNotice {
     pub target_version: String,
     pub summary: String,
     pub legacy_host: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteHostUpdateCardModel {
+    InProgress {
+        title: &'static str,
+        phase_badge: &'static str,
+        target_badge: Option<String>,
+        install_mode_label: Option<&'static str>,
+        message: String,
+        progress_fraction: Option<f32>,
+        bytes_label: Option<String>,
+        subline: &'static str,
+    },
+    Failed {
+        target_badge: Option<String>,
+        error: String,
+        can_retry: bool,
+        retry_target: Option<String>,
+    },
+    UpToDate {
+        host_badge: Option<String>,
+        message: String,
+    },
+    Available {
+        notice: RemoteHostUpdateNotice,
+        can_trigger: bool,
+        opt_in_blocked: bool,
+        install_mode_label: Option<&'static str>,
+        target_semver: Option<String>,
+    },
+}
+
+fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.0} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn host_install_mode_label(mode: Option<HostInstallMode>) -> Option<&'static str> {
+    match mode {
+        Some(HostInstallMode::Service) => Some("SYSTEM service"),
+        Some(HostInstallMode::Standalone) => Some("Standalone EXE"),
+        None => None,
+    }
+}
+
+fn normalize_version_badge(ver: Option<&str>) -> Option<String> {
+    let stripped = ver
+        .map(str::trim)
+        .map(|s| s.trim_start_matches(['v', 'V']))
+        .filter(|s| !s.is_empty())?;
+    Some(format!("v{stripped}"))
+}
+
+/// Validates and canonicalizes a remote update target version into strict stable `MAJOR.MINOR.PATCH`
+/// SemVer (matching `HostUpdateRequestPayload::validated()` so 1-click Update / Retry buttons can
+/// never send an unsendable prerelease or malformed string).
+fn validate_stable_target_semver(raw: &str) -> Option<String> {
+    let sv = SemVer::parse(raw.trim())?;
+    if sv.is_prerelease() {
+        return None;
+    }
+    Some(sv.to_string())
+}
+
+/// Computes the render model for the Remote Host Update card in the Controls sidebar.
+/// Supports live 1-click self-update progress (including across `Installing`/`Restarting`
+/// auto-reconnects), failure retry + dismiss, up-to-date confirmation + dismiss (falling through
+/// to `Available` if a newer release is discovered later), opt-in policy guidance, and legacy
+/// `< v0.1.10` manual update guidance.
+pub fn remote_host_update_card_model(
+    session: Option<&SessionInfo>,
+    client_version: &str,
+    known_latest_version: Option<&str>,
+    dismissed_status: Option<&HostUpdateStatusPayload>,
+) -> Option<RemoteHostUpdateCardModel> {
+    let info = session?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+
+    let install_mode_label = host_install_mode_label(info.host_install_mode);
+    let notice = remote_host_update_notice(
+        info.protocol,
+        info.connected,
+        info.host_version.as_deref(),
+        client_version,
+        known_latest_version,
+    );
+
+    if let Some(ref status) = info.remote_update {
+        let is_dismissed = dismissed_status.is_some_and(|d| d == status.as_ref());
+        let target_badge = normalize_version_badge(status.target_version.as_deref());
+        match status.phase {
+            HostUpdatePhase::Checking
+            | HostUpdatePhase::Downloading
+            | HostUpdatePhase::Verifying
+            | HostUpdatePhase::Installing
+            | HostUpdatePhase::Restarting => {
+                // Keep Installing/Restarting visible during auto-reconnect even while disconnected.
+                let restarting = matches!(
+                    status.phase,
+                    HostUpdatePhase::Installing | HostUpdatePhase::Restarting
+                );
+                if !info.connected && !restarting {
+                    return None;
+                }
+                let (title, phase_badge, default_msg, subline) = match status.phase {
+                    HostUpdatePhase::Checking => (
+                        "Updating remote host…",
+                        "CHECKING",
+                        "Checking official GitHub Releases…",
+                        "Verifying release metadata over pinned GitHub HTTPS",
+                    ),
+                    HostUpdatePhase::Downloading => (
+                        "Updating remote host…",
+                        "DOWNLOADING",
+                        "Downloading VersyxDesk-Host binary…",
+                        "Downloading directly on the remote PC from GitHub Releases",
+                    ),
+                    HostUpdatePhase::Verifying => (
+                        "Updating remote host…",
+                        "VERIFYING",
+                        "Verifying SHA-256 checksum & PE signature…",
+                        "Checking SHA256SUMS.txt before touching the installed executable",
+                    ),
+                    HostUpdatePhase::Installing => (
+                        "Installing remote update…",
+                        "INSTALLING",
+                        "Applying verified update on remote PC…",
+                        "Swapping verified binary with automatic rollback protection",
+                    ),
+                    HostUpdatePhase::Restarting => (
+                        "Restarting remote host…",
+                        "RESTARTING",
+                        "Waiting for VersyxDesk Host to restart…",
+                        "VersyxDesk will auto-reconnect as soon as the host comes back online",
+                    ),
+                    HostUpdatePhase::Idle | HostUpdatePhase::UpToDate | HostUpdatePhase::Failed => {
+                        unreachable!()
+                    }
+                };
+                let (progress_fraction, bytes_label) =
+                    if status.phase == HostUpdatePhase::Downloading
+                        && let Some(total) = status.total_bytes.filter(|&t| t > 0)
+                    {
+                        let frac = (status.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
+                        let pct = (frac * 100.0).round() as u32;
+                        (
+                            Some(frac as f32),
+                            Some(format!(
+                                "{} / {} ({pct}%)",
+                                format_update_bytes(status.downloaded_bytes),
+                                format_update_bytes(total)
+                            )),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                return Some(RemoteHostUpdateCardModel::InProgress {
+                    title,
+                    phase_badge,
+                    target_badge,
+                    install_mode_label,
+                    message: status
+                        .message
+                        .clone()
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| default_msg.to_string()),
+                    progress_fraction,
+                    bytes_label,
+                    subline,
+                });
+            }
+            HostUpdatePhase::Failed => {
+                if !info.connected {
+                    return None;
+                }
+                if !is_dismissed {
+                    // Prefer the canonical stable target from `notice` (if available) over a failed
+                    // `status.target_version`, falling back to validated `status.target_version` or
+                    // `None` (host queries latest official stable release) so Retry can never trap
+                    // on a malformed/prerelease/unpublished target string.
+                    let notice_target = notice
+                        .as_ref()
+                        .and_then(|n| validate_stable_target_semver(&n.target_version));
+                    let status_target = status
+                        .target_version
+                        .as_deref()
+                        .and_then(validate_stable_target_semver);
+                    let retry_target = notice_target.or(status_target);
+                    return Some(RemoteHostUpdateCardModel::Failed {
+                        target_badge,
+                        error: status
+                            .error
+                            .clone()
+                            .or_else(|| status.message.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "Remote host update failed.".to_string()),
+                        can_retry: info.connected
+                            && info.remote_update_supported
+                            && info.remote_update_allowed,
+                        retry_target,
+                    });
+                }
+            }
+            HostUpdatePhase::UpToDate => {
+                if !info.connected {
+                    return None;
+                }
+                // If a newer release has since been discovered (`notice.is_some()`), fall through
+                // to `Available` instead of letting a stale `UpToDate` shadow the new update.
+                if notice.is_none() && !is_dismissed {
+                    return Some(RemoteHostUpdateCardModel::UpToDate {
+                        host_badge: normalize_version_badge(
+                            status
+                                .target_version
+                                .as_deref()
+                                .or(info.host_version.as_deref()),
+                        ),
+                        message: status
+                            .message
+                            .clone()
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or_else(|| "VersyxDesk-Host is already up to date.".to_string()),
+                    });
+                }
+            }
+            HostUpdatePhase::Idle => {}
+        }
+    }
+
+    let notice = notice?;
+    let target_semver = validate_stable_target_semver(&notice.target_version);
+    Some(RemoteHostUpdateCardModel::Available {
+        notice,
+        can_trigger: info.remote_update_supported
+            && info.remote_update_allowed
+            && target_semver.is_some(),
+        opt_in_blocked: info.remote_update_supported && !info.remote_update_allowed,
+        install_mode_label,
+        target_semver,
+    })
 }
 
 /// Evaluates whether the active remote Native host is behind the current client or latest known
@@ -188,15 +444,14 @@ pub fn render_controls_tab(
         .map(|s| s.host.protocol == HostProtocol::Native)
         .unwrap_or(false);
     let uia_status = ui_automation_status(active_info);
-    let host_update_notice = active_info.and_then(|info| {
-        remote_host_update_notice(
-            info.protocol,
-            info.connected,
-            info.host_version.as_deref(),
-            versyxdesk_core::core_version(),
-            wb.update_state.known_latest_version(),
-        )
-    });
+    let dismissed_remote_update = active_info
+        .and_then(|info| wb.dismissed_remote_update_status.get(&info.id));
+    let host_update_card = remote_host_update_card_model(
+        active_info,
+        versyxdesk_core::core_version(),
+        wb.update_state.known_latest_version(),
+        dismissed_remote_update,
+    );
     let has_recorded = !wb.recorded_actions.is_empty();
 
     // Custom blocked hotkeys not covered by the 3 standard presets (now viewable & removable!)
@@ -231,9 +486,9 @@ pub fn render_controls_tab(
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                // ---------------- 0. STALE REMOTE HOST NOTICE ----------------
-                .when_some(host_update_notice, |col, notice| {
-                    col.child(render_remote_host_update_card(notice))
+                // ---------------- 0. REMOTE HOST SELF-UPDATE CARD ----------------
+                .when_some(host_update_card, |col, model| {
+                    col.child(render_remote_host_update_card(model, cx))
                 })
                 // ---------------- 1. WINDOWS KEY DECK ----------------
                 .child(
@@ -1398,93 +1653,536 @@ fn render_ui_automation_status_row(status: &UiAutomationStatus) -> impl IntoElem
         )
 }
 
-fn render_remote_host_update_card(notice: RemoteHostUpdateNotice) -> impl IntoElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(theme::RADIUS_MD))
-        .bg(theme::amber_bg())
-        .border_1()
-        .border_color(theme::amber_border())
-        .p(px(10.))
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
+fn render_remote_host_update_card(
+    model: RemoteHostUpdateCardModel,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    match model {
+        RemoteHostUpdateCardModel::InProgress {
+            title,
+            phase_badge,
+            target_badge,
+            install_mode_label,
+            message,
+            progress_fraction,
+            bytes_label,
+            subline,
+        } => div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_strong())
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(VersyxIcon::Download)
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .text_color(theme::signal_live_text()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_white())
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::signal_live_bg())
+                            .border_1()
+                            .border_color(theme::signal_live_border())
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_2XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::signal_live_text())
+                            .child(phase_badge),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::text_primary())
+                    .child(message),
+            )
+            .when_some(progress_fraction, |card, frac| {
+                card.child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(theme::bg_input())
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(frac.clamp(0.02, 1.0)))
+                                .rounded_full()
+                                .bg(theme::signal_live()),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(if bytes_label.is_some() {
+                                theme::MONO_FONT
+                            } else {
+                                theme::UI_FONT
+                            })
+                            .text_size(px(theme::TEXT_2XS))
+                            .text_color(theme::text_dim())
+                            .child(bytes_label.unwrap_or_else(|| subline.to_string())),
+                    )
+                    .when_some(target_badge.or_else(|| install_mode_label.map(str::to_string)), |row, meta| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_muted())
+                                .child(meta),
+                        )
+                    }),
+            ),
+        RemoteHostUpdateCardModel::Failed {
+            target_badge,
+            error,
+            can_retry,
+            retry_target,
+        } => div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::rose_bg())
+            .border_1()
+            .border_color(theme::rose_border())
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .text_color(theme::rose_400()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::rose_200())
+                                    .child("Remote host update failed"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when_some(target_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::rose_border())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::rose_200())
+                                        .child(badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("ctrl-remote-update-dismiss-failed")
+                                    .flex_none()
+                                    .p(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_remote_host_update_status(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Close)
+                                            .size(px(11.))
+                                            .text_color(theme::rose_300()),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::rose_200())
+                    .child(error),
+            )
+            .when(can_retry, |card| {
+                let target_clone = retry_target.clone();
+                card.child(
+                    div()
+                        .id("ctrl-remote-host-update-retry")
+                        .w_full()
+                        .h(px(28.))
+                        .mt(px(2.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::btn_primary_bg())
+                        .border_1()
+                        .border_color(theme::btn_primary_border())
                         .flex()
                         .items_center()
+                        .justify_center()
                         .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::btn_primary_hover())
+                                .border_color(theme::btn_primary_border_hover())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_remote_host_update(target_clone.clone(), cx);
+                        }))
                         .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(13.))
-                                .flex_none()
-                                .text_color(theme::amber_400()),
+                            Icon::new(VersyxIcon::RefreshCw)
+                                .size(px(12.))
+                                .text_color(theme::text_white()),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::TEXT_XS))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::amber_200())
-                                .child(notice.title),
+                                .text_color(theme::text_white())
+                                .child("Retry Remote Update"),
                         ),
                 )
-                .child(
+            }),
+        RemoteHostUpdateCardModel::UpToDate {
+            host_badge,
+            message,
+        } => div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::signal_live_bg())
+            .border_1()
+            .border_color(theme::signal_live_border())
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::CircleCheck)
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .text_color(theme::signal_live_text()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::signal_live_text())
+                                    .child("Remote host is up to date"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when_some(host_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::signal_live_border())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::signal_live_text())
+                                        .child(badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("ctrl-remote-update-dismiss-uptodate")
+                                    .flex_none()
+                                    .p(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_remote_host_update_status(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Close)
+                                            .size(px(11.))
+                                            .text_color(theme::text_muted()),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(theme::TEXT_XS))
+                    .text_color(theme::text_secondary())
+                    .child(message),
+            ),
+        RemoteHostUpdateCardModel::Available {
+            notice,
+            can_trigger,
+            opt_in_blocked,
+            install_mode_label,
+            target_semver,
+        } => div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::amber_bg())
+            .border_1()
+            .border_color(theme::amber_border())
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .text_color(theme::amber_400()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::amber_200())
+                                    .child(notice.title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::amber_border())
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_2XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::amber_200())
+                            .child(notice.host_badge),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::amber_400())
+                            .child(notice.summary),
+                    )
+                    .when_some(install_mode_label, |row, mode_lbl| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_muted())
+                                .child(mode_lbl),
+                        )
+                    }),
+            )
+            .when(can_trigger, |card| {
+                let target_arg = target_semver.clone();
+                let btn_label = format!("Update Host -> {}", notice.target_version);
+                card.child(
                     div()
-                        .flex_none()
-                        .px(px(6.))
-                        .py(px(1.5))
-                        .rounded(px(theme::RADIUS_XS))
-                        .bg(theme::bg_input())
+                        .id("ctrl-remote-host-update-btn")
+                        .w_full()
+                        .h(px(28.))
+                        .mt(px(2.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::btn_primary_bg())
                         .border_1()
-                        .border_color(theme::amber_border())
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_2XS))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::amber_200())
-                        .child(notice.host_badge),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .font_family(theme::MONO_FONT)
-                .text_size(px(theme::TEXT_XS))
-                .text_color(theme::amber_400())
-                .child(notice.summary),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(theme::TEXT_XS))
-                .text_color(theme::text_secondary())
-                .child(REMOTE_HOST_UPDATE_GUIDANCE),
-        )
+                        .border_color(theme::btn_primary_border())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::btn_primary_hover())
+                                .border_color(theme::btn_primary_border_hover())
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_remote_host_update(target_arg.clone(), cx);
+                        }))
+                        .child(
+                            Icon::new(VersyxIcon::Download)
+                                .size(px(12.))
+                                .text_color(theme::text_white()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
+                                .child(btn_label),
+                        ),
+                )
+            })
+            .when(!can_trigger, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_secondary())
+                        .child(if opt_in_blocked {
+                            REMOTE_HOST_UPDATE_OPT_IN_GUIDANCE
+                        } else {
+                            REMOTE_HOST_UPDATE_GUIDANCE
+                        }),
+                )
+            }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        RemoteHostUpdateNotice, UiAutomationUiTone, remote_host_update_notice, ui_automation_status,
+        RemoteHostUpdateCardModel, RemoteHostUpdateNotice, UiAutomationUiTone,
+        remote_host_update_card_model, remote_host_update_notice, ui_automation_status,
     };
     use crate::state::UpdateUiState;
     use std::path::PathBuf;
+    use versyxdesk_core::desktop::native_proto::{
+        HostInstallMode, HostUpdatePhase, HostUpdateStatusPayload,
+    };
     use versyxdesk_core::types::{
         ControlMode, HostProtocol, McpApprovalMode, MonitorPreset, SessionInfo,
     };
@@ -1544,6 +2242,10 @@ mod tests {
             telemetry: None,
             ui_automation_supported: supported,
             ui_automation_allowed: allowed,
+            remote_update_supported: false,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            remote_update: None,
             reconnect: None,
         };
 
@@ -1817,6 +2519,294 @@ mod tests {
         assert_eq!(
             UpdateUiState::Installing { release: rel }.known_latest_version(),
             Some("0.1.6")
+        );
+    }
+
+    #[test]
+    fn remote_host_update_card_model_covers_all_capability_and_progress_states() {
+        let mut info = SessionInfo {
+            id: "sess-m4".into(),
+            host_id: "host-m4".into(),
+            host_name: "STUDIO-PC".into(),
+            host_version: Some("0.1.10".into()),
+            protocol: HostProtocol::Native,
+            width: 1920,
+            height: 1080,
+            connected: true,
+            browser_attached: false,
+            headless_ready: true,
+            control_mode: ControlMode::Human,
+            mcp_approval_mode: McpApprovalMode::Auto,
+            monitor_preset: MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            remote_update_supported: true,
+            remote_update_allowed: true,
+            host_install_mode: Some(HostInstallMode::Service),
+            remote_update: None,
+            reconnect: None,
+        };
+
+        // 1. Up-to-date host with no active update shows nothing
+        assert_eq!(
+            remote_host_update_card_model(Some(&info), "0.1.10", None, None),
+            None
+        );
+
+        // 2. Behind latest release + supported & allowed -> 1-click Available button
+        match remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None) {
+            Some(RemoteHostUpdateCardModel::Available {
+                can_trigger,
+                opt_in_blocked,
+                install_mode_label,
+                target_semver,
+                ..
+            }) => {
+                assert!(can_trigger);
+                assert!(!opt_in_blocked);
+                assert_eq!(install_mode_label, Some("SYSTEM service"));
+                assert_eq!(target_semver.as_deref(), Some("0.1.11"));
+            }
+            other => panic!("expected 1-click Available card, got {other:?}"),
+        }
+
+        // 2b. Standalone install mode + legacy host + prerelease client target
+        info.host_install_mode = Some(HostInstallMode::Standalone);
+        match remote_host_update_card_model(Some(&info), "0.1.11-rc.1", None, None) {
+            Some(RemoteHostUpdateCardModel::Available {
+                can_trigger,
+                install_mode_label,
+                target_semver,
+                ..
+            }) => {
+                assert!(
+                    !can_trigger,
+                    "prerelease client target must not offer unsendable 1-click trigger"
+                );
+                assert_eq!(install_mode_label, Some("Standalone EXE"));
+                assert_eq!(target_semver, None);
+            }
+            other => panic!("expected non-triggerable prerelease Available card, got {other:?}"),
+        }
+
+        info.host_install_mode = Some(HostInstallMode::Service);
+        info.remote_update_supported = false;
+        info.remote_update_allowed = false;
+        match remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None) {
+            Some(RemoteHostUpdateCardModel::Available {
+                can_trigger,
+                opt_in_blocked,
+                ..
+            }) => {
+                assert!(!can_trigger);
+                assert!(!opt_in_blocked);
+            }
+            other => panic!("expected legacy manual-guidance Available card, got {other:?}"),
+        }
+
+        // 3. Supported but opt-in disabled on host -> opt_in_blocked guidance
+        info.remote_update_supported = true;
+        info.remote_update_allowed = false;
+        match remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None) {
+            Some(RemoteHostUpdateCardModel::Available {
+                can_trigger,
+                opt_in_blocked,
+                ..
+            }) => {
+                assert!(!can_trigger);
+                assert!(opt_in_blocked);
+            }
+            other => panic!("expected opt-in blocked Available card, got {other:?}"),
+        }
+
+        // 4. Active download progress computes fraction & formatted MBs; None/0 total omits bar
+        info.remote_update_allowed = true;
+        info.remote_update = Some(Box::new(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Downloading,
+            target_version: Some("0.1.11".into()),
+            downloaded_bytes: 5 * 1024 * 1024,
+            total_bytes: Some(10 * 1024 * 1024),
+            message: Some("Downloading VersyxDesk-Host v0.1.11…".into()),
+            error: None,
+        }));
+        match remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None) {
+            Some(RemoteHostUpdateCardModel::InProgress {
+                phase_badge,
+                progress_fraction,
+                bytes_label,
+                ..
+            }) => {
+                assert_eq!(phase_badge, "DOWNLOADING");
+                assert!((progress_fraction.unwrap() - 0.5).abs() < 0.01);
+                assert_eq!(bytes_label.as_deref(), Some("5.0 MB / 10.0 MB (50%)"));
+            }
+            other => panic!("expected InProgress Downloading card, got {other:?}"),
+        }
+        info.remote_update = Some(Box::new(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Downloading,
+            target_version: Some("V0.1.11".into()),
+            downloaded_bytes: 1024,
+            total_bytes: Some(0),
+            message: None,
+            error: None,
+        }));
+        match remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None) {
+            Some(RemoteHostUpdateCardModel::InProgress {
+                target_badge,
+                progress_fraction,
+                bytes_label,
+                ..
+            }) => {
+                assert_eq!(target_badge.as_deref(), Some("v0.1.11"));
+                assert_eq!(progress_fraction, None);
+                assert_eq!(bytes_label, None);
+            }
+            other => panic!("expected Downloading without progress bar when total==0, got {other:?}"),
+        }
+
+        // 4b. Checking/Verifying hidden when disconnected, Installing/Restarting preserved
+        info.connected = false;
+        for hidden_phase in [
+            HostUpdatePhase::Checking,
+            HostUpdatePhase::Downloading,
+            HostUpdatePhase::Verifying,
+        ] {
+            info.remote_update = Some(Box::new(HostUpdateStatusPayload {
+                phase: hidden_phase,
+                target_version: Some("0.1.11".into()),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: None,
+            }));
+            assert_eq!(
+                remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
+                None
+            );
+        }
+        for preserved_phase in [HostUpdatePhase::Installing, HostUpdatePhase::Restarting] {
+            info.remote_update = Some(Box::new(HostUpdateStatusPayload {
+                phase: preserved_phase,
+                target_version: Some("0.1.11".into()),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                message: None,
+                error: None,
+            }));
+            assert!(matches!(
+                remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
+                Some(RemoteHostUpdateCardModel::InProgress { .. })
+            ));
+        }
+
+        // 5. Failed state validates retry_target, suppresses when disconnected, and respects dismiss
+        let failed_status = HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Failed,
+            target_version: Some("0.2.0-rc.1+build".into()),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: Some("GitHub API rate limit exceeded".into()),
+        };
+        info.remote_update = Some(Box::new(failed_status.clone()));
+        assert_eq!(
+            remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
+            None,
+            "Failed status must be suppressed when disconnected"
+        );
+        info.connected = true;
+        match remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None) {
+            Some(RemoteHostUpdateCardModel::Failed {
+                can_retry,
+                retry_target,
+                error,
+                ..
+            }) => {
+                assert!(can_retry);
+                // Notice canonical target overrides unsendable prerelease/build target!
+                assert_eq!(retry_target.as_deref(), Some("0.1.11"));
+                assert!(error.contains("rate limit"));
+            }
+            other => panic!("expected Failed card with canonical retry_target, got {other:?}"),
+        }
+        // Without a notice, invalid/prerelease status target falls back to None (latest stable)
+        match remote_host_update_card_model(Some(&info), "0.1.10", None, None) {
+            Some(RemoteHostUpdateCardModel::Failed { retry_target, .. }) => {
+                assert_eq!(retry_target, None);
+            }
+            other => panic!("expected Failed card with None retry_target, got {other:?}"),
+        }
+        // Dismissing the Failed card hides it (or falls through to Available when outdated)
+        assert!(matches!(
+            remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), Some(&failed_status)),
+            Some(RemoteHostUpdateCardModel::Available { .. })
+        ));
+        assert_eq!(
+            remote_host_update_card_model(Some(&info), "0.1.10", None, Some(&failed_status)),
+            None
+        );
+
+        // 6. UpToDate shows when up to date, respects dismiss, and falls through to Available if a newer release appears
+        let up_to_date = HostUpdateStatusPayload {
+            phase: HostUpdatePhase::UpToDate,
+            target_version: Some("v".into()),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: Some("Up to date.".into()),
+            error: None,
+        };
+        info.remote_update = Some(Box::new(up_to_date.clone()));
+        match remote_host_update_card_model(Some(&info), "0.1.10", None, None) {
+            Some(RemoteHostUpdateCardModel::UpToDate { host_badge, .. }) => {
+                // Bare "v" is treated as invalid/empty so it does not render a broken "v" pill
+                assert_eq!(host_badge, None);
+            }
+            other => panic!("expected UpToDate card, got {other:?}"),
+        }
+        assert_eq!(
+            remote_host_update_card_model(Some(&info), "0.1.10", None, Some(&up_to_date)),
+            None
+        );
+        assert!(matches!(
+            remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
+            Some(RemoteHostUpdateCardModel::Available { .. })
+        ));
+
+        // 7. Idle falls through to Available, and non-Native protocols always return None
+        info.remote_update = Some(Box::new(HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Idle,
+            target_version: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+            error: None,
+        }));
+        assert!(matches!(
+            remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
+            Some(RemoteHostUpdateCardModel::Available { .. })
+        ));
+
+        info.protocol = HostProtocol::Rdp;
+        info.remote_update = Some(Box::new(failed_status));
+        assert_eq!(
+            remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
+            None
         );
     }
 }

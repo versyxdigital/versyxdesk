@@ -42,12 +42,12 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 4. 1-Click Remote Host Self-Update & Zero-Typing Discovery *(Up Next)*
+## 4. 1-Click Remote Host Self-Update & Zero-Typing Discovery *(In Progress)*
 
-- `[ ]` **1-Click Remote Host Self-Update**
+- `[~]` **1-Click Remote Host Self-Update**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Build on the existing `hostVersion` notice in Controls and verified rollback-safe `--update-service` pipeline to let authenticated clients trigger a verified host self-update remotely (opt-in via host permission/policy) and automatically reconnect after restart.
-- `[ ]` **Zero-Typing Host Discovery & Pairing (LAN mDNS, Tailscale & Pairing URIs)**
+- `[~]` **Zero-Typing Host Discovery & Pairing (LAN mDNS, Tailscale & Pairing URIs)**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Surface nearby private-LAN hosts via optional mDNS and local Tailscale peers (`tailscale status --json`) inside the Add Windows PC modal, plus a one-click copyable `versyxdesk://` pairing string from the Host Card.
 

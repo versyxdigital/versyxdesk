@@ -1,3 +1,7 @@
+pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
+pub use crate::desktop::native_proto::{
+    HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
+};
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
     UiInspectScope, UiRect,
@@ -116,6 +120,8 @@ pub struct HostConfig {
     pub security: Option<RdpSecurity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_cert: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_cert_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,6 +170,8 @@ pub struct HostPublicConfig {
     pub security: Option<RdpSecurity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_cert: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_cert_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -925,6 +933,14 @@ pub struct SessionInfo {
     pub ui_automation_supported: bool,
     #[serde(default)]
     pub ui_automation_allowed: bool,
+    #[serde(default)]
+    pub remote_update_supported: bool,
+    #[serde(default)]
+    pub remote_update_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_install_mode: Option<HostInstallMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_update: Option<Box<HostUpdateStatusPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<SessionTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -978,6 +994,8 @@ pub enum SessionStreamEvent {
     },
     #[serde(rename = "telemetry_update")]
     TelemetryUpdate { telemetry: SessionTelemetry },
+    #[serde(rename = "host_update_status")]
+    HostUpdateStatus { status: HostUpdateStatusPayload },
     #[serde(rename = "mcp_activity")]
     McpActivity { activity: McpActivityRecord },
     #[serde(rename = "timeline_frame")]

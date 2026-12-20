@@ -1,4 +1,4 @@
-use crate::desktop::session_manager::SESSION_MANAGER;
+use crate::desktop::session_manager::{SESSION_MANAGER, TriggerHostUpdateError};
 use crate::types::{
     ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, McpApprovalMode,
     MonitorPreset, OcrFallbackMode, ScreenRegion, UiInspectOptions, UiInspectScope,
@@ -66,6 +66,10 @@ pub fn router() -> Router<()> {
             post(upload_file).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
         )
         .route("/api/sessions/{id}/files/{filename}", get(download_file))
+        .route(
+            "/api/sessions/{id}/update-host",
+            post(trigger_host_update).layer(DefaultBodyLimit::max(4096)),
+        )
 }
 
 async fn list_sessions() -> impl IntoResponse {
@@ -108,6 +112,56 @@ async fn delete_session(Path(id): Path<String>) -> impl IntoResponse {
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Session not found: {id}") })),
         )
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriggerHostUpdateBody {
+    target_version: Option<String>,
+}
+
+async fn trigger_host_update(
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    let parsed = if body.is_empty() {
+        TriggerHostUpdateBody::default()
+    } else {
+        match serde_json::from_slice::<TriggerHostUpdateBody>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid update-host request body: {e}") })),
+                );
+            }
+        }
+    };
+    match sess.trigger_remote_host_update(parsed.target_version) {
+        Ok(session) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "session": session })),
+        ),
+        Err(err) => {
+            let status = match err {
+                TriggerHostUpdateError::DisabledOnHost => StatusCode::FORBIDDEN,
+                TriggerHostUpdateError::AlreadyInProgress => StatusCode::CONFLICT,
+                TriggerHostUpdateError::SessionClosed
+                | TriggerHostUpdateError::UnsupportedProtocol
+                | TriggerHostUpdateError::NotConnected
+                | TriggerHostUpdateError::UnsupportedHost
+                | TriggerHostUpdateError::InvalidRequest(_)
+                | TriggerHostUpdateError::TransportFailed(_) => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(json!({ "error": err.to_string() })))
+        }
     }
 }
 

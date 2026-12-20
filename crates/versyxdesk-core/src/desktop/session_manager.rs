@@ -2,7 +2,10 @@ use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload
 use crate::desktop::direct_native::{
     AudioSinkSlot, DirectNativeEvent, DirectNativeHandle, connect_direct_native_with_audio,
 };
-use crate::desktop::native_proto::{NativeAudioFrame, NativeClipboardImage};
+use crate::desktop::native_proto::{
+    HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    NativeAudioFrame, NativeClipboardImage,
+};
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
@@ -96,6 +99,7 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
         "possible mitm",
         "certificate mismatch",
         "fingerprint mismatch",
+        "invalid pinned tls certificate",
         "invalid peer certificate",
         "certificate verify",
         "certificate chain",
@@ -243,6 +247,13 @@ impl TransportHandle {
         }
     }
 
+    fn request_host_update(&self, target_version: Option<String>) -> Result<(), String> {
+        match self {
+            TransportHandle::Native(h) => h.request_host_update(target_version),
+            _ => Err("Remote host self-update is only supported for Versyx Native sessions.".into()),
+        }
+    }
+
     fn send_raw_instruction(&self, raw: &str) {
         let mut parser = InstructionParser::new();
         for instr in parser.receive(raw) {
@@ -285,6 +296,46 @@ struct PendingTimelineJob {
     action_type: String,
     label: String,
 }
+
+/// Typed error returned by `DesktopSession::trigger_remote_host_update` so REST and UI callers
+/// can map policy/conflict/validation failures cleanly without fragile substring matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerHostUpdateError {
+    SessionClosed,
+    UnsupportedProtocol,
+    NotConnected,
+    UnsupportedHost,
+    DisabledOnHost,
+    AlreadyInProgress,
+    InvalidRequest(String),
+    TransportFailed(String),
+}
+
+impl std::fmt::Display for TriggerHostUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionClosed => f.write_str("Session is closed."),
+            Self::UnsupportedProtocol => {
+                f.write_str("Remote host self-update is only supported for Versyx Native sessions.")
+            }
+            Self::NotConnected => {
+                f.write_str("Session is not currently connected to a remote host.")
+            }
+            Self::UnsupportedHost => f.write_str(
+                "Remote host does not support 1-click remote updates (upgrade VersyxDesk-Host to v0.1.10+).",
+            ),
+            Self::DisabledOnHost => f.write_str(
+                "Remote host updates are disabled on the target PC. Enable \"Allow remote updates\" in the Host Card Settings menu.",
+            ),
+            Self::AlreadyInProgress => {
+                f.write_str("A remote host update is already in progress.")
+            }
+            Self::InvalidRequest(msg) | Self::TransportFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for TriggerHostUpdateError {}
 
 pub struct DesktopSession {
     pub id: String,
@@ -366,6 +417,10 @@ struct SessionMutableState {
     pub telemetry: Option<SessionTelemetry>,
     pub ui_automation_supported: bool,
     pub ui_automation_allowed: bool,
+    pub remote_update_supported: bool,
+    pub remote_update_allowed: bool,
+    pub host_install_mode: Option<HostInstallMode>,
+    pub remote_update: Option<HostUpdateStatusPayload>,
     pub fps_window_start: Instant,
     pub fps_window_frames: u32,
     pub last_frame_at: Option<Instant>,
@@ -442,6 +497,10 @@ impl DesktopSession {
                 telemetry: None,
                 ui_automation_supported: is_sandbox,
                 ui_automation_allowed: is_sandbox,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                remote_update: None,
                 fps_window_start: Instant::now(),
                 fps_window_frames: 0,
                 last_frame_at: None,
@@ -539,6 +598,10 @@ impl DesktopSession {
             telemetry: st.telemetry,
             ui_automation_supported: st.ui_automation_supported,
             ui_automation_allowed: st.ui_automation_allowed,
+            remote_update_supported: st.remote_update_supported,
+            remote_update_allowed: st.remote_update_allowed,
+            host_install_mode: st.host_install_mode,
+            remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
@@ -624,6 +687,7 @@ impl DesktopSession {
                 st.reconnect = None;
                 st.reconnect_attempt = 0;
                 st.connecting = false;
+                st.remote_update = None;
                 Some((cancel_conn_id, self.build_session_info_locked(&st)))
             }
         };
@@ -717,6 +781,17 @@ impl DesktopSession {
             st.telemetry = None;
             st.ui_automation_supported = false;
             st.ui_automation_allowed = false;
+            st.remote_update_supported = false;
+            st.remote_update_allowed = false;
+            st.host_install_mode = None;
+            if !is_auto
+                || !st
+                    .remote_update
+                    .as_ref()
+                    .is_some_and(|u| matches!(u.phase, HostUpdatePhase::Installing | HostUpdatePhase::Restarting))
+            {
+                st.remote_update = None;
+            }
             st.fps_window_start = Instant::now();
             st.fps_window_frames = 0;
             st.last_frame_at = None;
@@ -760,6 +835,9 @@ impl DesktopSession {
                 st.telemetry = None;
                 st.ui_automation_supported = false;
                 st.ui_automation_allowed = false;
+                st.remote_update_supported = false;
+                st.remote_update_allowed = false;
+                st.host_install_mode = None;
                 st.last_frame_at = None;
 
                 let non_recoverable = st
@@ -771,6 +849,17 @@ impl DesktopSession {
                     && !self.reconnect_cancelled.load(Ordering::Acquire)
                     && !non_recoverable
                     && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
+
+                if !can_auto_retry
+                    || !st.remote_update.as_ref().is_some_and(|u| {
+                        matches!(
+                            u.phase,
+                            HostUpdatePhase::Installing | HostUpdatePhase::Restarting
+                        )
+                    })
+                {
+                    st.remote_update = None;
+                }
 
                 let sched = if can_auto_retry {
                     st.reconnect_attempt = st.reconnect_attempt.saturating_add(1);
@@ -891,6 +980,91 @@ impl DesktopSession {
 
     pub fn is_audio_streaming(&self) -> bool {
         self.audio_streaming.load(Ordering::Relaxed)
+    }
+
+    /// Initiates a 1-click remote `versyxdesk-host` self-update (`0x2A HostUpdateRequest`) on the
+    /// active Versyx Native session. Never sends client URLs or digests; the host independently
+    /// checks and verifies the pinned official GitHub Release.
+    pub fn trigger_remote_host_update(
+        &self,
+        target_version: Option<String>,
+    ) -> Result<SessionInfo, TriggerHostUpdateError> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(TriggerHostUpdateError::SessionClosed);
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(TriggerHostUpdateError::UnsupportedProtocol);
+        }
+        let validated = HostUpdateRequestPayload { target_version }
+            .validated()
+            .map_err(TriggerHostUpdateError::InvalidRequest)?;
+
+        // Respect lock ordering invariant: read `transport_handle` BEFORE acquiring `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            th.clone().ok_or(TriggerHostUpdateError::NotConnected)?
+        };
+
+        let pending_status = HostUpdateStatusPayload {
+            phase: HostUpdatePhase::Checking,
+            target_version: validated.target_version.clone(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: Some("Requesting remote host update check…".into()),
+            error: None,
+        };
+
+        let info = {
+            let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err(TriggerHostUpdateError::NotConnected);
+            }
+            if !st.remote_update_supported {
+                return Err(TriggerHostUpdateError::UnsupportedHost);
+            }
+            if !st.remote_update_allowed {
+                return Err(TriggerHostUpdateError::DisabledOnHost);
+            }
+            if st
+                .remote_update
+                .as_ref()
+                .is_some_and(|u| u.phase.is_in_progress())
+            {
+                return Err(TriggerHostUpdateError::AlreadyInProgress);
+            }
+            st.remote_update = Some(pending_status.clone());
+            self.build_session_info_locked(&st)
+        };
+
+        // Broadcast optimistic `Checking` BEFORE sending `0x2A` on the wire so a fast host reply
+        // (`UpToDate` / `Failed`) can never be overwritten out-of-order by a late `Checking` event.
+        self.broadcast_event(SessionStreamEvent::HostUpdateStatus {
+            status: pending_status,
+        });
+        self.broadcast_event(SessionStreamEvent::SessionUpdate {
+            session: info.clone(),
+        });
+
+        if let Err(err) = handle.request_host_update(validated.target_version) {
+            let rollback_info = {
+                let mut st = self.state.lock().unwrap();
+                if self.active_conn_id.load(Ordering::SeqCst) == handle_conn_id {
+                    st.remote_update = None;
+                    Some(self.build_session_info_locked(&st))
+                } else {
+                    None
+                }
+            };
+            if let Some(session) = rollback_info {
+                self.broadcast_event(SessionStreamEvent::SessionUpdate { session });
+            }
+            return Err(TriggerHostUpdateError::TransportFailed(err));
+        }
+
+        Ok(info)
     }
 
     pub fn clipboard_text(&self) -> String {
@@ -1237,6 +1411,9 @@ impl DesktopSession {
                         telemetry_supported,
                         ui_automation_supported,
                         ui_automation_allowed,
+                        remote_update_supported,
+                        remote_update_allowed,
+                        host_install_mode,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1270,6 +1447,11 @@ impl DesktopSession {
                                 st.ui_automation_supported = ui_automation_supported;
                                 st.ui_automation_allowed =
                                     ui_automation_supported && ui_automation_allowed;
+                                st.remote_update_supported = remote_update_supported;
+                                st.remote_update_allowed =
+                                    remote_update_supported && remote_update_allowed;
+                                st.host_install_mode = host_install_mode;
+                                st.remote_update = None;
                                 st.connected = true;
                                 st.connecting = false;
                                 st.last_error = None;
@@ -1385,6 +1567,56 @@ impl DesktopSession {
                         }
                         sess.broadcast_event(SessionStreamEvent::TelemetryUpdate { telemetry: tel });
                     }
+                    DirectNativeEvent::HostUpdateStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.remote_update_supported
+                            {
+                                None
+                            } else {
+                                st.remote_update = Some(status.clone());
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        let Some(info) = info_opt else {
+                            continue;
+                        };
+                        if let Some((hud_text, hud_kind)) = match status.phase {
+                            HostUpdatePhase::Restarting => Some((
+                                status
+                                    .message
+                                    .clone()
+                                    .unwrap_or_else(|| "Remote host is restarting to finish update…".into()),
+                                "info",
+                            )),
+                            HostUpdatePhase::UpToDate => Some((
+                                status
+                                    .message
+                                    .clone()
+                                    .unwrap_or_else(|| "Remote host is already up to date.".into()),
+                                "info",
+                            )),
+                            HostUpdatePhase::Failed => Some((
+                                status
+                                    .error
+                                    .clone()
+                                    .or_else(|| status.message.clone())
+                                    .unwrap_or_else(|| "Remote host update failed.".into()),
+                                "warning",
+                            )),
+                            _ => None,
+                        } {
+                            sess.broadcast_event(SessionStreamEvent::AgentHud {
+                                text: hud_text,
+                                kind: hud_kind.into(),
+                                timestamp: Utc::now().timestamp_millis(),
+                            });
+                        }
+                        sess.broadcast_event(SessionStreamEvent::HostUpdateStatus { status });
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                    }
                     DirectNativeEvent::FileTransferAck {
                         filename,
                         ok,
@@ -1472,6 +1704,7 @@ impl DesktopSession {
                                 None
                             } else {
                                 st.reconnect = None;
+                                st.remote_update = None;
                                 Some(sess.build_session_info_locked(&st))
                             }
                         };
@@ -1649,6 +1882,7 @@ impl DesktopSession {
                                 None
                             } else {
                                 st.reconnect = None;
+                                st.remote_update = None;
                                 Some(sess.build_session_info_locked(&st))
                             }
                         };
@@ -1786,6 +2020,7 @@ impl DesktopSession {
                                 None
                             } else {
                                 st.reconnect = None;
+                                st.remote_update = None;
                                 Some(sess.build_session_info_locked(&st))
                             }
                         };

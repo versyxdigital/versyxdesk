@@ -8,6 +8,7 @@ const DOWNLOAD_SVG: &[u8] = include_bytes!("../assets/icons/download.svg");
 const VOLUME_2_SVG: &[u8] = include_bytes!("../assets/icons/volume-2.svg");
 const VOLUME_X_SVG: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
 const SCAN_SEARCH_SVG: &[u8] = include_bytes!("../assets/icons/scan-search.svg");
+const LINK_2_SVG: &[u8] = include_bytes!("../assets/icons/link-2.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -16,6 +17,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/volume-2.svg", VOLUME_2_SVG),
     ("icons/volume-x.svg", VOLUME_X_SVG),
     ("icons/scan-search.svg", SCAN_SEARCH_SVG),
+    ("icons/link-2.svg", LINK_2_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -55,6 +57,7 @@ pub enum VersyxIcon {
     Volume2,
     VolumeX,
     ScanSearch,
+    Link2,
 }
 
 impl IconNamed for VersyxIcon {
@@ -66,6 +69,7 @@ impl IconNamed for VersyxIcon {
             Self::Volume2 => "icons/volume-2.svg".into(),
             Self::VolumeX => "icons/volume-x.svg".into(),
             Self::ScanSearch => "icons/scan-search.svg".into(),
+            Self::Link2 => "icons/link-2.svg".into(),
         }
     }
 }
@@ -83,6 +87,7 @@ mod tests {
             (VersyxIcon::Volume2, "icons/volume-2.svg"),
             (VersyxIcon::VolumeX, "icons/volume-x.svg"),
             (VersyxIcon::ScanSearch, "icons/scan-search.svg"),
+            (VersyxIcon::Link2, "icons/link-2.svg"),
         ];
 
         for (icon, expected_path) in icons {
@@ -135,6 +140,7 @@ mod tests {
         assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-2.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-x.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/scan-search.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/link-2.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/info.svg"));
 
         let filtered = VersyxAssets

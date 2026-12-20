@@ -737,6 +737,7 @@ pub struct VersyxDeskWorkbench {
     pub dvr_capturing_snapshot: bool,
     pub dvr_ffmpeg_available: bool,
     dvr_ffmpeg_probe_in_flight: bool,
+    pub dvr_ffmpeg_select_mp4_pending: bool,
 
     // Controls tab state
     pub control_submit_enter: bool,
@@ -1136,6 +1137,7 @@ impl VersyxDeskWorkbench {
             dvr_capturing_snapshot: false,
             dvr_ffmpeg_available: false,
             dvr_ffmpeg_probe_in_flight: false,
+            dvr_ffmpeg_select_mp4_pending: false,
             control_submit_enter: true,
             control_restore_clipboard: true,
             replaying_actions: false,
@@ -4002,6 +4004,22 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn refresh_ffmpeg_availability_async(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ffmpeg_availability_inner(false, cx);
+    }
+
+    pub fn recheck_ffmpeg_and_select_mp4(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ffmpeg_availability_inner(true, cx);
+    }
+
+    fn refresh_ffmpeg_availability_inner(
+        &mut self,
+        select_mp4_on_found: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if select_mp4_on_found {
+            // Upgrade an already in-flight passive probe rather than silently dropping the click.
+            self.dvr_ffmpeg_select_mp4_pending = true;
+        }
         if self.dvr_ffmpeg_probe_in_flight {
             return;
         }
@@ -4014,13 +4032,33 @@ impl VersyxDeskWorkbench {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.dvr_ffmpeg_probe_in_flight = false;
+                let pending_select = std::mem::take(&mut this.dvr_ffmpeg_select_mp4_pending);
                 let changed = this.dvr_ffmpeg_available != available;
-                let format_reset = !available && this.dvr_export_format == DvrExportFormat::Mp4;
                 this.dvr_ffmpeg_available = available;
+
+                if this.dvr_exporting {
+                    if changed {
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                let format_reset = !available && this.dvr_export_format == DvrExportFormat::Mp4;
                 if format_reset {
                     this.dvr_export_format = DvrExportFormat::Webp;
                 }
-                if changed || format_reset {
+                if pending_select {
+                    if available {
+                        this.dvr_export_format = DvrExportFormat::Mp4;
+                        this.show_toast("Local ffmpeg detected — MP4 export enabled", "info", cx);
+                    } else {
+                        this.show_toast(
+                            "MP4 export requires local ffmpeg on PATH (e.g. winget install Gyan.FFmpeg)",
+                            "warning",
+                            cx,
+                        );
+                    }
+                } else if changed || format_reset {
                     cx.notify();
                 }
             });
@@ -4135,6 +4173,7 @@ impl VersyxDeskWorkbench {
         let default_name = build_dvr_export_filename(&snapshot.host_name, opts.format);
 
         self.dvr_exporting = true;
+        self.dvr_ffmpeg_select_mp4_pending = false;
         self.release_held_modifiers(cx);
 
         let weak = cx.entity().downgrade();

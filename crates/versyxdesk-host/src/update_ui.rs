@@ -1,10 +1,12 @@
+use crate::assets::HostIcon;
 use crate::service;
 use crate::tray;
 use crate::ui::{
-    self, HostCardView, MONO_FONT, UI_FONT, amber_bg, amber_border, amber_text, bg_card,
-    bg_card_hover, bg_field, bg_white_06, border_hairline, border_subtle, live_bg, live_border,
-    live_dot, live_text, rose_bg, rose_border, rose_text, text_dim, text_muted, text_primary,
-    text_secondary, text_white,
+    self, CARD_HEIGHT, HostCardView, MONO_FONT, RADIUS_MD, RADIUS_SM, RADIUS_XS, ServiceBusyOp,
+    UI_FONT, amber_bg, amber_border, amber_text, bg_card, bg_card_hover, bg_elevated, bg_field,
+    bg_hover, border_hairline, border_subtle, live_bg, live_border, live_dot, live_text, rose_bg,
+    rose_border, rose_text, text_dim, text_muted, text_primary, text_secondary, text_white,
+    toggle_switch,
 };
 use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
@@ -398,14 +400,14 @@ pub fn render_inline_banner(
     if let Some(mismatch) = view.service_version_mismatch() {
         let busy = view.service_busy;
         let disabled = busy.is_some() || view.is_installing_update();
-        let btn_label = busy.unwrap_or("Upgrade Service");
+        let btn_label = busy.map(ServiceBusyOp::label).unwrap_or("Upgrade service");
         return Some(
             div()
                 .w_full()
-                .h(px(32.))
+                .h(px(30.))
                 .flex_none()
                 .px(px(10.))
-                .rounded(px(8.))
+                .rounded(px(RADIUS_SM))
                 .bg(amber_bg())
                 .border_1()
                 .border_color(amber_border())
@@ -437,9 +439,9 @@ pub fn render_inline_banner(
                     div()
                         .id("banner-upgrade-svc-btn")
                         .flex_none()
-                        .h(px(22.))
-                        .px(px(8.))
-                        .rounded(px(5.))
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(RADIUS_XS))
                         .bg(rgba(0xf59e0b24))
                         .border_1()
                         .border_color(amber_border())
@@ -471,10 +473,10 @@ pub fn render_inline_banner(
                 div()
                     .id("banner-update-available")
                     .w_full()
-                    .h(px(32.))
+                    .h(px(30.))
                     .flex_none()
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .bg(live_bg())
                     .border_1()
                     .border_color(live_border())
@@ -509,9 +511,9 @@ pub fn render_inline_banner(
                     .child(
                         div()
                             .flex_none()
-                            .h(px(22.))
-                            .px(px(8.))
-                            .rounded(px(5.))
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(RADIUS_XS))
                             .bg(rgba(0x16a34a2b))
                             .border_1()
                             .border_color(live_border())
@@ -532,10 +534,10 @@ pub fn render_inline_banner(
                 div()
                     .id("banner-update-ready")
                     .w_full()
-                    .h(px(32.))
+                    .h(px(30.))
                     .flex_none()
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .bg(live_bg())
                     .border_1()
                     .border_color(live_border())
@@ -575,9 +577,9 @@ pub fn render_inline_banner(
                     .child(
                         div()
                             .flex_none()
-                            .h(px(22.))
-                            .px(px(8.))
-                            .rounded(px(5.))
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(RADIUS_XS))
                             .bg(rgba(0x16a34a2b))
                             .border_1()
                             .border_color(live_border())
@@ -608,10 +610,10 @@ pub fn render_inline_banner(
                 div()
                     .id("banner-update-downloading")
                     .w_full()
-                    .h(px(32.))
+                    .h(px(30.))
                     .flex_none()
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .bg(bg_card())
                     .border_1()
                     .border_color(border_hairline())
@@ -698,13 +700,13 @@ pub fn render_update_overlay(
     );
 
     let header_title = match &view.update_state {
-        HostUpdateState::Idle | HostUpdateState::Checking => "Checking for Updates",
-        HostUpdateState::UpToDate { .. } => "Host Updates",
-        HostUpdateState::Available { .. } => "Update Available",
-        HostUpdateState::Downloading { .. } => "Downloading Update",
-        HostUpdateState::ReadyToInstall { .. } => "Update Ready",
-        HostUpdateState::Installing { .. } => "Installing Update",
-        HostUpdateState::Error { .. } => "Update Error",
+        HostUpdateState::Idle | HostUpdateState::Checking => "Checking for updates",
+        HostUpdateState::UpToDate { .. } => "Host updates",
+        HostUpdateState::Available { .. } => "Update available",
+        HostUpdateState::Downloading { .. } => "Downloading update",
+        HostUpdateState::ReadyToInstall { .. } => "Update ready",
+        HostUpdateState::Installing { .. } => "Installing update",
+        HostUpdateState::Error { .. } => "Update error",
     };
 
     let (body_el, footer_el) = match &view.update_state {
@@ -745,6 +747,7 @@ pub fn render_update_overlay(
             .id("host-update-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000cc))
             .p(px(14.))
             .flex()
@@ -755,21 +758,23 @@ pub fn render_update_overlay(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
+                    cx.stop_propagation();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     this.close_update_overlay(cx);
+                    cx.stop_propagation();
                 }),
             )
             .child(
                 div()
                     .id("host-update-modal-card")
                     .w_full()
-                    .max_h(px(668.))
-                    .rounded(px(12.))
-                    .bg(bg_card())
+                    .max_h(px(CARD_HEIGHT - 56.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(bg_elevated())
                     .border_1()
                     .border_color(border_hairline())
                     .shadow_lg()
@@ -801,7 +806,7 @@ pub fn render_update_overlay(
                                         div()
                                             .size(px(28.))
                                             .flex_none()
-                                            .rounded(px(7.))
+                                            .rounded(px(RADIUS_SM))
                                             .bg(bg_field())
                                             .border_1()
                                             .border_color(border_hairline())
@@ -835,7 +840,7 @@ pub fn render_update_overlay(
                                                         div()
                                                             .px(px(5.))
                                                             .py(px(1.))
-                                                            .rounded(px(4.))
+                                                            .rounded(px(RADIUS_XS))
                                                             .bg(if is_service {
                                                                 live_bg()
                                                             } else {
@@ -847,8 +852,7 @@ pub fn render_update_overlay(
                                                             } else {
                                                                 border_subtle()
                                                             })
-                                                            .font_family(MONO_FONT)
-                                                            .text_size(px(9.5))
+                                                            .text_size(px(10.))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(if is_service {
                                                                 live_text()
@@ -856,7 +860,7 @@ pub fn render_update_overlay(
                                                                 text_secondary()
                                                             })
                                                             .child(if is_service {
-                                                                "SYSTEM Service"
+                                                                "SYSTEM service"
                                                             } else {
                                                                 "Standalone"
                                                             }),
@@ -864,7 +868,7 @@ pub fn render_update_overlay(
                                                     .child(
                                                         div()
                                                             .font_family(MONO_FONT)
-                                                            .text_size(px(10.))
+                                                            .text_size(px(10.5))
                                                             .text_color(text_dim())
                                                             .child(format!("v{effective_ver}")),
                                                     ),
@@ -876,13 +880,13 @@ pub fn render_update_overlay(
                                     .id("host-upd-close")
                                     .flex_none()
                                     .size(px(24.))
-                                    .rounded(px(6.))
+                                    .rounded(px(RADIUS_SM))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .when(!is_installing, |btn| {
                                         btn.cursor_pointer()
-                                            .hover(|s| s.bg(bg_white_06()))
+                                            .hover(|s| s.bg(bg_hover()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.close_update_overlay(cx);
                                             }))
@@ -1029,12 +1033,13 @@ fn render_up_to_date_content(
         )
         .when_some(mismatch, |col, mm| {
             let busy = view.service_busy;
+            let disabled = busy.is_some() || view.is_installing_update();
             col.child(
                 div()
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .bg(amber_bg())
                     .border_1()
                     .border_color(amber_border())
@@ -1057,7 +1062,7 @@ fn render_up_to_date_content(
                             .flex_none()
                             .h(px(24.))
                             .px(px(8.))
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_SM))
                             .bg(rgba(0xf59e0b24))
                             .border_1()
                             .border_color(amber_border())
@@ -1067,7 +1072,7 @@ fn render_up_to_date_content(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(amber_text())
-                            .when(busy.is_none(), |btn| {
+                            .when(!disabled, |btn| {
                                 btn.cursor_pointer()
                                     .hover(|s| s.bg(rgba(0xf59e0b38)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1075,7 +1080,7 @@ fn render_up_to_date_content(
                                         this.trigger_install_service(cx);
                                     }))
                             })
-                            .child(busy.unwrap_or("Upgrade Service")),
+                            .child(busy.map(ServiceBusyOp::label).unwrap_or("Upgrade service")),
                     ),
             )
         })
@@ -1104,7 +1109,7 @@ fn render_up_to_date_content(
                         .id("host-upd-check-again")
                         .h(px(28.))
                         .px(px(9.))
-                        .rounded(px(6.))
+                        .rounded(px(RADIUS_SM))
                         .bg(bg_field())
                         .border_1()
                         .border_color(border_hairline())
@@ -1120,11 +1125,11 @@ fn render_up_to_date_content(
                             this.check_for_updates(true, cx);
                         }))
                         .child(
-                            Icon::new(IconName::Redo2)
+                            Icon::new(HostIcon::RefreshCw)
                                 .size(px(11.5))
                                 .text_color(text_secondary()),
                         )
-                        .child("Check Again"),
+                        .child("Check again"),
                 )
                 .child(ghost_button(
                     "host-upd-uptodate-close",
@@ -1216,7 +1221,7 @@ fn render_available_content(
                             div()
                                 .px(px(6.))
                                 .py(px(1.5))
-                                .rounded(px(5.))
+                                .rounded(px(RADIUS_XS))
                                 .bg(live_bg())
                                 .border_1()
                                 .border_color(live_border())
@@ -1255,10 +1260,10 @@ fn render_available_content(
         .child(
             div()
                 .flex_1()
-                .min_h(px(100.))
-                .max_h(px(210.))
+                .min_h(px(92.))
+                .max_h(px(164.))
                 .w_full()
-                .rounded(px(8.))
+                .rounded(px(RADIUS_SM))
                 .bg(bg_field())
                 .border_1()
                 .border_color(border_subtle())
@@ -1377,7 +1382,7 @@ fn render_available_content(
                         .id("host-upd-download-cta")
                         .h(px(28.))
                         .px(px(12.))
-                        .rounded(px(6.))
+                        .rounded(px(RADIUS_SM))
                         .bg(if can_start_download {
                             live_bg()
                         } else {
@@ -1513,7 +1518,7 @@ fn render_downloading_content(
                         .flex_none()
                         .px(px(6.))
                         .py(px(1.))
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_XS))
                         .bg(bg_field())
                         .border_1()
                         .border_color(border_hairline())
@@ -1614,7 +1619,7 @@ fn render_ready_content(
             div()
                 .px(px(10.))
                 .py(px(9.))
-                .rounded(px(8.))
+                .rounded(px(RADIUS_SM))
                 .bg(live_bg())
                 .border_1()
                 .border_color(live_border())
@@ -1803,7 +1808,7 @@ fn render_ready_content(
                 div()
                     .h(px(28.))
                     .px(px(11.))
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_SM))
                     .bg(bg_card())
                     .border_1()
                     .border_color(border_subtle())
@@ -1872,7 +1877,7 @@ fn render_installing_content(
             div()
                 .h(px(28.))
                 .px(px(12.))
-                .rounded(px(6.))
+                .rounded(px(RADIUS_SM))
                 .bg(bg_card())
                 .border_1()
                 .border_color(border_subtle())
@@ -1909,7 +1914,7 @@ fn render_error_content(
             div()
                 .px(px(10.))
                 .py(px(9.))
-                .rounded(px(8.))
+                .rounded(px(RADIUS_SM))
                 .bg(rose_bg())
                 .border_1()
                 .border_color(rose_border())
@@ -1984,7 +1989,7 @@ fn render_auto_check_toggle(
         .w_full()
         .px(px(9.))
         .py(px(7.))
-        .rounded(px(7.))
+        .rounded(px(RADIUS_SM))
         .bg(bg_field())
         .border_1()
         .border_color(border_subtle())
@@ -1999,39 +2004,11 @@ fn render_auto_check_toggle(
         }))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(11.5))
                 .text_color(text_secondary())
                 .child("Auto-check on launch"),
         )
-        .child(
-            div()
-                .flex_none()
-                .w(px(30.))
-                .h(px(16.))
-                .p(px(2.))
-                .rounded_full()
-                .bg(if enabled {
-                    rgba(0x16a34a44)
-                } else {
-                    rgba(0xffffff10)
-                })
-                .border_1()
-                .border_color(if enabled {
-                    live_border()
-                } else {
-                    border_hairline()
-                })
-                .flex()
-                .items_center()
-                .when(enabled, |sw| sw.justify_end())
-                .when(!enabled, |sw| sw.justify_start())
-                .child(
-                    div()
-                        .size(px(10.))
-                        .rounded_full()
-                        .bg(if enabled { live_dot() } else { text_dim() }),
-                ),
-        )
+        .child(toggle_switch(enabled, false, false))
 }
 
 fn render_eligibility_notice(eligibility: &InstallEligibility) -> Option<AnyElement> {
@@ -2165,7 +2142,7 @@ fn info_notice(text: String) -> AnyElement {
         .w_full()
         .px(px(9.))
         .py(px(7.))
-        .rounded(px(7.))
+        .rounded(px(RADIUS_SM))
         .bg(bg_field())
         .border_1()
         .border_color(border_hairline())
@@ -2195,7 +2172,7 @@ fn amber_notice(text: String) -> AnyElement {
         .w_full()
         .px(px(9.))
         .py(px(7.))
-        .rounded(px(7.))
+        .rounded(px(RADIUS_SM))
         .bg(amber_bg())
         .border_1()
         .border_color(amber_border())
@@ -2240,7 +2217,7 @@ fn ghost_button(
         .id(id)
         .h(px(28.))
         .px(px(8.))
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .flex()
         .items_center()
         .justify_center()
@@ -2248,7 +2225,7 @@ fn ghost_button(
         .font_weight(FontWeight::MEDIUM)
         .text_color(text_secondary())
         .cursor_pointer()
-        .hover(|s| s.bg(bg_white_06()).text_color(text_white()))
+        .hover(|s| s.bg(bg_hover()).text_color(text_white()))
         .on_click(on_click)
         .child(label.into())
 }
@@ -2262,7 +2239,7 @@ fn primary_button(
         .id(id)
         .h(px(28.))
         .px(px(11.))
-        .rounded(px(6.))
+        .rounded(px(RADIUS_SM))
         .bg(live_bg())
         .border_1()
         .border_color(live_border())

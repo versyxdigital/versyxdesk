@@ -155,7 +155,7 @@ versyxdesk-host [OPTIONS]
 
 ### Windows `SYSTEM` Service Mode (UAC, Elevated Apps & Lock Screen)
 
-When installed with `--install-service` (or via the **Install SYSTEM Service** button in the Host Card):
+When installed with `--install-service` (or via **Install service →** on the `Privilege` row / the footer **Settings (`⚙`)** menu in the Host Card):
 
 1. **Admin-Only Binary & Data Isolation:** The executable is atomically installed to `%ProgramFiles%\VersyxDesk\VersyxDesk-Host.exe` (resolved via Win32 `SHGetKnownFolderPath`, ignoring spoofable environment variables) so standard users cannot tamper with the `SYSTEM` service binary, and `%ProgramData%\VersyxDesk-Host` is recursively ACL-locked via `SetNamedSecurityInfoW` Protected DACL to `SYSTEM` and `Administrators` only (`host.json`, `host-cert.der`, and `host-key.der` are migrated automatically from `%LOCALAPPDATA%\VersyxDesk-Host` if not already present).
 2. **Session-0 Supervisor + Console Session Worker:** The `VersyxDeskHost` Windows Service (`--service`) runs in Session 0 as `NT AUTHORITY\SYSTEM`, monitors `WTSGetActiveConsoleSessionId()`, and spawns `--session-worker` into the active physical console session (`CreateProcessAsUserW` with duplicated `SYSTEM` token + `TokenSessionId`, bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object).

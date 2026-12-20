@@ -911,9 +911,11 @@ impl ConfigStore {
                 defaults.updates = updates;
             }
         if let Some(ui) = val.get("ui")
-            && let Ok(ui_prefs) = serde_json::from_value::<UiPreferences>(ui.clone()) {
-                defaults.ui = ui_prefs;
-            }
+            && let Ok(mut ui_prefs) = serde_json::from_value::<UiPreferences>(ui.clone())
+        {
+            ui_prefs.audio_volume_percent = ui_prefs.audio_volume_percent.min(100);
+            defaults.ui = ui_prefs;
+        }
         defaults
     }
 
@@ -1103,7 +1105,7 @@ impl ConfigStore {
             enable_wallpaper: Some(input.enable_wallpaper.unwrap_or(true)),
             enable_font_smoothing: Some(input.enable_font_smoothing.unwrap_or(true)),
             enable_desktop_composition: Some(input.enable_desktop_composition.unwrap_or(true)),
-            enable_audio: Some(input.enable_audio.unwrap_or(false)),
+            enable_audio: Some(input.enable_audio.unwrap_or(proto == HostProtocol::Native)),
             color_depth: Some(input.color_depth.unwrap_or(24)),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
@@ -1453,6 +1455,22 @@ impl ConfigStore {
             }
             cfg.hosts.insert(0, sandbox);
         }
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_audio_muted(&self, muted: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.audio_muted = muted;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_audio_volume_percent(&self, percent: u8) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.audio_volume_percent = percent.min(100);
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
         out

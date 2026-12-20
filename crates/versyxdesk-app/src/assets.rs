@@ -5,11 +5,15 @@ use std::borrow::Cow;
 const CIRCLE_HELP_SVG: &[u8] = include_bytes!("../assets/icons/circle-help.svg");
 const REFRESH_CW_SVG: &[u8] = include_bytes!("../assets/icons/refresh-cw.svg");
 const DOWNLOAD_SVG: &[u8] = include_bytes!("../assets/icons/download.svg");
+const VOLUME_2_SVG: &[u8] = include_bytes!("../assets/icons/volume-2.svg");
+const VOLUME_X_SVG: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
     ("icons/refresh-cw.svg", REFRESH_CW_SVG),
     ("icons/download.svg", DOWNLOAD_SVG),
+    ("icons/volume-2.svg", VOLUME_2_SVG),
+    ("icons/volume-x.svg", VOLUME_X_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -46,6 +50,8 @@ pub enum VersyxIcon {
     CircleHelp,
     RefreshCw,
     Download,
+    Volume2,
+    VolumeX,
 }
 
 impl IconNamed for VersyxIcon {
@@ -54,6 +60,8 @@ impl IconNamed for VersyxIcon {
             Self::CircleHelp => "icons/circle-help.svg".into(),
             Self::RefreshCw => "icons/refresh-cw.svg".into(),
             Self::Download => "icons/download.svg".into(),
+            Self::Volume2 => "icons/volume-2.svg".into(),
+            Self::VolumeX => "icons/volume-x.svg".into(),
         }
     }
 }
@@ -68,6 +76,8 @@ mod tests {
             (VersyxIcon::CircleHelp, "icons/circle-help.svg"),
             (VersyxIcon::RefreshCw, "icons/refresh-cw.svg"),
             (VersyxIcon::Download, "icons/download.svg"),
+            (VersyxIcon::Volume2, "icons/volume-2.svg"),
+            (VersyxIcon::VolumeX, "icons/volume-x.svg"),
         ];
 
         for (icon, expected_path) in icons {
@@ -117,6 +127,8 @@ mod tests {
         assert!(listed.iter().any(|p| p.as_ref() == "icons/circle-help.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/refresh-cw.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/download.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-2.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-x.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/info.svg"));
 
         let filtered = VersyxAssets

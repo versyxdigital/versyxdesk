@@ -31,7 +31,7 @@ pub(crate) const UI_FONT: &str = "Geist";
 pub(crate) const MONO_FONT: &str = "Geist Mono";
 
 pub(crate) const CARD_WIDTH: f32 = 408.0;
-pub(crate) const CARD_HEIGHT: f32 = 644.0;
+pub(crate) const CARD_HEIGHT: f32 = 678.0;
 const TITLEBAR_HEIGHT: f32 = 38.0;
 
 pub(crate) const RADIUS_XS: f32 = 3.0;
@@ -989,6 +989,18 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::Audio => {
+                let next = !self.snapshot.allow_audio;
+                (
+                    next,
+                    if next {
+                        "System audio streaming allowed"
+                    } else {
+                        "System audio streaming blocked"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1009,12 +1021,21 @@ impl HostCardView {
                     PermissionKind::Input => shared.set_allow_input(next),
                     PermissionKind::Clipboard => shared.set_allow_clipboard(next),
                     PermissionKind::Files => shared.set_allow_files(next),
+                    PermissionKind::Audio => shared.set_allow_audio(next),
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
                 self.show_toast(toast_text, is_warn, cx);
             }
             HostBackend::RemoteIpc { .. } => {
+                if kind == PermissionKind::Audio && self.service_lacks_audio_ipc() {
+                    self.show_toast(
+                        "Update the SYSTEM service to toggle System audio",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
                 self.dispatch_remote_mutation(
                     IpcRequest::SetPermission { kind, value: next },
                     Some((toast_text.to_string(), is_warn)),
@@ -1551,6 +1572,15 @@ impl HostCardView {
 
     pub(crate) fn service_version_mismatch(&self) -> Option<ServiceVersionMismatch> {
         update_ui::detect_service_version_mismatch(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_audio_ipc(&self) -> bool {
+        update_ui::service_lacks_audio_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -2505,6 +2535,7 @@ impl Render for HostCardView {
         let allow_input = self.snapshot.allow_input;
         let allow_clipboard = self.snapshot.allow_clipboard;
         let allow_files = self.snapshot.allow_files;
+        let allow_audio = self.snapshot.allow_audio;
         let pause_screen = self.snapshot.pause_screen;
 
         let copied_addr = matches!(self.copied, Some((CopiedField::Address, _)));
@@ -2939,6 +2970,33 @@ impl Render for HostCardView {
                                                     );
                                                 }),
                                             ))
+                                            .child({
+                                                let audio_ipc_unsupported =
+                                                    self.service_lacks_audio_ipc();
+                                                let (audio_status, audio_active, audio_warn) =
+                                                    if audio_ipc_unsupported {
+                                                        ("Update service", false, true)
+                                                    } else if allow_audio {
+                                                        ("Allowed", true, false)
+                                                    } else {
+                                                        ("Blocked", false, false)
+                                                    };
+                                                perm_row(
+                                                    "perm-audio",
+                                                    HostIcon::Volume2,
+                                                    "System audio",
+                                                    audio_status,
+                                                    audio_active,
+                                                    audio_warn,
+                                                    unreachable,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.toggle_permission(
+                                                            PermissionKind::Audio,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                            })
                                             .child(perm_row(
                                                 "perm-screen",
                                                 HostIcon::Monitor,

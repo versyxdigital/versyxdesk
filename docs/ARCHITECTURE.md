@@ -11,7 +11,7 @@ VersyxDesk embeds its core engine directly inside the native desktop app (`versy
 ```mermaid
 flowchart LR
     subgraph Remote["Remote Windows Host PC"]
-        DXGI["DXGI Desktop Duplication<br/>(+ GDI fallback)"]
+        DXGI["DXGI Desktop Duplication<br/>+ WASAPI Loopback Audio"]
         Host["versyxdesk-host.exe<br/>(TLS 1.3 :4685 · Tray Card)"]
         WinInput["Win32 SendInput · Clipboard<br/>Desktop\\VersyxDesk Transfers"]
         DXGI --> Host
@@ -31,8 +31,10 @@ flowchart LR
 
     subgraph UI["versyxdesk-app.exe (Native GPUI)"]
         FrameView["DesktopFrameView<br/>(60 FPS isolated paint_image)"]
+        AudioOut["ClientAudioPlayer<br/>(Opus decode + cpal playback)"]
         Chrome["TopBar · Sidebar · Launcher<br/>Markdown · Mermaid · ColorPicker"]
         Session -- "watch::Receiver (Arc<RgbaFrame>)" --> FrameView
+        Session -- "mpsc::Receiver (NativeAudioFrame)" --> AudioOut
         Session -- "broadcast::Sender (Events)" --> Chrome
     end
 
@@ -49,8 +51,9 @@ Pure-Rust engine with **zero GUI dependencies**. Compiles both as a library (emb
 
 | Module | Responsibility |
 | :--- | :--- |
-| `desktop::native_proto` | Versyx Native v2 wire framing, TLS 1.3 config & cert generation, channel-bound mutual HMAC-SHA256 auth, hybrid LZ4/JPEG dirty-tile codec, filename sanitization. |
-| `desktop::direct_native` | Async client connecting to `versyxdesk-host` over TLS 1.3 (`4685`), applying `MoveRect`s + dirty tiles directly to `DesktopFramebuffer`, pushing input/clipboard/files. |
+| `desktop::audio` | Pure-Rust 48 kHz stereo Opus encoder/decoder (`rusty-opus`, 20 ms frames, PLC), PCM format conversion (`f32`/`i16`/`i24`/`i32`), multi-channel stereo downmix, linear resampling, and silence detection. |
+| `desktop::native_proto` | Versyx Native v2 wire framing, TLS 1.3 config & cert generation, channel-bound mutual HMAC-SHA256 auth, hybrid LZ4/JPEG dirty-tile codec, optional Opus audio framing (`0x15`/`0x16`/`0x27`), and filename sanitization. |
+| `desktop::direct_native` | Async client connecting to `versyxdesk-host` over TLS 1.3 (`4685`), applying `MoveRect`s + dirty tiles directly to `DesktopFramebuffer`, forwarding negotiated Opus audio frames to the active client sink, and pushing input/clipboard/files. |
 | `desktop::direct_rdp` | Pure-Rust Direct RDP client built on `ironrdp` + Windows SChannel TLS + CredSSP/NLA + `DisplayControl` resize + `Cliprdr` clipboard + Unicode/scancode input coalescing. |
 | `desktop::direct_vnc` | Pure-Rust Direct VNC (RFB 3.3/3.7/3.8) client supporting VNCAuth DES, Tight Security 16, Tight/ZRLE/Zlib/CopyRect/Hextile/RRE/Raw, ExtendedDesktopSize, and clipboard sync. |
 | `desktop::sandbox` | Self-contained interactive Windows 11 simulator (`SandboxDesktopSession`) with Desktop, Taskbar, Notepad, PowerShell, Calculator, File Explorer, Settings, and Run dialog. |
@@ -69,18 +72,20 @@ Pure-Rust engine with **zero GUI dependencies**. Compiles both as a library (emb
 ### `crates/versyxdesk-host`
 Standalone Windows streaming host (`versyxdesk-host.exe`) designed for zero-configuration installation on Windows 10/11 Home and Pro:
 
-- **`main.rs`**: Async Tokio TCP/TLS 1.3 listener (`0.0.0.0:4685` default), connection semaphores (`16` pre-auth, `4` authenticated), per-IP brute-force lockout (`5` failures in `5m` → `60s` ban), `30s` dead-peer read idle timeout, rotating token generation, and `SharedHostState` live permission atomics (`allow_input`, `allow_clipboard`, `allow_files`, `pause_screen`).
+- **`main.rs`**: Async Tokio TCP/TLS 1.3 listener (`0.0.0.0:4685` default), connection semaphores (`16` pre-auth, `4` authenticated), per-IP brute-force lockout (`5` failures in `5m` → `60s` ban), `30s` dead-peer read idle timeout, 3-tier biased TLS writer (`control > audio > video`), rotating token generation, `--no-audio` CLI flag, and `SharedHostState` live permission atomics (`allow_input`, `allow_clipboard`, `allow_files`, `allow_audio`, `pause_screen`).
 - **`capture.rs`**: Hardware-accelerated DXGI Desktop Duplication (`IDXGIOutputDuplication`) reading GPU `MoveRect`s and dirty rectangles with automatic GDI fallback on desktop switch or adapter reset. Sleeps completely (`0.0%` CPU) when zero authenticated clients are connected.
+- **`audio.rs`**: Dedicated `versyxdesk-host-audio` OS thread capturing Windows system output via WASAPI loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) in both standalone and `SYSTEM` Session-1 worker modes, encoding 48 kHz stereo Opus (20 ms frames, 128 kbps) with DTX silence suppression, automatic default render device hot-switching, and zero-wakeup idle sleep when no clients are listening or `allow_audio` is off.
 - **`input.rs`**: Dedicated `versyxdesk-host-input` OS thread with per-monitor DPI awareness, `InputDesktopTracker` desktop following, `sas.dll!SendSAS` support for `Ctrl+Alt+Del`, and Win32 `SendInput` injection (virtual-desktop coordinate normalization across multi-monitor topologies, smooth wheel scrolling, layout-independent Unicode + scancode keystrokes).
 - **`desktop_switch.rs`, `service.rs` & `ipc.rs`**: Optional `NT AUTHORITY\SYSTEM` Windows Service (`--install-service` / `--service` / `--session-worker`) enabling UAC prompts, elevated Administrator windows, and Windows Lock/Login screen control, plus a local-only Named Pipe (`\\.\pipe\VersyxDeskHostControl`) connecting the interactive GPUI Host Card to the background `SYSTEM` worker.
 - **`clipboard.rs`**: Event-efficient clipboard watcher using Win32 `GetClipboardSequenceNumber` and `arboard` with echo-suppression (and Secure Desktop suppression while on `Winlogon`).
-- **`assets.rs`, `ui.rs`, `update_ui.rs` & `tray.rs`**: Compact (`408 × 644`) flat GPUI Host Card window + bundled Lucide SVG icons + Windows system tray icon operating seamlessly in either standalone user mode or `SYSTEM` Service Controller mode (live permission toggle rows, token reveal/copy/rotate, TLS SHA-256 display, inline `Install service →` / `Start service →` action, `Transfers folder` & `Host log` launchers, anchored footer Settings & Help popovers housing auto-check updates, `Install`/`Uninstall SYSTEM service`, `Close Host Card`/`Quit VersyxDesk Host`, and verified self-updates).
+- **`assets.rs`, `ui.rs`, `update_ui.rs` & `tray.rs`**: Compact (`408 × 678`) flat GPUI Host Card window + bundled Lucide SVG icons + Windows system tray icon operating seamlessly in either standalone user mode or `SYSTEM` Service Controller mode (live permission toggle rows including `System audio`, token reveal/copy/rotate, TLS SHA-256 display, inline `Install service →` / `Start service →` action, `Transfers folder` & `Host log` launchers, anchored footer Settings & Help popovers housing auto-check updates, `Install`/`Uninstall SYSTEM service`, `Close Host Card`/`Quit VersyxDesk Host`, and verified self-updates).
 
 ### `crates/versyxdesk-app`
 Native Windows desktop workbench (`versyxdesk.exe`) built with **GPUI** + **gpui-component**:
 
 - Embeds `versyxdesk-core` in-process and starts the Axum HTTP/WS/MCP server on a background `tokio` runtime (`127.0.0.1:4680` by default).
 - Renders remote desktop frames directly from the shared `watch::Receiver<Arc<RgbaFrame>>` inside an isolated `DesktopFrameView` entity (zero HTTP/WebSocket hop for the native GUI!).
+- Streams active Versyx Native session audio through `audio.rs` (`ClientAudioPlayer`: dedicated Opus decode thread + `cpal` output supervisor with bounded jitter buffer, perceptual volume curve, PLC on sequence gaps, automatic output-device recovery, and zero open OS audio handles when muted, disconnected, or switched to another session), controlled from the TopBar speaker split-button & volume popover (`topbar.rs`) and per-host settings (`host_modal.rs`).
 - Ships bundled `Geist` + `Geist Mono` fonts and Versyx Digital monochrome theme tokens (`theme.rs`).
 - Includes a custom GFM Markdown renderer (`markdown.rs`) with independently horizontally scrollable tables and code blocks, plus a pure-Rust native GPUI Mermaid diagram renderer (`mermaid.rs`) supporting flowcharts, sequence diagrams, state diagrams, pie charts, and class/ER diagrams.
 
@@ -94,6 +99,7 @@ Keeping 60 FPS desktop streaming crisp while keeping UI interaction at 0% stutte
 2. **Framebuffer publication (`watch::Sender::send_replace`):** When a transport applies dirty tiles to `DesktopFramebuffer`, it snapshots an immutable `Arc<RgbaFrame>` and publishes it via `send_replace()`. Calling `send_replace()` guarantees headless consumers (like MCP `desktop_screenshot`) always read the latest frame even when the GUI window is detached or minimized.
 3. **Off-thread pixel swizzle:** `DesktopFrameView` receives the `Arc<RgbaFrame>`, converts RGBA → BGRA off the GPUI foreground thread (`background_executor` / `spawn_blocking`), and wraps the buffer in `Arc<gpui::RenderImage>`.
 4. **Isolated paint & explicit GPU cleanup:** Only `DesktopFrameView` triggers `cx.notify()` on frame arrival. Before swapping in the next `Arc<RenderImage>`, it calls `window.drop_image(prev)` so Direct3D textures are released immediately and VRAM stays flat across multi-hour sessions.
+5. **Isolated low-latency audio path:** On Versyx Native sessions with audio enabled, `versyxdesk-host` captures WASAPI loopback audio on a dedicated OS thread, Opus-encodes 20 ms stereo frames, and prioritizes `AudioFrame` (`0x15`) ahead of video `FrameUpdate` packets on the TLS writer. On the client, `direct_native` hands packets via a bounded `try_send` channel directly to `ClientAudioPlayer`'s off-UI Opus decode + `cpal` playback threads — completely decoupled from GPUI rendering and leaving `versyxdesk-core` / headless `versyxdesk-server.exe` free of OS audio hardware dependencies.
 
 ---
 

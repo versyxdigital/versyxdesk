@@ -323,6 +323,26 @@ pub fn render_host_modal(
                                                         ))
                                                     }),
                                             )
+                                            .when(is_native, |col| {
+                                                col.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_4()
+                                                        .pt(px(2.))
+                                                        .child(
+                                                            Checkbox::new("hm-native-audio")
+                                                                .checked(wb.host_modal_audio)
+                                                                .label("Stream system audio")
+                                                                .on_click(cx.listener(
+                                                                    |this, v: &bool, _, cx| {
+                                                                        this.host_modal_audio = *v;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                            })
                                             .when(is_rdp, |col| {
                                                 col.child(field_group(
                                                     "RDP Security Mode",
@@ -644,7 +664,11 @@ fn protocol_pill(
                 .value()
                 .trim()
                 .to_string();
+            let proto_changed = this.host_modal_protocol != proto;
             this.host_modal_protocol = proto;
+            if this.host_modal_edit_id.is_none() && proto_changed {
+                this.host_modal_audio = proto == HostProtocol::Native;
+            }
             // Only auto-switch port if blank or still on a standard default
             if cur_port.is_empty() || cur_port == "4685" || cur_port == "3389" || cur_port == "5900"
             {

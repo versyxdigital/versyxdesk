@@ -1,3 +1,4 @@
+use crate::audio::ClientAudioPlayer;
 use crate::color_picker::{
     ColorInputMode, GridColorDrag, build_hsv_spectrum_image, format_hex, hsv_to_rgb,
     normalized_point_in_bounds, parse_hex_color, rgb_to_hsv,
@@ -338,6 +339,13 @@ pub struct VersyxDeskWorkbench {
     pub display_popover_open: bool,
     pub host_switcher_open: bool,
     pub help_popover_open: bool,
+    pub audio_popover_open: bool,
+    pub audio_volume_dragging: bool,
+    pub audio_slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub audio_muted: bool,
+    pub audio_volume_percent: u8,
+    pub last_nonzero_audio_volume: u8,
+    pub audio_player: ClientAudioPlayer,
 
     // Client update system state
     pub update_modal_open: bool,
@@ -639,6 +647,15 @@ impl VersyxDeskWorkbench {
 
         Self::start_background_loops(cx);
 
+        let initial_audio_muted = cfg.ui.audio_muted;
+        let initial_audio_volume = cfg.ui.audio_volume_percent.min(100);
+        let last_nonzero_audio_volume = if initial_audio_volume > 0 {
+            initial_audio_volume
+        } else {
+            50
+        };
+        let audio_player = ClientAudioPlayer::new(initial_audio_muted, initial_audio_volume);
+
         let mut wb = Self {
             tokio_rt,
             server_port,
@@ -695,6 +712,13 @@ impl VersyxDeskWorkbench {
             display_popover_open: false,
             host_switcher_open: false,
             help_popover_open: false,
+            audio_popover_open: false,
+            audio_volume_dragging: false,
+            audio_slider_bounds: Rc::new(Cell::new(None)),
+            audio_muted: initial_audio_muted,
+            audio_volume_percent: initial_audio_volume,
+            last_nonzero_audio_volume,
+            audio_player,
             update_modal_open: false,
             update_state: UpdateUiState::Idle,
             update_etag: None,
@@ -769,6 +793,8 @@ impl VersyxDeskWorkbench {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.release_held_modifiers(cx);
+                this.grid_dragging = GridColorDrag::None;
+                this.commit_audio_volume_drag(cx);
             } else {
                 // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap.
                 this.prev_capslock = window.capslock().on;
@@ -1017,9 +1043,15 @@ impl VersyxDeskWorkbench {
                             || a.headless_ready != b.headless_ready
                             || a.timeline_count != b.timeline_count
                             || a.host_version != b.host_version
+                            || a.audio_supported != b.audio_supported
+                            || a.audio_allowed != b.audio_allowed
+                            || a.audio_active != b.audio_active
+                            || a.audio_streaming != b.audio_streaming
+                            || a.audio_status_message != b.audio_status_message
                     })
             {
                 self.sessions = next_sessions;
+                self.sync_audio_player_active();
                 changed = true;
             }
         }
@@ -1031,7 +1063,10 @@ impl VersyxDeskWorkbench {
             loop {
                 match rx.try_recv() {
                     Ok(evt) => collected.push(evt),
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        changed = true;
+                        continue;
+                    }
                     Err(broadcast::error::TryRecvError::Empty) => break,
                     Err(broadcast::error::TryRecvError::Closed) => {
                         rx_closed = true;
@@ -1113,6 +1148,7 @@ impl VersyxDeskWorkbench {
                     if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                         *existing = session;
                     }
+                    self.sync_audio_player_active();
                 }
                 SessionStreamEvent::ClipboardUpdate { .. } => {
                     // Lightweight: avoid cloning DVR frames or MCP logs on clipboard events
@@ -1444,6 +1480,12 @@ impl VersyxDeskWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Detach audio from any previously active session so background PCs stay completely silent.
+        if let Some(prev) = self.active_session.as_ref()
+            && prev.id != sess.id
+        {
+            prev.detach_audio_sink();
+        }
         // Release any held keys/mouse on previous session & flush stale GPU textures cleanly
         self.release_held_modifiers(cx);
         self.frame_watcher_task = None;
@@ -1481,6 +1523,7 @@ impl VersyxDeskWorkbench {
         self.clipboard_input
             .update(cx, |s, cx| s.set_value(clip, window, cx));
         self.active_session = Some(sess.clone());
+        self.attach_audio_for_session(&sess);
         self.start_frame_watcher(sess, cx);
         self.refresh_all_snapshots(cx);
         window.focus(&self.viewport_focus);
@@ -1493,10 +1536,187 @@ impl VersyxDeskWorkbench {
             self.frame_watcher_task = None;
             self.desktop_frame_view
                 .update(cx, |fv, cx| fv.clear(window, cx));
+            // Reconnect first so stale `connected`/`audio_supported` flags (e.g. from a legacy
+            // host before upgrade) are cleared, then attach the audio sink and desired stream flag
+            // for the fresh connection (also resetting the local player without waking cpal early).
             s.reconnect();
+            self.attach_audio_for_session(&s);
+            self.sync_audio_player_active();
             self.event_rx = Some(s.subscribe_events());
             self.start_frame_watcher(s, cx);
             self.refresh_all_snapshots(cx);
+        }
+    }
+
+    fn host_default_audio_enabled(sess: &DesktopSession) -> bool {
+        if sess.host.protocol != HostProtocol::Native {
+            return false;
+        }
+        CONFIG_STORE
+            .get_host(&sess.host.id)
+            .and_then(|h| h.enable_audio)
+            .unwrap_or_else(|| sess.host.enable_audio.unwrap_or(true))
+    }
+
+    fn attach_audio_for_session(&self, sess: &DesktopSession) {
+        if sess.host.protocol == HostProtocol::Native {
+            let wants_audio = Self::host_default_audio_enabled(sess)
+                && !self.audio_muted
+                && self.audio_volume_percent > 0;
+            sess.attach_audio_sink(self.audio_player.sender(), wants_audio);
+            let info = sess.get_info();
+            let play_now = wants_audio
+                && info.connected
+                && info.audio_supported
+                && info.audio_allowed;
+            self.audio_player.reset_for_session(play_now);
+        } else {
+            self.audio_player.set_active(false);
+            sess.detach_audio_sink();
+        }
+    }
+
+    /// Reconciles the local `cpal` output stream with live session state so ZERO OS audio output
+    /// handles are held while connecting, disconnected, muted, at steady-state 0%, legacy `< v0.1.7`,
+    /// or blocked on host.
+    pub fn sync_audio_player_active(&self) {
+        let should_play = self
+            .active_session
+            .as_ref()
+            .filter(|s| {
+                self.sessions
+                    .iter()
+                    .any(|listed| listed.id == s.id)
+                    || s.get_info().connected
+            })
+            .map(|s| s.get_info())
+            .is_some_and(|info| {
+                info.protocol == HostProtocol::Native
+                    && info.connected
+                    && info.audio_supported
+                    && info.audio_allowed
+                    && info.audio_streaming
+                    && !self.audio_muted
+                    && (self.audio_volume_percent > 0 || self.audio_volume_dragging)
+            });
+        self.audio_player.set_active(should_play);
+    }
+
+    fn pause_audio_stream_if_zero_volume(&self) {
+        if self.audio_volume_percent == 0 {
+            if let Some(ref s) = self.active_session
+                && s.host.protocol == HostProtocol::Native
+                && s.is_audio_streaming()
+            {
+                s.set_audio_streaming(false);
+            }
+            self.sync_audio_player_active();
+        }
+    }
+
+    /// True when audio for the active session is effectively silenced (either globally muted OR
+    /// paused on this Native host because `enable_audio` was disabled or volume is `0%`).
+    pub fn is_active_audio_effectively_muted(&self) -> bool {
+        self.audio_muted
+            || self.audio_volume_percent == 0
+            || self
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.host.protocol == HostProtocol::Native && !s.is_audio_streaming())
+    }
+
+    pub fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
+        let next_muted = !self.is_active_audio_effectively_muted();
+        self.set_audio_muted_state(next_muted, cx);
+    }
+
+    pub fn set_audio_muted_state(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if !muted && self.audio_volume_percent == 0 {
+            let restored = self.last_nonzero_audio_volume.clamp(10, 100);
+            self.audio_volume_percent = restored;
+            self.audio_player.set_volume_percent(restored);
+            if self.sanitized_config.ui.audio_volume_percent != restored {
+                self.sanitized_config.ui = CONFIG_STORE.set_audio_volume_percent(restored);
+            }
+        }
+        self.audio_muted = muted;
+        if self.sanitized_config.ui.audio_muted != muted {
+            self.sanitized_config.ui = CONFIG_STORE.set_audio_muted(muted);
+        }
+        self.audio_player.set_muted(muted);
+
+        if let Some(ref s) = self.active_session
+            && s.host.protocol == HostProtocol::Native
+        {
+            if !muted {
+                s.attach_audio_sink(self.audio_player.sender(), true);
+            } else {
+                s.set_audio_streaming(false);
+            }
+        }
+        self.sync_audio_player_active();
+        cx.notify();
+    }
+
+    pub fn set_audio_volume_live(&mut self, percent: u8, persist: bool, cx: &mut Context<Self>) {
+        let clamped = percent.min(100);
+        self.audio_volume_percent = clamped;
+        if clamped > 0 {
+            self.last_nonzero_audio_volume = clamped;
+        }
+        self.audio_player.set_volume_percent(clamped);
+
+        // Dragging or selecting volume above 0% naturally unmutes AND enables streaming even on
+        // hosts whose saved default had `enable_audio == false`.
+        if clamped > 0 {
+            if self.audio_muted {
+                self.audio_muted = false;
+                if self.sanitized_config.ui.audio_muted {
+                    self.sanitized_config.ui = CONFIG_STORE.set_audio_muted(false);
+                }
+                self.audio_player.set_muted(false);
+            }
+            if let Some(ref s) = self.active_session
+                && s.host.protocol == HostProtocol::Native
+                && !s.is_audio_streaming()
+            {
+                s.attach_audio_sink(self.audio_player.sender(), true);
+            }
+            self.sync_audio_player_active();
+        }
+        if persist {
+            if self.sanitized_config.ui.audio_volume_percent != clamped {
+                self.sanitized_config.ui = CONFIG_STORE.set_audio_volume_percent(clamped);
+            }
+            if clamped == 0 {
+                self.pause_audio_stream_if_zero_volume();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn update_audio_volume_from_point(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.audio_slider_bounds.get() else {
+            return;
+        };
+        let (nx, _) = normalized_point_in_bounds(pos, bounds);
+        let pct = (nx * 100.0).round().clamp(0.0, 100.0) as u8;
+        self.set_audio_volume_live(pct, false, cx);
+    }
+
+    pub fn commit_audio_volume_drag(&mut self, cx: &mut Context<Self>) {
+        if self.audio_volume_dragging {
+            self.audio_volume_dragging = false;
+            if self.sanitized_config.ui.audio_volume_percent != self.audio_volume_percent {
+                self.sanitized_config.ui =
+                    CONFIG_STORE.set_audio_volume_percent(self.audio_volume_percent);
+            }
+            self.pause_audio_stream_if_zero_volume();
+            cx.notify();
         }
     }
 
@@ -1516,6 +1736,10 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn detach_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.active_session.as_ref() {
+            prev.detach_audio_sink();
+        }
+        self.audio_player.set_active(false);
         self.release_held_modifiers(cx);
         self.frame_watcher_task = None;
         self.active_session_id = None;
@@ -1607,6 +1831,7 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
+            || self.audio_popover_open
             || self.help_popover_open;
         if !was_focused {
             window.focus(&self.viewport_focus);
@@ -1663,6 +1888,7 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.grid_popover_open
             || self.grid_mode_dropdown_open
+            || self.audio_popover_open
             || self.help_popover_open
     }
 
@@ -1736,6 +1962,7 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
+            || self.audio_popover_open
             || self.help_popover_open
         {
             self.close_topbar_popovers();
@@ -1761,6 +1988,15 @@ impl VersyxDeskWorkbench {
         self.grid_popover_open = false;
         self.grid_mode_dropdown_open = false;
         self.grid_dragging = GridColorDrag::None;
+        if self.audio_volume_dragging {
+            self.audio_volume_dragging = false;
+            if self.sanitized_config.ui.audio_volume_percent != self.audio_volume_percent {
+                self.sanitized_config.ui =
+                    CONFIG_STORE.set_audio_volume_percent(self.audio_volume_percent);
+            }
+            self.pause_audio_stream_if_zero_volume();
+        }
+        self.audio_popover_open = false;
         self.help_popover_open = false;
     }
 
@@ -2113,7 +2349,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_ignore_cert = true;
         self.host_modal_wallpaper = true;
         self.host_modal_font_smoothing = true;
-        self.host_modal_audio = false;
+        self.host_modal_audio = true;
 
         let set = |ent: &Entity<InputState>, v: &str, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v.to_string(), w, cx));
@@ -2162,7 +2398,9 @@ impl VersyxDeskWorkbench {
         self.host_modal_ignore_cert = h.ignore_cert.unwrap_or(true);
         self.host_modal_wallpaper = h.enable_wallpaper.unwrap_or(true);
         self.host_modal_font_smoothing = h.enable_font_smoothing.unwrap_or(true);
-        self.host_modal_audio = h.enable_audio.unwrap_or(false);
+        self.host_modal_audio = h
+            .enable_audio
+            .unwrap_or(h.protocol == HostProtocol::Native);
 
         let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v, w, cx));
@@ -2339,6 +2577,22 @@ impl VersyxDeskWorkbench {
             .collect();
         for sid in stale_ids {
             self.end_session(&sid, window, cx);
+        }
+
+        // If the edited host is currently active on a live Native session, sync its audio preference immediately.
+        if let Some(ref active) = self.active_session
+            && active.host.id == saved.id
+            && active.host.protocol == HostProtocol::Native
+        {
+            let wants = saved.enable_audio.unwrap_or(true)
+                && !self.audio_muted
+                && self.audio_volume_percent > 0;
+            if wants {
+                active.attach_audio_sink(self.audio_player.sender(), true);
+            } else {
+                active.set_audio_streaming(false);
+            }
+            self.sync_audio_player_active();
         }
 
         self.host_modal_open = false;

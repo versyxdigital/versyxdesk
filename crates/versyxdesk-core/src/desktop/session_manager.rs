@@ -1,4 +1,7 @@
-use crate::desktop::direct_native::{DirectNativeEvent, DirectNativeHandle, connect_direct_native};
+use crate::desktop::direct_native::{
+    AudioSinkSlot, DirectNativeEvent, DirectNativeHandle, connect_direct_native_with_audio,
+};
+use crate::desktop::native_proto::NativeAudioFrame;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::framebuffer::{
@@ -120,6 +123,16 @@ impl TransportHandle {
         }
     }
 
+    fn set_audio_enabled(&self, enabled: bool) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.set_audio_enabled(enabled);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn send_raw_instruction(&self, raw: &str) {
         let mut parser = InstructionParser::new();
         for instr in parser.receive(raw) {
@@ -180,6 +193,8 @@ pub struct DesktopSession {
     browser_attached_count: AtomicUsize,
     event_tx: broadcast::Sender<SessionStreamEvent>,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
+    audio_sink: AudioSinkSlot,
+    audio_streaming: AtomicBool,
     timeline_slot: Mutex<Option<PendingTimelineJob>>,
     timeline_notify: Arc<Notify>,
     has_frame: AtomicBool,
@@ -187,7 +202,7 @@ pub struct DesktopSession {
     height_atomic: AtomicU32,
     control_mode_atomic: AtomicU8,
     last_activity_ms: AtomicI64,
-    active_conn_id: AtomicU64,
+    active_conn_id: Arc<AtomicU64>,
     disposed: AtomicBool,
 }
 
@@ -222,6 +237,10 @@ struct SessionMutableState {
     pub host_version: Option<String>,
     pub remote_monitors: Vec<MonitorInfo>,
     pub active_monitor_index: u32,
+    pub audio_supported: bool,
+    pub audio_allowed: bool,
+    pub audio_active: bool,
+    pub audio_status_message: Option<String>,
     pub clipboard_text: String,
     pub recorded_actions: Vec<RecordedAction>,
     pub mcp_activities: Vec<McpActivityRecord>,
@@ -282,6 +301,10 @@ impl DesktopSession {
                 host_version: None,
                 remote_monitors: Vec::new(),
                 active_monitor_index: 0,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_active: false,
+                audio_status_message: None,
                 clipboard_text: String::new(),
                 recorded_actions: Vec::new(),
                 mcp_activities: Vec::new(),
@@ -300,6 +323,8 @@ impl DesktopSession {
             browser_attached_count: AtomicUsize::new(0),
             event_tx,
             frame_tx,
+            audio_sink: AudioSinkSlot::new(),
+            audio_streaming: AtomicBool::new(false),
             timeline_slot: Mutex::new(None),
             timeline_notify: Arc::new(Notify::new()),
             has_frame: AtomicBool::new(is_sandbox),
@@ -307,7 +332,7 @@ impl DesktopSession {
             height_atomic: AtomicU32::new(h),
             control_mode_atomic: AtomicU8::new(control_mode_to_u8(ControlMode::Human)),
             last_activity_ms: AtomicI64::new(Utc::now().timestamp_millis()),
-            active_conn_id: AtomicU64::new(0),
+            active_conn_id: Arc::new(AtomicU64::new(0)),
             disposed: AtomicBool::new(false),
         });
 
@@ -358,6 +383,11 @@ impl DesktopSession {
             monitor_preset: st.monitor_preset,
             remote_monitors: st.remote_monitors.clone(),
             active_monitor_index: st.active_monitor_index,
+            audio_supported: st.audio_supported,
+            audio_allowed: st.audio_allowed,
+            audio_active: st.audio_active,
+            audio_streaming: self.audio_streaming.load(Ordering::Relaxed),
+            audio_status_message: st.audio_status_message.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -389,6 +419,11 @@ impl DesktopSession {
             monitor_preset: st.monitor_preset,
             remote_monitors: st.remote_monitors.clone(),
             active_monitor_index: st.active_monitor_index,
+            audio_supported: st.audio_supported,
+            audio_allowed: st.audio_allowed,
+            audio_active: st.audio_active,
+            audio_streaming: self.audio_streaming.load(Ordering::Relaxed),
+            audio_status_message: st.audio_status_message.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -440,11 +475,71 @@ impl DesktopSession {
             st.connecting = true;
             st.last_error = None;
             st.host_version = None;
+            st.audio_supported = false;
+            st.audio_allowed = false;
+            st.audio_active = false;
+            st.audio_status_message = None;
         }
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
         });
         self.ensure_remote_connection();
+    }
+
+    /// Attaches a local audio playback sink to this session and updates remote audio streaming state.
+    /// Headless or detached sessions leave the sink empty and keep remote audio off (0% host overhead).
+    pub fn attach_audio_sink(
+        &self,
+        tx: mpsc::Sender<NativeAudioFrame>,
+        stream_enabled: bool,
+    ) {
+        if self.disposed.load(Ordering::Acquire) {
+            self.audio_sink.detach();
+            self.audio_streaming.store(false, Ordering::SeqCst);
+            return;
+        }
+        self.audio_sink.attach(tx);
+        self.set_audio_streaming(stream_enabled);
+    }
+
+    /// Detaches any local audio playback sink and tells the remote host to stop streaming audio.
+    pub fn detach_audio_sink(&self) {
+        self.audio_sink.detach();
+        self.set_audio_streaming(false);
+    }
+
+    /// Enables or disables live remote audio streaming for this session (sends `0x27 SetAudio` on Native).
+    pub fn set_audio_streaming(&self, enabled: bool) {
+        if self.disposed.load(Ordering::Acquire) {
+            self.audio_sink.detach();
+            self.audio_streaming.store(false, Ordering::SeqCst);
+            return;
+        }
+        let connected_without_audio = {
+            let st = self.state.lock().unwrap();
+            st.connected && !st.audio_supported
+        };
+        let effective =
+            enabled && self.host.protocol == HostProtocol::Native && !connected_without_audio;
+        let prev = {
+            // Synchronize with `connect_direct_native_transport` under `transport_handle` so
+            // `initial_audio` and `SetAudio` can never lose an update during connect/reconnect.
+            let th = self.transport_handle.lock().unwrap();
+            let prev = self.audio_streaming.swap(effective, Ordering::SeqCst);
+            if let Some(ref handle) = *th {
+                handle.set_audio_enabled(effective);
+            }
+            prev
+        };
+        if prev != effective {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: self.get_info(),
+            });
+        }
+    }
+
+    pub fn is_audio_streaming(&self) -> bool {
+        self.audio_streaming.load(Ordering::Relaxed)
     }
 
     pub fn clipboard_text(&self) -> String {
@@ -702,8 +797,23 @@ impl DesktopSession {
             .get_host(&self.host.id)
             .filter(|h| h.protocol == HostProtocol::Native)
             .unwrap_or_else(|| self.host.clone());
-        let (handle, mut ev_rx) = connect_direct_native(latest_host);
-        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Native(handle));
+        let mut ev_rx = {
+            // Hold `transport_handle` while snapshotting `audio_streaming` and publishing the handle
+            // so concurrent `attach_audio_sink` / `detach_audio_sink` / `set_audio_streaming` calls
+            // can never race between reading `initial_audio` and registering `handle`.
+            let mut th = self.transport_handle.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || self.active_conn_id.load(Ordering::SeqCst) != conn_id
+            {
+                return;
+            }
+            let initial_audio = self.audio_streaming.load(Ordering::SeqCst);
+            let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) =
+                connect_direct_native_with_audio(latest_host, initial_audio, Some(scoped_sink));
+            *th = Some(TransportHandle::Native(handle));
+            ev_rx
+        };
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -721,6 +831,8 @@ impl DesktopSession {
                         host_version,
                         monitors,
                         active_monitor,
+                        audio_supported,
+                        audio_allowed,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -734,9 +846,18 @@ impl DesktopSession {
                             st.host_version = host_version;
                             st.remote_monitors = monitors;
                             st.active_monitor_index = active_monitor;
+                            st.audio_supported = audio_supported;
+                            st.audio_allowed = audio_allowed;
+                            // Wait for the host's authoritative post-auth `0x16 AudioStatus` before
+                            // marking capture active so headless/starting hosts never flash live.
+                            st.audio_active = false;
+                            st.audio_status_message = None;
                             st.connected = true;
                             st.connecting = false;
                             st.last_error = None;
+                        }
+                        if !audio_supported {
+                            sess.audio_streaming.store(false, Ordering::SeqCst);
                         }
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                             session: sess.get_info(),
@@ -829,6 +950,24 @@ impl DesktopSession {
                             timestamp: Utc::now().timestamp_millis(),
                         });
                     }
+                    DirectNativeEvent::AudioStatus {
+                        allowed,
+                        active,
+                        message,
+                    } => {
+                        {
+                            let mut st = sess.state.lock().unwrap();
+                            if !st.audio_supported {
+                                continue;
+                            }
+                            st.audio_allowed = allowed;
+                            st.audio_active = active;
+                            st.audio_status_message = message;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                            session: sess.get_info(),
+                        });
+                    }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
                         {
@@ -847,6 +986,10 @@ impl DesktopSession {
                             let mut st = sess.state.lock().unwrap();
                             st.connected = false;
                             st.connecting = false;
+                            st.audio_supported = false;
+                            st.audio_allowed = false;
+                            st.audio_active = false;
+                            st.audio_status_message = None;
                         }
                         *sess.browser_stream_tx.lock().unwrap() = None;
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
@@ -2806,8 +2949,14 @@ impl DesktopSession {
         if let Ok(mut btx) = self.browser_stream_tx.lock() {
             *btx = None;
         }
+        self.audio_sink.detach();
+        self.audio_streaming.store(false, Ordering::SeqCst);
         if let Ok(mut st) = self.state.lock() {
             st.connected = false;
+            st.audio_supported = false;
+            st.audio_allowed = false;
+            st.audio_active = false;
+            st.audio_status_message = None;
         }
     }
 }

@@ -23,6 +23,9 @@ pub const MAX_NATIVE_PACKET_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PREAUTH_PACKET_BYTES: usize = 8 * 1024;
 pub const MAX_NATIVE_FILE_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
+/// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
+/// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
+pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
 pub const MAX_NATIVE_FB_WIDTH: u32 = 7680;
 pub const MAX_NATIVE_FB_HEIGHT: u32 = 4320;
 pub const MAX_NATIVE_MOVES_PER_FRAME: usize = 256;
@@ -43,6 +46,8 @@ const TAG_MONITORS_CHANGED: u8 = 0x11;
 const TAG_CLIPBOARD_UPDATE: u8 = 0x12;
 const TAG_FILE_TRANSFER_ACK: u8 = 0x13;
 const TAG_PONG: u8 = 0x14;
+const TAG_AUDIO_FRAME: u8 = 0x15;
+const TAG_AUDIO_STATUS: u8 = 0x16;
 const TAG_MOUSE_EVENT: u8 = 0x20;
 const TAG_KEY_EVENT: u8 = 0x21;
 const TAG_CLIPBOARD_SET: u8 = 0x22;
@@ -50,6 +55,7 @@ const TAG_SELECT_MONITOR: u8 = 0x23;
 const TAG_REQUEST_KEYFRAME: u8 = 0x24;
 const TAG_FILE_UPLOAD: u8 = 0x25;
 const TAG_PING: u8 = 0x26;
+const TAG_SET_AUDIO: u8 = 0x27;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -68,6 +74,40 @@ impl TileEncoding {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AudioCodec {
+    Opus = 1,
+}
+
+impl AudioCodec {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Opus),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeAudioFrame {
+    pub seq: u32,
+    pub timestamp_ms: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub codec: AudioCodec,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStatusPayload {
+    pub allowed: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +165,13 @@ pub struct ClientAuthPayload {
     pub client_nonce: [u8; 32],
     pub client_name: String,
     pub preferred_quality: u8,
+    /// True on clients that understand `0x15 AudioFrame`, `0x16 AudioStatus`, and `0x27 SetAudio`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.6` clients so hosts never emit unknown tags.
+    #[serde(default)]
+    pub audio_capable: bool,
+    /// Whether this client requests audio streaming immediately after authentication.
+    #[serde(default)]
+    pub enable_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +194,15 @@ pub struct AuthResultPayload {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
+    /// Post-auth audio capability & host permission metadata (defaults to false on legacy hosts).
+    #[serde(default)]
+    pub audio_supported: bool,
+    #[serde(default)]
+    pub audio_allowed: bool,
+    #[serde(default)]
+    pub audio_sample_rate: u32,
+    #[serde(default)]
+    pub audio_channels: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +233,8 @@ pub enum NativeMessage {
     ClipboardUpdate(String),
     FileTransferAck(FileTransferAckPayload),
     Pong(u64),
+    AudioFrame(NativeAudioFrame),
+    AudioStatus(AudioStatusPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -196,6 +254,7 @@ pub enum NativeMessage {
         data: Vec<u8>,
     },
     Ping(u64),
+    SetAudio(bool),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -570,7 +629,45 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             serde_json::to_vec(p).map_err(|e| e.to_string())?,
         )),
         NativeMessage::Pong(ts) => Ok((TAG_PONG, ts.to_be_bytes().to_vec())),
+        NativeMessage::AudioFrame(af) => {
+            if af.sample_rate != crate::desktop::audio::AUDIO_SAMPLE_RATE {
+                return Err(format!(
+                    "Unsupported native audio sample rate: {}",
+                    af.sample_rate
+                ));
+            }
+            if af.channels == 0 || af.channels > 2 {
+                return Err(format!("Unsupported native audio channels: {}", af.channels));
+            }
+            let max_codec_bytes = match af.codec {
+                AudioCodec::Opus => {
+                    MAX_NATIVE_AUDIO_PACKET_BYTES.min(crate::desktop::audio::MAX_AUDIO_OPUS_PACKET_BYTES)
+                }
+            };
+            if af.payload.is_empty() || af.payload.len() > max_codec_bytes {
+                return Err(format!(
+                    "Invalid native audio payload size: {} bytes",
+                    af.payload.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(14 + af.payload.len());
+            out.extend_from_slice(&af.seq.to_be_bytes());
+            out.extend_from_slice(&af.timestamp_ms.to_be_bytes());
+            out.extend_from_slice(&af.sample_rate.to_be_bytes());
+            out.push(af.channels);
+            out.push(af.codec as u8);
+            out.extend_from_slice(&af.payload);
+            Ok((TAG_AUDIO_FRAME, out))
+        }
+        NativeMessage::AudioStatus(p) => {
+            let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_PREAUTH_PACKET_BYTES {
+                return Err("AudioStatus payload exceeds limit".into());
+            }
+            Ok((TAG_AUDIO_STATUS, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
+        NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::ClipboardSet(text) => Ok((TAG_CLIPBOARD_SET, text.as_bytes().to_vec())),
         NativeMessage::SelectMonitor(idx) => Ok((TAG_SELECT_MONITOR, idx.to_be_bytes().to_vec())),
         NativeMessage::RequestKeyframe => Ok((TAG_REQUEST_KEYFRAME, Vec::new())),
@@ -681,6 +778,51 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 data[0..8].try_into().unwrap(),
             )))
         }
+        TAG_AUDIO_FRAME => {
+            if data.len() < 15 {
+                return Err("Truncated AudioFrame".into());
+            }
+            let seq = u32::from_be_bytes(data[0..4].try_into().unwrap());
+            let timestamp_ms = u32::from_be_bytes(data[4..8].try_into().unwrap());
+            let sample_rate = u32::from_be_bytes(data[8..12].try_into().unwrap());
+            let channels = data[12];
+            let codec = AudioCodec::from_u8(data[13])
+                .ok_or_else(|| format!("Unknown audio codec {}", data[13]))?;
+            if sample_rate != crate::desktop::audio::AUDIO_SAMPLE_RATE {
+                return Err(format!("Unsupported audio sample rate {sample_rate}"));
+            }
+            if channels == 0 || channels > 2 {
+                return Err(format!("Unsupported audio channel count {channels}"));
+            }
+            let payload = &data[14..];
+            let max_codec_bytes = match codec {
+                AudioCodec::Opus => {
+                    MAX_NATIVE_AUDIO_PACKET_BYTES.min(crate::desktop::audio::MAX_AUDIO_OPUS_PACKET_BYTES)
+                }
+            };
+            if payload.is_empty() || payload.len() > max_codec_bytes {
+                return Err(format!(
+                    "Invalid AudioFrame payload length: {} bytes",
+                    payload.len()
+                ));
+            }
+            Ok(NativeMessage::AudioFrame(NativeAudioFrame {
+                seq,
+                timestamp_ms,
+                sample_rate,
+                channels,
+                codec,
+                payload: payload.to_vec(),
+            }))
+        }
+        TAG_AUDIO_STATUS => {
+            if data.len() > MAX_PREAUTH_PACKET_BYTES {
+                return Err("AudioStatus exceeds packet limit".into());
+            }
+            Ok(NativeMessage::AudioStatus(
+                serde_json::from_slice(data).map_err(|e| format!("Invalid AudioStatus: {e}"))?,
+            ))
+        }
         TAG_PING => {
             if data.len() < 8 {
                 return Err("Truncated Ping".into());
@@ -688,6 +830,12 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             Ok(NativeMessage::Ping(u64::from_be_bytes(
                 data[0..8].try_into().unwrap(),
             )))
+        }
+        TAG_SET_AUDIO => {
+            if data.len() != 1 {
+                return Err(format!("Invalid SetAudio payload length: {}", data.len()));
+            }
+            Ok(NativeMessage::SetAudio(data[0] != 0))
         }
         TAG_CLIPBOARD_SET => {
             if data.len() > MAX_NATIVE_CLIPBOARD_BYTES {

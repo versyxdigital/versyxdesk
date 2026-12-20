@@ -443,8 +443,8 @@ pub fn render_topbar(
                             this.host_switcher_open = next;
                             if next {
                                 this.release_held_modifiers(cx);
-                            } else if this.active_session.is_some() && !this.has_active_overlay() {
-                                window.focus(&this.viewport_focus);
+                            } else {
+                                this.restore_viewport_focus_if_unblocked(window);
                             }
                             cx.notify();
                         }))
@@ -584,8 +584,8 @@ pub fn render_topbar(
                                 this.telemetry_popover_open = next;
                                 if next {
                                     this.release_held_modifiers(cx);
-                                } else if this.active_session.is_some() && !this.has_active_overlay() {
-                                    window.focus(&this.viewport_focus);
+                                } else {
+                                    this.restore_viewport_focus_if_unblocked(window);
                                 }
                                 cx.notify();
                             }))
@@ -775,10 +775,8 @@ pub fn render_topbar(
                                                 st.focus(window, cx);
                                             });
                                         }
-                                    } else if this.active_session.is_some()
-                                        && !this.has_active_overlay()
-                                    {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -844,10 +842,8 @@ pub fn render_topbar(
                                     if next {
                                         this.release_held_modifiers(cx);
                                         this.sync_grid_color_inputs(true, true, window, cx);
-                                    } else if this.active_session.is_some()
-                                        && !this.has_active_overlay()
-                                    {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -942,10 +938,8 @@ pub fn render_topbar(
                                     if next {
                                         this.refresh_active_host_cache();
                                         this.release_held_modifiers(cx);
-                                    } else if this.active_session.is_some()
-                                        && !this.has_active_overlay()
-                                    {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -1061,10 +1055,10 @@ pub fn render_topbar(
                                                         this.audio_popover_open = next;
                                                         if next {
                                                             this.release_held_modifiers(cx);
-                                                        } else if this.active_session.is_some()
-                                                            && !this.has_active_overlay()
-                                                        {
-                                                            window.focus(&this.viewport_focus);
+                                                        } else {
+                                                            this.restore_viewport_focus_if_unblocked(
+                                                                window,
+                                                            );
                                                         }
                                                         cx.notify();
                                                     } else {
@@ -1079,10 +1073,10 @@ pub fn render_topbar(
                                                         this.audio_popover_open = next;
                                                         if next {
                                                             this.release_held_modifiers(cx);
-                                                        } else if this.active_session.is_some()
-                                                            && !this.has_active_overlay()
-                                                        {
-                                                            window.focus(&this.viewport_focus);
+                                                        } else {
+                                                            this.restore_viewport_focus_if_unblocked(
+                                                                window,
+                                                            );
                                                         }
                                                         cx.notify();
                                                     }),
@@ -1145,10 +1139,10 @@ pub fn render_topbar(
                                                     this.audio_popover_open = next;
                                                     if next {
                                                         this.release_held_modifiers(cx);
-                                                    } else if this.active_session.is_some()
-                                                        && !this.has_active_overlay()
-                                                    {
-                                                        window.focus(&this.viewport_focus);
+                                                    } else {
+                                                        this.restore_viewport_focus_if_unblocked(
+                                                            window,
+                                                        );
                                                     }
                                                     cx.notify();
                                                 }))
@@ -1251,10 +1245,8 @@ pub fn render_topbar(
                                                 st.set_value(h.to_string(), window, cx)
                                             });
                                         }
-                                    } else if this.active_session.is_some()
-                                        && !this.has_active_overlay()
-                                    {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -1391,8 +1383,8 @@ pub fn render_topbar(
                             this.help_popover_open = next;
                             if next {
                                 this.release_held_modifiers(cx);
-                            } else if this.active_session.is_some() && !this.has_active_overlay() {
-                                window.focus(&this.viewport_focus);
+                            } else {
+                                this.restore_viewport_focus_if_unblocked(window);
                             }
                             cx.notify();
                         }))
@@ -1671,9 +1663,7 @@ pub fn render_topbar_popovers(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
-                if this.active_session.is_some() && !this.has_active_overlay() {
-                    window.focus(&this.viewport_focus);
-                }
+                this.restore_viewport_focus_if_unblocked(window);
                 cx.notify();
             }),
         )
@@ -1681,9 +1671,7 @@ pub fn render_topbar_popovers(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
-                if this.active_session.is_some() && !this.has_active_overlay() {
-                    window.focus(&this.viewport_focus);
-                }
+                this.restore_viewport_focus_if_unblocked(window);
                 cx.notify();
             }),
         )
@@ -3003,11 +2991,7 @@ pub fn render_topbar_popovers(
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clipboard_popover_open = false;
-                                            if this.active_session.is_some()
-                                                && !this.has_active_overlay()
-                                            {
-                                                window.focus(&this.viewport_focus);
-                                            }
+                                            this.restore_viewport_focus_if_unblocked(window);
                                             cx.notify();
                                         }))
                                         .child(
@@ -3219,9 +3203,7 @@ pub fn render_topbar_popovers(
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.display_popover_open = false;
-                                    if this.active_session.is_some() && !this.has_active_overlay() {
-                                        window.focus(&this.viewport_focus);
-                                    }
+                                    this.restore_viewport_focus_if_unblocked(window);
                                     cx.notify();
                                 }))
                                 .child(

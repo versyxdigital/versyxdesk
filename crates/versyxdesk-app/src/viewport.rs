@@ -1033,6 +1033,7 @@ pub fn render_viewport(
                     .absolute()
                     .left(px(left_px))
                     .top(px(top_px))
+                    .whitespace_nowrap()
                     .px(px(6.))
                     .py(px(2.))
                     .rounded(px(theme::RADIUS_XS))

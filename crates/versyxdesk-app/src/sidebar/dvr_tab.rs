@@ -8,6 +8,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::Disableable as _;
+use gpui_component::Sizable as _;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
@@ -414,10 +415,10 @@ pub fn render_dvr_tab(
                                                         this.dvr_zoom_open = next;
                                                         if next {
                                                             this.release_held_modifiers(cx);
-                                                        } else if this.active_session.is_some()
-                                                            && !this.has_active_overlay()
-                                                        {
-                                                            window.focus(&this.viewport_focus);
+                                                        } else {
+                                                            this.restore_viewport_focus_if_unblocked(
+                                                                window,
+                                                            );
                                                         }
                                                         cx.notify();
                                                     }))
@@ -867,9 +868,7 @@ pub fn render_dvr_zoom_modal(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.dvr_zoom_open = false;
-                    if this.active_session.is_some() && !this.has_active_overlay() {
-                        window.focus(&this.viewport_focus);
-                    }
+                    this.restore_viewport_focus_if_unblocked(window);
                     cx.notify();
                 }),
             )
@@ -877,9 +876,7 @@ pub fn render_dvr_zoom_modal(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     this.dvr_zoom_open = false;
-                    if this.active_session.is_some() && !this.has_active_overlay() {
-                        window.focus(&this.viewport_focus);
-                    }
+                    this.restore_viewport_focus_if_unblocked(window);
                     cx.notify();
                 }),
             )
@@ -1181,64 +1178,93 @@ fn render_dvr_export_card(
                     ),
             )
         })
-        // Export option checkboxes
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_x(px(12.))
-                .gap_y(px(6.))
-                .when(is_animated, |row| {
-                    row.child(
-                        Checkbox::new("dvr-opt-highlights")
-                            .checked(wb.dvr_export_highlights)
-                            .disabled(busy)
-                            .label("Click highlights")
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                if !this.dvr_exporting {
-                                    this.dvr_export_highlights = *v;
-                                    cx.notify();
-                                }
-                            })),
+        // Export option checkboxes: aligned 2×2 grid for animated formats (4 options) across all
+        // sidebar widths (350px–600px), and full-width single row for Markdown (1 option).
+        // Never add `.overflow_hidden()` on auto-height CSS Grid containers/cells.
+        .child({
+            let redact_chk = Checkbox::new("dvr-opt-redact")
+                .small()
+                .items_center()
+                .text_size(px(theme::TEXT_XS))
+                .checked(wb.dvr_export_redact_text)
+                .disabled(busy)
+                .label("Redact typed text")
+                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                    if !this.dvr_exporting {
+                        this.dvr_export_redact_text = *v;
+                        cx.notify();
+                    }
+                }));
+
+            if is_animated {
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(2)
+                    .gap_x(px(8.))
+                    .gap_y(px(6.))
+                    .child(
+                        div().min_w_0().child(
+                            Checkbox::new("dvr-opt-highlights")
+                                .small()
+                                .items_center()
+                                .text_size(px(theme::TEXT_XS))
+                                .checked(wb.dvr_export_highlights)
+                                .disabled(busy)
+                                .label("Click highlights")
+                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    if !this.dvr_exporting {
+                                        this.dvr_export_highlights = *v;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                     )
                     .child(
-                        Checkbox::new("dvr-opt-hud")
-                            .checked(wb.dvr_export_hud)
-                            .disabled(busy)
-                            .label("Caption HUD")
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                if !this.dvr_exporting {
-                                    this.dvr_export_hud = *v;
-                                    cx.notify();
-                                }
-                            })),
+                        div().min_w_0().child(
+                            Checkbox::new("dvr-opt-hud")
+                                .small()
+                                .items_center()
+                                .text_size(px(theme::TEXT_XS))
+                                .checked(wb.dvr_export_hud)
+                                .disabled(busy)
+                                .label("Caption HUD")
+                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    if !this.dvr_exporting {
+                                        this.dvr_export_hud = *v;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                     )
                     .child(
-                        Checkbox::new("dvr-opt-md-sidecar")
-                            .checked(wb.dvr_export_include_markdown)
-                            .disabled(busy)
-                            .label("Paired .md audit")
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                if !this.dvr_exporting {
-                                    this.dvr_export_include_markdown = *v;
-                                    cx.notify();
-                                }
-                            })),
+                        div().min_w_0().child(
+                            Checkbox::new("dvr-opt-md-sidecar")
+                                .small()
+                                .items_center()
+                                .text_size(px(theme::TEXT_XS))
+                                .checked(wb.dvr_export_include_markdown)
+                                .disabled(busy)
+                                .label("Paired .md audit")
+                                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                    if !this.dvr_exporting {
+                                        this.dvr_export_include_markdown = *v;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                     )
-                })
-                .child(
-                    Checkbox::new("dvr-opt-redact")
-                        .checked(wb.dvr_export_redact_text)
-                        .disabled(busy)
-                        .label("Redact typed text")
-                        .on_click(cx.listener(|this, v: &bool, _, cx| {
-                            if !this.dvr_exporting {
-                                this.dvr_export_redact_text = *v;
-                                cx.notify();
-                            }
-                        })),
-                ),
-        )
+                    .child(div().min_w_0().child(redact_chk))
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(redact_chk)
+                    .into_any_element()
+            }
+        })
         // Summary subline (wraps cleanly on 350px-420px sidebars)
         .child(
             div()

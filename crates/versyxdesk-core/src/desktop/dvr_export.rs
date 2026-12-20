@@ -357,7 +357,7 @@ pub fn render_dvr_markdown_audit(
     ));
     md.push_str(&format!(
         "| **Session ID** | `{}` |\n",
-        escape_md_inline(&snapshot.session_id)
+        sanitize_md_code_span(&snapshot.session_id)
     ));
     md.push_str(&format!(
         "| **Captured DVR Frames** | {} |\n",
@@ -388,7 +388,7 @@ pub fn render_dvr_markdown_audit(
         if safe_name.to_ascii_lowercase().ends_with(".mp4") {
             md.push_str(&format!(
                 "## Replay Video\n\n- [Open Session DVR Replay (`{}`)](./{})\n\n",
-                escape_md_inline(safe_name),
+                sanitize_md_code_span(safe_name),
                 encoded_target
             ));
         } else {
@@ -409,7 +409,7 @@ pub fn render_dvr_markdown_audit(
                 .highlight
                 .as_ref()
                 .map(|h| match (h.from_x, h.from_y) {
-                    (Some(fx), Some(fy)) => format!("({fx}, {fy}) -> ({}, {})", h.x, h.y),
+                    (Some(fx), Some(fy)) => format!("({fx}, {fy}) → ({}, {})", h.x, h.y),
                     _ => format!("({}, {})", h.x, h.y),
                 })
                 .unwrap_or_else(|| "—".to_string());
@@ -511,19 +511,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Sanitizes inline text interpolated inside Markdown code spans / link labels.
-fn escape_md_inline(s: &str) -> String {
+/// Sanitizes text interpolated inside a Markdown backtick code span (`...`) without inserting
+/// literal backslash escapes or HTML entities that CommonMark renders verbatim inside code spans.
+fn sanitize_md_code_span(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '\r' | '\n' | '\t' => out.push(' '),
             '`' => out.push('\''),
-            '\\' | '|' | '[' | ']' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
+            '|' => out.push_str("\\|"),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -1496,6 +1492,9 @@ mod tests {
         assert!(!md.contains("clipboard-secret-token"));
         assert!(md.contains(r"\[redacted, 18 chars\] + Enter"));
         assert!(md.contains(r"\[redacted, 22 chars\]"));
+        // Drag coordinates inside code spans must use Unicode arrow `→`, never raw `-&gt;`
+        assert!(md.contains("`(160, 120) → (960, 540)`"));
+        assert!(!md.contains("`(160, 120) -&gt; (960, 540)`"));
 
         // Non-ASCII UTF-8 filenames must percent-encode raw UTF-8 bytes (no Latin-1 corruption)
         let md_utf8 = render_dvr_markdown_audit(&snap, &opts, Some("Über QA (1).webp"));
@@ -1506,9 +1505,9 @@ mod tests {
         assert!(!md_bad_ref.contains("Replay Preview"));
         assert!(!md_bad_ref.contains("./.."));
 
-        // Case-insensitive .MP4 link detection
-        let md_mp4 = render_dvr_markdown_audit(&snap, &opts, Some("Demo Run.MP4"));
-        assert!(md_mp4.contains("[Open Session DVR Replay (`Demo Run.MP4`)](./Demo%20Run.MP4)"));
+        // Case-insensitive .MP4 link detection (and brackets in code-span label render without `\`)
+        let md_mp4 = render_dvr_markdown_audit(&snap, &opts, Some("Demo [QA].MP4"));
+        assert!(md_mp4.contains("[Open Session DVR Replay (`Demo [QA].MP4`)](./Demo%20%5BQA%5D.MP4)"));
     }
 
     #[test]

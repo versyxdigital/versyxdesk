@@ -2032,7 +2032,7 @@ impl VersyxDeskWorkbench {
             }
         {
             self.close_topbar_popovers();
-            window.focus(&self.viewport_focus);
+            self.restore_viewport_focus_if_unblocked(window);
             cx.notify();
             return;
         }
@@ -2635,9 +2635,7 @@ impl VersyxDeskWorkbench {
             dismissed = true;
         }
         if dismissed {
-            if self.active_session.is_some() && !self.has_active_overlay() {
-                window.focus(&self.viewport_focus);
-            }
+            self.restore_viewport_focus_if_unblocked(window);
             cx.notify();
         }
         dismissed
@@ -2679,9 +2677,7 @@ impl VersyxDeskWorkbench {
             self.hosts = CONFIG_STORE.list_public_hosts();
         }
         self.close_topbar_popovers();
-        if self.active_session.is_some() && !self.has_active_overlay() {
-            window.focus(&self.viewport_focus);
-        }
+        self.restore_viewport_focus_if_unblocked(window);
         let has_live_sandbox_session = self
             .active_session
             .as_ref()
@@ -4965,9 +4961,7 @@ impl VersyxDeskWorkbench {
 
     pub fn cancel_viewport_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.viewport_draw.take().is_some() {
-            if self.active_session.is_some() && !self.has_active_overlay() {
-                window.focus(&self.viewport_focus);
-            }
+            self.restore_viewport_focus_if_unblocked(window);
             cx.notify();
         }
     }
@@ -5209,7 +5203,12 @@ impl VersyxDeskWorkbench {
                 self.control_inputs
                     .region_name
                     .update(cx, |st, cx| st.set_value(String::new(), window, cx));
-                self.viewport_draw = None;
+                if matches!(
+                    self.viewport_draw.as_ref().map(|d| &d.target),
+                    Some(ViewportDrawTarget::SavedRegion { .. })
+                ) {
+                    self.viewport_draw = None;
+                }
                 self.hovered_overlay = None;
                 self.refresh_all_snapshots(cx);
                 self.show_toast(format!("Saved region \"{name}\""), "info", cx);
@@ -5309,7 +5308,13 @@ impl VersyxDeskWorkbench {
         self.control_inputs
             .zone_name
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
-        self.viewport_draw = None;
+        if matches!(
+            self.viewport_draw.as_ref().map(|d| &d.target),
+            Some(ViewportDrawTarget::ProtectedZone { .. })
+        ) {
+            self.viewport_draw = None;
+        }
+        self.hovered_overlay = None;
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Protected zone \"{name}\" saved"), "info", cx);
     }

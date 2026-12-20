@@ -114,27 +114,102 @@ fn is_safe_ffmpeg_search_dir(dir: &Path) -> bool {
     }
 }
 
-/// Validates that `candidate` is an existing local-disk file whose canonical target (following
-/// local NTFS symlinks such as WinGet's `Links\ffmpeg.exe`) also resides on a local disk — never
-/// a remote UNC share.
+/// Validates that `candidate` is an existing local-disk file whose target (following local NTFS
+/// symlinks such as WinGet's `Links\ffmpeg.exe`) also resides on a local disk — never a remote UNC
+/// share. Inspects symlink metadata and link targets *before* following them so a malicious local
+/// symlink pointing to `\\attacker\share\ffmpeg.exe` never triggers an outbound SMB lookup, and
+/// fails closed if `canonicalize` fails (except for non-symlink Windows App Execution Aliases).
 fn is_safe_ffmpeg_executable(candidate: &Path) -> bool {
+    const MAX_SYMLINK_HOPS: usize = 8;
     let Some(parent) = candidate.parent() else {
         return false;
     };
-    if !is_safe_ffmpeg_search_dir(parent) || !candidate.is_file() {
+    if !is_safe_ffmpeg_search_dir(parent) {
         return false;
     }
-    if let Ok(canon) = std::fs::canonicalize(candidate)
-        && !is_safe_ffmpeg_search_dir(&canon)
-    {
-        return false;
+
+    let mut current = candidate.to_path_buf();
+    let mut saw_symlink = false;
+    let mut leaf_meta = None;
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if !meta.file_type().is_symlink() {
+            leaf_meta = Some(meta);
+            break;
+        }
+        saw_symlink = true;
+        let Ok(raw_target) = std::fs::read_link(&current) else {
+            return false;
+        };
+        let next = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            let Some(cur_parent) = current.parent() else {
+                return false;
+            };
+            cur_parent.join(raw_target)
+        };
+        if !is_safe_ffmpeg_search_dir(&next) {
+            return false;
+        }
+        current = next;
     }
-    true
+    let Some(meta) = leaf_meta else {
+        // Exceeded MAX_SYMLINK_HOPS (possible symlink cycle).
+        return false;
+    };
+    if saw_symlink {
+        return std::fs::canonicalize(candidate)
+            .is_ok_and(|canon| is_safe_ffmpeg_search_dir(&canon) && canon.is_file());
+    }
+
+    match std::fs::canonicalize(candidate) {
+        Ok(canon) => is_safe_ffmpeg_search_dir(&canon) && canon.is_file(),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                const ERROR_CANT_ACCESS_FILE: i32 = 1920;
+                !meta.is_dir()
+                    && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && err.raw_os_error() == Some(ERROR_CANT_ACCESS_FILE)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = err;
+                false
+            }
+        }
+    }
 }
 
-/// Parses a `PATH`-style string into candidate directories, trimming surrounding whitespace/quotes
-/// and expanding Windows `%VAR%` placeholders via `expand_env` so entries written with leading
-/// spaces or unexpanded `%LOCALAPPDATA%` resolve cleanly.
+/// Splits a Windows `PATH`-style string on `;` delimiters outside double quotes (`"..."`),
+/// preserving valid quoted directories that themselves contain semicolons.
+#[cfg(windows)]
+fn split_windows_path_semicolons(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+/// Parses a `PATH`-style string into candidate directories, splitting quote-aware on Windows,
+/// trimming surrounding whitespace/quotes, and expanding Windows `%VAR%` placeholders via
+/// `expand_env` (re-splitting if an expanded variable contains multiple `;`-separated entries).
 fn parse_path_list_entries<F>(raw: &str, mut expand_env: F) -> Vec<PathBuf>
 where
     F: FnMut(&str) -> String,
@@ -142,15 +217,21 @@ where
     #[cfg(windows)]
     {
         let mut dirs = Vec::new();
-        for segment in raw.split(';') {
-            let trimmed = segment.trim().trim_matches('"').trim();
+        for segment in split_windows_path_semicolons(raw) {
+            let trimmed = segment.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            // Expand `%VAR%` *before* stripping quotes so quoted entries containing `;`
+            // (e.g. `"C:\My;Tools\bin"` or `"%LOCALAPPDATA%\My;Tools\bin"`) remain intact
+            // while unquoted multi-entry variables still split on `;`.
             let expanded = expand_env(trimmed);
-            let clean = expanded.trim().trim_matches('"').trim();
-            if !clean.is_empty() {
-                dirs.push(PathBuf::from(clean));
+            for sub in split_windows_path_semicolons(&expanded) {
+                let unquoted = sub.replace('"', "");
+                let clean = unquoted.trim();
+                if !clean.is_empty() {
+                    dirs.push(PathBuf::from(clean));
+                }
             }
         }
         dirs
@@ -185,8 +266,9 @@ fn expand_windows_env_vars(raw: &str) -> String {
     if written == 0 || written > needed {
         return raw.to_string();
     }
-    let nul = dst.iter().position(|&c| c == 0).unwrap_or(dst.len());
-    String::from_utf16_lossy(&dst[..nul])
+    let slice = &dst[..written as usize];
+    let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..nul])
 }
 
 #[cfg(windows)]
@@ -194,14 +276,18 @@ fn read_windows_registry_path(
     root: windows::Win32::System::Registry::HKEY,
     subkey: &str,
 ) -> Option<String> {
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
     use windows::core::PCWSTR;
 
     const MAX_REG_PATH_BYTES: u32 = 128 * 1024;
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
     let value_w: Vec<u16> = "Path".encode_utf16().chain(std::iter::once(0)).collect();
-    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    // Pass `RRF_NOEXPAND` so `REG_EXPAND_SZ` values are expanded exactly once by
+    // `parse_path_list_entries(..., expand_windows_env_vars)`.
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
 
     let mut cb_bytes: u32 = 0;
     // SAFETY: querying value byte size with valid NUL-terminated UTF-16 subkey & value name.
@@ -220,30 +306,104 @@ fn read_windows_registry_path(
         return None;
     }
 
-    let mut buf = vec![0u16; (cb_bytes as usize).div_ceil(2) + 1];
-    let mut out_bytes = u32::try_from(buf.len() * 2).ok()?;
-    // SAFETY: `buf` is writable for `out_bytes` bytes.
-    let status = unsafe {
-        RegGetValueW(
-            root,
-            PCWSTR(subkey_w.as_ptr()),
-            PCWSTR(value_w.as_ptr()),
-            flags,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut out_bytes),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return None;
+    // Retry once on `ERROR_MORE_DATA` in case another installer updates `Path` concurrently.
+    for _ in 0..2 {
+        if !(2..=MAX_REG_PATH_BYTES).contains(&cb_bytes) {
+            return None;
+        }
+        let mut buf = vec![0u16; (cb_bytes as usize).div_ceil(2) + 1];
+        let mut out_bytes = u32::try_from(buf.len() * 2).ok()?;
+        // SAFETY: `buf` is writable for `out_bytes` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut out_bytes),
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            cb_bytes = out_bytes;
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let units = ((out_bytes as usize) / 2).min(buf.len());
+        let slice = &buf[..units];
+        let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        return Some(String::from_utf16_lossy(&slice[..nul]));
     }
-    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..nul]))
+    None
+}
+
+/// ASCII case-insensitive natural comparator comparing embedded decimal digit runs numerically
+/// (so `ffmpeg-10.0-full_build` sorts newer than `ffmpeg-9.1-full_build`).
+fn natural_cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let a_start = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let b_start = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_run = &ab[a_start..i];
+            let b_run = &bb[b_start..j];
+            let a_trim = a_run
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b"0"[..], |p| &a_run[p..]);
+            let b_trim = b_run
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&b"0"[..], |p| &b_run[p..]);
+            let ord = a_trim
+                .len()
+                .cmp(&b_trim.len())
+                .then_with(|| a_trim.cmp(b_trim))
+                .then_with(|| a_run.len().cmp(&b_run.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ab[i].to_ascii_lowercase().cmp(&bb[j].to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+fn path_basename_natural_cmp_desc(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let na = a
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let nb = b
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    natural_cmp_ascii_ci(&nb, &na).then_with(|| b.cmp(a))
 }
 
 /// Bounded 2-level scan inside `%LOCALAPPDATA%\Microsoft\WinGet\Packages` for WinGet-installed
 /// FFmpeg builds (e.g. `Gyan.FFmpeg_...\ffmpeg-9.1-full_build\bin\ffmpeg.exe`), preferring the
-/// newest lexicographically sorted build when multiple versions are present.
+/// highest natural-sorted version when multiple builds are present.
 fn find_ffmpeg_in_winget_packages(packages_dir: &Path, exe_name: &str) -> Option<PathBuf> {
     if !is_safe_ffmpeg_search_dir(packages_dir) {
         return None;
@@ -251,16 +411,22 @@ fn find_ffmpeg_in_winget_packages(packages_dir: &Path, exe_name: &str) -> Option
     let Ok(pkg_rd) = std::fs::read_dir(packages_dir) else {
         return None;
     };
-    let mut pkg_dirs: Vec<PathBuf> = pkg_rd
-        .take(256)
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            let path = e.path();
-            (name.contains("ffmpeg") && path.is_dir()).then_some(path)
-        })
-        .collect();
-    pkg_dirs.sort_by(|a, b| b.cmp(a));
+    let mut pkg_dirs: Vec<PathBuf> = Vec::new();
+    for entry in pkg_rd.take(2048).flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.contains("ffmpeg") {
+            continue;
+        }
+        // Only descend into real directories (never follow directory symlinks, which could point
+        // to remote SMB shares).
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            pkg_dirs.push(entry.path());
+            if pkg_dirs.len() >= 32 {
+                break;
+            }
+        }
+    }
+    pkg_dirs.sort_by(|a, b| path_basename_natural_cmp_desc(a, b));
 
     for pkg in pkg_dirs {
         for direct in [pkg.join(exe_name), pkg.join("bin").join(exe_name)] {
@@ -271,13 +437,16 @@ fn find_ffmpeg_in_winget_packages(packages_dir: &Path, exe_name: &str) -> Option
         let Ok(sub_rd) = std::fs::read_dir(&pkg) else {
             continue;
         };
-        let mut sub_dirs: Vec<PathBuf> = sub_rd
-            .take(32)
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        sub_dirs.sort_by(|a, b| b.cmp(a));
+        let mut sub_dirs: Vec<PathBuf> = Vec::new();
+        for entry in sub_rd.take(64).flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                sub_dirs.push(entry.path());
+                if sub_dirs.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        sub_dirs.sort_by(|a, b| path_basename_natural_cmp_desc(a, b));
         for sub in sub_dirs {
             for cand in [sub.join("bin").join(exe_name), sub.join(exe_name)] {
                 if is_safe_ffmpeg_executable(&cand) {
@@ -317,13 +486,13 @@ fn search_ffmpeg_in_dirs(
 }
 
 /// Checks absolute, local-disk `PATH` entries (process environment + live Windows Registry `HKCU` /
-/// `HKLM` `Path` + bounded local Windows WinGet/Scoop/Chocolatey package locations) for a local
+/// `HKLM` `Path` + bounded owner-protected user profile WinGet/Scoop locations) for a local
 /// `ffmpeg` executable without spawning a shell or triggering Windows SMB/UNC lookups.
 pub fn detect_ffmpeg_path() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Live process PATH (trimmed, unquoted, `%VAR%`-expanded on Windows)
+    // 1. Live process PATH (quote-aware, trimmed, `%VAR%`-expanded on Windows)
     if let Some(path_var) = std::env::var_os("PATH") {
         let raw = path_var.to_string_lossy();
         #[cfg(windows)]
@@ -335,8 +504,9 @@ pub fn detect_ffmpeg_path() -> Option<PathBuf> {
         }
     }
 
-    // 2. Fresh Windows Registry User + Machine PATH (catches `winget install` and stale inherited
-    //    PATH after an in-app self-update relaunch without requiring Explorer restart or reboot).
+    // 2. Fresh Windows Registry User + Machine PATH (catches `winget install`, Chocolatey, and
+    //    stale inherited PATH after an in-app self-update relaunch without requiring Explorer
+    //    restart or reboot).
     #[cfg(windows)]
     {
         use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
@@ -355,7 +525,9 @@ pub fn detect_ffmpeg_path() -> Option<PathBuf> {
             }
         }
 
-        // 3. Well-known local Windows package-manager locations (strictly local disk, zero UNC).
+        // 3. Owner-protected current-user package-manager locations only (never unconfigured
+        //    machine-wide root dirs like `C:\ffmpeg\bin` or `C:\ProgramData\chocolatey\bin`,
+        //    which default Windows ACLs allow non-admin users to create — CWE-427).
         if let Some(local_app_data) = dirs::data_local_dir() {
             let winget_links = local_app_data.join("Microsoft").join("WinGet").join("Links");
             if let Some(found) = search_ffmpeg_in_dirs([winget_links], exe_name, &mut seen) {
@@ -369,21 +541,18 @@ pub fn detect_ffmpeg_path() -> Option<PathBuf> {
                 return Some(found);
             }
         }
-        let mut fallback_dirs = Vec::new();
         if let Some(home) = dirs::home_dir() {
-            fallback_dirs.push(home.join("scoop").join("shims"));
-            fallback_dirs.push(
+            let scoop_dirs = [
+                home.join("scoop").join("shims"),
                 home.join("scoop")
                     .join("apps")
                     .join("ffmpeg")
                     .join("current")
                     .join("bin"),
-            );
-        }
-        fallback_dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
-        fallback_dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
-        if let Some(found) = search_ffmpeg_in_dirs(fallback_dirs, exe_name, &mut seen) {
-            return Some(found);
+            ];
+            if let Some(found) = search_ffmpeg_in_dirs(scoop_dirs, exe_name, &mut seen) {
+                return Some(found);
+            }
         }
     }
 
@@ -1794,44 +1963,88 @@ mod tests {
     fn path_parsing_trims_quotes_whitespace_expands_vars_and_finds_winget_package() {
         #[cfg(windows)]
         {
+            // Quote-aware `;` splitting + quoted `%VAR%` + multi-entry `%VAR%` re-splitting
             let parsed = parse_path_list_entries(
-                r#" ; "C:\Tools\ffmpeg\bin\" ;  %LOCALAPPDATA%\Microsoft\WinGet\Links  ; \\evil\share "#,
-                |s| s.replace("%LOCALAPPDATA%", r"C:\Users\Demo\AppData\Local"),
+                r#" ; "C:\My;Tools\ffmpeg\bin\" ; "%LOCALAPPDATA%\My;Dir\bin" ;  %MULTI_TOOLS%  ; \\evil\share "#,
+                |s| {
+                    s.replace("%LOCALAPPDATA%", r"C:\Users\Demo\AppData\Local")
+                        .replace(
+                            "%MULTI_TOOLS%",
+                            r"C:\Users\Demo\AppData\Local\Microsoft\WinGet\Links;C:\Users\Demo\bin",
+                        )
+                },
             );
             assert_eq!(
                 parsed,
                 vec![
-                    PathBuf::from(r"C:\Tools\ffmpeg\bin\"),
+                    PathBuf::from(r"C:\My;Tools\ffmpeg\bin\"),
+                    PathBuf::from(r"C:\Users\Demo\AppData\Local\My;Dir\bin"),
                     PathBuf::from(r"C:\Users\Demo\AppData\Local\Microsoft\WinGet\Links"),
+                    PathBuf::from(r"C:\Users\Demo\bin"),
                     PathBuf::from(r"\\evil\share"),
                 ]
             );
             assert!(is_safe_ffmpeg_search_dir(&parsed[0]));
             assert!(is_safe_ffmpeg_search_dir(&parsed[1]));
-            assert!(!is_safe_ffmpeg_search_dir(&parsed[2]));
+            assert!(is_safe_ffmpeg_search_dir(&parsed[2]));
+            assert!(is_safe_ffmpeg_search_dir(&parsed[3]));
+            assert!(!is_safe_ffmpeg_search_dir(&parsed[4]));
+
+            // Direct Win32 ExpandEnvironmentStringsW and RegGetValueW smoke checks
+            let expanded = expand_windows_env_vars(r"%SystemRoot%\System32");
+            assert!(
+                !expanded.contains('%') && is_safe_ffmpeg_search_dir(Path::new(&expanded)),
+                "expanded SystemRoot should be an absolute local disk path: {expanded}"
+            );
+            let hklm_path = read_windows_registry_path(
+                windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            );
+            assert!(
+                hklm_path.as_deref().is_some_and(|p| !p.trim().is_empty()),
+                "HKLM machine Path should be readable via RegGetValueW"
+            );
         }
 
-        // Simulate WinGet's nested Gyan.FFmpeg package directory layout
+        // Simulate WinGet's nested Gyan.FFmpeg package directory layout including 9.1 vs 10.0
         let tmp = std::env::temp_dir().join(format!(
             "versyxdesk-winget-ffmpeg-{}",
             uuid::Uuid::new_v4()
         ));
-        let old_bin = tmp
-            .join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe")
-            .join("ffmpeg-8.0-full_build")
-            .join("bin");
-        let new_bin = tmp
+        let v91_bin = tmp
             .join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe")
             .join("ffmpeg-9.1-full_build")
             .join("bin");
-        std::fs::create_dir_all(&old_bin).unwrap();
-        std::fs::create_dir_all(&new_bin).unwrap();
+        let v910_bin = tmp
+            .join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("ffmpeg-9.10-full_build")
+            .join("bin");
+        let v100_bin = tmp
+            .join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("ffmpeg-10.0-full_build")
+            .join("bin");
+        std::fs::create_dir_all(&v91_bin).unwrap();
+        std::fs::create_dir_all(&v910_bin).unwrap();
+        std::fs::create_dir_all(&v100_bin).unwrap();
         let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        std::fs::write(old_bin.join(exe_name), b"stub-old").unwrap();
-        std::fs::write(new_bin.join(exe_name), b"stub-new").unwrap();
+        std::fs::write(v91_bin.join(exe_name), b"stub-9.1").unwrap();
+        std::fs::write(v910_bin.join(exe_name), b"stub-9.10").unwrap();
+        std::fs::write(v100_bin.join(exe_name), b"stub-10.0").unwrap();
 
-        let found = find_ffmpeg_in_winget_packages(&tmp, exe_name).expect("should find winget ffmpeg");
-        assert_eq!(found, new_bin.join(exe_name));
+        // Natural numeric version sort must prefer ffmpeg-10.0 over ffmpeg-9.10 and ffmpeg-9.1
+        let found =
+            find_ffmpeg_in_winget_packages(&tmp, exe_name).expect("should find winget ffmpeg");
+        assert_eq!(found, v100_bin.join(exe_name));
+
+        // Direct is_safe_ffmpeg_executable validation checks
+        assert!(is_safe_ffmpeg_executable(&v100_bin.join(exe_name)));
+        assert!(!is_safe_ffmpeg_executable(&v100_bin)); // directory rejected
+        assert!(!is_safe_ffmpeg_executable(&v100_bin.join("missing.exe")));
+        assert!(!is_safe_ffmpeg_executable(Path::new("relative/ffmpeg.exe")));
+        #[cfg(windows)]
+        assert!(!is_safe_ffmpeg_executable(Path::new(
+            r"\\attacker\share\ffmpeg.exe"
+        )));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

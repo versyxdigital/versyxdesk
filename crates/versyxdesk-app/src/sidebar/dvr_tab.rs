@@ -619,6 +619,9 @@ pub fn render_dvr_tab(
                                                                 div()
                                                                     .id("dvr-play")
                                                                     .flex_1()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
                                                                     .py(px(5.))
                                                                     .rounded(px(theme::RADIUS_SM))
                                                                     .bg(if wb.dvr_playing {
@@ -628,7 +631,6 @@ pub fn render_dvr_tab(
                                                                     } else {
                                                                         theme::bg_pill()
                                                                     })
-                                                                    .text_center()
                                                                     .text_size(px(theme::TEXT_XS))
                                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                                     .text_color(if wb.dvr_playing {
@@ -1083,6 +1085,7 @@ fn render_dvr_export_card(
                                             }
                                         })
                                     })
+                                    .when(mp4_missing && !busy, |btn| btn.cursor_pointer())
                                     .when(mp4_missing, |btn| {
                                         btn.tooltip(|window, cx| {
                                             Tooltip::new(
@@ -1095,10 +1098,12 @@ fn render_dvr_export_card(
                                         if this.dvr_exporting {
                                             return;
                                         }
-                                        if mp4_missing {
+                                        if fmt == DvrExportFormat::Mp4 && !this.dvr_ffmpeg_available
+                                        {
                                             this.recheck_ffmpeg_and_select_mp4(cx);
                                             return;
                                         }
+                                        this.dvr_ffmpeg_select_mp4_pending = false;
                                         this.dvr_export_format = fmt;
                                         cx.notify();
                                     }))
@@ -1106,7 +1111,6 @@ fn render_dvr_export_card(
                                         div()
                                             .min_w_0()
                                             .max_w_full()
-                                            .whitespace_nowrap()
                                             .truncate()
                                             .child(label),
                                     )

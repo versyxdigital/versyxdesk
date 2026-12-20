@@ -4002,6 +4002,18 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn refresh_ffmpeg_availability_async(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ffmpeg_availability_inner(false, cx);
+    }
+
+    pub fn recheck_ffmpeg_and_select_mp4(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ffmpeg_availability_inner(true, cx);
+    }
+
+    fn refresh_ffmpeg_availability_inner(
+        &mut self,
+        select_mp4_on_found: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.dvr_ffmpeg_probe_in_flight {
             return;
         }
@@ -4020,7 +4032,18 @@ impl VersyxDeskWorkbench {
                 if format_reset {
                     this.dvr_export_format = DvrExportFormat::Webp;
                 }
-                if changed || format_reset {
+                if select_mp4_on_found {
+                    if available {
+                        this.dvr_export_format = DvrExportFormat::Mp4;
+                        this.show_toast("Local ffmpeg detected — MP4 export enabled", "info", cx);
+                    } else {
+                        this.show_toast(
+                            "MP4 export requires local ffmpeg on PATH (e.g. winget install Gyan.FFmpeg)",
+                            "warning",
+                            cx,
+                        );
+                    }
+                } else if changed || format_reset {
                     cx.notify();
                 }
             });

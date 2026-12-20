@@ -1041,6 +1041,10 @@ fn render_dvr_export_card(
                                     .id(("dvr-fmt", ix))
                                     .flex_1()
                                     .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
                                     .py(px(4.))
                                     .px(px(4.))
                                     .rounded(px(theme::RADIUS_SM))
@@ -1055,9 +1059,6 @@ fn render_dvr_export_card(
                                     } else {
                                         theme::border_subtle()
                                     })
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .text_center()
                                     .font_family(theme::MONO_FONT)
                                     .text_size(px(theme::TEXT_2XS))
                                     .font_weight(if selected {
@@ -1095,18 +1096,20 @@ fn render_dvr_export_card(
                                             return;
                                         }
                                         if mp4_missing {
-                                            this.refresh_ffmpeg_availability_async(cx);
-                                            this.show_toast(
-                                                "MP4 export requires local ffmpeg on PATH",
-                                                "warning",
-                                                cx,
-                                            );
+                                            this.recheck_ffmpeg_and_select_mp4(cx);
                                             return;
                                         }
                                         this.dvr_export_format = fmt;
                                         cx.notify();
                                     }))
-                                    .child(label)
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .max_w_full()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .child(label),
+                                    )
                             },
                         )),
                 ),

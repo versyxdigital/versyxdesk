@@ -315,6 +315,7 @@ impl AgentRunner {
                 &run.goal,
                 port,
                 run.autonomy_mode == AutonomyMode::Ask,
+                ui_automation_for_agent,
                 Some(on_line),
                 abort_rx.clone(),
             )
@@ -466,6 +467,7 @@ impl AgentRunner {
                 desktop_width: dw,
                 desktop_height: dh,
                 grid_overlay_enabled: grid_overlay,
+                ui_automation_enabled: ui_automation_for_agent,
                 step_number: step_num,
                 max_steps,
                 screenshot_base64: b64,

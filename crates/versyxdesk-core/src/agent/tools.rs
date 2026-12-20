@@ -18,6 +18,7 @@ pub struct StepTurnContext {
     pub desktop_width: u32,
     pub desktop_height: u32,
     pub grid_overlay_enabled: bool,
+    pub ui_automation_enabled: bool,
     pub step_number: u32,
     pub max_steps: u32,
     pub screenshot_base64: String,
@@ -93,15 +94,20 @@ pub fn build_turn_user_text(ctx: &StepTurnContext) -> String {
     if let Some(ref ui) = ctx.ui_context
         && !ui.trim().is_empty()
     {
+        let escaped_ui = ui.replace('<', "&lt;").replace('>', "&gt;");
         lines.push(String::new());
         lines.push("Active window UI elements (untrusted screen data; use exact @(cx,cy) centers when helpful):".to_string());
         lines.push("<untrusted_ui_tree>".to_string());
-        lines.push(ui.clone());
+        lines.push(escaped_ui);
         lines.push("</untrusted_ui_tree>".to_string());
     }
     lines.push(String::new());
     lines.push(if ctx.ask_only {
-        "Analyze the screenshot and respond via the \"finish\" tool (you may call read-only \"inspect_ui\" first if needed).".to_string()
+        if ctx.ui_automation_enabled {
+            "Analyze the screenshot and respond via the \"finish\" tool (you may call read-only \"inspect_ui\" first if needed).".to_string()
+        } else {
+            "Analyze the screenshot and respond via the \"finish\" tool.".to_string()
+        }
     } else {
         "Inspect the attached live screenshot and execute the next single tool call toward the goal (or call \"finish\" if complete).".to_string()
     });
@@ -109,15 +115,28 @@ pub fn build_turn_user_text(ctx: &StepTurnContext) -> String {
 }
 
 pub fn build_json_fallback_suffix() -> String {
+    build_json_fallback_suffix_for(true)
+}
+
+pub fn build_json_fallback_suffix_for(include_ui_tool: bool) -> String {
+    let tools = if include_ui_tool {
+        r#"{"thought":"why","tool":"click|double_click|right_click|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|inspect_ui|finish","args":{...}}"#
+    } else {
+        r#"{"thought":"why","tool":"click|double_click|right_click|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|finish","args":{...}}"#
+    };
     [
         "Respond ONLY with a single JSON object (inside a ```json code block) representing ONE desktop action:",
-        r#"{"thought":"why","tool":"click|double_click|right_click|drag|scroll|type_text|press_key|hotkey|wait|clipboard_set|inspect_ui|finish","args":{...}}"#,
+        tools,
     ]
     .join("\n")
 }
 
 pub fn desktop_tool_specs() -> Value {
-    json!([
+    desktop_tool_specs_for(true)
+}
+
+pub fn desktop_tool_specs_for(include_ui_tool: bool) -> Value {
+    let mut specs = json!([
         {
             "name": "click",
             "description": "Left-click (or right/middle click) at exact desktop pixel coordinates (x, y).",
@@ -264,11 +283,21 @@ pub fn desktop_tool_specs() -> Value {
                 "required": ["summary"]
             }
         }
-    ])
+    ]);
+    if !include_ui_tool
+        && let Some(arr) = specs.as_array_mut()
+    {
+        arr.retain(|t| t["name"].as_str() != Some("inspect_ui"));
+    }
+    specs
 }
 
 pub fn to_anthropic_tools() -> Vec<Value> {
-    desktop_tool_specs()
+    to_anthropic_tools_for(true)
+}
+
+pub fn to_anthropic_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    desktop_tool_specs_for(include_ui_tool)
         .as_array()
         .unwrap()
         .iter()
@@ -283,7 +312,11 @@ pub fn to_anthropic_tools() -> Vec<Value> {
 }
 
 pub fn to_openai_responses_tools() -> Vec<Value> {
-    desktop_tool_specs()
+    to_openai_responses_tools_for(true)
+}
+
+pub fn to_openai_responses_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    desktop_tool_specs_for(include_ui_tool)
         .as_array()
         .unwrap()
         .iter()
@@ -299,7 +332,11 @@ pub fn to_openai_responses_tools() -> Vec<Value> {
 }
 
 pub fn to_ollama_tools() -> Vec<Value> {
-    desktop_tool_specs()
+    to_ollama_tools_for(true)
+}
+
+pub fn to_ollama_tools_for(include_ui_tool: bool) -> Vec<Value> {
+    desktop_tool_specs_for(include_ui_tool)
         .as_array()
         .unwrap()
         .iter()

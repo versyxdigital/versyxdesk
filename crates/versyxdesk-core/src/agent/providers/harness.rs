@@ -1,6 +1,6 @@
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_json_fallback_suffix,
-    build_turn_user_text, parse_json_action_from_text,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt,
+    build_json_fallback_suffix_for, build_turn_user_text, parse_json_action_from_text,
 };
 use crate::store::config::CONFIG_STORE;
 use crate::types::{HarnessPreset, LocalHarnessProviderConfig};
@@ -588,7 +588,7 @@ pub async fn run_harness_step(
     let user_txt = build_turn_user_text(ctx);
     let full_prompt = format!(
         "{sys}\n\n{}\n\nScreenshot file path (inspect this image): {}\n\n{user_txt}",
-        build_json_fallback_suffix(),
+        build_json_fallback_suffix_for(ctx.ui_automation_enabled),
         shot_path.display()
     );
 
@@ -690,6 +690,36 @@ pub async fn run_harness_step(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn build_harness_mcp_prompt(
+    session_id: &str,
+    host_name: &str,
+    desktop_width: u32,
+    desktop_height: u32,
+    goal: &str,
+    mcp_url: &str,
+    ask_only: bool,
+    ui_automation_for_agent: bool,
+) -> String {
+    let guidance = match (ask_only, ui_automation_for_agent) {
+        (true, true) => "ASK-ONLY MODE: Inspect desktop_inspect_ui (semantic UI tree + OCR) and/or desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
+        (true, false) => "ASK-ONLY MODE (UI Tree Off): Inspect desktop_screenshot (do not call desktop_inspect_ui) and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string(),
+        (false, true) => "Prefer desktop_inspect_ui to inspect window controls and exact click centers cheaply (with automatic local OCR fallback), alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
+        (false, false) => "UI Tree Off: Use desktop_screenshot (with grid/region if needed; do not call desktop_inspect_ui), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
+    };
+    [
+        format!(
+            "You are operating a live remote Windows desktop (\"{host_name}\", {desktop_width}x{desktop_height}) via the VersyxDesk MCP server."
+        ),
+        format!("Active VersyxDesk sessionId: {session_id}"),
+        format!("MCP URL: {mcp_url}"),
+        guidance,
+        String::new(),
+        format!("User Goal: {goal}"),
+    ]
+    .join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_harness_mcp_task(
     session_id: &str,
     host_name: &str,
@@ -698,27 +728,23 @@ pub async fn run_harness_mcp_task(
     goal: &str,
     server_port: u16,
     ask_only: bool,
+    ui_automation_for_agent: bool,
     on_output: Option<HarnessOutputCallback>,
     abort_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
     let cfg = CONFIG_STORE.get_config().providers.local_harness;
     let mcp_url = format!("http://127.0.0.1:{server_port}/mcp?sessionId={session_id}");
 
-    let mcp_prompt = [
-        format!(
-            "You are operating a live remote Windows desktop (\"{host_name}\", {desktop_width}x{desktop_height}) via the VersyxDesk MCP server."
-        ),
-        format!("Active VersyxDesk sessionId: {session_id}"),
-        format!("MCP URL: {mcp_url}"),
-        if ask_only {
-            "ASK-ONLY MODE: Inspect desktop_inspect_ui (semantic UI tree + OCR) and/or desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string()
-        } else {
-            "Prefer desktop_inspect_ui to inspect window controls and exact click centers cheaply (with automatic local OCR fallback), alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string()
-        },
-        String::new(),
-        format!("User Goal: {goal}"),
-    ]
-    .join("\n");
+    let mcp_prompt = build_harness_mcp_prompt(
+        session_id,
+        host_name,
+        desktop_width,
+        desktop_height,
+        goal,
+        &mcp_url,
+        ask_only,
+        ui_automation_for_agent,
+    );
 
     let extra = split_extra_args(&cfg.extra_args);
     let validated_model = validate_model_name(&cfg.model)?;

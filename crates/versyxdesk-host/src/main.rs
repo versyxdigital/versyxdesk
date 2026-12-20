@@ -1871,6 +1871,7 @@ fn dispatch_client_ui_tree_request(
     pause_screen: &Arc<AtomicBool>,
     uia: &UiAutomationHandle,
     client_uia_sem: &Arc<Semaphore>,
+    client_uia_fast_err_sem: &Arc<Semaphore>,
     monitor: MonitorInfo,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     shutdown_rx: &watch::Receiver<bool>,
@@ -1906,17 +1907,6 @@ fn dispatch_client_ui_tree_request(
         })
     };
 
-    if let Some(msg) = blocked_msg(allow_ui_automation, pause_screen) {
-        let _ = ctrl_tx.try_send(make_err_resp(msg));
-        return;
-    }
-    let Ok(permit) = client_uia_sem.clone().try_acquire_owned() else {
-        let _ = ctrl_tx.try_send(make_err_resp(
-            "Another UI inspection request is already in progress.",
-        ));
-        return;
-    };
-
     async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
         loop {
             if *rx.borrow() {
@@ -1927,6 +1917,33 @@ fn dispatch_client_ui_tree_request(
             }
         }
     }
+
+    let send_fast_err = |msg: NativeMessage| {
+        if let Err(mpsc::error::TrySendError::Full(msg)) = ctrl_tx.try_send(msg)
+            && let Ok(fast_permit) = client_uia_fast_err_sem.clone().try_acquire_owned()
+        {
+            let ctrl_tx = ctrl_tx.clone();
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _fast_permit = fast_permit;
+                tokio::select! {
+                    _ = wait_shutdown(&mut shutdown_rx) => {}
+                    _ = tokio::time::timeout(Duration::from_millis(1_500), ctrl_tx.send(msg)) => {}
+                }
+            });
+        }
+    };
+
+    if let Some(msg) = blocked_msg(allow_ui_automation, pause_screen) {
+        send_fast_err(make_err_resp(msg));
+        return;
+    }
+    let Ok(permit) = client_uia_sem.clone().try_acquire_owned() else {
+        send_fast_err(make_err_resp(
+            "Another UI inspection request is already in progress.",
+        ));
+        return;
+    };
 
     let allow = allow_ui_automation.clone();
     let pause = pause_screen.clone();
@@ -2520,6 +2537,7 @@ async fn handle_client(
     let reader_audio_guard = audio_listener_guard.clone();
     let reader_audio_notify = client_audio_notify.clone();
     let client_uia_sem = Arc::new(Semaphore::new(1));
+    let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
             let next_msg = match tokio::time::timeout(
@@ -2635,6 +2653,7 @@ async fn handle_client(
                         &reader_shared.pause_screen,
                         &reader_shared.uia,
                         &client_uia_sem,
+                        &client_uia_fast_err_sem,
                         mon,
                         &reader_ctrl_tx,
                         &reader_shutdown_rx,
@@ -3754,6 +3773,7 @@ mod tests {
         let allow = Arc::new(AtomicBool::new(true));
         let pause = Arc::new(AtomicBool::new(false));
         let sem = Arc::new(Semaphore::new(1));
+        let fast_err_sem = Arc::new(Semaphore::new(4));
         let mon = MonitorInfo {
             index: 0,
             name: "Primary".into(),
@@ -3784,6 +3804,7 @@ mod tests {
             &pause,
             &uia,
             &sem,
+            &fast_err_sem,
             mon.clone(),
             &ctrl_tx,
             &shutdown_rx,
@@ -3804,6 +3825,7 @@ mod tests {
             &pause,
             &uia,
             &sem,
+            &fast_err_sem,
             mon.clone(),
             &ctrl_tx,
             &shutdown_rx,
@@ -3820,6 +3842,31 @@ mod tests {
             other => panic!("expected UiTreeResponse error, got {other:?}"),
         }
 
+        // 3b. Fast-path error is still delivered reliably when ctrl_tx is transiently full
+        let (bp_tx, mut bp_rx) = mpsc::channel::<NativeMessage>(1);
+        bp_tx.send(NativeMessage::Pong(77)).await.unwrap();
+        dispatch_client_ui_tree_request(
+            make_req(22),
+            true,
+            &allow,
+            &pause,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &bp_tx,
+            &shutdown_rx,
+        );
+        assert!(matches!(bp_rx.recv().await, Some(NativeMessage::Pong(77))));
+        match tokio::time::timeout(std::time::Duration::from_secs(1), bp_rx.recv()).await {
+            Ok(Some(NativeMessage::UiTreeResponse(resp))) => {
+                assert_eq!(resp.request_id, 22);
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("disabled"));
+            }
+            other => panic!("expected backpressured fast-path error, got {other:?}"),
+        }
+
         // 4. Pause screen privacy shield blocks UI inspection with zero metadata leakage
         allow.store(true, Ordering::SeqCst);
         pause.store(true, Ordering::SeqCst);
@@ -3830,6 +3877,7 @@ mod tests {
             &pause,
             &uia,
             &sem,
+            &fast_err_sem,
             mon.clone(),
             &ctrl_tx,
             &shutdown_rx,
@@ -3856,6 +3904,7 @@ mod tests {
             &pause,
             &uia,
             &sem,
+            &fast_err_sem,
             mon.clone(),
             &ctrl_tx,
             &shutdown_rx,
@@ -3881,6 +3930,7 @@ mod tests {
             &pause,
             &uia,
             &sem,
+            &fast_err_sem,
             mon.clone(),
             &full_tx,
             &shutdown_rx,
@@ -3908,6 +3958,7 @@ mod tests {
             &pause,
             &uia,
             &sem,
+            &fast_err_sem,
             mon,
             &stuck_tx,
             &shutdown_rx,

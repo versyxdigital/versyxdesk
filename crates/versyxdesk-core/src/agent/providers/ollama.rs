@@ -1,6 +1,7 @@
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_json_fallback_suffix,
-    build_turn_user_text, parse_json_action_from_text, to_ollama_tools, tool_call_to_desktop_action,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt,
+    build_json_fallback_suffix_for, build_turn_user_text, parse_json_action_from_text,
+    to_ollama_tools_for, tool_call_to_desktop_action,
 };
 use crate::store::config::{CONFIG_STORE, normalize_ollama_base_url};
 use futures_util::StreamExt;
@@ -266,7 +267,10 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
     let system_prompt = if caps.tools {
         base_system
     } else {
-        format!("{base_system}\n\n{}", build_json_fallback_suffix())
+        format!(
+            "{base_system}\n\n{}",
+            build_json_fallback_suffix_for(ctx.ui_automation_enabled)
+        )
     };
     let user_text = build_turn_user_text(ctx);
 
@@ -289,7 +293,7 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
     });
 
     if caps.tools {
-        payload["tools"] = Value::Array(to_ollama_tools());
+        payload["tools"] = Value::Array(to_ollama_tools_for(ctx.ui_automation_enabled));
     }
 
     let client = &*crate::agent::SHARED_HTTP;
@@ -316,7 +320,7 @@ pub async fn run_ollama_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult
                     let prev = sys.get("content").and_then(|c| c.as_str()).unwrap_or("");
                     sys["content"] = Value::String(format!(
                         "{prev}\n\n{}",
-                        build_json_fallback_suffix()
+                        build_json_fallback_suffix_for(ctx.ui_automation_enabled)
                     ));
                 }
             resp = client

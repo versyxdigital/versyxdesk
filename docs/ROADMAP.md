@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.10**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.11**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -53,12 +53,12 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 5. Interactive Viewport Drawing & DVR Replay Export *(In Progress)*
+## 5. Interactive Viewport Drawing & DVR Replay Export *(Shipped in v0.1.11)*
 
-- `[~]` **Interactive Viewport Drawing for Saved Regions & Protected Zones**
+- `[x]` **Interactive Viewport Drawing for Saved Regions & Protected Zones** *(v0.1.11)*
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Allow drag-selecting rectangles directly over the remote desktop canvas to create/edit Saved Regions and Protected Zones (with toggleable translucent viewport overlays) instead of typing raw pixel coordinates.
-- `[~]` **Exportable Session DVR Replays**
+- `[x]` **Exportable Session DVR Replays** *(v0.1.11)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Export the 120-frame DVR timeline and recorded action history as an animated WebP/GIF or MP4 with click highlights plus a Markdown audit summary for QA reports and AI run reviews.
 

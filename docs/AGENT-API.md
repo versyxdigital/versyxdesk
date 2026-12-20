@@ -161,8 +161,9 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/sessions/{id}/monitor` | Switch active monitor index (Versyx Native) |
 | `POST` | `/api/sessions/{id}/monitor-preset` | Apply display resolution / monitor preset |
 | `GET` / `DELETE` | `/api/sessions/{id}/actions` | Inspect or clear recorded action history |
-| `GET` / `DELETE` | `/api/sessions/{id}/timeline` | List or clear the 120-frame JPEG DVR timeline |
+| `GET` / `DELETE` | `/api/sessions/{id}/timeline` | List or clear the 120-frame JPEG DVR timeline (`640px` Q76 thumbnails). `GET` returns `{ frames, ffmpegAvailable }` where each `TimelineFrame` optionally includes `desktopWidth`, `desktopHeight`, and `highlight` (`{ kind, x, y, fromX?, fromY? }`) for click/drag/scroll actions. |
 | `POST` | `/api/sessions/{id}/timeline/snapshot` | Capture an explicit DVR checkpoint frame |
+| `POST` | `/api/sessions/{id}/timeline/export` | Export the session DVR timeline as an Animated **WebP** (`webp`, default), Animated **GIF** (`gif`), optional H.264 **MP4** (`mp4`, requires local `ffmpeg` on `PATH`), or **Markdown** audit summary (`markdown`). Accepts an optional JSON body (max `4 KiB`): `{ format?, frameDelayMs? (default 850), includeHighlights? (default true), includeHud? (default true), redactTextInputs? (default false), maxWidth? (default 640) }`. Returns binary/Markdown bytes with `Content-Disposition`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `x-dvr-frame-count`, and `x-dvr-dimensions` headers (or `400`/`413`/`415`/`422` on empty timeline or invalid/oversized request, `404` unknown session, `429` concurrent export in flight, `503` when `mp4` requested without `ffmpeg`). Intentionally **excluded from MCP** so autonomous AI agents cannot trigger heavy media encoding or bulk-exfiltrate recorded session timelines. |
 | `GET` | `/api/sessions/{id}/files` | List staged/transferred files |
 | `POST` | `/api/sessions/{id}/files/upload` | Multipart upload (max `25 MiB` file, `36 MiB` request body limit) |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a staged file |

@@ -232,6 +232,35 @@ pub fn amber_bg_dark() -> Hsla {
 pub fn amber_border() -> Hsla {
     rgba(0xf59e0b5c).into()
 }
+pub fn amber_border_strong() -> Hsla {
+    rgba(0xfbbf24ee).into()
+}
+
+// Sky Blue (Saved Region Overlays & Interactive Viewport Drawing)
+pub fn sky_400() -> Hsla {
+    rgba(0x38bdf8ff).into()
+}
+pub fn sky_300() -> Hsla {
+    rgba(0x7dd3fcff).into()
+}
+pub fn sky_200() -> Hsla {
+    rgba(0xbae6fdff).into()
+}
+pub fn sky_bg() -> Hsla {
+    rgba(0x38bdf824).into()
+}
+pub fn sky_bg_hover() -> Hsla {
+    rgba(0x38bdf838).into()
+}
+pub fn sky_bg_dark() -> Hsla {
+    rgba(0x09161ef2).into()
+}
+pub fn sky_border() -> Hsla {
+    rgba(0x38bdf878).into()
+}
+pub fn sky_border_strong() -> Hsla {
+    rgba(0x38bdf8ee).into()
+}
 
 // Rose (Danger / Stop / Error)
 pub fn rose_500() -> Hsla {

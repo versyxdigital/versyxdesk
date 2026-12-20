@@ -1188,9 +1188,10 @@ impl ConfigStore {
             height: region.height.max(1),
         };
         let list = host.saved_regions.get_or_insert_with(Vec::new);
+        let clean_lower = clean_name.to_lowercase();
         if let Some(existing) = list
             .iter_mut()
-            .find(|r| r.name.eq_ignore_ascii_case(&clean_name))
+            .find(|r| r.name.to_lowercase() == clean_lower)
         {
             *existing = normalized;
         } else {
@@ -1527,6 +1528,14 @@ impl ConfigStore {
     pub fn set_clipboard_auto_sync(&self, enabled: bool) -> UiPreferences {
         let mut cfg = self.inner.write().expect("config rwlock");
         cfg.ui.clipboard_auto_sync = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_show_overlays(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.show_overlays = enabled;
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
         out

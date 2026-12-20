@@ -53,12 +53,12 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 5. Interactive Viewport Drawing & DVR Replay Export
+## 5. Interactive Viewport Drawing & DVR Replay Export *(In Progress)*
 
-- `[ ]` **Interactive Viewport Drawing for Saved Regions & Protected Zones**
+- `[~]` **Interactive Viewport Drawing for Saved Regions & Protected Zones**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Allow drag-selecting rectangles directly over the remote desktop canvas to create/edit Saved Regions and Protected Zones (with toggleable translucent viewport overlays) instead of typing raw pixel coordinates.
-- `[ ]` **Exportable Session DVR Replays**
+- `[~]` **Exportable Session DVR Replays**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Export the 120-frame DVR timeline and recorded action history as an animated WebP/GIF or MP4 with click highlights plus a Markdown audit summary for QA reports and AI run reviews.
 

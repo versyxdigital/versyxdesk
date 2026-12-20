@@ -19,6 +19,10 @@ use versyxdesk_core::desktop::direct_rdp::keysym_to_rdp_scancode;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, discover_nearby_hosts, parse_pairing_uri,
 };
+use versyxdesk_core::desktop::dvr_export::{
+    DvrExportError, build_dvr_export_filename, export_dvr_replay, is_ffmpeg_available,
+    paired_markdown_path, render_dvr_markdown_audit, write_export_bytes_atomic,
+};
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{HostUpdatePhase, HostUpdateStatusPayload};
@@ -26,10 +30,10 @@ use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER}
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
     ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, ControlMode, DesktopAction,
-    HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig, McpActivityRecord,
-    NewlineMode, OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction,
-    ResizeMethod, SanitizedConfig, SavedRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
-    TransferredFileInfo, TypeMethod,
+    DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol,
+    HostPublicConfig, McpActivityRecord, NewlineMode, OpenAISubMode, ProtectedZone, ProviderId,
+    RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
+    SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -239,6 +243,267 @@ pub struct HudToast {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayHighlightTarget {
+    Region(String),
+    ProtectedZone(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewportDrawTarget {
+    SavedRegion {
+        /// Original Saved Region name when redrawing/editing an existing region.
+        editing_name: Option<String>,
+    },
+    ProtectedZone {
+        /// Original Protected Zone index when redrawing/editing an existing zone.
+        editing_index: Option<usize>,
+        /// Snapshot of the original Protected Zone when editing so external index shifts cannot
+        /// silently overwrite a different zone.
+        editing_original: Option<ProtectedZone>,
+    },
+}
+
+impl ViewportDrawTarget {
+    pub fn new_protected_zone() -> Self {
+        Self::ProtectedZone {
+            editing_index: None,
+            editing_original: None,
+        }
+    }
+
+    pub fn edit_protected_zone(index: usize) -> Self {
+        Self::ProtectedZone {
+            editing_index: Some(index),
+            editing_original: None,
+        }
+    }
+
+    pub fn is_protected_zone(&self) -> bool {
+        matches!(self, Self::ProtectedZone { .. })
+    }
+
+    pub fn is_editing(&self) -> bool {
+        matches!(
+            self,
+            Self::SavedRegion {
+                editing_name: Some(_)
+            } | Self::ProtectedZone {
+                editing_index: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewportDrawState {
+    pub target: ViewportDrawTarget,
+    /// Anchor point in remote desktop pixels while actively dragging.
+    pub drag_start: Option<(i32, i32)>,
+    /// Current pointer location in remote desktop pixels while actively dragging.
+    pub drag_current: Option<(i32, i32)>,
+    /// Normalized rectangle ready to save (or pre-seeded when editing an existing item).
+    pub draft_rect: Option<ScreenRegion>,
+}
+
+pub const MIN_DRAW_RECT_PX: u32 = 8;
+
+/// Normalizes two remote-desktop drag coordinates (from any drag direction/quadrant) into a
+/// clamped `ScreenRegion` inside `[0, remote_w] × [0, remote_h]`, rejecting accidental clicks
+/// smaller than `MIN_DRAW_RECT_PX` (8×8 px).
+pub fn normalize_drag_rect(
+    a: (i32, i32),
+    b: (i32, i32),
+    remote_w: u32,
+    remote_h: u32,
+) -> Option<ScreenRegion> {
+    if remote_w < MIN_DRAW_RECT_PX || remote_h < MIN_DRAW_RECT_PX {
+        return None;
+    }
+    let max_x = i32::try_from(remote_w).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(remote_h).unwrap_or(i32::MAX);
+    let ax = a.0.clamp(0, max_x);
+    let ay = a.1.clamp(0, max_y);
+    let bx = b.0.clamp(0, max_x);
+    let by = b.1.clamp(0, max_y);
+    let x1 = ax.min(bx);
+    let y1 = ay.min(by);
+    let x2 = ax.max(bx);
+    let y2 = ay.max(by);
+    let width = u32::try_from(x2 - x1).ok()?;
+    let height = u32::try_from(y2 - y1).ok()?;
+    if width < MIN_DRAW_RECT_PX || height < MIN_DRAW_RECT_PX {
+        return None;
+    }
+    let x = u32::try_from(x1).ok()?;
+    let y = u32::try_from(y1).ok()?;
+    Some(ScreenRegion {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Clips an arbitrary rectangle `(x, y, w, h)` against the live desktop bounds
+/// `[0, remote_w) × [0, remote_h)`, returning `None` when completely off-screen or empty.
+pub fn clip_rect_to_desktop(
+    x: i64,
+    y: i64,
+    w: u32,
+    h: u32,
+    remote_w: u32,
+    remote_h: u32,
+) -> Option<ScreenRegion> {
+    if w == 0 || h == 0 || remote_w == 0 || remote_h == 0 {
+        return None;
+    }
+    let rw = i64::from(remote_w);
+    let rh = i64::from(remote_h);
+    let x0 = x.clamp(0, rw);
+    let y0 = y.clamp(0, rh);
+    let x1 = x.saturating_add(i64::from(w)).clamp(0, rw);
+    let y1 = y.saturating_add(i64::from(h)).clamp(0, rh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(ScreenRegion {
+        x: u32::try_from(x0).ok()?,
+        y: u32::try_from(y0).ok()?,
+        width: u32::try_from(x1 - x0).ok()?,
+        height: u32::try_from(y1 - y0).ok()?,
+    })
+}
+
+/// Converts a stored `ProtectedZone` into a non-negative draft `ScreenRegion` while preserving
+/// its half-open right/bottom edges (`[x, x+width) × [y, y+height)`) if `x` or `y` was negative.
+pub fn preseed_protected_zone_rect(z: &ProtectedZone) -> Option<ScreenRegion> {
+    let x0 = i64::from(z.x);
+    let y0 = i64::from(z.y);
+    let x1 = x0.saturating_add(i64::from(z.width));
+    let y1 = y0.saturating_add(i64::from(z.height));
+    let clamped_x0 = x0.max(0);
+    let clamped_y0 = y0.max(0);
+    if x1 <= clamped_x0 || y1 <= clamped_y0 {
+        return None;
+    }
+    Some(ScreenRegion {
+        x: u32::try_from(clamped_x0).ok()?,
+        y: u32::try_from(clamped_y0).ok()?,
+        width: u32::try_from(x1 - clamped_x0).ok()?,
+        height: u32::try_from(y1 - clamped_y0).ok()?,
+    })
+}
+
+/// Validates a Saved Region create/rename commit using Unicode case-folding (`.to_lowercase()`),
+/// preventing silent overwrites of a different region and preventing case-only Unicode renames
+/// from triggering a post-upsert delete. Returns `Ok(Some(old_name))` only when `old_name`
+/// differs case-insensitively from `new_name` and must be removed after upsert.
+pub fn validate_saved_region_commit(
+    existing: &[SavedRegion],
+    editing_name: Option<&str>,
+    new_name: &str,
+) -> Result<Option<String>, String> {
+    let clean = new_name.trim();
+    if clean.is_empty() {
+        return Err("Enter a name before saving".to_string());
+    }
+    let new_lower = clean.to_lowercase();
+    let editing_lower = editing_name.map(|s| s.trim().to_lowercase());
+
+    if let Some(collision) = existing
+        .iter()
+        .find(|r| r.name.to_lowercase() == new_lower)
+        && editing_lower.as_deref() != Some(new_lower.as_str())
+    {
+        return Err(format!(
+            "A saved region named \"{}\" already exists — choose another name",
+            collision.name
+        ));
+    }
+
+    let delete_old = editing_name
+        .map(str::trim)
+        .filter(|old| !old.is_empty() && old.to_lowercase() != new_lower)
+        .map(str::to_string);
+    Ok(delete_old)
+}
+
+/// Validates a Protected Zone create/edit commit against live zones, resolving external index
+/// shifts via `editing_original` and rejecting duplicate names (Unicode case-insensitive).
+/// Returns `Ok(Some(idx))` when updating in place or `Ok(None)` when appending a new zone.
+pub fn validate_protected_zone_commit(
+    existing: &[ProtectedZone],
+    editing_index: Option<usize>,
+    editing_original: Option<&ProtectedZone>,
+    new_name: &str,
+) -> Result<Option<usize>, String> {
+    let clean = new_name.trim();
+    if clean.is_empty() {
+        return Err("Enter a name before saving".to_string());
+    }
+    let resolved_idx = match (editing_index, editing_original) {
+        (Some(idx), Some(orig)) if existing.get(idx) == Some(orig) => Some(idx),
+        (_, Some(orig)) => existing.iter().position(|z| z == orig),
+        (Some(idx), None) if idx < existing.len() => Some(idx),
+        _ => None,
+    };
+    let new_lower = clean.to_lowercase();
+    if let Some((_, collision)) = existing
+        .iter()
+        .enumerate()
+        .find(|(ix, z)| Some(*ix) != resolved_idx && z.name.to_lowercase() == new_lower)
+    {
+        return Err(format!(
+            "A protected zone named \"{}\" already exists — choose another name",
+            collision.name
+        ));
+    }
+    Ok(resolved_idx)
+}
+
+/// Suggests a unique default name (`region_1`, `zone_1`, ...) avoiding Unicode case-insensitive collisions.
+pub fn suggest_unique_overlay_name(prefix: &str, existing: &[String]) -> String {
+    for n in 1usize..=9999 {
+        let candidate = format!("{prefix}_{n}");
+        let cand_lower = candidate.to_lowercase();
+        if !existing.iter().any(|e| e.to_lowercase() == cand_lower) {
+            return candidate;
+        }
+    }
+    format!("{prefix}_new")
+}
+
+/// Ensures a save-dialog destination path carries the expected DVR export file extension without
+/// clobbering dots in stems (e.g., `qa.run1` -> `qa.run1.webp`, `demo.` -> `demo.webp`,
+/// `demo.WEBP` -> `demo.WEBP`) and without turning trailing-separator directory paths into dotfiles.
+pub fn ensure_export_extension(
+    path: &std::path::Path,
+    format: DvrExportFormat,
+) -> std::path::PathBuf {
+    let raw_str = path.to_string_lossy();
+    if raw_str.is_empty() || raw_str.ends_with(['\\', '/']) {
+        return path.to_path_buf();
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.to_path_buf();
+    };
+    let expected = format.extension();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+    {
+        return path.to_path_buf();
+    }
+    let trimmed_name = file_name.trim_end_matches('.');
+    if trimmed_name.is_empty() {
+        return path.to_path_buf();
+    }
+    path.with_file_name(format!("{trimmed_name}.{expected}"))
+}
+
 pub struct HostModalInputs {
     pub pairing_uri: Entity<InputState>,
     pub name: Entity<InputState>,
@@ -319,11 +584,14 @@ pub struct VersyxDeskWorkbench {
     frame_watcher_task: Option<Task<()>>,
 
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub viewport_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub viewport_focus: FocusHandle,
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
     /// Tracks exact X11 keysym sent on KeyDown per physical key so Shift-release ordering never leaves stuck keys.
     pub pressed_keys: HashMap<PhysicalKeyId, u32>,
+    /// Keys whose KeyDown was consumed locally by overlay dismissal/commit (suppresses orphan remote KeyUp).
+    suppressed_keyups: HashSet<String>,
     pub prev_mods: Modifiers,
     pub prev_capslock: bool,
     pub hover_coords: Option<(i32, i32)>,
@@ -335,6 +603,11 @@ pub struct VersyxDeskWorkbench {
     pub scale_mode: ScaleMode,
     pub show_grid: bool,
     pub grid_popover_open: bool,
+    pub show_overlays: bool,
+    pub zones_popover_open: bool,
+    pub hovered_overlay: Option<OverlayHighlightTarget>,
+    pub viewport_draw: Option<ViewportDrawState>,
+    pub draw_name_input: Entity<InputState>,
     pub grid_hue: f32,
     pub grid_sat: f32,
     pub grid_val: f32,
@@ -453,6 +726,17 @@ pub struct VersyxDeskWorkbench {
     pub dvr_preview_image: Option<Arc<RenderImage>>,
     pub pending_dvr_preview: Option<(String, Arc<RenderImage>)>,
     pub dvr_zoom_open: bool,
+    pub dvr_export_panel_open: bool,
+    pub dvr_export_format: DvrExportFormat,
+    pub dvr_export_delay_ms: u32,
+    pub dvr_export_highlights: bool,
+    pub dvr_export_hud: bool,
+    pub dvr_export_redact_text: bool,
+    pub dvr_export_include_markdown: bool,
+    pub dvr_exporting: bool,
+    pub dvr_capturing_snapshot: bool,
+    pub dvr_ffmpeg_available: bool,
+    dvr_ffmpeg_probe_in_flight: bool,
 
     // Controls tab state
     pub control_submit_enter: bool,
@@ -675,6 +959,7 @@ impl VersyxDeskWorkbench {
         let grid_ch1_input = single_input("0", "236", false, window, cx);
         let grid_ch2_input = single_input("0", "236", false, window, cx);
         let grid_ch3_input = single_input("0", "236", false, window, cx);
+        let draw_name_input = single_input("Name (e.g. taskbar_tray)", "", false, window, cx);
         let grid_spectrum_image = build_hsv_spectrum_image(200, 188);
 
         let viewport_focus = cx.focus_handle();
@@ -707,6 +992,7 @@ impl VersyxDeskWorkbench {
         };
         let audio_player = ClientAudioPlayer::new(initial_audio_muted, initial_audio_volume);
         let initial_clipboard_auto_sync = cfg.ui.clipboard_auto_sync;
+        let initial_show_overlays = cfg.ui.show_overlays;
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
 
         let mut wb = Self {
@@ -729,10 +1015,12 @@ impl VersyxDeskWorkbench {
             hover_coords_view,
             frame_watcher_task: None,
             viewport_bounds: Rc::new(Cell::new(None)),
+            viewport_canvas_bounds: Rc::new(Cell::new(None)),
             viewport_focus,
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
             pressed_keys: HashMap::new(),
+            suppressed_keyups: HashSet::new(),
             prev_mods: Modifiers::default(),
             prev_capslock: initial_capslock,
             hover_coords: None,
@@ -742,6 +1030,11 @@ impl VersyxDeskWorkbench {
             scale_mode: ScaleMode::Fit,
             show_grid: false,
             grid_popover_open: false,
+            show_overlays: initial_show_overlays,
+            zones_popover_open: false,
+            hovered_overlay: None,
+            viewport_draw: None,
+            draw_name_input,
             grid_hue: 195.0,
             grid_sat: 0.0,
             grid_val: 236.0 / 255.0,
@@ -832,6 +1125,17 @@ impl VersyxDeskWorkbench {
             dvr_preview_image: None,
             pending_dvr_preview: None,
             dvr_zoom_open: false,
+            dvr_export_panel_open: false,
+            dvr_export_format: DvrExportFormat::Webp,
+            dvr_export_delay_ms: 850,
+            dvr_export_highlights: true,
+            dvr_export_hud: true,
+            dvr_export_redact_text: false,
+            dvr_export_include_markdown: true,
+            dvr_exporting: false,
+            dvr_capturing_snapshot: false,
+            dvr_ffmpeg_available: false,
+            dvr_ffmpeg_probe_in_flight: false,
             control_submit_enter: true,
             control_restore_clipboard: true,
             replaying_actions: false,
@@ -864,6 +1168,7 @@ impl VersyxDeskWorkbench {
                 this.release_held_modifiers(cx);
                 this.grid_dragging = GridColorDrag::None;
                 this.commit_audio_volume_drag(cx);
+                this.abort_active_draw_drag(cx);
             } else {
                 // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap.
                 this.prev_capslock = window.capslock().on;
@@ -945,6 +1250,19 @@ impl VersyxDeskWorkbench {
         )
         .detach();
 
+        // Commit interactive viewport draw immediately on Enter inside the floating HUD name input
+        cx.subscribe_in(
+            &wb.draw_name_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. }) {
+                    this.suppress_enter_keyup();
+                    this.commit_viewport_draw(window, cx);
+                }
+            },
+        )
+        .detach();
+
         // Live color picker input subscriptions — update the remote grid overlay immediately as values are typed
         cx.subscribe_in(
             &wb.grid_hex_input,
@@ -971,9 +1289,10 @@ impl VersyxDeskWorkbench {
 
         wb.trigger_discovery(cx);
 
-        // Probe install eligibility off the UI thread so startup never performs synchronous
-        // temp-file write probes on the foreground thread.
+        // Probe install eligibility & optional local ffmpeg off the UI thread so startup never
+        // performs synchronous filesystem probes on the foreground thread.
         wb.refresh_install_eligibility_async(cx);
+        wb.refresh_ffmpeg_availability_async(cx);
 
         // Quiet background update check ~1.5s after launch (never pops modals, error toasts, or downloads).
         if check_updates_on_launch {
@@ -1166,6 +1485,12 @@ impl VersyxDeskWorkbench {
                 self.sanitized_config.agent.ui_automation_for_agent = store_uia;
                 changed = true;
             }
+            if self.active_session.is_some()
+                && (self.show_overlays || self.viewport_draw.is_some())
+                && self.refresh_active_host_cache()
+            {
+                changed = true;
+            }
         }
 
         // Properly drain broadcast channel even on Lagged(_) without aborting!
@@ -1272,6 +1597,9 @@ impl VersyxDeskWorkbench {
                     }
                     if is_active {
                         self.clipboard_watcher.set_connected(is_connected);
+                        if !is_connected && self.viewport_draw.is_some() {
+                            self.viewport_draw = None;
+                        }
                         if has_reconnect {
                             self.was_reconnecting = true;
                         } else if is_connected {
@@ -1410,6 +1738,9 @@ impl VersyxDeskWorkbench {
             if need_recorded_refresh {
                 self.recorded_actions = s.recorded_actions();
             }
+        }
+        if need_mcp_refresh && self.refresh_active_host_cache() {
+            changed = true;
         }
         if need_files_refresh {
             self.refresh_transferred_files_async(cx);
@@ -1596,16 +1927,24 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
-    fn refresh_active_host_cache(&mut self) {
-        if let Some(ref s) = self.active_session
+    pub fn refresh_active_host_cache(&mut self) -> bool {
+        let (next_regions, next_guardrails) = if let Some(ref s) = self.active_session
             && let Some(host) = CONFIG_STORE.get_host(&s.host.id)
         {
-            self.active_host_regions = host.saved_regions.unwrap_or_default();
-            self.active_host_guardrails = host.guardrails.unwrap_or_default();
+            (
+                host.saved_regions.unwrap_or_default(),
+                host.guardrails.unwrap_or_default(),
+            )
         } else {
-            self.active_host_regions.clear();
-            self.active_host_guardrails = HostGuardrails::default();
+            (Vec::new(), HostGuardrails::default())
+        };
+        let changed = self.active_host_regions != next_regions
+            || self.active_host_guardrails != next_guardrails;
+        if changed {
+            self.active_host_regions = next_regions;
+            self.active_host_guardrails = next_guardrails;
         }
+        changed
     }
 
     pub fn refresh_transferred_files_async(&mut self, cx: &mut Context<Self>) {
@@ -1759,9 +2098,13 @@ impl VersyxDeskWorkbench {
         self.hover_coords_view
             .update(cx, |hv, cx| hv.set_coords(None, cx));
         self.agent_cursor = None;
+        self.viewport_draw = None;
+        self.hovered_overlay = None;
+        self.suppressed_keyups.clear();
         self.dvr_selected_index = None;
         self.dvr_playing = false;
         self.dvr_zoom_open = false;
+        self.dvr_export_panel_open = false;
         self.close_topbar_popovers();
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
@@ -1795,6 +2138,9 @@ impl VersyxDeskWorkbench {
         let _tokio_guard = self.tokio_rt.enter();
         if let Some(s) = self.active_session.clone() {
             self.release_held_modifiers(cx);
+            self.viewport_draw = None;
+            self.hovered_overlay = None;
+            self.suppressed_keyups.clear();
             self.was_reconnecting = false;
             if s.get_info()
                 .remote_update
@@ -2033,6 +2379,10 @@ impl VersyxDeskWorkbench {
         self.hover_coords_view
             .update(cx, |hv, cx| hv.set_coords(None, cx));
         self.agent_cursor = None;
+        self.viewport_draw = None;
+        self.hovered_overlay = None;
+        self.suppressed_keyups.clear();
+        self.viewport_canvas_bounds.set(None);
         self.timeline_frames.clear();
         self.mcp_activities.clear();
         self.transferred_files.clear();
@@ -2040,6 +2390,7 @@ impl VersyxDeskWorkbench {
         self.dvr_selected_index = None;
         self.dvr_playing = false;
         self.dvr_zoom_open = false;
+        self.dvr_export_panel_open = false;
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
         self.pending_dvr_preview = None;
@@ -2116,6 +2467,7 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
+            || self.zones_popover_open
             || self.audio_popover_open
             || self.help_popover_open;
         if !was_focused {
@@ -2164,7 +2516,8 @@ impl VersyxDeskWorkbench {
         self.show_toast(format!("Sent {}", keys.join("+")), "key", cx);
     }
 
-    pub fn has_active_overlay(&self) -> bool {
+    /// True when a modal dialog or TopBar popover is open (excluding interactive Draw Mode).
+    pub fn has_blocking_modal_or_popover(&self) -> bool {
         self.host_modal_open
             || self.update_modal_open
             || self.dvr_zoom_open
@@ -2174,8 +2527,24 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.grid_popover_open
             || self.grid_mode_dropdown_open
+            || self.zones_popover_open
             || self.audio_popover_open
             || self.help_popover_open
+    }
+
+    pub fn has_active_overlay(&self) -> bool {
+        self.has_blocking_modal_or_popover() || self.viewport_draw.is_some()
+    }
+
+    pub fn restore_viewport_focus_if_unblocked(&self, window: &mut Window) {
+        if self.active_session.is_some() && !self.has_active_overlay() {
+            window.focus(&self.viewport_focus);
+        }
+    }
+
+    fn suppress_enter_keyup(&mut self) {
+        self.suppressed_keyups.insert("enter".to_string());
+        self.suppressed_keyups.insert("return".to_string());
     }
 
     pub fn handle_viewport_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
@@ -2206,9 +2575,11 @@ impl VersyxDeskWorkbench {
     /// consistently even when focus is inside a sidebar input or modal text field.
     pub fn handle_global_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.dismiss_active_overlay(window, cx) {
+            self.suppressed_keyups.insert("escape".to_string());
             return true;
         }
         if self.update_modal_open && matches!(self.update_state, UpdateUiState::Installing { .. }) {
+            self.suppressed_keyups.insert("escape".to_string());
             return true;
         }
         if let Some(ref run) = self.active_run
@@ -2218,6 +2589,7 @@ impl VersyxDeskWorkbench {
             )
         {
             AGENT_RUNNER.stop_run();
+            self.suppressed_keyups.insert("escape".to_string());
             self.show_toast("Agent stopped — human takeover", "warning", cx);
             self.refresh_all_snapshots(cx);
             return true;
@@ -2248,10 +2620,14 @@ impl VersyxDeskWorkbench {
             || self.display_popover_open
             || self.host_switcher_open
             || self.grid_popover_open
+            || self.zones_popover_open
             || self.audio_popover_open
             || self.help_popover_open
         {
             self.close_topbar_popovers();
+            dismissed = true;
+        } else if self.viewport_draw.is_some() {
+            self.viewport_draw = None;
             dismissed = true;
         } else if self.anthropic_model_dropdown_open || self.openai_model_dropdown_open {
             self.anthropic_model_dropdown_open = false;
@@ -2275,6 +2651,7 @@ impl VersyxDeskWorkbench {
         self.grid_popover_open = false;
         self.grid_mode_dropdown_open = false;
         self.grid_dragging = GridColorDrag::None;
+        self.zones_popover_open = false;
         if self.audio_volume_dragging {
             self.audio_volume_dragging = false;
             if self.sanitized_config.ui.audio_volume_percent != self.audio_volume_percent {
@@ -2514,6 +2891,22 @@ impl VersyxDeskWorkbench {
             cx.stop_propagation();
             return;
         }
+        if (event.keystroke.key.eq_ignore_ascii_case("enter")
+            || event.keystroke.key.eq_ignore_ascii_case("return"))
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && !self.has_blocking_modal_or_popover()
+            && self
+                .viewport_draw
+                .as_ref()
+                .is_some_and(|d| d.draft_rect.is_some() && d.drag_start.is_none())
+        {
+            self.suppress_enter_keyup();
+            self.commit_viewport_draw(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.has_active_overlay() {
             return;
         }
@@ -2521,6 +2914,8 @@ impl VersyxDeskWorkbench {
         let Some(ref s) = self.active_session else {
             return;
         };
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+        self.suppressed_keyups.remove(&key_lower);
         if let Some(sym) = keystroke_to_x11_keysym(&event.keystroke, self.prev_capslock) {
             let phys = Self::physical_key_id(&event.keystroke, Some(sym));
             if let Some(prev_sym) = self.pressed_keys.insert(phys, sym)
@@ -2535,6 +2930,11 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn handle_viewport_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+        if self.suppressed_keyups.remove(&key_lower) {
+            cx.stop_propagation();
+            return;
+        }
         if self.has_active_overlay() {
             return;
         }
@@ -2733,9 +3133,7 @@ impl VersyxDeskWorkbench {
 
     pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_and_close_host_modal(window, cx);
-        if self.active_session.is_some() {
-            window.focus(&self.viewport_focus);
-        }
+        self.restore_viewport_focus_if_unblocked(window);
         cx.notify();
     }
 
@@ -3276,9 +3674,7 @@ impl VersyxDeskWorkbench {
         }
 
         self.reset_and_close_host_modal(window, cx);
-        if self.active_session.is_some() {
-            window.focus(&self.viewport_focus);
-        }
+        self.restore_viewport_focus_if_unblocked(window);
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Saved target \"{}\"", saved.name), "info", cx);
     }
@@ -3476,7 +3872,7 @@ impl VersyxDeskWorkbench {
             }
             s.set_clipboard(&text);
             self.clipboard_popover_open = false;
-            window.focus(&self.viewport_focus);
+            self.restore_viewport_focus_if_unblocked(window);
             self.show_toast("Clipboard pushed to remote machine", "info", cx);
         }
     }
@@ -3604,6 +4000,320 @@ impl VersyxDeskWorkbench {
                         }
                     }
                 });
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_ffmpeg_availability_async(&mut self, cx: &mut Context<Self>) {
+        if self.dvr_ffmpeg_probe_in_flight {
+            return;
+        }
+        self.dvr_ffmpeg_probe_in_flight = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let available = cx
+                .background_executor()
+                .spawn(async move { is_ffmpeg_available() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.dvr_ffmpeg_probe_in_flight = false;
+                let changed = this.dvr_ffmpeg_available != available;
+                let format_reset = !available && this.dvr_export_format == DvrExportFormat::Mp4;
+                this.dvr_ffmpeg_available = available;
+                if format_reset {
+                    this.dvr_export_format = DvrExportFormat::Webp;
+                }
+                if changed || format_reset {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_dvr_export_panel(&mut self, cx: &mut Context<Self>) {
+        self.dvr_export_panel_open = !self.dvr_export_panel_open;
+        if self.dvr_export_panel_open {
+            self.refresh_ffmpeg_availability_async(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn build_dvr_export_options(&self) -> DvrExportOptions {
+        DvrExportOptions {
+            format: self.dvr_export_format,
+            frame_delay_ms: self.dvr_export_delay_ms,
+            max_width: 640,
+            include_highlights: self.dvr_export_highlights,
+            include_hud: self.dvr_export_hud,
+            redact_text_inputs: self.dvr_export_redact_text,
+        }
+    }
+
+    pub fn capture_manual_dvr_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.dvr_capturing_snapshot {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        if !sess.get_info().connected {
+            self.show_toast("Session is not connected", "warning", cx);
+            return;
+        }
+        self.dvr_capturing_snapshot = true;
+        cx.notify();
+
+        let expected_sid = sess.id.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let captured = rt
+                .spawn(async move {
+                    let frame = sess
+                        .record_timeline_snapshot(
+                            ActionSource::Human,
+                            "snapshot",
+                            "Manual Snapshot",
+                            true,
+                        )
+                        .await;
+                    (frame, sess)
+                })
+                .await
+                .ok();
+
+            let _ = weak.update(cx, |this, cx| {
+                this.dvr_capturing_snapshot = false;
+                let same_session =
+                    this.active_session_id.as_deref() == Some(expected_sid.as_str());
+                if let Some((Some(frame), sess)) = captured {
+                    if same_session {
+                        this.timeline_frames = sess.timeline_frames();
+                        this.dvr_playing = false;
+                        this.dvr_selected_index = this
+                            .timeline_frames
+                            .iter()
+                            .position(|f| f.id == frame.id)
+                            .or_else(|| this.timeline_frames.len().checked_sub(1));
+                        this.show_toast("Captured DVR snapshot", "info", cx);
+                    }
+                } else if same_session {
+                    this.show_toast(
+                        "Could not capture DVR snapshot (awaiting desktop frame)",
+                        "warning",
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn export_dvr_replay_to_disk(&mut self, cx: &mut Context<Self>) {
+        if self.dvr_exporting {
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let snapshot = sess.dvr_export_snapshot();
+        if snapshot.frames.is_empty() {
+            self.show_toast("Capture at least 1 DVR frame before exporting", "warning", cx);
+            return;
+        }
+        let opts = self.build_dvr_export_options();
+        if opts.format == DvrExportFormat::Mp4 && !self.dvr_ffmpeg_available {
+            self.show_toast(
+                "MP4 export requires local ffmpeg on PATH — select WebP or GIF",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let include_sidecar_md = self.dvr_export_include_markdown && opts.format.is_animated();
+        let default_name = build_dvr_export_filename(&snapshot.host_name, opts.format);
+
+        self.dvr_exporting = true;
+        self.release_held_modifiers(cx);
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            // Resolve default save folder off-thread so redirected/OneDrive Downloads folders
+            // never stall the GPUI foreground thread.
+            let default_dir = cx
+                .background_executor()
+                .spawn(async move {
+                    std::env::var_os("USERPROFILE")
+                        .map(|p| {
+                            let base = std::path::PathBuf::from(p);
+                            let downloads = base.join("Downloads");
+                            if downloads.is_dir() {
+                                downloads
+                            } else {
+                                base.join("Desktop")
+                            }
+                        })
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_default()
+                })
+                .await;
+
+            // Use GPUI's native Windows STA foreground Save dialog (never spawn rfd on MTA executor!).
+            let prompt_rx = match cx
+                .update(|app| app.prompt_for_new_path(&default_dir, Some(&default_name)))
+            {
+                Ok(rx) => rx,
+                Err(err) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.dvr_exporting = false;
+                        this.show_toast(
+                            format!("Could not open Save dialog: {err}"),
+                            "warning",
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let picked = match prompt_rx.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.dvr_exporting = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(err)) => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.dvr_exporting = false;
+                        this.show_toast(
+                            format!("Could not open Save dialog: {err}"),
+                            "warning",
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+
+            let dest_path = ensure_export_extension(&picked, opts.format);
+            enum ExportOutcome {
+                Saved {
+                    primary_path: std::path::PathBuf,
+                    sidecar_path: Option<std::path::PathBuf>,
+                    sidecar_err: Option<String>,
+                    frame_count: usize,
+                    format: DvrExportFormat,
+                },
+                Failed {
+                    message: String,
+                    ffmpeg_missing: bool,
+                },
+            }
+
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let artifact = match export_dvr_replay(&snapshot, opts.clone(), None) {
+                        Ok(a) => a,
+                        Err(err) => {
+                            let ffmpeg_missing = matches!(err, DvrExportError::FfmpegUnavailable(_));
+                            return ExportOutcome::Failed {
+                                message: err.to_string(),
+                                ffmpeg_missing,
+                            };
+                        }
+                    };
+                    if let Err(io_err) = write_export_bytes_atomic(&dest_path, &artifact.bytes) {
+                        return ExportOutcome::Failed {
+                            message: format!("Failed writing export file: {io_err}"),
+                            ffmpeg_missing: false,
+                        };
+                    }
+                    let (sidecar_path, sidecar_err) = if include_sidecar_md {
+                        let md_path = paired_markdown_path(&dest_path);
+                        let embed_name = dest_path.file_name().and_then(|n| n.to_str());
+                        let md = render_dvr_markdown_audit(&snapshot, &opts, embed_name);
+                        match write_export_bytes_atomic(&md_path, md.as_bytes()) {
+                            Ok(()) => (Some(md_path), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    ExportOutcome::Saved {
+                        primary_path: dest_path,
+                        sidecar_path,
+                        sidecar_err,
+                        frame_count: artifact.frame_count,
+                        format: artifact.format,
+                    }
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.dvr_exporting = false;
+                match outcome {
+                    ExportOutcome::Saved {
+                        primary_path,
+                        sidecar_path,
+                        sidecar_err,
+                        frame_count,
+                        format,
+                    } => {
+                        let ext_upper = format.extension().to_ascii_uppercase();
+                        let frames_word = if frame_count == 1 { "frame" } else { "frames" };
+                        let display_name = primary_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| primary_path.display().to_string());
+                        if let Some(err) = sidecar_err {
+                            this.hud_toast = Some(HudToast {
+                                text: format!(
+                                    "Saved {display_name} ({frame_count} {frames_word}), but paired .md audit failed: {err}"
+                                ),
+                                kind: "warning".into(),
+                                expires_at: Instant::now() + Duration::from_millis(5500),
+                            });
+                        } else if sidecar_path.is_some() {
+                            this.hud_toast = Some(HudToast {
+                                text: format!(
+                                    "Exported {frame_count} {frames_word} ({ext_upper}) + paired .md audit -> {display_name}"
+                                ),
+                                kind: "success".into(),
+                                expires_at: Instant::now() + Duration::from_millis(5000),
+                            });
+                        } else {
+                            this.hud_toast = Some(HudToast {
+                                text: format!(
+                                    "Exported {frame_count} {frames_word} ({ext_upper}) -> {display_name}"
+                                ),
+                                kind: "success".into(),
+                                expires_at: Instant::now() + Duration::from_millis(4500),
+                            });
+                        }
+                    }
+                    ExportOutcome::Failed {
+                        message,
+                        ffmpeg_missing,
+                    } => {
+                        if ffmpeg_missing {
+                            this.dvr_ffmpeg_available = false;
+                            if this.dvr_export_format == DvrExportFormat::Mp4 {
+                                this.dvr_export_format = DvrExportFormat::Webp;
+                            }
+                        }
+                        this.show_toast(message, "warning", cx);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -3970,11 +4680,472 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    pub fn toggle_overlays(&mut self, cx: &mut Context<Self>) {
+        let next = !self.show_overlays;
+        self.show_overlays = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_show_overlays(next);
+        cx.notify();
+    }
+
+    pub fn set_hovered_overlay(
+        &mut self,
+        target: Option<OverlayHighlightTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hovered_overlay != target {
+            self.hovered_overlay = target;
+            cx.notify();
+        }
+    }
+
+    pub fn is_viewport_draw_dragging(&self) -> bool {
+        self.viewport_draw
+            .as_ref()
+            .is_some_and(|d| d.drag_start.is_some())
+    }
+
+    pub fn start_viewport_draw(
+        &mut self,
+        target: ViewportDrawTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref _sess) = self.active_session else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        self.refresh_active_host_cache();
+        self.release_held_modifiers(cx);
+        self.close_topbar_popovers();
+
+        if !self.show_overlays {
+            self.show_overlays = true;
+            self.sanitized_config.ui = CONFIG_STORE.set_show_overlays(true);
+        }
+
+        let (resolved_target, initial_name, preseeded_rect, placeholder) = match target {
+            ViewportDrawTarget::SavedRegion { editing_name } => {
+                if let Some(orig_name) = editing_name
+                    && let Some(reg) = self
+                        .active_host_regions
+                        .iter()
+                        .find(|r| r.name.to_lowercase() == orig_name.to_lowercase())
+                {
+                    let rect = ScreenRegion {
+                        x: reg.x,
+                        y: reg.y,
+                        width: reg.width.max(1),
+                        height: reg.height.max(1),
+                    };
+                    (
+                        ViewportDrawTarget::SavedRegion {
+                            editing_name: Some(reg.name.clone()),
+                        },
+                        reg.name.clone(),
+                        Some(rect),
+                        "Region name (e.g. chat_input)",
+                    )
+                } else {
+                    let existing: Vec<String> = self
+                        .active_host_regions
+                        .iter()
+                        .map(|r| r.name.clone())
+                        .collect();
+                    (
+                        ViewportDrawTarget::SavedRegion { editing_name: None },
+                        suggest_unique_overlay_name("region", &existing),
+                        None,
+                        "Region name (e.g. chat_input)",
+                    )
+                }
+            }
+            ViewportDrawTarget::ProtectedZone { editing_index, .. } => {
+                if let Some(ix) = editing_index
+                    && let Some(z) = self.active_host_guardrails.protected_zones.get(ix).cloned()
+                {
+                    let rect = preseed_protected_zone_rect(&z);
+                    (
+                        ViewportDrawTarget::ProtectedZone {
+                            editing_index: Some(ix),
+                            editing_original: Some(z.clone()),
+                        },
+                        z.name,
+                        rect,
+                        "Protected zone name (e.g. taskbar_power)",
+                    )
+                } else {
+                    let existing: Vec<String> = self
+                        .active_host_guardrails
+                        .protected_zones
+                        .iter()
+                        .map(|z| z.name.clone())
+                        .collect();
+                    (
+                        ViewportDrawTarget::new_protected_zone(),
+                        suggest_unique_overlay_name("zone", &existing),
+                        None,
+                        "Protected zone name (e.g. taskbar_power)",
+                    )
+                }
+            }
+        };
+
+        self.draw_name_input.update(cx, |st, cx| {
+            st.set_placeholder(placeholder, window, cx);
+            st.set_value(initial_name.clone(), window, cx);
+        });
+        if let Some(rect) = preseeded_rect {
+            self.sync_controls_inputs_for_draw(
+                &resolved_target,
+                Some(&initial_name),
+                rect,
+                window,
+                cx,
+            );
+        }
+
+        self.viewport_draw = Some(ViewportDrawState {
+            target: resolved_target,
+            drag_start: None,
+            drag_current: None,
+            draft_rect: preseeded_rect,
+        });
+        // When editing an existing item with a pre-seeded rectangle, focus the HUD name input so
+        // operators can type immediately to rename (dragging on the canvas still works seamlessly).
+        if preseeded_rect.is_some() {
+            self.draw_name_input
+                .update(cx, |st, cx| st.focus(window, cx));
+        } else {
+            window.focus(&self.viewport_focus);
+        }
+        cx.notify();
+    }
+
+    fn sync_controls_inputs_for_draw(
+        &self,
+        target: &ViewportDrawTarget,
+        name: Option<&str>,
+        rect: ScreenRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
+            ent.update(cx, |st, cx| st.set_value(v, w, cx));
+        };
+        match target {
+            ViewportDrawTarget::SavedRegion { .. } => {
+                if let Some(n) = name {
+                    set(&self.control_inputs.region_name, n.to_string(), window, cx);
+                }
+                set(&self.control_inputs.region_x, rect.x.to_string(), window, cx);
+                set(&self.control_inputs.region_y, rect.y.to_string(), window, cx);
+                set(
+                    &self.control_inputs.region_w,
+                    rect.width.to_string(),
+                    window,
+                    cx,
+                );
+                set(
+                    &self.control_inputs.region_h,
+                    rect.height.to_string(),
+                    window,
+                    cx,
+                );
+            }
+            ViewportDrawTarget::ProtectedZone { .. } => {
+                if let Some(n) = name {
+                    set(&self.control_inputs.zone_name, n.to_string(), window, cx);
+                }
+                set(&self.control_inputs.zone_x, rect.x.to_string(), window, cx);
+                set(&self.control_inputs.zone_y, rect.y.to_string(), window, cx);
+                set(
+                    &self.control_inputs.zone_w,
+                    rect.width.to_string(),
+                    window,
+                    cx,
+                );
+                set(
+                    &self.control_inputs.zone_h,
+                    rect.height.to_string(),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn begin_viewport_draw_drag(
+        &mut self,
+        rx: i32,
+        ry: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref mut draw) = self.viewport_draw else {
+            return;
+        };
+        draw.drag_start = Some((rx, ry));
+        draw.drag_current = Some((rx, ry));
+        self.update_hover_coords_now(rx, ry, cx);
+        // Move focus off any sidebar/HUD text box while rubber-banding
+        if !self.viewport_focus.is_focused(window) {
+            window.focus(&self.viewport_focus);
+        }
+        cx.notify();
+    }
+
+    pub fn update_viewport_draw_drag(&mut self, rx: i32, ry: i32, cx: &mut Context<Self>) {
+        let Some(ref mut draw) = self.viewport_draw else {
+            return;
+        };
+        if draw.drag_start.is_none() {
+            return;
+        }
+        if draw.drag_current != Some((rx, ry)) {
+            draw.drag_current = Some((rx, ry));
+            self.hover_coords = Some((rx, ry));
+            self.hover_coords_view
+                .update(cx, |hv, cx| hv.set_coords(Some((rx, ry)), cx));
+            cx.notify();
+        }
+    }
+
+    pub fn finish_viewport_draw_drag(
+        &mut self,
+        end: Option<(i32, i32)>,
+        remote_w: u32,
+        remote_h: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref mut draw) = self.viewport_draw else {
+            return;
+        };
+        let Some(start) = draw.drag_start.take() else {
+            return;
+        };
+        let finish = end.or(draw.drag_current.take()).unwrap_or(start);
+        draw.drag_current = None;
+
+        if let Some(rect) = normalize_drag_rect(start, finish, remote_w, remote_h) {
+            draw.draft_rect = Some(rect);
+            let target = draw.target.clone();
+            self.sync_controls_inputs_for_draw(&target, None, rect, window, cx);
+            self.draw_name_input
+                .update(cx, |st, cx| st.focus(window, cx));
+            cx.notify();
+        } else {
+            self.show_toast(
+                format!("Drag at least {MIN_DRAW_RECT_PX}×{MIN_DRAW_RECT_PX} px to define a rectangle"),
+                "warning",
+                cx,
+            );
+        }
+    }
+
+    pub fn abort_active_draw_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut draw) = self.viewport_draw
+            && draw.drag_start.is_some()
+        {
+            draw.drag_start = None;
+            draw.drag_current = None;
+            cx.notify();
+        }
+    }
+
+    pub fn reset_viewport_draw_rect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref mut draw) = self.viewport_draw {
+            draw.drag_start = None;
+            draw.drag_current = None;
+            draw.draft_rect = None;
+            window.focus(&self.viewport_focus);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_viewport_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewport_draw.take().is_some() {
+            if self.active_session.is_some() && !self.has_active_overlay() {
+                window.focus(&self.viewport_focus);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn commit_viewport_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            self.viewport_draw = None;
+            cx.notify();
+            return;
+        };
+        let host_id = sess.host.id.clone();
+        let Some(draw) = self.viewport_draw.clone() else {
+            return;
+        };
+        let Some(rect) = draw.draft_rect else {
+            self.show_toast("Drag a rectangle on the desktop first", "warning", cx);
+            return;
+        };
+        let name = self.draw_name_input.read(cx).value().trim().to_string();
+
+        match draw.target {
+            ViewportDrawTarget::SavedRegion { editing_name } => {
+                let existing_regions = CONFIG_STORE
+                    .get_host(&host_id)
+                    .and_then(|h| h.saved_regions)
+                    .unwrap_or_default();
+                let delete_old = match validate_saved_region_commit(
+                    &existing_regions,
+                    editing_name.as_deref(),
+                    &name,
+                ) {
+                    Ok(old) => old,
+                    Err(msg) => {
+                        self.show_toast(msg, "warning", cx);
+                        self.draw_name_input
+                            .update(cx, |st, cx| st.focus(window, cx));
+                        return;
+                    }
+                };
+                let preserved_desc = editing_name.as_deref().and_then(|old| {
+                    let old_lower = old.to_lowercase();
+                    existing_regions
+                        .iter()
+                        .find(|r| r.name.to_lowercase() == old_lower)
+                        .and_then(|r| r.description.clone())
+                });
+                let upsert_res = CONFIG_STORE.upsert_host_region(
+                    &host_id,
+                    SavedRegion {
+                        name: name.clone(),
+                        description: preserved_desc,
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                );
+                match upsert_res {
+                    Ok(_) => {
+                        if let Some(old_name) = delete_old {
+                            let _ = CONFIG_STORE.delete_host_region(&host_id, &old_name);
+                        }
+                        self.control_inputs
+                            .region_name
+                            .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        self.viewport_draw = None;
+                        self.hovered_overlay = None;
+                        self.refresh_all_snapshots(cx);
+                        if !self.has_active_overlay() {
+                            window.focus(&self.viewport_focus);
+                        }
+                        self.show_toast(
+                            format!(
+                                "Saved region \"{name}\" ({}×{} @ {},{})",
+                                rect.width, rect.height, rect.x, rect.y
+                            ),
+                            "info",
+                            cx,
+                        );
+                    }
+                    Err(e) => self.show_toast(e, "warning", cx),
+                }
+            }
+            ViewportDrawTarget::ProtectedZone {
+                editing_index,
+                editing_original,
+            } => {
+                let mut current = CONFIG_STORE
+                    .get_host(&host_id)
+                    .and_then(|h| h.guardrails)
+                    .unwrap_or_default();
+                let resolved_idx = match validate_protected_zone_commit(
+                    &current.protected_zones,
+                    editing_index,
+                    editing_original.as_ref(),
+                    &name,
+                ) {
+                    Ok(ix) => ix,
+                    Err(msg) => {
+                        self.show_toast(msg, "warning", cx);
+                        self.draw_name_input
+                            .update(cx, |st, cx| st.focus(window, cx));
+                        return;
+                    }
+                };
+                let zone = ProtectedZone {
+                    name: name.clone(),
+                    x: i32::try_from(rect.x).unwrap_or(i32::MAX),
+                    y: i32::try_from(rect.y).unwrap_or(i32::MAX),
+                    width: rect.width,
+                    height: rect.height,
+                };
+                if let Some(idx) = resolved_idx {
+                    current.protected_zones[idx] = zone;
+                } else {
+                    current.protected_zones.push(zone);
+                }
+                match CONFIG_STORE.update_host_guardrails(
+                    &host_id,
+                    None,
+                    Some(current.protected_zones),
+                ) {
+                    Ok(_) => {
+                        self.control_inputs
+                            .zone_name
+                            .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        self.viewport_draw = None;
+                        self.hovered_overlay = None;
+                        self.refresh_all_snapshots(cx);
+                        if !self.has_active_overlay() {
+                            window.focus(&self.viewport_focus);
+                        }
+                        self.show_toast(
+                            format!(
+                                "Protected zone \"{name}\" saved ({}×{} @ {},{})",
+                                rect.width, rect.height, rect.x, rect.y
+                            ),
+                            "info",
+                            cx,
+                        );
+                    }
+                    Err(e) => self.show_toast(e, "warning", cx),
+                }
+            }
+        }
+    }
+
+    pub fn delete_saved_region(&mut self, region_name: &str, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            return;
+        };
+        let host_id = s.host.id.clone();
+        let target_lower = region_name.to_lowercase();
+        if self.viewport_draw.as_ref().is_some_and(|d| {
+            matches!(
+                &d.target,
+                ViewportDrawTarget::SavedRegion {
+                    editing_name: Some(orig)
+                } if orig.to_lowercase() == target_lower
+            )
+        }) {
+            self.viewport_draw = None;
+        }
+        if self.hovered_overlay.as_ref().is_some_and(|h| {
+            matches!(h, OverlayHighlightTarget::Region(n) if n.to_lowercase() == target_lower)
+        }) {
+            self.hovered_overlay = None;
+        }
+        let _ = CONFIG_STORE.delete_host_region(&host_id, region_name);
+        self.refresh_all_snapshots(cx);
+    }
+
     pub fn add_saved_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ref s) = self.active_session else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        let host_id = s.host.id.clone();
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
         let name = get(&self.control_inputs.region_name).trim().to_string();
         if name.is_empty() {
@@ -3993,11 +5164,38 @@ impl VersyxDeskWorkbench {
             .parse::<u32>()
             .unwrap_or(200)
             .max(1);
+        let existing_regions = CONFIG_STORE
+            .get_host(&host_id)
+            .and_then(|h| h.saved_regions)
+            .unwrap_or_default();
+        let editing_name = match self.viewport_draw.as_ref().map(|d| &d.target) {
+            Some(ViewportDrawTarget::SavedRegion { editing_name }) => editing_name.clone(),
+            _ => None,
+        };
+        let delete_old = if let Some(ref orig) = editing_name {
+            match validate_saved_region_commit(&existing_regions, Some(orig.as_str()), &name) {
+                Ok(old) => old,
+                Err(msg) => {
+                    self.show_toast(msg, "warning", cx);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let desc_lookup_lower = editing_name
+            .as_deref()
+            .unwrap_or(name.as_str())
+            .to_lowercase();
+        let preserved_desc = existing_regions
+            .iter()
+            .find(|r| r.name.to_lowercase() == desc_lookup_lower)
+            .and_then(|r| r.description.clone());
         match CONFIG_STORE.upsert_host_region(
-            &s.host.id,
+            &host_id,
             SavedRegion {
                 name: name.clone(),
-                description: None,
+                description: preserved_desc,
                 x,
                 y,
                 width,
@@ -4005,9 +5203,14 @@ impl VersyxDeskWorkbench {
             },
         ) {
             Ok(_) => {
+                if let Some(old_name) = delete_old {
+                    let _ = CONFIG_STORE.delete_host_region(&host_id, &old_name);
+                }
                 self.control_inputs
                     .region_name
                     .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                self.viewport_draw = None;
+                self.hovered_overlay = None;
                 self.refresh_all_snapshots(cx);
                 self.show_toast(format!("Saved region \"{name}\""), "info", cx);
             }
@@ -4048,6 +5251,7 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        let host_id = s.host.id.clone();
         let get = |ent: &Entity<InputState>| ent.read(cx).value().to_string();
         let name = get(&self.control_inputs.zone_name).trim().to_string();
         if name.is_empty() {
@@ -4067,20 +5271,45 @@ impl VersyxDeskWorkbench {
             .unwrap_or(60)
             .max(1);
         let mut current = CONFIG_STORE
-            .get_host(&s.host.id)
+            .get_host(&host_id)
             .and_then(|h| h.guardrails)
             .unwrap_or_default();
-        current.protected_zones.push(ProtectedZone {
+        let (editing_index, editing_original) = match self.viewport_draw.as_ref().map(|d| &d.target) {
+            Some(ViewportDrawTarget::ProtectedZone {
+                editing_index,
+                editing_original,
+            }) => (*editing_index, editing_original.clone()),
+            _ => (None, None),
+        };
+        let resolved_idx = match validate_protected_zone_commit(
+            &current.protected_zones,
+            editing_index,
+            editing_original.as_ref(),
+            &name,
+        ) {
+            Ok(ix) => ix,
+            Err(msg) => {
+                self.show_toast(msg, "warning", cx);
+                return;
+            }
+        };
+        let zone = ProtectedZone {
             name: name.clone(),
             x,
             y,
             width,
             height,
-        });
-        let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, None, Some(current.protected_zones));
+        };
+        if let Some(idx) = resolved_idx {
+            current.protected_zones[idx] = zone;
+        } else {
+            current.protected_zones.push(zone);
+        }
+        let _ = CONFIG_STORE.update_host_guardrails(&host_id, None, Some(current.protected_zones));
         self.control_inputs
             .zone_name
             .update(cx, |st, cx| st.set_value(String::new(), window, cx));
+        self.viewport_draw = None;
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Protected zone \"{name}\" saved"), "info", cx);
     }
@@ -4095,6 +5324,24 @@ impl VersyxDeskWorkbench {
             .unwrap_or_default();
         if index < cur.protected_zones.len() {
             cur.protected_zones.remove(index);
+            if let Some(ref mut draw) = self.viewport_draw
+                && let ViewportDrawTarget::ProtectedZone {
+                    editing_index: Some(edit_ix),
+                    ..
+                } = &mut draw.target
+            {
+                if *edit_ix == index {
+                    self.viewport_draw = None;
+                } else if *edit_ix > index {
+                    *edit_ix -= 1;
+                }
+            }
+            if matches!(
+                self.hovered_overlay,
+                Some(OverlayHighlightTarget::ProtectedZone(_))
+            ) {
+                self.hovered_overlay = None;
+            }
             let _ = CONFIG_STORE.update_host_guardrails(&s.host.id, None, Some(cur.protected_zones));
             self.refresh_all_snapshots(cx);
         }

@@ -388,6 +388,8 @@ pub struct UiPreferences {
     pub audio_volume_percent: u8,
     #[serde(default = "default_true")]
     pub clipboard_auto_sync: bool,
+    #[serde(default)]
+    pub show_overlays: bool,
 }
 
 impl Default for UiPreferences {
@@ -397,6 +399,7 @@ impl Default for UiPreferences {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     }
 }
@@ -517,6 +520,18 @@ pub struct McpActivityRecord {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineActionHighlight {
+    pub kind: String,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_y: Option<i32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineFrame {
@@ -526,6 +541,84 @@ pub struct TimelineFrame {
     pub action_type: String,
     pub label: String,
     pub thumbnail_data_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<TimelineActionHighlight>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DvrExportFormat {
+    #[default]
+    Webp,
+    Gif,
+    Mp4,
+    Markdown,
+}
+
+impl DvrExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Webp => "webp",
+            Self::Gif => "gif",
+            Self::Mp4 => "mp4",
+            Self::Markdown => "md",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+            Self::Mp4 => "video/mp4",
+            Self::Markdown => "text/markdown; charset=utf-8",
+        }
+    }
+
+    pub fn is_animated(self) -> bool {
+        matches!(self, Self::Webp | Self::Gif | Self::Mp4)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DvrExportOptions {
+    #[serde(default)]
+    pub format: DvrExportFormat,
+    #[serde(default = "default_dvr_frame_delay_ms")]
+    pub frame_delay_ms: u32,
+    #[serde(default = "default_true")]
+    pub include_highlights: bool,
+    #[serde(default = "default_true")]
+    pub include_hud: bool,
+    #[serde(default)]
+    pub redact_text_inputs: bool,
+    #[serde(default = "default_dvr_export_max_width")]
+    pub max_width: u32,
+}
+
+fn default_dvr_frame_delay_ms() -> u32 {
+    850
+}
+
+fn default_dvr_export_max_width() -> u32 {
+    640
+}
+
+impl Default for DvrExportOptions {
+    fn default() -> Self {
+        Self {
+            format: DvrExportFormat::Webp,
+            frame_delay_ms: default_dvr_frame_delay_ms(),
+            include_highlights: true,
+            include_hud: true,
+            redact_text_inputs: false,
+            max_width: default_dvr_export_max_width(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -18,8 +18,9 @@ mod viewport;
 use versyxdesk_core::server::start_server;
 use gpui::{
     App, AppContext as _, Application, Bounds, Context, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyDownEvent, ParentElement as _, Render, Styled as _, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::FluentBuilder as _, px, rgba, size,
+    KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Render, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::Root;
 use gpui_component::resizable::{h_resizable, resizable_panel};
@@ -81,6 +82,62 @@ impl Render for VersyxDeskWorkbench {
                     cx.stop_propagation();
                 }
             }))
+            // Smoothly continue & finalize viewport rubber-band drags even when the pointer crosses
+            // over the TopBar, Sidebar, or outside the application window edge.
+            .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, window, cx| {
+                if !this.is_viewport_draw_dragging() {
+                    return;
+                }
+                let (Some(cb), Some(sess)) =
+                    (this.viewport_canvas_bounds.get(), this.active_session.as_ref())
+                else {
+                    return;
+                };
+                let (rw, rh) = sess.dimensions();
+                if evt.dragging() {
+                    if let Some((rx, ry)) =
+                        viewport::map_canvas_point_to_remote_clamped(evt.position, cb, rw, rh)
+                    {
+                        this.update_viewport_draw_drag(rx, ry, cx);
+                    }
+                } else {
+                    let end =
+                        viewport::map_canvas_point_to_remote_clamped(evt.position, cb, rw, rh);
+                    this.finish_viewport_draw_drag(end, rw, rh, window, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, evt: &MouseUpEvent, window, cx| {
+                    if !this.is_viewport_draw_dragging() {
+                        return;
+                    }
+                    let Some(sess) = this.active_session.as_ref() else {
+                        return;
+                    };
+                    let (rw, rh) = sess.dimensions();
+                    let end = this.viewport_canvas_bounds.get().and_then(|cb| {
+                        viewport::map_canvas_point_to_remote_clamped(evt.position, cb, rw, rh)
+                    });
+                    this.finish_viewport_draw_drag(end, rw, rh, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, evt: &MouseUpEvent, window, cx| {
+                    if !this.is_viewport_draw_dragging() {
+                        return;
+                    }
+                    let Some(sess) = this.active_session.as_ref() else {
+                        return;
+                    };
+                    let (rw, rh) = sess.dimensions();
+                    let end = this.viewport_canvas_bounds.get().and_then(|cb| {
+                        viewport::map_canvas_point_to_remote_clamped(evt.position, cb, rw, rh)
+                    });
+                    this.finish_viewport_draw_drag(end, rw, rh, window, cx);
+                }),
+            )
             .child(topbar::render_topbar(
                 self,
                 active_info.as_ref(),

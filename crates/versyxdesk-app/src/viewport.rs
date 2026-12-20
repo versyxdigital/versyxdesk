@@ -1,10 +1,13 @@
 use crate::color_picker;
-use crate::state::VersyxDeskWorkbench;
+use crate::state::{
+    MIN_DRAW_RECT_PX, OverlayHighlightTarget, VersyxDeskWorkbench, ViewportDrawTarget,
+    clip_rect_to_desktop,
+};
 use crate::theme::{self, ScaleMode};
 use crate::{ViewportShiftTab, ViewportTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::types::{
-    AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, SessionInfo,
+    AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, ScreenRegion, SessionInfo,
 };
 use gpui::{
     Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -14,8 +17,6 @@ use gpui::{
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
-use std::cell::Cell;
-use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
@@ -109,6 +110,125 @@ pub fn map_canvas_point_to_remote(
     Some((rx, ry))
 }
 
+/// Maps a canvas point to remote desktop pixel boundaries `[0, remote_w] × [0, remote_h]`,
+/// clamping pointers dragged outside the frame so screen-edge / taskbar rectangles snap cleanly
+/// to `0` or `remote_w`/`remote_h`.
+pub fn map_canvas_point_to_remote_clamped(
+    pos: Point<Pixels>,
+    canvas_bounds: Bounds<Pixels>,
+    remote_w: u32,
+    remote_h: u32,
+) -> Option<(i32, i32)> {
+    let bx: f32 = canvas_bounds.origin.x.into();
+    let by: f32 = canvas_bounds.origin.y.into();
+    let bw: f32 = canvas_bounds.size.width.into();
+    let bh: f32 = canvas_bounds.size.height.into();
+    if bw <= 0.5 || bh <= 0.5 || remote_w == 0 || remote_h == 0 {
+        return None;
+    }
+    let px_f: f32 = pos.x.into();
+    let py_f: f32 = pos.y.into();
+    let rel_x = ((px_f - bx) / bw).clamp(0.0, 1.0);
+    let rel_y = ((py_f - by) / bh).clamp(0.0, 1.0);
+    let max_x = i32::try_from(remote_w).unwrap_or(i32::MAX);
+    let max_y = i32::try_from(remote_h).unwrap_or(i32::MAX);
+    let rx = (rel_x * remote_w as f32).round().clamp(0.0, max_x as f32) as i32;
+    let ry = (rel_y * remote_h as f32).round().clamp(0.0, max_y as f32) as i32;
+    Some((rx, ry))
+}
+
+#[derive(Clone)]
+struct OverlayPaintRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    is_zone: bool,
+    highlighted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DraftPaintRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    is_zone: bool,
+    valid: bool,
+}
+
+fn paint_rect_outline(
+    window: &mut Window,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thickness: f32,
+    color: gpui::Hsla,
+) {
+    let t = thickness.min(w * 0.5).min(h * 0.5).max(1.0);
+    // Top
+    window.paint_quad(fill(
+        Bounds::new(point(px(x), px(y)), size(px(w), px(t))),
+        color,
+    ));
+    // Bottom
+    window.paint_quad(fill(
+        Bounds::new(point(px(x), px(y + h - t)), size(px(w), px(t))),
+        color,
+    ));
+    let inner_h = (h - 2.0 * t).max(0.0);
+    if inner_h > 0.0 {
+        // Left
+        window.paint_quad(fill(
+            Bounds::new(point(px(x), px(y + t)), size(px(t), px(inner_h))),
+            color,
+        ));
+        // Right
+        window.paint_quad(fill(
+            Bounds::new(point(px(x + w - t), px(y + t)), size(px(t), px(inner_h))),
+            color,
+        ));
+    }
+}
+
+/// Paints clipped 45° diagonal caution hatch lines strictly inside `[x0, x1] × [y0, y1]`.
+fn paint_diagonal_hatch(
+    window: &mut Window,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    step: f32,
+    color: gpui::Hsla,
+) {
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 10.0 || h < 10.0 {
+        return;
+    }
+    let span = w + h;
+    // Dynamically widen spacing for huge zones so paint cost stays bounded (<= 140 strokes).
+    let eff_step = step.max(span / 140.0);
+    let mut d = eff_step;
+    while d < span {
+        // Line x + y = (x0 + y0) + d clipped to [x0, x1] × [y0, y1]
+        let sx = x0 + (d - h).max(0.0);
+        let sy = (y0 + d).min(y1);
+        let ex = (x0 + d).min(x1);
+        let ey = y0 + (d - w).max(0.0);
+        if (ex - sx).abs() > 1.0 || (ey - sy).abs() > 1.0 {
+            let mut pb = PathBuilder::stroke(px(1.0));
+            pb.move_to(point(px(sx), px(sy)));
+            pb.line_to(point(px(ex), px(ey)));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+        d += eff_step;
+    }
+}
+
 /// Formats the live auto-reconnect countdown string for the Viewport HUD card.
 pub fn format_reconnect_countdown(next_retry_at_ms: i64, now_ms: i64, is_connecting: bool) -> String {
     if is_connecting {
@@ -134,7 +254,7 @@ pub fn render_viewport(
     let remote_w = info.width.max(1);
     let remote_h = info.height.max(1);
     let stage_bounds_cell = wb.viewport_bounds.clone();
-    let canvas_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let canvas_bounds_cell = wb.viewport_canvas_bounds.clone();
 
     let stage_w: f32 = stage_bounds_cell
         .get()
@@ -161,7 +281,16 @@ pub fn render_viewport(
         .iter()
         .find(|m| m.status == McpActivityStatus::AwaitingApproval);
 
-    let border_col = if awaiting_agent.is_some() || pending_mcp.is_some() {
+    let draw_mode = wb.viewport_draw.as_ref();
+    let is_drawing = draw_mode.is_some();
+
+    let border_col = if let Some(dm) = draw_mode {
+        if dm.target.is_protected_zone() {
+            theme::amber_400()
+        } else {
+            theme::sky_400()
+        }
+    } else if awaiting_agent.is_some() || pending_mcp.is_some() {
         theme::amber_400()
     } else if running_agent.is_some() {
         theme::signal_live()
@@ -171,7 +300,8 @@ pub fn render_viewport(
         theme::border_hairline()
     };
 
-    let border_thick = awaiting_agent.is_some() || pending_mcp.is_some() || running_agent.is_some();
+    let border_thick =
+        is_drawing || awaiting_agent.is_some() || pending_mcp.is_some() || running_agent.is_some();
 
     let cb_measure = canvas_bounds_cell.clone();
     let cb_move = canvas_bounds_cell.clone();
@@ -182,14 +312,20 @@ pub fn render_viewport(
     let cb_up_m = canvas_bounds_cell.clone();
     let cb_up_r = canvas_bounds_cell.clone();
     let cb_scroll = canvas_bounds_cell.clone();
+    let cb_stage_down = canvas_bounds_cell.clone();
+    let cb_stage_move = canvas_bounds_cell.clone();
+    let cb_stage_up = canvas_bounds_cell.clone();
+    let cb_stage_up_out = canvas_bounds_cell.clone();
 
     // In FILL mode, size `frame_box` with `size_full()` instead of echoing measured `stage_w`/`stage_h`
     // back into layout — eliminates Taffy feedback loops and sidebar height desync!
     let mut frame_box = div()
         .id("remote-desktop-canvas")
         .relative()
+        .flex()
         .bg(rgba(0x000000ff))
         .overflow_hidden()
+        .when(is_drawing, |d| d.cursor_crosshair())
         .when(wb.scale_mode == ScaleMode::Fill, |d| d.size_full())
         .when(wb.scale_mode != ScaleMode::Fill, |d| {
             d.flex_none().w(px(tf.draw_w)).h(px(tf.draw_h)).rounded_lg()
@@ -209,11 +345,37 @@ pub fn render_viewport(
             .absolute()
             .inset_0(),
         )
-        // Mouse events on canvas box (coalesced hover to eliminate high-Hz UI layout storms)
-        .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
+        // Mouse events on canvas box (coalesced hover to eliminate high-Hz UI layout storms;
+        // completely intercepted in interactive Draw Mode so zero accidental input leaks to remote PC!)
+        .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, window, cx| {
             let Some(cb) = cb_move.get() else {
                 return;
             };
+            if this.viewport_draw.is_some() {
+                if this.is_viewport_draw_dragging() {
+                    if evt.dragging() {
+                        if let Some((rx, ry)) =
+                            map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                        {
+                            this.update_viewport_draw_drag(rx, ry, cx);
+                        }
+                    } else {
+                        let end = map_canvas_point_to_remote_clamped(
+                            evt.position,
+                            cb,
+                            remote_w,
+                            remote_h,
+                        );
+                        this.finish_viewport_draw_drag(end, remote_w, remote_h, window, cx);
+                    }
+                    cx.stop_propagation();
+                } else if let Some((rx, ry)) =
+                    map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                {
+                    this.update_hover_coords_now(rx, ry, cx);
+                }
+                return;
+            }
             if let Some((rx, ry)) = map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
             {
                 this.handle_viewport_mouse_move(rx, ry, cx);
@@ -222,6 +384,16 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                if this.viewport_draw.is_some() {
+                    if let Some(cb) = cb_down_l.get()
+                        && let Some((rx, ry)) =
+                            map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                    {
+                        this.begin_viewport_draw_drag(rx, ry, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |= VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                 if let Some(cb) = cb_down_l.get()
@@ -238,6 +410,10 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                if this.viewport_draw.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |=
                     VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
@@ -255,6 +431,10 @@ pub fn render_viewport(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                if this.viewport_draw.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.focus_viewport(window, cx);
                 this.pressed_mouse_mask |=
                     VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
@@ -271,7 +451,17 @@ pub fn render_viewport(
         )
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(move |this, evt: &MouseUpEvent, _, _cx| {
+            cx.listener(move |this, evt: &MouseUpEvent, window, cx| {
+                if this.viewport_draw.is_some() {
+                    if this.is_viewport_draw_dragging() {
+                        let end = cb_up_l.get().and_then(|cb| {
+                            map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                        });
+                        this.finish_viewport_draw_drag(end, remote_w, remote_h, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 this.pressed_mouse_mask &=
                     !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                 if let (Some(cb), Some(s)) = (cb_up_l.get(), &this.active_session)
@@ -284,7 +474,11 @@ pub fn render_viewport(
         )
         .on_mouse_up(
             MouseButton::Middle,
-            cx.listener(move |this, evt: &MouseUpEvent, _, _cx| {
+            cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
+                if this.viewport_draw.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.pressed_mouse_mask &=
                     !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                 if let (Some(cb), Some(s)) = (cb_up_m.get(), &this.active_session)
@@ -297,7 +491,11 @@ pub fn render_viewport(
         )
         .on_mouse_up(
             MouseButton::Right,
-            cx.listener(move |this, evt: &MouseUpEvent, _, _cx| {
+            cx.listener(move |this, evt: &MouseUpEvent, _, cx| {
+                if this.viewport_draw.is_some() {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.pressed_mouse_mask &=
                     !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                 if let (Some(cb), Some(s)) = (cb_up_r.get(), &this.active_session)
@@ -311,6 +509,11 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|this, _, _, _cx| {
+                // During Draw Mode, let viewport-stage / root handlers finalize the drag using
+                // the live MouseUpEvent position so edge/taskbar drags snap cleanly to 0/max!
+                if this.viewport_draw.is_some() {
+                    return;
+                }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                 if this.pressed_mouse_mask & bit != 0 {
                     this.pressed_mouse_mask &= !bit;
@@ -324,6 +527,9 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Middle,
             cx.listener(|this, _, _, _cx| {
+                if this.viewport_draw.is_some() {
+                    return;
+                }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                 if this.pressed_mouse_mask & bit != 0 {
                     this.pressed_mouse_mask &= !bit;
@@ -337,6 +543,9 @@ pub fn render_viewport(
         .on_mouse_up_out(
             MouseButton::Right,
             cx.listener(|this, _, _, _cx| {
+                if this.viewport_draw.is_some() {
+                    return;
+                }
                 let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                 if this.pressed_mouse_mask & bit != 0 {
                     this.pressed_mouse_mask &= !bit;
@@ -348,6 +557,9 @@ pub fn render_viewport(
             }),
         )
         .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
+            if this.viewport_draw.is_some() {
+                return;
+            }
             let Some(cb) = cb_scroll.get() else {
                 return;
             };
@@ -506,6 +718,339 @@ pub fn render_viewport(
         }
     }
 
+    // Saved Region & Protected No-Click Zone Overlays + Active Rubber-Band Draw Canvas
+    if wb.show_overlays || is_drawing {
+        let editing_region_lower = draw_mode.and_then(|dm| match &dm.target {
+            ViewportDrawTarget::SavedRegion { editing_name } => {
+                editing_name.as_deref().map(str::to_lowercase)
+            }
+            ViewportDrawTarget::ProtectedZone { .. } => None,
+        });
+        let editing_zone_index = draw_mode.and_then(|dm| match &dm.target {
+            ViewportDrawTarget::ProtectedZone { editing_index, .. } => *editing_index,
+            ViewportDrawTarget::SavedRegion { .. } => None,
+        });
+
+        let mut overlay_rects: Vec<OverlayPaintRect> = Vec::new();
+        let mut label_items: Vec<(String, f32, f32, bool, bool)> = Vec::new();
+
+        for reg in &wb.active_host_regions {
+            let reg_lower = reg.name.to_lowercase();
+            if editing_region_lower.as_deref() == Some(reg_lower.as_str()) {
+                continue;
+            }
+            let Some(vis) = clip_rect_to_desktop(
+                i64::from(reg.x),
+                i64::from(reg.y),
+                reg.width,
+                reg.height,
+                remote_w,
+                remote_h,
+            ) else {
+                continue;
+            };
+            let highlighted = wb.hovered_overlay.as_ref().is_some_and(|h| {
+                matches!(h, OverlayHighlightTarget::Region(n) if n.to_lowercase() == reg_lower)
+            });
+            overlay_rects.push(OverlayPaintRect {
+                x: vis.x as f32,
+                y: vis.y as f32,
+                w: vis.width as f32,
+                h: vis.height as f32,
+                is_zone: false,
+                highlighted,
+            });
+            label_items.push((
+                reg.name.clone(),
+                vis.x as f32,
+                vis.y as f32,
+                false,
+                highlighted,
+            ));
+        }
+
+        for (ix, zone) in wb.active_host_guardrails.protected_zones.iter().enumerate() {
+            if editing_zone_index == Some(ix) {
+                continue;
+            }
+            let Some(vis) = clip_rect_to_desktop(
+                i64::from(zone.x),
+                i64::from(zone.y),
+                zone.width,
+                zone.height,
+                remote_w,
+                remote_h,
+            ) else {
+                continue;
+            };
+            let highlighted = wb.hovered_overlay == Some(OverlayHighlightTarget::ProtectedZone(ix));
+            overlay_rects.push(OverlayPaintRect {
+                x: vis.x as f32,
+                y: vis.y as f32,
+                w: vis.width as f32,
+                h: vis.height as f32,
+                is_zone: true,
+                highlighted,
+            });
+            label_items.push((
+                zone.name.clone(),
+                vis.x as f32,
+                vis.y as f32,
+                true,
+                highlighted,
+            ));
+        }
+
+        let live_draft: Option<(DraftPaintRect, ScreenRegion)> = draw_mode.and_then(|dm| {
+            let is_zone = dm.target.is_protected_zone();
+            if let (Some(a), Some(b)) = (dm.drag_start, dm.drag_current) {
+                let max_x = i32::try_from(remote_w).unwrap_or(i32::MAX);
+                let max_y = i32::try_from(remote_h).unwrap_or(i32::MAX);
+                let x1 = a.0.min(b.0).clamp(0, max_x);
+                let y1 = a.1.min(b.1).clamp(0, max_y);
+                let x2 = a.0.max(b.0).clamp(0, max_x);
+                let y2 = a.1.max(b.1).clamp(0, max_y);
+                let rw = u32::try_from((x2 - x1).max(0)).unwrap_or(0);
+                let rh = u32::try_from((y2 - y1).max(0)).unwrap_or(0);
+                let valid = rw >= MIN_DRAW_RECT_PX && rh >= MIN_DRAW_RECT_PX;
+                let reg = ScreenRegion {
+                    x: u32::try_from(x1).unwrap_or(0),
+                    y: u32::try_from(y1).unwrap_or(0),
+                    width: rw,
+                    height: rh,
+                };
+                Some((
+                    DraftPaintRect {
+                        x: reg.x as f32,
+                        y: reg.y as f32,
+                        w: reg.width as f32,
+                        h: reg.height as f32,
+                        is_zone,
+                        valid,
+                    },
+                    reg,
+                ))
+            } else {
+                dm.draft_rect.map(|reg| {
+                    (
+                        DraftPaintRect {
+                            x: reg.x as f32,
+                            y: reg.y as f32,
+                            w: reg.width as f32,
+                            h: reg.height as f32,
+                            is_zone,
+                            valid: true,
+                        },
+                        reg,
+                    )
+                })
+            }
+        });
+
+        let draft_paint = live_draft.map(|(d, _)| d);
+        let sx = tf.scale_x;
+        let sy = tf.scale_y;
+
+        if !overlay_rects.is_empty() || draft_paint.is_some() {
+            frame_box = frame_box.child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, _cx| {
+                        let ox: f32 = bounds.origin.x.into();
+                        let oy: f32 = bounds.origin.y.into();
+                        let bw: f32 = bounds.size.width.into();
+                        let bh: f32 = bounds.size.height.into();
+                        let actual_sx = if bw > 1.0 { bw / remote_w as f32 } else { sx };
+                        let actual_sy = if bh > 1.0 { bh / remote_h as f32 } else { sy };
+
+                        for item in &overlay_rects {
+                            let x0 = (ox + item.x * actual_sx).clamp(ox, ox + bw);
+                            let y0 = (oy + item.y * actual_sy).clamp(oy, oy + bh);
+                            let x1 = (ox + (item.x + item.w) * actual_sx).clamp(ox, ox + bw);
+                            let y1 = (oy + (item.y + item.h) * actual_sy).clamp(oy, oy + bh);
+                            let rw = x1 - x0;
+                            let rh = y1 - y0;
+                            if rw < 1.0 || rh < 1.0 {
+                                continue;
+                            }
+                            let (fill_col, border_col, border_w) = if item.is_zone {
+                                if item.highlighted {
+                                    (rgba(0xf59e0b3d), theme::amber_300(), 2.5)
+                                } else {
+                                    (rgba(0xf59e0b22), theme::amber_400(), 1.5)
+                                }
+                            } else if item.highlighted {
+                                (rgba(0x38bdf838), theme::sky_300(), 2.5)
+                            } else {
+                                (rgba(0x38bdf820), theme::sky_border_strong(), 1.5)
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(x0), px(y0)), size(px(rw), px(rh))),
+                                fill_col,
+                            ));
+                            if item.is_zone {
+                                let hatch_col = if item.highlighted {
+                                    rgba(0xfbbf2458).into()
+                                } else {
+                                    rgba(0xfbbf2432).into()
+                                };
+                                paint_diagonal_hatch(window, x0, y0, x1, y1, 14.0, hatch_col);
+                            }
+                            paint_rect_outline(window, x0, y0, rw, rh, border_w, border_col);
+                        }
+
+                        if let Some(d) = draft_paint {
+                            let x0 = (ox + d.x * actual_sx).clamp(ox, ox + bw);
+                            let y0 = (oy + d.y * actual_sy).clamp(oy, oy + bh);
+                            let x1 = (ox + (d.x + d.w) * actual_sx).clamp(ox, ox + bw);
+                            let y1 = (oy + (d.y + d.h) * actual_sy).clamp(oy, oy + bh);
+                            let rw = (x1 - x0).max(1.0);
+                            let rh = (y1 - y0).max(1.0);
+                            let (fill_col, border_col, handle_col) = if !d.valid {
+                                (rgba(0xef444424), theme::rose_400(), theme::rose_300())
+                            } else if d.is_zone {
+                                (rgba(0xf59e0b33), theme::amber_400(), theme::amber_200())
+                            } else {
+                                (rgba(0x38bdf830), theme::sky_400(), theme::sky_200())
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(x0), px(y0)), size(px(rw), px(rh))),
+                                fill_col,
+                            ));
+                            if d.is_zone && d.valid {
+                                paint_diagonal_hatch(
+                                    window,
+                                    x0,
+                                    y0,
+                                    x0 + rw,
+                                    y0 + rh,
+                                    14.0,
+                                    rgba(0xfbbf244a).into(),
+                                );
+                            }
+                            paint_rect_outline(window, x0, y0, rw, rh, 2.0, border_col);
+                            // Crisp 6×6 corner handles on the active rubber-band / draft rectangle
+                            if d.valid && rw >= 12.0 && rh >= 12.0 {
+                                let hs = 6.0;
+                                let corners = [
+                                    (x0 - hs * 0.5, y0 - hs * 0.5),
+                                    (x0 + rw - hs * 0.5, y0 - hs * 0.5),
+                                    (x0 - hs * 0.5, y0 + rh - hs * 0.5),
+                                    (x0 + rw - hs * 0.5, y0 + rh - hs * 0.5),
+                                ];
+                                for (cx_h, cy_h) in corners {
+                                    let hx = cx_h.clamp(ox, (ox + bw - hs).max(ox));
+                                    let hy = cy_h.clamp(oy, (oy + bh - hs).max(oy));
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(px(hx), px(hy)), size(px(hs), px(hs))),
+                                        handle_col,
+                                    ));
+                                }
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        // Non-interactive clamped corner labels for saved regions & protected zones
+        for (name, rx, ry, is_zone, highlighted) in label_items {
+            let left_px = (rx * tf.scale_x + 4.0).clamp(4.0, (tf.draw_w - 96.0).max(4.0));
+            let top_px = (ry * tf.scale_y + 4.0).clamp(4.0, (tf.draw_h - 24.0).max(4.0));
+            let label_max_w = (tf.draw_w - left_px - 4.0).clamp(48.0, 176.0);
+            let (bg_col, border_col, fg_col) = if is_zone {
+                (
+                    theme::amber_bg_dark(),
+                    if highlighted {
+                        theme::amber_300()
+                    } else {
+                        theme::amber_border()
+                    },
+                    theme::amber_200(),
+                )
+            } else {
+                (
+                    theme::sky_bg_dark(),
+                    if highlighted {
+                        theme::sky_300()
+                    } else {
+                        theme::sky_border()
+                    },
+                    theme::sky_200(),
+                )
+            };
+            let display_text = if is_zone {
+                format!("⊘ {name}")
+            } else {
+                name
+            };
+            frame_box = frame_box.child(
+                div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .flex()
+                    .child(
+                        div()
+                            .max_w(px(label_max_w))
+                            .truncate()
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(bg_col)
+                            .border_1()
+                            .border_color(border_col)
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_2XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(fg_col)
+                            .child(display_text),
+                    ),
+            );
+        }
+
+        // Live dimension readout badge tucked next to the active draft/rubber-band rectangle
+        if let Some((d, reg)) = live_draft {
+            let raw_left = d.x * tf.scale_x + 4.0;
+            let raw_top = if d.y * tf.scale_y >= 26.0 {
+                d.y * tf.scale_y - 24.0
+            } else {
+                d.y * tf.scale_y + 4.0
+            };
+            let left_px = raw_left.clamp(4.0, (tf.draw_w - 168.0).max(4.0));
+            let top_px = raw_top.clamp(4.0, (tf.draw_h - 24.0).max(4.0));
+            let (bg_col, border_col, fg_col) = if !d.valid {
+                (rgba(0x1f0c0ff0).into(), theme::rose_border(), theme::rose_200())
+            } else if d.is_zone {
+                (theme::amber_bg_dark(), theme::amber_border_strong(), theme::amber_200())
+            } else {
+                (theme::sky_bg_dark(), theme::sky_border_strong(), theme::sky_200())
+            };
+            frame_box = frame_box.child(
+                div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(bg_col)
+                    .border_1()
+                    .border_color(border_col)
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(theme::TEXT_2XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(fg_col)
+                    .child(format!(
+                        "{}×{} @ ({},{})",
+                        reg.width, reg.height, reg.x, reg.y
+                    )),
+            );
+        }
+    }
+
     // AI Cursor Reticle & Drag Path Overlay
     if let Some(ref cur) = wb.agent_cursor {
         let cx_px = cur.x as f32 * tf.scale_x;
@@ -628,7 +1173,7 @@ pub fn render_viewport(
                 )
                 .into_any_element()
         }
-        ScaleMode::Fill => div().size_full().child(frame_box).into_any_element(),
+        ScaleMode::Fill => div().size_full().flex().child(frame_box).into_any_element(),
         ScaleMode::Fit => div()
             .size_full()
             .flex()
@@ -639,7 +1184,13 @@ pub fn render_viewport(
     };
 
     // Focus status telemetry label
-    let (focus_dot, focus_text, focus_col) = if info.control_mode == ControlMode::Watch {
+    let (focus_dot, focus_text, focus_col) = if let Some(dm) = draw_mode {
+        if dm.target.is_protected_zone() {
+            (theme::amber_400(), "Drawing Protected Zone", theme::amber_300())
+        } else {
+            (theme::sky_400(), "Drawing Saved Region", theme::sky_300())
+        }
+    } else if info.control_mode == ControlMode::Watch {
         (theme::amber_400(), "Watch Only", theme::amber_300())
     } else if running_agent.is_some() {
         (theme::signal_live(), "AI Driving", theme::signal_live_text())
@@ -650,6 +1201,17 @@ pub fn render_viewport(
     };
 
     let sb_measure = stage_bounds_cell.clone();
+    let draw_hud_state = info.connected.then(|| wb.viewport_draw.clone()).flatten();
+    let canvas_rel_top = wb
+        .viewport_canvas_bounds
+        .get()
+        .zip(stage_bounds_cell.get())
+        .map(|(cb, sb)| {
+            let cy: f32 = cb.origin.y.into();
+            let sy: f32 = sb.origin.y.into();
+            cy - sy
+        })
+        .unwrap_or(tf.offset_y);
 
     div()
         .id("viewport-stage")
@@ -661,6 +1223,62 @@ pub fn render_viewport(
         .bg(theme::bg_stage())
         .overflow_hidden()
         .track_focus(&wb.viewport_focus)
+        // Allow initiating Draw Mode drags smoothly even from the Fit-mode letterbox margins
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                if this.viewport_draw.is_some()
+                    && let Some(cb) = cb_stage_down.get()
+                    && let Some((rx, ry)) =
+                        map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                {
+                    this.begin_viewport_draw_drag(rx, ry, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, window, cx| {
+            if !this.is_viewport_draw_dragging() {
+                return;
+            }
+            let Some(cb) = cb_stage_move.get() else {
+                return;
+            };
+            if evt.dragging() {
+                if let Some((rx, ry)) =
+                    map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                {
+                    this.update_viewport_draw_drag(rx, ry, cx);
+                }
+            } else {
+                let end =
+                    map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h);
+                this.finish_viewport_draw_drag(end, remote_w, remote_h, window, cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, evt: &MouseUpEvent, window, cx| {
+                if !this.is_viewport_draw_dragging() {
+                    return;
+                }
+                let end = cb_stage_up.get().and_then(|cb| {
+                    map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                });
+                this.finish_viewport_draw_drag(end, remote_w, remote_h, window, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |this, evt: &MouseUpEvent, window, cx| {
+                if this.is_viewport_draw_dragging() {
+                    let end = cb_stage_up_out.get().and_then(|cb| {
+                        map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
+                    });
+                    this.finish_viewport_draw_drag(end, remote_w, remote_h, window, cx);
+                }
+            }),
+        )
         .on_action(cx.listener(|this, _: &ViewportTab, _, cx| {
             this.handle_viewport_tab(false, cx);
         }))
@@ -1323,6 +1941,259 @@ pub fn render_viewport(
                 )
             },
         )
+        // ---------------- FLOATING INTERACTIVE DRAW MODE HUD BAR ----------------
+        .when_some(draw_hud_state, |stage, dm| {
+            let is_zone = dm.target.is_protected_zone();
+            let is_editing = dm.target.is_editing();
+            let is_dragging = dm.drag_start.is_some();
+            let (accent_dot, badge_bg, badge_border, badge_fg, save_bg, save_hover, save_fg) =
+                if is_zone {
+                    (
+                        theme::amber_400(),
+                        theme::amber_bg(),
+                        theme::amber_border(),
+                        theme::amber_200(),
+                        theme::amber_bg(),
+                        rgba(0xf59e0b3a),
+                        theme::amber_200(),
+                    )
+                } else {
+                    (
+                        theme::sky_400(),
+                        theme::sky_bg(),
+                        theme::sky_border(),
+                        theme::sky_200(),
+                        theme::sky_bg(),
+                        rgba(0x38bdf83a),
+                        theme::sky_200(),
+                    )
+                };
+
+            let dock_bottom = !is_dragging
+                && dm
+                    .draft_rect
+                    .is_some_and(|r| (canvas_rel_top + r.y as f32 * tf.scale_y) < 84.0);
+            let show_hud_coords = stage_w >= 580.0;
+
+            let badge_label = match (is_zone, is_editing) {
+                (false, false) => "DRAW REGION",
+                (false, true) => "EDIT REGION",
+                (true, false) => "DRAW ZONE",
+                (true, true) => "EDIT ZONE",
+            };
+
+            let hud_card = if !is_dragging && let Some(rect) = dm.draft_rect {
+                div()
+                    .max_w(px((stage_w - 24.0).clamp(240.0, 660.0)))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(rgba(0x0e0e0ef5))
+                    .border_1()
+                    .border_color(badge_border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(badge_bg)
+                            .border_1()
+                            .border_color(badge_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().size(px(5.5)).rounded_full().bg(accent_dot))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(badge_fg)
+                                    .child(badge_label),
+                            ),
+                    )
+                    .when(show_hud_coords, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_muted())
+                                .child(format!(
+                                    "{}×{} @ ({},{})",
+                                    rect.width, rect.height, rect.x, rect.y
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(110.))
+                            .max_w(px(200.))
+                            .child(theme::styled_compact_input(&wb.draw_name_input)),
+                    )
+                    .child(
+                        div()
+                            .id("vp-draw-save")
+                            .flex_none()
+                            .h(px(30.))
+                            .px(px(11.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(save_bg)
+                            .border_1()
+                            .border_color(badge_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::TEXT_XS))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(save_fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(save_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.commit_viewport_draw(window, cx);
+                            }))
+                            .child("Save"),
+                    )
+                    .child(
+                        div()
+                            .id("vp-draw-redraw")
+                            .flex_none()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::TEXT_XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.reset_viewport_draw_rect(window, cx);
+                            }))
+                            .child("Redraw"),
+                    )
+                    .child(
+                        div()
+                            .id("vp-draw-cancel")
+                            .flex_none()
+                            .size(px(28.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.cancel_viewport_draw(window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Close)
+                                    .size(px(13.))
+                                    .text_color(theme::text_muted()),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let prompt_text = if is_dragging {
+                    "Release mouse to set bounds — Esc to cancel"
+                } else if is_zone {
+                    "Click & drag on the desktop to define a Protected No-Click Zone"
+                } else {
+                    "Click & drag on the desktop to define a Saved Region"
+                };
+                div()
+                    .max_w_full()
+                    .px(px(11.))
+                    .py(px(6.))
+                    .rounded(px(theme::RADIUS_MD))
+                    .bg(rgba(0x0e0e0ef2))
+                    .border_1()
+                    .border_color(badge_border)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .when(!is_dragging, |el| {
+                        el.on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    })
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(div().flex_none().size(px(6.5)).rounded_full().bg(accent_dot))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_2XS))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(badge_label),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::text_secondary())
+                            .child(prompt_text),
+                    )
+                    .child(
+                        div()
+                            .id("vp-draw-cancel-hint")
+                            .flex_none()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(theme::RADIUS_SM))
+                            .bg(theme::bg_pill())
+                            .text_size(px(theme::TEXT_2XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.cancel_viewport_draw(window, cx);
+                            }))
+                            .child("Cancel (Esc)"),
+                    )
+                    .into_any_element()
+            };
+
+            stage.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .when(dock_bottom, |d| d.bottom(px(52.)))
+                    .when(!dock_bottom, |d| d.top(px(12.)))
+                    .flex()
+                    .justify_center()
+                    .px(px(12.))
+                    .child(hud_card),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -1430,5 +2301,289 @@ mod tests {
         assert_eq!(format_reconnect_countdown(1_001, 1_000, false), "Retrying in 1s…");
         assert_eq!(format_reconnect_countdown(1_000, 1_000, false), "Retrying now…");
         assert_eq!(format_reconnect_countdown(500, 1_000, false), "Retrying now…");
+    }
+
+    #[test]
+    fn test_normalize_drag_rect_all_quadrants_clamping_and_min_size() {
+        use crate::state::normalize_drag_rect;
+
+        // Top-left -> bottom-right
+        assert_eq!(
+            normalize_drag_rect((100, 200), (420, 380), 1920, 1080),
+            Some(ScreenRegion {
+                x: 100,
+                y: 200,
+                width: 320,
+                height: 180,
+            })
+        );
+        // Bottom-right -> top-left
+        assert_eq!(
+            normalize_drag_rect((420, 380), (100, 200), 1920, 1080),
+            Some(ScreenRegion {
+                x: 100,
+                y: 200,
+                width: 320,
+                height: 180,
+            })
+        );
+        // Bottom-left -> top-right
+        assert_eq!(
+            normalize_drag_rect((100, 380), (420, 200), 1920, 1080),
+            Some(ScreenRegion {
+                x: 100,
+                y: 200,
+                width: 320,
+                height: 180,
+            })
+        );
+        // Top-right -> bottom-left
+        assert_eq!(
+            normalize_drag_rect((420, 200), (100, 380), 1920, 1080),
+            Some(ScreenRegion {
+                x: 100,
+                y: 200,
+                width: 320,
+                height: 180,
+            })
+        );
+        // Clamping beyond desktop bounds produces exact full-desktop rect
+        assert_eq!(
+            normalize_drag_rect((-50, -30), (2500, 1400), 1920, 1080),
+            Some(ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        // Rejects tiny clicks (< 8×8 px), tiny remote dims, and same-side out-of-bounds drags
+        assert_eq!(normalize_drag_rect((100, 100), (107, 150), 1920, 1080), None);
+        assert_eq!(normalize_drag_rect((100, 100), (150, 107), 1920, 1080), None);
+        assert_eq!(normalize_drag_rect((100, 100), (100, 100), 1920, 1080), None);
+        assert_eq!(normalize_drag_rect((0, 0), (100, 100), 7, 1080), None);
+        assert_eq!(normalize_drag_rect((0, 0), (100, 100), 1920, 4), None);
+        assert_eq!(normalize_drag_rect((-50, -50), (-10, -10), 1920, 1080), None);
+        assert_eq!(normalize_drag_rect((2000, 100), (2500, 500), 1920, 1080), None);
+        // Exact 8×8 minimum passes
+        assert_eq!(
+            normalize_drag_rect((100, 100), (108, 108), 1920, 1080),
+            Some(ScreenRegion {
+                x: 100,
+                y: 100,
+                width: 8,
+                height: 8,
+            })
+        );
+    }
+
+    #[test]
+    fn test_map_canvas_point_to_remote_clamped_fit_fill_native() {
+        // Fit mode with padding offset
+        let tf_fit = compute_viewport_transform(1000.0, 600.0, 1920, 1080, ScaleMode::Fit);
+        let cb_fit = Bounds {
+            origin: point(px(tf_fit.offset_x), px(tf_fit.offset_y)),
+            size: size(px(tf_fit.draw_w), px(tf_fit.draw_h)),
+        };
+        assert_eq!(
+            map_canvas_point_to_remote_clamped(point(px(-50.0), px(-50.0)), cb_fit, 1920, 1080),
+            Some((0, 0))
+        );
+        assert_eq!(
+            map_canvas_point_to_remote_clamped(point(px(2000.0), px(2000.0)), cb_fit, 1920, 1080),
+            Some((1920, 1080))
+        );
+
+        // Fill mode (non-uniform stretch)
+        let cb_fill = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1400.0), px(700.0)),
+        };
+        assert_eq!(
+            map_canvas_point_to_remote_clamped(point(px(700.0), px(350.0)), cb_fill, 1920, 1080),
+            Some((960, 540))
+        );
+
+        // Native 1:1 mode (both un-scrolled and scrolled negative origin offsets)
+        let cb_native = Bounds {
+            origin: point(px(10.0), px(20.0)),
+            size: size(px(1280.0), px(720.0)),
+        };
+        assert_eq!(
+            map_canvas_point_to_remote_clamped(point(px(110.0), px(220.0)), cb_native, 1280, 720),
+            Some((100, 200))
+        );
+        let cb_scrolled_native = Bounds {
+            origin: point(px(-300.0), px(-150.0)),
+            size: size(px(1920.0), px(1080.0)),
+        };
+        assert_eq!(
+            map_canvas_point_to_remote_clamped(
+                point(px(50.0), px(75.0)),
+                cb_scrolled_native,
+                1920,
+                1080
+            ),
+            Some((350, 225))
+        );
+        assert_eq!(
+            map_canvas_point_to_remote_clamped(
+                point(px(10.0), px(20.0)),
+                Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))),
+                1280,
+                720
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_clip_rect_and_preseed_protected_zone_bounds() {
+        use crate::state::{clip_rect_to_desktop, preseed_protected_zone_rect};
+        use versyxdesk_core::types::ProtectedZone;
+
+        // Completely off-screen or zero-size yields None (no ghost labels)
+        assert_eq!(clip_rect_to_desktop(1400, 100, 200, 100, 1280, 720), None);
+        assert_eq!(clip_rect_to_desktop(-200, 50, 100, 100, 1280, 720), None);
+        assert_eq!(clip_rect_to_desktop(100, 100, 0, 100, 1280, 720), None);
+        assert_eq!(clip_rect_to_desktop(100, 100, 100, 0, 1280, 720), None);
+
+        // Partial negative & overflow clipping preserves exact visible intersection
+        assert_eq!(
+            clip_rect_to_desktop(-50, 680, 200, 100, 1280, 720),
+            Some(ScreenRegion {
+                x: 0,
+                y: 680,
+                width: 150,
+                height: 40,
+            })
+        );
+
+        // Pre-seeding negative ProtectedZone preserves half-open right/bottom edges
+        let neg_zone = ProtectedZone {
+            name: "left_edge".into(),
+            x: -50,
+            y: -20,
+            width: 200,
+            height: 80,
+        };
+        assert_eq!(
+            preseed_protected_zone_rect(&neg_zone),
+            Some(ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 150,
+                height: 60,
+            })
+        );
+        let fully_neg = ProtectedZone {
+            name: "offscreen".into(),
+            x: -200,
+            y: -100,
+            width: 50,
+            height: 50,
+        };
+        assert_eq!(preseed_protected_zone_rect(&fully_neg), None);
+    }
+
+    #[test]
+    fn test_saved_region_and_protected_zone_commit_validation() {
+        use crate::state::{validate_protected_zone_commit, validate_saved_region_commit};
+        use versyxdesk_core::types::{ProtectedZone, SavedRegion};
+
+        let regions = vec![
+            SavedRegion {
+                name: "chat_input".into(),
+                description: Some("Main chat box".into()),
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 80,
+            },
+            SavedRegion {
+                name: "Über".into(),
+                description: None,
+                x: 50,
+                y: 60,
+                width: 120,
+                height: 40,
+            },
+        ];
+
+        // Creating a new region with a unique name succeeds with no old deletion
+        assert_eq!(
+            validate_saved_region_commit(&regions, None, "sidebar"),
+            Ok(None)
+        );
+        // Creating a new region colliding with existing (ASCII or Unicode case-insensitive) fails
+        assert!(validate_saved_region_commit(&regions, None, "CHAT_INPUT").is_err());
+        assert!(validate_saved_region_commit(&regions, None, "über").is_err());
+        // Renaming to a different existing region fails (no silent overwrite!)
+        assert!(validate_saved_region_commit(&regions, Some("chat_input"), "über").is_err());
+        // Renaming to a unique new name deletes old name
+        assert_eq!(
+            validate_saved_region_commit(&regions, Some("chat_input"), "composer"),
+            Ok(Some("chat_input".to_string()))
+        );
+        // Unicode case-only rename ("Über" -> "über") updates in place without post-delete!
+        assert_eq!(
+            validate_saved_region_commit(&regions, Some("Über"), "über"),
+            Ok(None)
+        );
+
+        let z0 = ProtectedZone {
+            name: "taskbar".into(),
+            x: 0,
+            y: 1030,
+            width: 1920,
+            height: 50,
+        };
+        let z1 = ProtectedZone {
+            name: "power_menu".into(),
+            x: 0,
+            y: 900,
+            width: 200,
+            height: 130,
+        };
+        let zones = vec![z0.clone(), z1.clone()];
+
+        // Creating a duplicate zone name is rejected
+        assert!(validate_protected_zone_commit(&zones, None, None, "TASKBAR").is_err());
+        // Creating a unique zone appends
+        assert_eq!(
+            validate_protected_zone_commit(&zones, None, None, "system_tray"),
+            Ok(None)
+        );
+        // Editing index 1 after index 0 was externally removed resolves shifted index 0!
+        let shifted = vec![z1.clone()];
+        assert_eq!(
+            validate_protected_zone_commit(&shifted, Some(1), Some(&z1), "power_menu_v2"),
+            Ok(Some(0))
+        );
+        // Editing a zone that was externally deleted does not overwrite another zone at index 0
+        let replaced = vec![z0.clone()];
+        assert_eq!(
+            validate_protected_zone_commit(&replaced, Some(0), Some(&z1), "power_menu_restored"),
+            Ok(None)
+        );
+        // Renaming edited zone to collide with another zone is rejected
+        assert!(
+            validate_protected_zone_commit(&zones, Some(1), Some(&z1), "taskbar").is_err()
+        );
+    }
+
+    #[test]
+    fn test_suggest_unique_overlay_name() {
+        use crate::state::suggest_unique_overlay_name;
+
+        assert_eq!(suggest_unique_overlay_name("region", &[]), "region_1");
+        assert_eq!(
+            suggest_unique_overlay_name("region", &["REGION_1".into(), "region_2".into()]),
+            "region_3"
+        );
+        assert_eq!(
+            suggest_unique_overlay_name("zone", &["zone_1".into(), "zone_3".into()]),
+            "zone_2"
+        );
     }
 }

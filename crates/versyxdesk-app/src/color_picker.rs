@@ -297,9 +297,7 @@ pub fn render_grid_popover(
                                     this.grid_popover_open = false;
                                     this.grid_mode_dropdown_open = false;
                                     this.grid_dragging = GridColorDrag::None;
-                                    if this.active_session.is_some() {
-                                        window.focus(&this.viewport_focus);
-                                    }
+                                    this.restore_viewport_focus_if_unblocked(window);
                                     cx.notify();
                                 }))
                                 .child(

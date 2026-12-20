@@ -3952,6 +3952,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
     assert_eq!(
@@ -3961,6 +3962,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
 
@@ -3973,6 +3975,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
 
@@ -3984,6 +3987,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
     assert_eq!(
@@ -3993,6 +3997,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
     assert!(
@@ -4012,6 +4017,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -4022,6 +4028,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
 
@@ -4041,6 +4048,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
 
@@ -4059,6 +4067,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
 
@@ -4082,6 +4091,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4104,6 +4114,7 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             audio_muted: false,
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
+            show_overlays: false,
         }
     );
     let sandbox_count = restore_store
@@ -8711,6 +8722,359 @@ fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_non
     assert_eq!(reloaded_host.hostname, "192.0.2.20");
     assert_eq!(reloaded_host.password, None);
     assert!(!ConfigStore::to_public_host(&reloaded_host).has_password);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn m5_dvr_export_rest_webp_gif_markdown_and_ui_overlay_pref_roundtrip() {
+    use serde_json::{Value, json};
+    use versyxdesk_core::desktop::dvr_export::is_ffmpeg_available;
+    use versyxdesk_core::store::config::ConfigStore;
+    use versyxdesk_core::types::{ActionSource, DesktopAction};
+
+    // 1. UiPreferences.show_overlays defaults to false and persists across reload
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m5-ui-pref-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert!(!store.get_ui_preferences().show_overlays);
+    assert!(store.set_show_overlays(true).show_overlays);
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert!(reloaded.get_ui_preferences().show_overlays);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Start ephemeral HTTP server + Sandbox session
+    let handle = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("bind M5 test server");
+    let base = format!("http://{}", handle.local_addr);
+    let client = reqwest::Client::new();
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .expect("create sandbox session");
+
+    // Empty timeline returns 400 for animated formats
+    let empty_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({ "format": "webp" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Cross-origin Origin header must be rejected (403)
+    let evil_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .header("origin", "https://evil.example")
+        .json(&json!({ "format": "markdown" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Unknown session returns 404
+    let missing_resp = client
+        .post(format!("{base}/api/sessions/nonexistent-sess/timeline/export"))
+        .json(&json!({ "format": "webp" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Execute click + type_text and capture forced snapshots with highlight metadata
+    sess.execute_action(
+        DesktopAction::Click {
+            x: 320,
+            y: 180,
+            button: None,
+        },
+        ActionSource::Agent,
+    )
+    .await
+    .unwrap();
+    let _ = sess
+        .record_timeline_snapshot_with_highlight(
+            ActionSource::Agent,
+            "click",
+            "Click (320, 180)",
+            Some(versyxdesk_core::types::TimelineActionHighlight {
+                kind: "click".into(),
+                x: 320,
+                y: 180,
+                from_x: None,
+                from_y: None,
+            }),
+            true,
+        )
+        .await
+        .expect("forced click snapshot");
+
+    sess.execute_action(
+        DesktopAction::TypeText {
+            text: "classified-secret-pass".into(),
+            submit: Some(false),
+            newline_mode: None,
+            method: None,
+            restore_clipboard: None,
+        },
+        ActionSource::Agent,
+    )
+    .await
+    .unwrap();
+    let _ = sess
+        .record_timeline_snapshot(ActionSource::Agent, "type_text", "Type \"classified-secret-pass\"", true)
+        .await
+        .expect("forced type snapshot");
+
+    // Verify GET /api/sessions/{id}/timeline returns highlight + ffmpegAvailable
+    let tl_resp = client
+        .get(format!("{base}/api/sessions/{}/timeline", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tl_resp.status(), reqwest::StatusCode::OK);
+    let tl_val: Value = tl_resp.json().await.unwrap();
+    assert!(tl_val["frames"].as_array().unwrap().len() >= 2);
+    assert!(tl_val["ffmpegAvailable"].is_boolean());
+    assert!(
+        tl_val["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.get("highlight").is_some())
+    );
+
+    // Export Animated WebP
+    let webp_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({
+            "format": "webp",
+            "frameDelayMs": 600,
+            "includeHighlights": true,
+            "includeHud": true,
+            "maxWidth": 480
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(webp_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        webp_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/webp"
+    );
+    assert_eq!(
+        webp_resp
+            .headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    let webp_bytes = webp_resp.bytes().await.unwrap();
+    assert_eq!(&webp_bytes[0..4], b"RIFF");
+    assert_eq!(&webp_bytes[8..12], b"WEBP");
+
+    // Export Animated GIF
+    let gif_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({
+            "format": "gif",
+            "frameDelayMs": 600,
+            "maxWidth": 320
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gif_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        gif_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/gif"
+    );
+    let gif_bytes = gif_resp.bytes().await.unwrap();
+    assert!(gif_bytes.starts_with(b"GIF89a"));
+
+    // Export Redacted Markdown Audit Report
+    let md_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({
+            "format": "markdown",
+            "redactTextInputs": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(md_resp.status(), reqwest::StatusCode::OK);
+    let md_text = md_resp.text().await.unwrap();
+    assert!(md_text.contains("# VersyxDesk Session DVR Audit Report"));
+    assert!(md_text.contains("(320, 180)"));
+    assert!(!md_text.contains("classified-secret-pass"));
+    assert!(md_text.contains(r"\[redacted"));
+
+    // Bare empty-body POST without Content-Type defaults cleanly to Animated WebP
+    let bare_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        bare_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/webp"
+    );
+    let bare_bytes = bare_resp.bytes().await.unwrap();
+    assert_eq!(&bare_bytes[0..4], b"RIFF");
+    assert_eq!(&bare_bytes[8..12], b"WEBP");
+
+    // Invalid format enum must return 422 (never silently fall back to defaults)
+    let bad_enum_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({ "format": "avi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_enum_resp.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // Oversized body (> 4096 bytes) must be rejected with 413 Payload Too Large
+    let oversized_body = format!("{{\"format\":\"webp\",\"pad\":\"{}\"}}", "x".repeat(4200));
+    let oversized_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .header("content-type", "application/json")
+        .body(oversized_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        oversized_resp.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // Unicode case-insensitive regionName resolution on live DesktopSession
+    let _ = CONFIG_STORE.upsert_host_region(
+        &sess.host.id,
+        versyxdesk_core::types::SavedRegion {
+            name: "Über".into(),
+            description: Some("Unicode region test".into()),
+            x: 16,
+            y: 24,
+            width: 120,
+            height: 80,
+        },
+    );
+    let resolved_shot = sess
+        .capture_screenshot(false, None, None, Some("ÜBER"), None)
+        .await
+        .expect("Unicode case-folded regionName should resolve cleanly");
+    assert_eq!(resolved_shot.region.x, 16);
+    assert_eq!(resolved_shot.region.y, 24);
+    assert_eq!(resolved_shot.region.width, 120);
+    assert_eq!(resolved_shot.region.height, 80);
+    let _ = CONFIG_STORE.delete_host_region(&sess.host.id, "über");
+
+    // Optional MP4 export test if ffmpeg is installed locally
+    if is_ffmpeg_available() {
+        let mp4_resp = client
+            .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+            .json(&json!({
+                "format": "mp4",
+                "frameDelayMs": 500,
+                "maxWidth": 320
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mp4_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            mp4_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+            "video/mp4"
+        );
+        let mp4_bytes = mp4_resp.bytes().await.unwrap();
+        assert_eq!(&mp4_bytes[4..8], b"ftyp");
+    }
+
+    SESSION_MANAGER.delete_session(&sess.id);
+    handle.shutdown();
+}
+
+#[test]
+fn saved_region_upsert_uses_unicode_case_folding_matching_delete() {
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::{HostProtocol, SavedRegion};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-region-unicode-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    let host = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "Unicode Region Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.45".into(),
+        port: Some(4685),
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        width: Some(1920),
+        height: Some(1080),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+    });
+
+    let after_first = store
+        .upsert_host_region(
+            &host.id,
+            SavedRegion {
+                name: "Über".into(),
+                description: Some("Top panel".into()),
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 100,
+            },
+        )
+        .unwrap();
+    assert_eq!(after_first.len(), 1);
+
+    // Unicode case-only upsert updates in place instead of creating a duplicate entry
+    let after_second = store
+        .upsert_host_region(
+            &host.id,
+            SavedRegion {
+                name: "über".into(),
+                description: Some("Top panel".into()),
+                x: 15,
+                y: 25,
+                width: 320,
+                height: 110,
+            },
+        )
+        .unwrap();
+    assert_eq!(after_second.len(), 1);
+    assert_eq!(after_second[0].name, "über");
+    assert_eq!(after_second[0].x, 15);
+
+    // Delete matches case-insensitively across Unicode too
+    let after_del = store.delete_host_region(&host.id, "ÜBER").unwrap();
+    assert!(after_del.is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

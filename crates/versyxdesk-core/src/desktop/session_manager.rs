@@ -9,6 +9,7 @@ use crate::desktop::native_proto::{
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
+use crate::desktop::dvr_export::DvrExportSnapshot;
 use crate::desktop::framebuffer::{
     encode_rgba_as_jpeg, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png,
     render_screenshot_from_rgba,
@@ -34,7 +35,8 @@ use crate::types::{
     HostProtocol, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo,
     MonitorPreset, MouseButton, NewlineMode, ReconnectStatus, RecordedAction, RgbaFrame,
     ScreenRegion, SequenceStepStatus, SessionInfo, SessionStreamEvent, SessionTelemetry,
-    TimelineFrame, TransferredFileInfo, TypeMethod, VisualWaitMode, VisualWaitOptions,
+    TimelineActionHighlight, TimelineFrame, TransferredFileInfo, TypeMethod, VisualWaitMode,
+    VisualWaitOptions,
     VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -290,11 +292,64 @@ impl TransportHandle {
     }
 }
 
+fn extract_action_highlight(action: &DesktopAction) -> Option<TimelineActionHighlight> {
+    match action {
+        DesktopAction::Click { x, y, button } => {
+            let kind = match button {
+                Some(MouseButton::Right) => "right_click",
+                _ => "click",
+            };
+            Some(TimelineActionHighlight {
+                kind: kind.to_string(),
+                x: *x,
+                y: *y,
+                from_x: None,
+                from_y: None,
+            })
+        }
+        DesktopAction::DoubleClick { x, y } => Some(TimelineActionHighlight {
+            kind: "double_click".to_string(),
+            x: *x,
+            y: *y,
+            from_x: None,
+            from_y: None,
+        }),
+        DesktopAction::RightClick { x, y } => Some(TimelineActionHighlight {
+            kind: "right_click".to_string(),
+            x: *x,
+            y: *y,
+            from_x: None,
+            from_y: None,
+        }),
+        DesktopAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => Some(TimelineActionHighlight {
+            kind: "drag".to_string(),
+            x: *to_x,
+            y: *to_y,
+            from_x: Some(*from_x),
+            from_y: Some(*from_y),
+        }),
+        DesktopAction::Scroll { x, y, .. } => Some(TimelineActionHighlight {
+            kind: "scroll".to_string(),
+            x: *x,
+            y: *y,
+            from_x: None,
+            from_y: None,
+        }),
+        _ => None,
+    }
+}
+
 struct PendingTimelineJob {
     frame: Arc<RgbaFrame>,
     source: ActionSource,
     action_type: String,
     label: String,
+    highlight: Option<TimelineActionHighlight>,
 }
 
 /// Typed error returned by `DesktopSession::trigger_remote_host_update` so REST and UI callers
@@ -1087,6 +1142,19 @@ impl DesktopSession {
         self.state.lock().unwrap().timeline_frames.clone()
     }
 
+    pub fn dvr_export_snapshot(&self) -> DvrExportSnapshot {
+        let st = self.state.lock().unwrap();
+        DvrExportSnapshot {
+            session_id: self.id.clone(),
+            host_name: self.host.name.clone(),
+            protocol: self.host.protocol,
+            desktop_width: st.width.max(1),
+            desktop_height: st.height.max(1),
+            frames: st.timeline_frames.clone(),
+            actions: st.recorded_actions.clone(),
+        }
+    }
+
     pub fn set_control_mode(&self, mode: ControlMode) {
         self.control_mode_atomic
             .store(control_mode_to_u8(mode), Ordering::Relaxed);
@@ -1264,15 +1332,25 @@ impl DesktopSession {
                     continue;
                 };
                 let frame_rgba = job.frame;
+                let desk_w = frame_rgba.width;
+                let desk_h = frame_rgba.height;
                 let jpeg_res = tokio::task::spawn_blocking(move || {
-                    encode_rgba_as_jpeg_thumbnail(&frame_rgba, 440, 68)
+                    encode_rgba_as_jpeg_thumbnail(&frame_rgba, 640, 76)
                 })
                 .await;
                 if sess.disposed.load(Ordering::Acquire) {
                     break;
                 }
                 if let Ok(Ok(jpeg)) = jpeg_res {
-                    sess.push_timeline_frame(job.source, &job.action_type, &job.label, jpeg);
+                    sess.push_timeline_frame(
+                        job.source,
+                        &job.action_type,
+                        &job.label,
+                        jpeg,
+                        desk_w,
+                        desk_h,
+                        job.highlight,
+                    );
                 }
             }
         });
@@ -2384,7 +2462,8 @@ impl DesktopSession {
             .get_host(&self.host.id)
             .unwrap_or_else(|| self.host.clone());
         let saved = latest_host.saved_regions.unwrap_or_default();
-        if let Some(m) = saved.iter().find(|r| r.name.eq_ignore_ascii_case(name)) {
+        let target_lower = name.to_lowercase();
+        if let Some(m) = saved.iter().find(|r| r.name.to_lowercase() == target_lower) {
             return Ok(Some(ScreenRegion {
                 x: m.x,
                 y: m.y,
@@ -3647,8 +3726,15 @@ impl DesktopSession {
                     .ok()
                     .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from))
                     .unwrap_or_else(|| "action".into());
+                let highlight = extract_action_highlight(&action);
                 let _ = self
-                    .record_timeline_snapshot(source, &action_type, &label, false)
+                    .record_timeline_snapshot_with_highlight(
+                        source,
+                        &action_type,
+                        &label,
+                        highlight,
+                        false,
+                    )
                     .await;
             }
         }
@@ -3798,12 +3884,16 @@ impl DesktopSession {
 
     // ==================== Session DVR / Visual Timeline ====================
 
+    #[allow(clippy::too_many_arguments)]
     fn push_timeline_frame(
         &self,
         source: ActionSource,
         action_type: &str,
         label: &str,
         jpeg: Vec<u8>,
+        desktop_width: u32,
+        desktop_height: u32,
+        highlight: Option<TimelineActionHighlight>,
     ) -> TimelineFrame {
         let frame = TimelineFrame {
             id: format!("dvr-{}", random_hex(4)),
@@ -3812,6 +3902,9 @@ impl DesktopSession {
             action_type: action_type.to_string(),
             label: label.to_string(),
             thumbnail_data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
+            desktop_width: (desktop_width > 0).then_some(desktop_width),
+            desktop_height: (desktop_height > 0).then_some(desktop_height),
+            highlight,
         };
 
         {
@@ -3836,6 +3929,18 @@ impl DesktopSession {
         source: ActionSource,
         action_type: &str,
         label: &str,
+        force: bool,
+    ) -> Option<TimelineFrame> {
+        self.record_timeline_snapshot_with_highlight(source, action_type, label, None, force)
+            .await
+    }
+
+    pub async fn record_timeline_snapshot_with_highlight(
+        &self,
+        source: ActionSource,
+        action_type: &str,
+        label: &str,
+        highlight: Option<TimelineActionHighlight>,
         force: bool,
     ) -> Option<TimelineFrame> {
         if self.disposed.load(Ordering::Acquire) {
@@ -3863,19 +3968,30 @@ impl DesktopSession {
                 source,
                 action_type: action_type.to_string(),
                 label: label.to_string(),
+                highlight,
             });
             self.timeline_notify.notify_one();
             return None;
         }
 
         let frame_rgba = self.capture_raw_rgba().await.ok()?;
+        let desk_w = frame_rgba.width;
+        let desk_h = frame_rgba.height;
         let jpeg = tokio::task::spawn_blocking(move || {
-            encode_rgba_as_jpeg_thumbnail(&frame_rgba, 440, 68)
+            encode_rgba_as_jpeg_thumbnail(&frame_rgba, 640, 76)
         })
         .await
         .ok()?
         .ok()?;
-        Some(self.push_timeline_frame(source, action_type, label, jpeg))
+        Some(self.push_timeline_frame(
+            source,
+            action_type,
+            label,
+            jpeg,
+            desk_w,
+            desk_h,
+            highlight,
+        ))
     }
 
     pub fn clear_timeline(&self) {

@@ -24,7 +24,9 @@ pub fn render_sidebar(
         SidebarTab::Agent => {
             agent_tab::render_agent_tab(wb, active_info, window, cx).into_any_element()
         }
-        SidebarTab::Dvr => dvr_tab::render_dvr_tab(wb, window, cx).into_any_element(),
+        SidebarTab::Dvr => {
+            dvr_tab::render_dvr_tab(wb, active_info, window, cx).into_any_element()
+        }
         SidebarTab::Controls => {
             controls_tab::render_controls_tab(wb, active_info, window, cx).into_any_element()
         }
@@ -136,6 +138,9 @@ fn sidebar_tab_btn(
             this.sidebar_tab = tab;
             this.anthropic_model_dropdown_open = false;
             this.openai_model_dropdown_open = false;
+            if tab != SidebarTab::Controls {
+                this.hovered_overlay = None;
+            }
             cx.notify();
         }))
         .child(

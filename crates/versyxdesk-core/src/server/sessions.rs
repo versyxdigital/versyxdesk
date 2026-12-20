@@ -1,17 +1,27 @@
+use crate::desktop::dvr_export::{
+    DvrExportError, export_dvr_replay, is_ffmpeg_available,
+};
 use crate::desktop::session_manager::{SESSION_MANAGER, TriggerHostUpdateError};
 use crate::types::{
-    ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, McpApprovalMode,
-    MonitorPreset, OcrFallbackMode, ScreenRegion, UiInspectOptions, UiInspectScope,
-    VisualWaitOptions,
+    ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, DvrExportFormat,
+    DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, ScreenRegion,
+    UiInspectOptions, UiInspectScope, VisualWaitOptions,
 };
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
-use axum::http::{StatusCode, header};
-use axum::response::IntoResponse;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+fn dvr_export_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(1)))
+}
 
 pub fn router() -> Router<()> {
     Router::new()
@@ -59,6 +69,10 @@ pub fn router() -> Router<()> {
         .route(
             "/api/sessions/{id}/timeline/snapshot",
             post(force_timeline_snapshot),
+        )
+        .route(
+            "/api/sessions/{id}/timeline/export",
+            post(export_timeline).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/sessions/{id}/files", get(list_files))
         .route(
@@ -705,9 +719,15 @@ async fn list_timeline(Path(id): Path<String>) -> impl IntoResponse {
             Json(json!({ "error": format!("Session not found: {id}") })),
         );
     };
+    let ffmpeg_available = tokio::task::spawn_blocking(is_ffmpeg_available)
+        .await
+        .unwrap_or(false);
     (
         StatusCode::OK,
-        Json(json!({ "frames": sess.timeline_frames() })),
+        Json(json!({
+            "frames": sess.timeline_frames(),
+            "ffmpegAvailable": ffmpeg_available,
+        })),
     )
 }
 
@@ -733,6 +753,114 @@ async fn force_timeline_snapshot(Path(id): Path<String>) -> impl IntoResponse {
         .record_timeline_snapshot(ActionSource::Api, "snapshot", "Manual Snapshot", true)
         .await;
     (StatusCode::OK, Json(json!({ "frame": frame })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportTimelineBody {
+    format: Option<DvrExportFormat>,
+    frame_delay_ms: Option<u32>,
+    include_highlights: Option<bool>,
+    include_hud: Option<bool>,
+    redact_text_inputs: Option<bool>,
+    max_width: Option<u32>,
+}
+
+async fn export_timeline(
+    Path(id): Path<String>,
+    body: Option<Json<ExportTimelineBody>>,
+) -> Response {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+
+    let Ok(permit) = dvr_export_semaphore().clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "A DVR replay export is already in progress; try again shortly." })),
+        )
+            .into_response();
+    };
+
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let defaults = DvrExportOptions::default();
+    let options = DvrExportOptions {
+        format: req.format.unwrap_or(defaults.format),
+        frame_delay_ms: req.frame_delay_ms.unwrap_or(defaults.frame_delay_ms),
+        include_highlights: req.include_highlights.unwrap_or(defaults.include_highlights),
+        include_hud: req.include_hud.unwrap_or(defaults.include_hud),
+        redact_text_inputs: req.redact_text_inputs.unwrap_or(defaults.redact_text_inputs),
+        max_width: req.max_width.unwrap_or(defaults.max_width),
+    };
+
+    let snapshot = sess.dvr_export_snapshot();
+    // Move `permit` into the blocking task so an HTTP client disconnect never releases the
+    // single-flight concurrency cap while rendering or ffmpeg is still running.
+    let export_res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        export_dvr_replay(&snapshot, options, None)
+    })
+    .await
+    .map_err(|e| DvrExportError::EncodeFailed(format!("Export worker failed: {e}")))
+    .and_then(|r| r);
+
+    match export_res {
+        Ok(artifact) => {
+            let mut resp = Response::new(axum::body::Body::from(artifact.bytes));
+            *resp.status_mut() = StatusCode::OK;
+            let headers = resp.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(artifact.format.content_type()),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            if let Ok(cd) = HeaderValue::from_str(&format!(
+                "attachment; filename=\"{}\"",
+                artifact.suggested_filename
+            )) {
+                headers.insert(header::CONTENT_DISPOSITION, cd);
+            }
+            if let Ok(fc) = HeaderValue::from_str(&artifact.frame_count.to_string()) {
+                headers.insert("x-dvr-frame-count", fc);
+            }
+            if let Ok(dims) = HeaderValue::from_str(&format!("{}x{}", artifact.width, artifact.height))
+            {
+                headers.insert("x-dvr-dimensions", dims);
+            }
+            resp
+        }
+        Err(DvrExportError::EmptyTimeline) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": DvrExportError::EmptyTimeline.to_string() })),
+        )
+            .into_response(),
+        Err(DvrExportError::InvalidOptions(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(DvrExportError::FfmpegUnavailable(msg)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_files(Path(id): Path<String>) -> impl IntoResponse {
@@ -920,5 +1048,29 @@ async fn download_file(
             Json(json!({ "error": format!("Failed reading file: {e}") })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn export_timeline_returns_429_when_single_flight_permit_is_held() {
+        let sess = SESSION_MANAGER
+            .create_session("sandbox-win11", Some(320), Some(180))
+            .expect("create sandbox session for 429 test");
+
+        let held = dvr_export_semaphore()
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("acquire export semaphore");
+
+        let resp = export_timeline(Path(sess.id.clone()), None).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        drop(held);
+        SESSION_MANAGER.delete_session(&sess.id);
     }
 }

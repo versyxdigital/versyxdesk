@@ -22,7 +22,7 @@ VersyxDesk follows Versyx Digital's monochrome dark desktop aesthetic (**"Light 
 | Active selected segment | `#1E1E1E` | `bg_tab_active()` |
 | Hairline borders | `#1B1B1B` / `#2F2F2F` | Soft & primary chrome separators |
 | Primary / secondary / supporting text | `#ECECEC` / `#BDBDBD` / `#9A9A9A` | High-contrast monochrome hierarchy |
-| Functional accents (sparingly) | Emerald `#4ADE80` · Muted Amber `#D9A85C` | Connected/Auto/Live status · Guardrails/CAD/Co-Pilot |
+| Functional accents (sparingly) | Emerald `#4ADE80` · Sky `#38BDF8` · Muted Amber `#D9A85C` | Connected/Auto/Live status · Saved Regions & DVR click badges · Protected Zones/Guardrails/CAD/Co-Pilot |
 
 ### Typography (`Geist` & `Geist Mono`, Bundled in Binary)
 

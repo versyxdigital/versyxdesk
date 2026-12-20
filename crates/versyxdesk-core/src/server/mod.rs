@@ -56,7 +56,12 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
             is_allowed_browser_origin(origin)
         }))
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            header::HeaderName::from_static("x-dvr-frame-count"),
+            header::HeaderName::from_static("x-dvr-dimensions"),
+        ]);
 
     app.layer(axum::middleware::from_fn(security_guard_middleware))
         .layer(cors)

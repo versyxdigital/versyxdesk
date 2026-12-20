@@ -1,21 +1,21 @@
 use crate::assets::VersyxIcon;
-use crate::state::VersyxDeskWorkbench;
+use crate::state::{OverlayHighlightTarget, VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
 use versyxdesk_core::desktop::native_proto::{
     HostInstallMode, HostUpdatePhase, HostUpdateStatusPayload,
 };
-use versyxdesk_core::store::config::CONFIG_STORE;
 use versyxdesk_core::types::{HostProtocol, SessionInfo};
 use versyxdesk_core::updater::SemVer;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    relative, rgba,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
@@ -933,7 +933,121 @@ pub fn render_controls_tab(
                 .child(
                     section_card(
                         "Named Regions",
-                        None,
+                        Some(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("ctrl-toggle-overlays")
+                                        .px(px(6.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if wb.show_overlays {
+                                            theme::sky_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if wb.show_overlays {
+                                            theme::sky_200()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if wb.show_overlays {
+                                                s.bg(theme::sky_bg_hover())
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "Toggle saved region & protected zone overlays",
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_overlays(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if wb.show_overlays {
+                                                IconName::Eye
+                                            } else {
+                                                IconName::EyeOff
+                                            })
+                                            .size(px(11.))
+                                            .text_color(if wb.show_overlays {
+                                                theme::sky_300()
+                                            } else {
+                                                theme::text_muted()
+                                            }),
+                                        )
+                                        .child("Overlays"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctrl-draw-region")
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if has_session {
+                                            theme::sky_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if has_session {
+                                            theme::sky_200()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if has_session {
+                                                s.bg(theme::sky_bg_hover())
+                                            } else {
+                                                s
+                                            }
+                                        })
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Drag a Saved Region directly on desktop")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_viewport_draw(
+                                                ViewportDrawTarget::SavedRegion {
+                                                    editing_name: None,
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Frame)
+                                                .size(px(11.))
+                                                .text_color(if has_session {
+                                                    theme::sky_300()
+                                                } else {
+                                                    theme::text_dim()
+                                                }),
+                                        )
+                                        .child("Draw"),
+                                )
+                                .into_any_element(),
+                        ),
                         div()
                             .flex()
                             .flex_col()
@@ -976,19 +1090,53 @@ pub fn render_controls_tab(
                             )
                             .children(saved_regions.iter().enumerate().map(|(ix, reg)| {
                                 let rname = reg.name.clone();
+                                let rname_edit = reg.name.clone();
+                                let rname_hover = reg.name.clone();
                                 let rname_del = reg.name.clone();
                                 let copy_tag = format!("reg:{ix}");
                                 let is_copied = wb.is_copied(&copy_tag);
+                                let reg_lower = reg.name.to_lowercase();
+                                let is_highlighted = wb.hovered_overlay.as_ref().is_some_and(|h| {
+                                    matches!(h, OverlayHighlightTarget::Region(n) if n.to_lowercase() == reg_lower)
+                                }) || wb.viewport_draw.as_ref().is_some_and(|d| {
+                                    matches!(
+                                        &d.target,
+                                        ViewportDrawTarget::SavedRegion {
+                                            editing_name: Some(n)
+                                        } if n.to_lowercase() == reg_lower
+                                    )
+                                });
                                 let coords = format!("{}×{} @ ({}, {})", reg.width, reg.height, reg.x, reg.y);
                                 div()
+                                    .id(("reg-row", ix))
                                     .px(px(8.))
                                     .py(px(5.))
                                     .rounded(px(theme::RADIUS_SM))
                                     .bg(theme::bg_input())
+                                    .border_1()
+                                    .border_color(if is_highlighted {
+                                        theme::sky_border()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            this.set_hovered_overlay(
+                                                Some(OverlayHighlightTarget::Region(
+                                                    rname_hover.clone(),
+                                                )),
+                                                cx,
+                                            );
+                                        } else if this.hovered_overlay.as_ref().is_some_and(|h| {
+                                            matches!(h, OverlayHighlightTarget::Region(n) if n.to_lowercase() == rname_hover.to_lowercase())
+                                        }) {
+                                            this.set_hovered_overlay(None, cx);
+                                        }
+                                    }))
                                     .child(
                                         div()
                                             .flex_1()
@@ -997,14 +1145,20 @@ pub fn render_controls_tab(
                                             .min_w_0()
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .truncate()
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(theme::TEXT_XS))
-                                                    .text_color(theme::text_primary())
+                                                    .text_color(if is_highlighted {
+                                                        theme::sky_200()
+                                                    } else {
+                                                        theme::text_primary()
+                                                    })
                                                     .child(reg.name.clone()),
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .truncate()
                                                     .font_family(theme::MONO_FONT)
                                                     .text_size(px(theme::TEXT_2XS))
@@ -1018,6 +1172,38 @@ pub fn render_controls_tab(
                                             .flex()
                                             .items_center()
                                             .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(("reg-edit", ix))
+                                                    .p(px(4.))
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::sky_bg()))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Redraw or rename on desktop",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.start_viewport_draw(
+                                                                ViewportDrawTarget::SavedRegion {
+                                                                    editing_name: Some(
+                                                                        rname_edit.clone(),
+                                                                    ),
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        Icon::new(IconName::Frame)
+                                                            .size(px(11.))
+                                                            .text_color(theme::sky_300()),
+                                                    ),
+                                            )
                                             .child(
                                                 div()
                                                     .id(("reg-copy", ix))
@@ -1050,13 +1236,7 @@ pub fn render_controls_tab(
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(theme::rose_bg()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(ref s) = this.active_session {
-                                                            let _ = CONFIG_STORE.delete_host_region(
-                                                                &s.host.id,
-                                                                &rname_del,
-                                                            );
-                                                            this.refresh_all_snapshots(cx);
-                                                        }
+                                                        this.delete_saved_region(&rname_del, cx);
                                                     }))
                                                     .child(
                                                         Icon::new(IconName::Close)
@@ -1224,11 +1404,72 @@ pub fn render_controls_tab(
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_2XS))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::amber_300())
-                                        .child("PROTECTED NO-CLICK ZONES"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::amber_300())
+                                                .child("PROTECTED NO-CLICK ZONES"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ctrl-draw-zone")
+                                                .flex_none()
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if has_session {
+                                                    theme::amber_bg()
+                                                } else {
+                                                    theme::bg_pill()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if has_session {
+                                                    theme::amber_200()
+                                                } else {
+                                                    theme::text_dim()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if has_session {
+                                                        s.bg(rgba(0xf59e0b36))
+                                                    } else {
+                                                        s
+                                                    }
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(
+                                                        "Drag a Protected No-Click Zone directly on desktop",
+                                                    )
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.start_viewport_draw(
+                                                        ViewportDrawTarget::new_protected_zone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Frame)
+                                                        .size(px(11.))
+                                                        .text_color(if has_session {
+                                                            theme::amber_300()
+                                                        } else {
+                                                            theme::text_dim()
+                                                        }),
+                                                )
+                                                .child("Draw"),
+                                        ),
                                 )
                                 .child(theme::styled_input(&wb.control_inputs.zone_name))
                                 .child(
@@ -1264,15 +1505,53 @@ pub fn render_controls_tab(
                                 )
                                 .children(guardrails.protected_zones.iter().enumerate().map(
                                     |(ix, z)| {
+                                        let is_highlighted = wb.hovered_overlay
+                                            == Some(OverlayHighlightTarget::ProtectedZone(ix))
+                                            || wb.viewport_draw.as_ref().is_some_and(|d| {
+                                                matches!(
+                                                    d.target,
+                                                    ViewportDrawTarget::ProtectedZone {
+                                                        editing_index: Some(edit_ix),
+                                                        ..
+                                                    } if edit_ix == ix
+                                                )
+                                            });
                                         div()
+                                            .id(("zone-row", ix))
                                             .px(px(8.))
                                             .py(px(5.))
                                             .rounded(px(theme::RADIUS_SM))
                                             .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(if is_highlighted {
+                                                theme::amber_border_strong()
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .gap_2()
+                                            .on_hover(cx.listener(
+                                                move |this, hovered: &bool, _, cx| {
+                                                    if *hovered {
+                                                        this.set_hovered_overlay(
+                                                            Some(OverlayHighlightTarget::ProtectedZone(
+                                                                ix,
+                                                            )),
+                                                            cx,
+                                                        );
+                                                    } else if this.hovered_overlay
+                                                        == Some(
+                                                            OverlayHighlightTarget::ProtectedZone(
+                                                                ix,
+                                                            ),
+                                                        )
+                                                    {
+                                                        this.set_hovered_overlay(None, cx);
+                                                    }
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -1288,19 +1567,57 @@ pub fn render_controls_tab(
                                             )
                                             .child(
                                                 div()
-                                                    .id(("zone-del", ix))
                                                     .flex_none()
-                                                    .p(px(3.))
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::rose_bg()))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.remove_protected_zone(ix, cx);
-                                                    }))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
                                                     .child(
-                                                        Icon::new(IconName::Close)
-                                                            .size(px(11.))
-                                                            .text_color(theme::rose_300()),
+                                                        div()
+                                                            .id(("zone-edit", ix))
+                                                            .p(px(3.))
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme::amber_bg()))
+                                                            .tooltip(|window, cx| {
+                                                                Tooltip::new(
+                                                                    "Redraw or rename on desktop",
+                                                                )
+                                                                .build(window, cx)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.start_viewport_draw(
+                                                                        ViewportDrawTarget::edit_protected_zone(ix),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::Frame)
+                                                                    .size(px(11.))
+                                                                    .text_color(theme::amber_300()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("zone-del", ix))
+                                                            .p(px(3.))
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme::rose_bg()))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.remove_protected_zone(
+                                                                        ix, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::Close)
+                                                                    .size(px(11.))
+                                                                    .text_color(theme::rose_300()),
+                                                            ),
                                                     ),
                                             )
                                     },

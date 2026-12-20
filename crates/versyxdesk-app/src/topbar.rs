@@ -1,7 +1,7 @@
 use crate::assets::VersyxIcon;
 use crate::color_picker::{self, GridColorDrag};
-use crate::state::{UpdateUiState, VersyxDeskWorkbench};
-use crate::theme::{self, ScaleMode};
+use crate::state::{UpdateUiState, VersyxDeskWorkbench, ViewportDrawTarget};
+use crate::theme::{self, ScaleMode, SidebarTab};
 use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -329,12 +329,12 @@ fn telemetry_resource_bar(
         )
 }
 
-fn toolbar_sep() -> impl IntoElement {
+fn toolbar_sep(ultra_tight: bool) -> impl IntoElement {
     div()
         .flex_none()
         .w(px(1.))
         .h(px(14.))
-        .mx(px(4.))
+        .mx(px(if ultra_tight { 2. } else { 4. }))
         .bg(theme::toolbar_divider())
 }
 
@@ -353,10 +353,10 @@ pub fn render_topbar(
     let is_maximized = window.is_maximized();
     let is_fullscreen = window.is_fullscreen();
     let vp_w = window.viewport_size().width;
-    let ultra_tight_bar = vp_w < px(1180.);
-    let tight_bar = vp_w < px(1360.);
-    let medium_bar = vp_w < px(1480.);
-    let compact_bar = vp_w < px(1660.);
+    let ultra_tight_bar = vp_w < px(1200.);
+    let tight_bar = vp_w < px(1480.);
+    let medium_bar = vp_w < px(1600.);
+    let compact_bar = vp_w < px(1760.);
     let telemetry_density = if ultra_tight_bar {
         TelemetryStripDensity::Minimal
     } else if tight_bar || medium_bar {
@@ -411,7 +411,7 @@ pub fn render_topbar(
                         }))
                         .child(theme::render_versyx_mark(21.)),
                 )
-                .child(toolbar_sep())
+                .child(toolbar_sep(ultra_tight_bar))
                 // Borderless Host / Session Picker
                 .child(
                     div()
@@ -443,8 +443,8 @@ pub fn render_topbar(
                             this.host_switcher_open = next;
                             if next {
                                 this.release_held_modifiers(cx);
-                            } else if this.active_session.is_some() {
-                                window.focus(&this.viewport_focus);
+                            } else {
+                                this.restore_viewport_focus_if_unblocked(window);
                             }
                             cx.notify();
                         }))
@@ -461,7 +461,7 @@ pub fn render_topbar(
                             div()
                                 .min_w_0()
                                 .max_w(px(if ultra_tight_bar {
-                                    72.
+                                    108.
                                 } else if tight_bar {
                                     132.
                                 } else if medium_bar {
@@ -494,7 +494,7 @@ pub fn render_topbar(
                 )
                 // Flat metadata telemetry (no boxed pill!)
                 .when(!compact_bar || active_info.is_none(), |left| {
-                    left.child(toolbar_sep()).child(if let Some(info) = active_info {
+                    left.child(toolbar_sep(ultra_tight_bar)).child(if let Some(info) = active_info {
                         let proto = match info.protocol {
                             HostProtocol::Native => "Native",
                             HostProtocol::Sandbox => "Sandbox",
@@ -551,7 +551,7 @@ pub fn render_topbar(
                             _ => theme::text_muted(),
                         }
                     };
-                    left.child(toolbar_sep()).child(
+                    left.child(toolbar_sep(ultra_tight_bar)).child(
                         div()
                             .id("tb-telemetry")
                             .flex_none()
@@ -584,8 +584,8 @@ pub fn render_topbar(
                                 this.telemetry_popover_open = next;
                                 if next {
                                     this.release_held_modifiers(cx);
-                                } else if this.active_session.is_some() {
-                                    window.focus(&this.viewport_focus);
+                                } else {
+                                    this.restore_viewport_focus_if_unblocked(window);
                                 }
                                 cx.notify();
                             }))
@@ -625,6 +625,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::bg_selected(),
                             theme::text_white(),
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ),
@@ -635,6 +636,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::amber_bg(),
                             theme::amber_300(),
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ),
@@ -645,6 +647,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::signal_live_bg(),
                             theme::signal_live_text(),
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ),
@@ -655,6 +658,7 @@ pub fn render_topbar(
                             current_mode,
                             theme::bg_selected(),
                             theme::text_white(),
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ),
@@ -689,6 +693,7 @@ pub fn render_topbar(
                             theme::text_white(),
                             theme::bg_hover(),
                             &["win"],
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ))
@@ -699,6 +704,7 @@ pub fn render_topbar(
                             theme::text_white(),
                             theme::bg_hover(),
                             &["win", "r"],
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ))
@@ -709,11 +715,12 @@ pub fn render_topbar(
                             theme::amber_300(),
                             theme::amber_hover_bg(),
                             &["ctrl", "alt", "delete"],
+                            ultra_tight_bar,
                             tight_bar,
                             cx,
                         ))
-                        .child(toolbar_sep())
-                        // Group 2: Clip  Grid ▾  [🔊 • | ▾]
+                        .child(toolbar_sep(ultra_tight_bar))
+                        // Group 2: Clip  Grid ▾  Zones ▾  [🔊 • | ▾]
                         .child(
                             div()
                                 .id("tb-clipboard")
@@ -722,7 +729,13 @@ pub fn render_topbar(
                                 .items_center()
                                 .justify_center()
                                 .gap(px(5.))
-                                .px(px(if tight_bar { 6. } else { 7. }))
+                                .px(px(if ultra_tight_bar {
+                                    4.5
+                                } else if tight_bar {
+                                    6.
+                                } else {
+                                    7.
+                                }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if wb.clipboard_popover_open {
                                     theme::bg_selected()
@@ -762,8 +775,8 @@ pub fn render_topbar(
                                                 st.focus(window, cx);
                                             });
                                         }
-                                    } else if this.active_session.is_some() {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -788,7 +801,13 @@ pub fn render_topbar(
                                 .items_center()
                                 .justify_center()
                                 .gap(px(if tight_bar { 3. } else { 5. }))
-                                .px(px(if tight_bar { 6. } else { 7. }))
+                                .px(px(if ultra_tight_bar {
+                                    4.5
+                                } else if tight_bar {
+                                    6.
+                                } else {
+                                    7.
+                                }))
                                 .rounded(px(theme::RADIUS_SM))
                                 .bg(if active_btn {
                                     theme::bg_selected()
@@ -823,8 +842,8 @@ pub fn render_topbar(
                                     if next {
                                         this.release_held_modifiers(cx);
                                         this.sync_grid_color_inputs(true, true, window, cx);
-                                    } else if this.active_session.is_some() {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -848,11 +867,120 @@ pub fn render_topbar(
                                         .into_any_element()
                                 })
                                 .when(!tight_bar, |btn| btn.child("Grid"))
-                                .child(
-                                    Icon::new(IconName::ChevronDown)
-                                        .size(px(11.))
-                                        .text_color(theme::text_dim()),
-                                )
+                                .when(!ultra_tight_bar, |btn| {
+                                    btn.child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.))
+                                            .text_color(theme::text_dim()),
+                                    )
+                                })
+                        })
+                        .child({
+                            let total_zones = wb.active_host_regions.len()
+                                + wb.active_host_guardrails.protected_zones.len();
+                            let drawing_zone = wb
+                                .viewport_draw
+                                .as_ref()
+                                .is_some_and(|d| d.target.is_protected_zone());
+                            let active_btn = wb.show_overlays
+                                || wb.zones_popover_open
+                                || wb.viewport_draw.is_some();
+                            let dot_color = if drawing_zone {
+                                theme::amber_400()
+                            } else {
+                                theme::sky_400()
+                            };
+                            div()
+                                .id("tb-zones")
+                                .h(px(CTRL_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(if tight_bar { 3. } else { 5. }))
+                                .px(px(if ultra_tight_bar {
+                                    4.5
+                                } else if tight_bar {
+                                    6.
+                                } else {
+                                    7.
+                                }))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if active_btn {
+                                    theme::bg_selected()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if active_btn {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if active_btn {
+                                        s
+                                    } else {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    }
+                                })
+                                .when(tight_bar, |btn| {
+                                    btn.tooltip(|window, cx| {
+                                        Tooltip::new("Saved regions & protected zone overlays")
+                                            .build(window, cx)
+                                    })
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = !this.zones_popover_open;
+                                    this.close_topbar_popovers();
+                                    this.zones_popover_open = next;
+                                    if next {
+                                        this.refresh_active_host_cache();
+                                        this.release_held_modifiers(cx);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if wb.show_overlays || wb.viewport_draw.is_some() {
+                                    div()
+                                        .flex_none()
+                                        .size(px(7.5))
+                                        .rounded_full()
+                                        .bg(dot_color)
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(VersyxIcon::ScanSearch)
+                                        .size(px(12.5))
+                                        .text_color(if wb.zones_popover_open {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .into_any_element()
+                                })
+                                .when(!tight_bar, |btn| btn.child("Zones"))
+                                .when(total_zones > 0 && !tight_bar, |btn| {
+                                    btn.child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(if active_btn {
+                                                theme::sky_300()
+                                            } else {
+                                                theme::text_dim()
+                                            })
+                                            .child(total_zones.to_string()),
+                                    )
+                                })
+                                .when(!ultra_tight_bar, |btn| {
+                                    btn.child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.))
+                                            .text_color(theme::text_dim()),
+                                    )
+                                })
                         })
                         // Native Remote System Audio split control ([🔊 • | ▾])
                         .when(
@@ -927,8 +1055,10 @@ pub fn render_topbar(
                                                         this.audio_popover_open = next;
                                                         if next {
                                                             this.release_held_modifiers(cx);
-                                                        } else if this.active_session.is_some() {
-                                                            window.focus(&this.viewport_focus);
+                                                        } else {
+                                                            this.restore_viewport_focus_if_unblocked(
+                                                                window,
+                                                            );
                                                         }
                                                         cx.notify();
                                                     } else {
@@ -943,8 +1073,10 @@ pub fn render_topbar(
                                                         this.audio_popover_open = next;
                                                         if next {
                                                             this.release_held_modifiers(cx);
-                                                        } else if this.active_session.is_some() {
-                                                            window.focus(&this.viewport_focus);
+                                                        } else {
+                                                            this.restore_viewport_focus_if_unblocked(
+                                                                window,
+                                                            );
                                                         }
                                                         cx.notify();
                                                     }),
@@ -1007,8 +1139,10 @@ pub fn render_topbar(
                                                     this.audio_popover_open = next;
                                                     if next {
                                                         this.release_held_modifiers(cx);
-                                                    } else if this.active_session.is_some() {
-                                                        window.focus(&this.viewport_focus);
+                                                    } else {
+                                                        this.restore_viewport_focus_if_unblocked(
+                                                            window,
+                                                        );
                                                     }
                                                     cx.notify();
                                                 }))
@@ -1021,20 +1155,21 @@ pub fn render_topbar(
                                 )
                             },
                         )
-                        .child(toolbar_sep())
+                        .child(toolbar_sep(ultra_tight_bar))
                         // Group 3: Fit  Fill  1:1 (sentence case, fill reserved for selected!)
                         .child(
                             div()
                                 .h(px(CTRL_HEIGHT))
                                 .flex()
                                 .items_center()
-                                .gap(px(2.))
+                                .gap(px(if ultra_tight_bar { 1. } else { 2. }))
                                 .children([
                                     scale_mode_item(
                                         0,
                                         "Fit",
                                         ScaleMode::Fit,
                                         wb.scale_mode,
+                                        ultra_tight_bar,
                                         tight_bar,
                                         cx,
                                     ),
@@ -1043,6 +1178,7 @@ pub fn render_topbar(
                                         "Fill",
                                         ScaleMode::Fill,
                                         wb.scale_mode,
+                                        ultra_tight_bar,
                                         tight_bar,
                                         cx,
                                     ),
@@ -1051,12 +1187,13 @@ pub fn render_topbar(
                                         "1:1",
                                         ScaleMode::Native,
                                         wb.scale_mode,
+                                        ultra_tight_bar,
                                         tight_bar,
                                         cx,
                                     ),
                                 ]),
                         )
-                        .child(toolbar_sep())
+                        .child(toolbar_sep(ultra_tight_bar))
                         // Group 4: Display ▾  PNG  ↗
                         .child(
                             div()
@@ -1108,8 +1245,8 @@ pub fn render_topbar(
                                                 st.set_value(h.to_string(), window, cx)
                                             });
                                         }
-                                    } else if this.active_session.is_some() {
-                                        window.focus(&this.viewport_focus);
+                                    } else {
+                                        this.restore_viewport_focus_if_unblocked(window);
                                     }
                                     cx.notify();
                                 }))
@@ -1174,7 +1311,7 @@ pub fn render_topbar(
                                 }))
                                 .child(Icon::new(IconName::Maximize).size(px(12.5))),
                         )
-                        .child(toolbar_sep())
+                        .child(toolbar_sep(ultra_tight_bar))
                 })
                 // Group 5: AI Sidebar Toggle (icon-only, flat, transparent at rest)
                 .child({
@@ -1203,6 +1340,9 @@ pub fn render_topbar(
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_sidebar = !this.show_sidebar;
+                            if !this.show_sidebar {
+                                this.hovered_overlay = None;
+                            }
                             cx.notify();
                         }))
                         .child(Icon::new(IconName::Bot).size(px(13.5)))
@@ -1243,8 +1383,8 @@ pub fn render_topbar(
                             this.help_popover_open = next;
                             if next {
                                 this.release_held_modifiers(cx);
-                            } else if this.active_session.is_some() && !this.has_active_overlay() {
-                                window.focus(&this.viewport_focus);
+                            } else {
+                                this.restore_viewport_focus_if_unblocked(window);
                             }
                             cx.notify();
                         }))
@@ -1288,7 +1428,7 @@ pub fn render_topbar(
                     .h_full()
                     .flex()
                     .items_center()
-                    .child(toolbar_sep())
+                    .child(toolbar_sep(ultra_tight_bar))
                     .child(window_caption_btn(
                         "win-minimize",
                         IconName::WindowMinimize,
@@ -1357,6 +1497,7 @@ fn control_mode_item(
     current: ControlMode,
     active_bg: gpui::Hsla,
     active_text: gpui::Hsla,
+    ultra_tight: bool,
     tight: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
@@ -1364,7 +1505,13 @@ fn control_mode_item(
     div()
         .id(("tb-mode", ix))
         .h_full()
-        .px(px(if tight { 6. } else { 8. }))
+        .px(px(if ultra_tight {
+            4.5
+        } else if tight {
+            6.
+        } else {
+            8.
+        }))
         .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
@@ -1403,6 +1550,7 @@ fn scale_mode_item(
     label: &'static str,
     mode: ScaleMode,
     current: ScaleMode,
+    ultra_tight: bool,
     tight: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
@@ -1410,7 +1558,13 @@ fn scale_mode_item(
     div()
         .id(("tb-scale-opt", ix))
         .h_full()
-        .px(px(if tight { 6. } else { 8. }))
+        .px(px(if ultra_tight {
+            4.5
+        } else if tight {
+            6.
+        } else {
+            8.
+        }))
         .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
@@ -1450,13 +1604,20 @@ fn hotkey_action(
     hover_fg: gpui::Hsla,
     hover_bg: gpui::Hsla,
     keys: &'static [&'static str],
+    ultra_tight: bool,
     tight: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     div()
         .id(id)
         .h(px(CTRL_HEIGHT))
-        .px(px(if tight { 5. } else { 7. }))
+        .px(px(if ultra_tight {
+            4.
+        } else if tight {
+            5.
+        } else {
+            7.
+        }))
         .rounded(px(theme::RADIUS_SM))
         .flex()
         .items_center()
@@ -1484,6 +1645,7 @@ pub fn render_topbar_popovers(
         && !wb.clipboard_popover_open
         && !wb.display_popover_open
         && !wb.grid_popover_open
+        && !wb.zones_popover_open
         && !wb.audio_popover_open
         && !wb.help_popover_open
     {
@@ -1501,9 +1663,7 @@ pub fn render_topbar_popovers(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
-                if this.active_session.is_some() {
-                    window.focus(&this.viewport_focus);
-                }
+                this.restore_viewport_focus_if_unblocked(window);
                 cx.notify();
             }),
         )
@@ -1511,9 +1671,7 @@ pub fn render_topbar_popovers(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
-                if this.active_session.is_some() {
-                    window.focus(&this.viewport_focus);
-                }
+                this.restore_viewport_focus_if_unblocked(window);
                 cx.notify();
             }),
         )
@@ -1915,9 +2073,7 @@ pub fn render_topbar_popovers(
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.telemetry_popover_open = false;
-                                            if this.active_session.is_some() {
-                                                window.focus(&this.viewport_focus);
-                                            }
+                                            this.restore_viewport_focus_if_unblocked(window);
                                             cx.notify();
                                         }))
                                         .child(
@@ -2081,6 +2237,346 @@ pub fn render_topbar_popovers(
     // 2. Grid Overlay & Colour Picker Popover
     if wb.grid_popover_open {
         layer = layer.child(color_picker::render_grid_popover(wb, window, cx));
+    }
+
+    // 2a. Saved Regions & Protected Zones Overlay Popover
+    if wb.zones_popover_open {
+        let region_count = wb.active_host_regions.len();
+        let zone_count = wb.active_host_guardrails.protected_zones.len();
+        let overlays_on = wb.show_overlays;
+        let zones_right_offset = if window.is_fullscreen() { 264. } else { 400. };
+
+        layer = layer.child(
+            div()
+                .id("popover-zones")
+                .absolute()
+                .top(px(6.))
+                .right(px(zones_right_offset))
+                .w(px(278.))
+                .max_w_full()
+                .rounded(px(theme::RADIUS_MD))
+                .bg(theme::bg_topbar())
+                .border_1()
+                .border_color(theme::border_hairline())
+                .shadow_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SM))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("Regions & Zones"),
+                        )
+                        .child(
+                            div()
+                                .id("zones-pop-toggle")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if overlays_on {
+                                    theme::sky_bg()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if overlays_on {
+                                    theme::sky_border()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if overlays_on {
+                                        s.bg(theme::sky_bg_hover())
+                                    } else {
+                                        s.bg(theme::bg_pill_hover())
+                                    }
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_overlays(cx);
+                                }))
+                                .child(
+                                    Icon::new(if overlays_on {
+                                        IconName::Eye
+                                    } else {
+                                        IconName::EyeOff
+                                    })
+                                    .size(px(11.5))
+                                    .text_color(if overlays_on {
+                                        theme::sky_300()
+                                    } else {
+                                        theme::text_muted()
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if overlays_on {
+                                            theme::sky_200()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(if overlays_on {
+                                            "Overlays On"
+                                        } else {
+                                            "Overlays Off"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(theme::sky_400()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_secondary())
+                                                .child("Regions"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::sky_300())
+                                        .child(region_count.to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::bg_input())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(theme::amber_400()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_secondary())
+                                                .child("No-Click"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::amber_300())
+                                        .child(zone_count.to_string()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .id("zones-pop-draw-region")
+                                .w_full()
+                                .px(px(9.))
+                                .py(px(7.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::sky_bg())
+                                .border_1()
+                                .border_color(theme::sky_border())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::sky_bg_hover()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_viewport_draw(
+                                        ViewportDrawTarget::SavedRegion { editing_name: None },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            Icon::new(IconName::Plus)
+                                                .size(px(12.))
+                                                .text_color(theme::sky_300()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::sky_200())
+                                                .child("Draw Saved Region"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::sky_300())
+                                        .child("AI / OCR"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("zones-pop-draw-zone")
+                                .w_full()
+                                .px(px(9.))
+                                .py(px(7.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::amber_bg())
+                                .border_1()
+                                .border_color(theme::amber_border())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xf59e0b36)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_viewport_draw(
+                                        ViewportDrawTarget::new_protected_zone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            Icon::new(IconName::Plus)
+                                                .size(px(12.))
+                                                .text_color(theme::amber_300()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::amber_200())
+                                                .child("Draw Protected Zone"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::amber_300())
+                                        .child("No-Click"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .child(
+                            div()
+                                .id("zones-pop-manage")
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(5.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.zones_popover_open = false;
+                                    this.show_sidebar = true;
+                                    this.sidebar_tab = SidebarTab::Controls;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_secondary())
+                                        .child("Manage in Controls"),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(12.))
+                                        .text_color(theme::text_dim()),
+                                ),
+                        ),
+                ),
+        );
     }
 
     // 2b. Remote System Audio Volume & Status Popover
@@ -2495,9 +2991,7 @@ pub fn render_topbar_popovers(
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clipboard_popover_open = false;
-                                            if this.active_session.is_some() {
-                                                window.focus(&this.viewport_focus);
-                                            }
+                                            this.restore_viewport_focus_if_unblocked(window);
                                             cx.notify();
                                         }))
                                         .child(
@@ -2709,9 +3203,7 @@ pub fn render_topbar_popovers(
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.display_popover_open = false;
-                                    if this.active_session.is_some() {
-                                        window.focus(&this.viewport_focus);
-                                    }
+                                    this.restore_viewport_focus_if_unblocked(window);
                                     cx.notify();
                                 }))
                                 .child(

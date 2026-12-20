@@ -3,7 +3,7 @@
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
 By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
-- **Streamable HTTP MCP server:** `POST http://127.0.0.1:4680/mcp` (JSON-RPC 2.0, server name `versyxdesk`, 16 tools)
+- **Streamable HTTP MCP server:** `POST http://127.0.0.1:4680/mcp` (JSON-RPC 2.0, server name `versyxdesk`, 17 tools)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
 
@@ -57,24 +57,26 @@ If omitted, VersyxDesk targets the most recently active session automatically.
 
 Follow this loop for fast, reliable, low-token remote desktop operation:
 
-1. **Orient first:** Call `desktop_info` to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`observe`), MCP approval mode, and saved named regions.
-2. **Capture with grid:** Call `desktop_screenshot` with `withGrid: true` (default) to get exact native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
-3. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
-4. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
-5. **Batch deterministic UI steps:** Use `desktop_action_sequence` (1–8 steps in a single round-trip) with `pauseBeforeSubmit: true` (default) to click, paste, and get a checkpoint screenshot before submitting a form or command.
-6. **Wait on visuals, not arbitrary sleeps:** Use `desktop_wait_for_change` (`mode: "change"` or `"change_then_settle"`, `ignoreCaret: true` by default) to detect when an app finishes loading or stops streaming output.
-7. **Respect human control & guardrails:** If a tool returns a guardrail block (e.g., `win+l` or a protected click zone) or an MCP Co-Pilot denial, stop and report clearly rather than retrying around it.
+1. **Orient first:** Call `desktop_info` to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`observe`), MCP approval mode, UI Automation availability (`uiAutomationSupported` / `uiAutomationAllowed`), and saved named regions.
+2. **Inspect semantic UI controls first (`desktop_inspect_ui`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Password field values are always redacted.
+3. **Capture with grid when needed:** Call `desktop_screenshot` with `withGrid: true` (default) to visually verify layout or inspect non-UIA graphics at native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
+4. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
+5. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
+6. **Batch deterministic UI steps:** Use `desktop_action_sequence` (1–8 steps in a single round-trip) with `pauseBeforeSubmit: true` (default) to click, paste, and get a checkpoint screenshot before submitting a form or command.
+7. **Wait on visuals, not arbitrary sleeps:** Use `desktop_wait_for_change` (`mode: "change"` or `"change_then_settle"`, `ignoreCaret: true` by default) to detect when an app finishes loading or stops streaming output.
+8. **Respect human control & guardrails:** If a tool returns a guardrail block (e.g., `win+l` or a protected click zone) or an MCP Co-Pilot denial, stop and report clearly rather than retrying around it.
 
 ---
 
-## 3. Complete MCP Tool Reference (16 Tools)
+## 3. Complete MCP Tool Reference (17 Tools)
 
 Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
 
 | Tool | Required Args | Optional Args & Notes |
 | :--- | :--- | :--- |
-| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
+| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, `uiAutomationSupported`/`uiAutomationAllowed`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
 | `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
+| `desktop_inspect_ui` | *(none)* | **Read-only** (bypasses Co-Pilot approval gates). `sessionId`, `scope` (`"foreground"` default \| `"desktop"` \| `"point"`), `maxDepth` (`1..12`, default `6`), `maxNodes` (`1..600`, default `250`), `includeOffscreen` (default `false`), `pointX`, `pointY`, `region`, `regionName`, `ocrFallback` (`"auto"` default \| `"always"` \| `"off"`), `ocrIncludeWords` (default `false`), `filterText`, `roles` (`string[]`). Returns semantic UI nodes with exact click centers `(cx, cy)` + optional local offline Windows OCR lines; password values are unconditionally redacted. |
 | `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
 | `desktop_action_sequence` | `steps` (1–8 items) | `sessionId`, `pauseBeforeSubmit` (default `true`), `settleMs`, `checkpointWithGrid`, `checkpointRegion`, `checkpointRegionName`, `checkpointMaxWidth`. Stops immediately on error or guardrail block and returns a final checkpoint PNG. |
 | `desktop_regions` | `action` (`list` \| `save` \| `delete`) | `sessionId`, `name`, `description`, `x`, `y`, `width`, `height`. Persisted per host in `config.json`. |
@@ -140,9 +142,10 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion`, `audio*`, `clipboardImage*`, live `telemetry`, and `reconnect` fields) / open a persistent session (`{ hostId, width?, height? }`) |
+| `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion`, `audio*`, `clipboardImage*`, live `telemetry`, `uiAutomation*`, and `reconnect` fields) / open a persistent session (`{ hostId, width?, height? }`) |
 | `GET` / `DELETE` | `/api/sessions/{id}` | Inspect or terminate a session |
 | `GET` | `/api/sessions/{id}/screenshot` | Capture PNG screenshot (query params: `withGrid`, `gridStep`, `maxWidth`, `regionName`, `x/y/width/height`) |
+| `GET` / `POST` | `/api/sessions/{id}/ui-tree` | Inspect semantic Windows UI Automation tree + optional local offline Windows OCR (`scope`, `maxDepth`, `maxNodes`, `includeOffscreen`, `pointX`/`pointY`, `region`/`regionName`, `ocrFallback`, `ocrIncludeWords`, `filterText`, `roles`) |
 | `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |
 | `POST` | `/api/sessions/{id}/action` | Execute a single `DesktopAction` |
 | `POST` | `/api/sessions/{id}/action-sequence` | Execute a bounded 1–8 step sequence |
@@ -166,7 +169,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/providers` | Get sanitized provider & agent defaults config |
-| `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, grid toggle |
+| `PUT` | `/api/providers/agent-defaults` | Update active provider, default autonomy mode, max steps, grid toggle, and `uiAutomationForAgent` toggle |
 | `PUT` / `POST` | `/api/providers/{provider}` & `.../test` | Configure or test `anthropic`, `openai-sub`, `local-harness`, or `ollama` |
 | `GET` | `/api/providers/anthropic/models` | List live Anthropic models |
 | `GET` | `/api/providers/openai-sub/models` | List available OpenAI / ChatGPT subscription models |

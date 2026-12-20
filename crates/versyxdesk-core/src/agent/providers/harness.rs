@@ -711,9 +711,9 @@ pub async fn run_harness_mcp_task(
         format!("Active VersyxDesk sessionId: {session_id}"),
         format!("MCP URL: {mcp_url}"),
         if ask_only {
-            "ASK-ONLY MODE: Inspect desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string()
+            "ASK-ONLY MODE: Inspect desktop_inspect_ui (semantic UI tree + OCR) and/or desktop_screenshot and answer the user's question WITHOUT performing mutating clicks/keys/typing.".to_string()
         } else {
-            "Use desktop_screenshot (with grid/region if needed), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string()
+            "Prefer desktop_inspect_ui to inspect window controls and exact click centers cheaply (with automatic local OCR fallback), alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string()
         },
         String::new(),
         format!("User Goal: {goal}"),

@@ -1,9 +1,10 @@
+use crate::assets::VersyxIcon;
 use crate::markdown::{MarkdownVariant, render_copy_response_button, render_markdown};
 use crate::state::VersyxDeskWorkbench;
 use crate::theme::{self, SidebarTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::types::{
-    AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode,
+    AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode, DesktopAction,
     McpActivityStatus, McpApprovalMode, ProviderId, SessionInfo,
 };
 use gpui::{
@@ -385,6 +386,8 @@ pub fn render_agent_tab(
                                                 visible_items.into_iter().enumerate().map(|(ix, rec)| {
                                                     let is_wait = rec.status
                                                         == McpActivityStatus::AwaitingApproval;
+                                                    let is_mcp_uia =
+                                                        rec.tool == "desktop_inspect_ui";
                                                     let status_str = match rec.status {
                                                         McpActivityStatus::AwaitingApproval => {
                                                             "awaiting"
@@ -420,20 +423,66 @@ pub fn render_agent_tab(
                                                                     div()
                                                                         .flex_1()
                                                                         .min_w_0()
-                                                                        .truncate()
-                                                                        .font_family(
-                                                                            theme::MONO_FONT,
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(5.))
+                                                                        .when(is_mcp_uia, |row| {
+                                                                            row.child(
+                                                                                Icon::new(
+                                                                                    VersyxIcon::ScanSearch,
+                                                                                )
+                                                                                .size(px(11.5))
+                                                                                .flex_none()
+                                                                                .text_color(
+                                                                                    theme::signal_live_text(),
+                                                                                ),
+                                                                            )
+                                                                        })
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .truncate()
+                                                                                .font_family(
+                                                                                    theme::MONO_FONT,
+                                                                                )
+                                                                                .text_size(px(
+                                                                                    theme::TEXT_XS,
+                                                                                ))
+                                                                                .font_weight(
+                                                                                    gpui::FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(
+                                                                                    theme::text_primary(),
+                                                                                )
+                                                                                .child(
+                                                                                    rec.tool.clone(),
+                                                                                ),
                                                                         )
-                                                                        .text_size(px(
-                                                                            theme::TEXT_XS,
-                                                                        ))
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(
-                                                                            theme::text_primary(),
-                                                                        )
-                                                                        .child(rec.tool.clone()),
+                                                                        .when(is_mcp_uia, |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .flex_none()
+                                                                                    .px(px(4.))
+                                                                                    .py(px(1.))
+                                                                                    .rounded(px(
+                                                                                        theme::RADIUS_XS,
+                                                                                    ))
+                                                                                    .bg(theme::bg_elevated())
+                                                                                    .border_1()
+                                                                                    .border_color(
+                                                                                        theme::border_hairline(),
+                                                                                    )
+                                                                                    .font_family(
+                                                                                        theme::MONO_FONT,
+                                                                                    )
+                                                                                    .text_size(px(10.))
+                                                                                    .text_color(
+                                                                                        theme::text_secondary(),
+                                                                                    )
+                                                                                    .child("UI"),
+                                                                            )
+                                                                        }),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -704,6 +753,8 @@ pub fn render_agent_tab(
                 .gap(px(8.))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -741,11 +792,14 @@ pub fn render_agent_tab(
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(2.))
                                 .child(
                                     div()
                                         .id("ag-grid-vision")
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -782,6 +836,57 @@ pub fn render_agent_tab(
                                 )
                                 .child(
                                     div()
+                                        .id("ag-ui-tree")
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if wb.agent_ui_automation {
+                                            theme::bg_selected()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if wb.agent_ui_automation {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if wb.agent_ui_automation {
+                                                s
+                                            } else {
+                                                s.bg(theme::bg_hover())
+                                                    .text_color(theme::text_white())
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_agent_ui_automation(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(VersyxIcon::ScanSearch)
+                                                .size(px(11.5))
+                                                .flex_none()
+                                                .text_color(if wb.agent_ui_automation {
+                                                    theme::signal_live_text()
+                                                } else {
+                                                    theme::text_dim()
+                                                }),
+                                        )
+                                        .child(if wb.agent_ui_automation {
+                                            "UI Tree"
+                                        } else {
+                                            "UI Off"
+                                        }),
+                                )
+                                .child(
+                                    div()
                                         .w(px(1.))
                                         .h(px(12.))
                                         .mx(px(2.))
@@ -790,6 +895,8 @@ pub fn render_agent_tab(
                                 .child(
                                     div()
                                         .id("ag-max-steps")
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(7.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -1359,6 +1466,7 @@ fn render_step_box(
         _ => step.action_summary.as_deref().unwrap_or("Step"),
     };
 
+    let is_inspect_ui = is_inspect_ui_step(step);
     let (status_icon, status_color) = match step.status {
         AgentStepStatus::Completed => (IconName::CircleCheck, theme::signal_live_text()),
         AgentStepStatus::AwaitingApproval => (IconName::TriangleAlert, theme::amber_300()),
@@ -1417,12 +1525,19 @@ fn render_step_box(
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(
+                        .child(if is_inspect_ui && step.status == AgentStepStatus::Completed {
+                            Icon::new(VersyxIcon::ScanSearch)
+                                .size(px(12.5))
+                                .flex_none()
+                                .text_color(theme::signal_live_text())
+                                .into_any_element()
+                        } else {
                             Icon::new(status_icon)
                                 .size(px(12.5))
                                 .flex_none()
-                                .text_color(status_color),
-                        )
+                                .text_color(status_color)
+                                .into_any_element()
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -1431,6 +1546,22 @@ fn render_step_box(
                                 .text_color(theme::text_dim())
                                 .child(format!("#{}", step.step_number)),
                         )
+                        .when(is_inspect_ui, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_elevated())
+                                    .border_1()
+                                    .border_color(theme::border_hairline())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_secondary())
+                                    .child("UI"),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -1685,6 +1816,10 @@ fn autonomy_pill(
         .child(label)
 }
 
+fn is_inspect_ui_step(step: &AgentStepRecord) -> bool {
+    matches!(step.action, Some(DesktopAction::InspectUi { .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1759,5 +1894,18 @@ mod tests {
         assert_eq!(format_duration_ms(92_400), "1m 32s");
         assert_eq!(format_duration_ms(3_600_000), "1h");
         assert_eq!(format_duration_ms(3_720_000), "1h 2m");
+    }
+
+    #[test]
+    fn identifies_inspect_ui_steps_for_badge_rendering() {
+        let mut step = mk_step(AgentStepStatus::Completed, None, Some("UI Tree (uia)"));
+        assert!(!is_inspect_ui_step(&step));
+        step.action = Some(DesktopAction::InspectUi {
+            scope: None,
+            filter_text: Some("Save".into()),
+            roles: None,
+            ocr_fallback: None,
+        });
+        assert!(is_inspect_ui_step(&step));
     }
 }

@@ -26,7 +26,7 @@ pub fn render_sidebar(
         }
         SidebarTab::Dvr => dvr_tab::render_dvr_tab(wb, window, cx).into_any_element(),
         SidebarTab::Controls => {
-            controls_tab::render_controls_tab(wb, window, cx).into_any_element()
+            controls_tab::render_controls_tab(wb, active_info, window, cx).into_any_element()
         }
         SidebarTab::Providers => {
             providers_tab::render_providers_tab(wb, window, cx).into_any_element()

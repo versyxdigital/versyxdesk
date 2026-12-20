@@ -3412,6 +3412,8 @@ mod tests {
             clipboard_image: None,
             telemetry_supported: false,
             telemetry: None,
+            ui_automation_supported: false,
+            ui_automation_allowed: false,
             reconnect: None,
         }
     }

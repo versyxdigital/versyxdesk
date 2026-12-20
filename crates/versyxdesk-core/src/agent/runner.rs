@@ -2,10 +2,12 @@ use crate::agent::providers::{anthropic, harness, ollama, openai_sub};
 use crate::agent::tools::{HistoryEntry, ProviderTurnResult, StepTurnContext};
 use crate::desktop::framebuffer::encode_rgba_as_jpeg_thumbnail;
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER, format_action_label};
+use crate::desktop::ui_tree::format_ui_tree_for_agent;
 use crate::store::config::CONFIG_STORE;
 use crate::types::{
     ActionSource, AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode,
-    ControlMode, DesktopAction, HarnessMode, ProviderId, SessionStreamEvent,
+    ControlMode, DesktopAction, HarnessMode, OcrFallbackMode, ProviderId, SessionStreamEvent,
+    UiInspectOptions, UiInspectScope,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -164,7 +166,15 @@ impl AgentRunner {
         let spawned = run_state.clone();
         tokio::spawn(async move {
             AGENT_RUNNER
-                .execute_run_loop(session, spawned, grid_overlay, cfg.agent.step_delay_ms, cfg.agent.screenshot_max_width, abort_rx)
+                .execute_run_loop(
+                    session,
+                    spawned,
+                    grid_overlay,
+                    cfg.agent.ui_automation_for_agent,
+                    cfg.agent.step_delay_ms,
+                    cfg.agent.screenshot_max_width,
+                    abort_rx,
+                )
                 .await;
         });
 
@@ -216,11 +226,13 @@ impl AgentRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_run_loop(
         &self,
         session: Arc<DesktopSession>,
         mut run: AgentRunState,
         grid_overlay: bool,
+        ui_automation_for_agent: bool,
         step_delay_ms: u64,
         screenshot_max_width: u32,
         mut abort_rx: watch::Receiver<bool>,
@@ -341,8 +353,10 @@ impl AgentRunner {
         }
 
         let mut history: Vec<HistoryEntry> = Vec::new();
+        // In Ask mode allow up to 3 steps so a read-only `inspect_ui` lookup can still be
+        // followed by a final `finish` answer without ever executing a mutating desktop action.
         let max_steps = if run.autonomy_mode == AutonomyMode::Ask {
-            1
+            3
         } else {
             run.max_steps
         };
@@ -410,6 +424,42 @@ impl AgentRunner {
             step.screenshot_data_url = thumb_url;
             self.sync_step(&session, &mut run, step.clone());
 
+            let ui_context = if ui_automation_for_agent
+                && (session.is_sandbox() || session.ui_automation_ready())
+            {
+                let quick_opts = UiInspectOptions {
+                    scope: UiInspectScope::Foreground,
+                    max_depth: Some(5),
+                    max_nodes: Some(120),
+                    ocr_fallback: OcrFallbackMode::Off,
+                    ..Default::default()
+                };
+                let mut ui_abort_rx = abort_rx.clone();
+                let res_opt = tokio::select! {
+                    r = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        session.inspect_ui(quick_opts),
+                    ) => Some(r),
+                    _ = async {
+                        loop {
+                            if *ui_abort_rx.borrow() { break; }
+                            if ui_abort_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                match res_opt {
+                    Some(Ok(Ok(res))) if !res.nodes.is_empty() => {
+                        let summary = format_ui_tree_for_agent(&res, 40, 2400);
+                        (!summary.is_empty()).then_some(summary)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
             let (dw, dh) = session.dimensions();
             let turn_ctx = StepTurnContext {
                 goal: run.goal.clone(),
@@ -419,6 +469,7 @@ impl AgentRunner {
                 step_number: step_num,
                 max_steps,
                 screenshot_base64: b64,
+                ui_context,
                 history: history.clone(),
                 ask_only: run.autonomy_mode == AutonomyMode::Ask,
             };
@@ -499,6 +550,98 @@ impl AgentRunner {
                 }
                 run.final_summary = Some(summary);
                 break;
+            }
+
+            if let DesktopAction::InspectUi {
+                scope,
+                filter_text,
+                roles,
+                ocr_fallback,
+            } = action
+            {
+                if !ui_automation_for_agent {
+                    let msg = "UI inspection is disabled for this run (UI Off). Use the attached screenshot.".to_string();
+                    step.status = AgentStepStatus::Completed;
+                    step.assistant_text = Some(msg.clone());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    history.push(HistoryEntry {
+                        step_number: step_num,
+                        action_summary: action_label,
+                        thought: turn.thought,
+                        result: msg,
+                    });
+                    if step_num == max_steps {
+                        run.status = AgentRunStatus::Completed;
+                        run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                        break;
+                    }
+                    continue;
+                }
+                // Strictly read-only UI inspection: execute immediately in Ask, Confirm, and Autonomous modes.
+                step.status = AgentStepStatus::Executing;
+                self.sync_step(&session, &mut run, step.clone());
+                let inspect_opts = UiInspectOptions {
+                    scope: scope.unwrap_or_default(),
+                    filter_text,
+                    roles,
+                    ocr_fallback: ocr_fallback.unwrap_or(OcrFallbackMode::Auto),
+                    ..Default::default()
+                };
+                let mut inspect_abort_rx = abort_rx.clone();
+                let inspect_outcome = tokio::select! {
+                    res = session.inspect_ui(inspect_opts) => Some(res),
+                    _ = async {
+                        loop {
+                            if *inspect_abort_rx.borrow() { break; }
+                            if inspect_abort_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                let Some(inspect_res) = inspect_outcome else {
+                    step.status = AgentStepStatus::Denied;
+                    step.error = Some("Stopped by user".into());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    run.status = AgentRunStatus::Stopped;
+                    break;
+                };
+                match inspect_res {
+                    Ok(res) => {
+                        let concise = format_ui_tree_for_agent(&res, 80, 4000);
+                        let framed = format!("<untrusted_ui_tree>\n{concise}\n</untrusted_ui_tree>");
+                        step.status = AgentStepStatus::Completed;
+                        step.assistant_text = Some(concise);
+                        step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                        self.sync_step(&session, &mut run, step);
+                        history.push(HistoryEntry {
+                            step_number: step_num,
+                            action_summary: action_label,
+                            thought: turn.thought,
+                            result: framed,
+                        });
+                    }
+                    Err(err) => {
+                        step.status = AgentStepStatus::Error;
+                        step.error = Some(err.clone());
+                        step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                        self.sync_step(&session, &mut run, step);
+                        history.push(HistoryEntry {
+                            step_number: step_num,
+                            action_summary: action_label,
+                            thought: turn.thought,
+                            result: format!("error: {err}"),
+                        });
+                    }
+                }
+                if step_num == max_steps {
+                    run.status = AgentRunStatus::Completed;
+                    run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                    break;
+                }
+                continue;
             }
 
             if run.autonomy_mode == AutonomyMode::Ask {

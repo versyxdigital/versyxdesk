@@ -1,9 +1,10 @@
+use crate::assets::VersyxIcon;
 use crate::state::VersyxDeskWorkbench;
 use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
 use versyxdesk_core::store::config::CONFIG_STORE;
-use versyxdesk_core::types::HostProtocol;
+use versyxdesk_core::types::{HostProtocol, SessionInfo};
 use versyxdesk_core::updater::SemVer;
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -95,8 +96,86 @@ pub fn remote_host_update_notice(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAutomationUiTone {
+    Live,
+    Amber,
+    Neutral,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiAutomationStatus {
+    pub tone: UiAutomationUiTone,
+    pub badge: &'static str,
+    pub detail: &'static str,
+}
+
+/// Summarizes live Windows UI Automation + local offline Windows OCR capability for the active
+/// session so operators can immediately see whether native UIA, host-blocked OCR fallback, or
+/// protocol-level OCR fallback is active.
+pub fn ui_automation_status(session: Option<&SessionInfo>) -> UiAutomationStatus {
+    let Some(info) = session else {
+        return UiAutomationStatus {
+            tone: UiAutomationUiTone::Muted,
+            badge: "Idle",
+            detail: "Connect to a Windows host or Sandbox to inspect UI controls.",
+        };
+    };
+    match info.protocol {
+        HostProtocol::Sandbox => UiAutomationStatus {
+            tone: UiAutomationUiTone::Live,
+            badge: "Sandbox UIA",
+            detail: "Windows 11 Sandbox widget tree + local Windows OCR active.",
+        },
+        HostProtocol::Native => {
+            if !info.connected {
+                UiAutomationStatus {
+                    tone: UiAutomationUiTone::Muted,
+                    badge: "Disconnected",
+                    detail: "Reconnect to inspect live Windows UI Automation controls.",
+                }
+            } else if info.ui_automation_supported && info.ui_automation_allowed {
+                UiAutomationStatus {
+                    tone: UiAutomationUiTone::Live,
+                    badge: "Native UIA",
+                    detail: "Win32 UI Automation active (+ automatic local Windows OCR fallback).",
+                }
+            } else if info.ui_automation_supported {
+                UiAutomationStatus {
+                    tone: UiAutomationUiTone::Amber,
+                    badge: "Blocked on Host",
+                    detail: "Enable \"UI inspection\" in VersyxDesk Host; local Windows OCR fallback stays active.",
+                }
+            } else {
+                UiAutomationStatus {
+                    tone: UiAutomationUiTone::Amber,
+                    badge: "OCR Fallback",
+                    detail: "Upgrade VersyxDesk Host to v0.1.9+ for native Win32 UIA (local OCR active).",
+                }
+            }
+        }
+        HostProtocol::Rdp | HostProtocol::Vnc => {
+            if !info.connected {
+                UiAutomationStatus {
+                    tone: UiAutomationUiTone::Muted,
+                    badge: "Disconnected",
+                    detail: "Reconnect to run local offline Windows OCR on this desktop.",
+                }
+            } else {
+                UiAutomationStatus {
+                    tone: UiAutomationUiTone::Neutral,
+                    badge: "Local OCR",
+                    detail: "Native UIA requires Versyx Native Host; local offline Windows OCR active.",
+                }
+            }
+        }
+    }
+}
+
 pub fn render_controls_tab(
     wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
     window: &mut Window,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
@@ -108,19 +187,16 @@ pub fn render_controls_tab(
         .as_ref()
         .map(|s| s.host.protocol == HostProtocol::Native)
         .unwrap_or(false);
-    let host_update_notice = wb
-        .active_session_id
-        .as_deref()
-        .and_then(|sid| wb.sessions.iter().find(|s| s.id == sid))
-        .and_then(|info| {
-            remote_host_update_notice(
-                info.protocol,
-                info.connected,
-                info.host_version.as_deref(),
-                versyxdesk_core::core_version(),
-                wb.update_state.known_latest_version(),
-            )
-        });
+    let uia_status = ui_automation_status(active_info);
+    let host_update_notice = active_info.and_then(|info| {
+        remote_host_update_notice(
+            info.protocol,
+            info.connected,
+            info.host_version.as_deref(),
+            versyxdesk_core::core_version(),
+            wb.update_state.known_latest_version(),
+        )
+    });
     let has_recorded = !wb.recorded_actions.is_empty();
 
     // Custom blocked hotkeys not covered by the 3 standard presets (now viewable & removable!)
@@ -982,9 +1058,12 @@ pub fn render_controls_tab(
                         "MCP & REST Endpoints",
                         None,
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(6.))
+                            .child(render_ui_automation_status_row(&uia_status))
                             .child(copy_snippet_row(
                                 wb,
                                 0,
@@ -1217,6 +1296,108 @@ fn copy_snippet_row(
         )
 }
 
+fn render_ui_automation_status_row(status: &UiAutomationStatus) -> impl IntoElement {
+    let (badge_bg, badge_border, badge_text, icon_col) = match status.tone {
+        UiAutomationUiTone::Live => (
+            theme::signal_live_bg(),
+            theme::signal_live_border(),
+            theme::signal_live_text(),
+            theme::signal_live_text(),
+        ),
+        UiAutomationUiTone::Amber => (
+            theme::amber_bg(),
+            theme::amber_border(),
+            theme::amber_200(),
+            theme::amber_400(),
+        ),
+        UiAutomationUiTone::Neutral => (
+            theme::bg_elevated(),
+            theme::border_hairline(),
+            theme::text_primary(),
+            theme::text_secondary(),
+        ),
+        UiAutomationUiTone::Muted => (
+            theme::bg_elevated(),
+            theme::border_subtle(),
+            theme::text_muted(),
+            theme::text_dim(),
+        ),
+    };
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(9.))
+        .py(px(7.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            Icon::new(VersyxIcon::ScanSearch)
+                                .size(px(12.))
+                                .flex_none()
+                                .text_color(icon_col),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("UI Inspection (UIA + OCR)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(badge_text)
+                        .child(status.badge),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(theme::TEXT_2XS))
+                .text_color(if status.tone == UiAutomationUiTone::Amber {
+                    theme::text_secondary()
+                } else {
+                    theme::text_dim()
+                })
+                .child(status.detail),
+        )
+}
+
 fn render_remote_host_update_card(notice: RemoteHostUpdateNotice) -> impl IntoElement {
     div()
         .w_full()
@@ -1299,10 +1480,14 @@ fn render_remote_host_update_card(notice: RemoteHostUpdateNotice) -> impl IntoEl
 
 #[cfg(test)]
 mod tests {
-    use super::{RemoteHostUpdateNotice, remote_host_update_notice};
+    use super::{
+        RemoteHostUpdateNotice, UiAutomationUiTone, remote_host_update_notice, ui_automation_status,
+    };
     use crate::state::UpdateUiState;
     use std::path::PathBuf;
-    use versyxdesk_core::types::HostProtocol;
+    use versyxdesk_core::types::{
+        ControlMode, HostProtocol, McpApprovalMode, MonitorPreset, SessionInfo,
+    };
     use versyxdesk_core::updater::{
         DownloadProgress, DownloadStage, StagedUpdate, UpdateReleaseInfo,
     };
@@ -1319,6 +1504,84 @@ mod tests {
             asset_size: 1024,
             asset_download_url: "https://example.invalid/VersyxDesk.exe".to_string(),
             checksums_download_url: "https://example.invalid/SHA256SUMS.txt".to_string(),
+        }
+    }
+
+    #[test]
+    fn ui_automation_status_covers_all_protocol_and_host_permission_states() {
+        let make_info = |protocol: HostProtocol,
+                         connected: bool,
+                         supported: bool,
+                         allowed: bool| SessionInfo {
+            id: "sess-1".into(),
+            host_id: "host-1".into(),
+            host_name: "DemoPC".into(),
+            host_version: Some("0.1.9".into()),
+            protocol,
+            width: 1920,
+            height: 1080,
+            connected,
+            browser_attached: false,
+            headless_ready: true,
+            control_mode: ControlMode::Human,
+            mcp_approval_mode: McpApprovalMode::Auto,
+            monitor_preset: MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: false,
+            audio_allowed: false,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: false,
+            clipboard_image: None,
+            telemetry_supported: false,
+            telemetry: None,
+            ui_automation_supported: supported,
+            ui_automation_allowed: allowed,
+            reconnect: None,
+        };
+
+        let idle = ui_automation_status(None);
+        assert_eq!(idle.tone, UiAutomationUiTone::Muted);
+        assert_eq!(idle.badge, "Idle");
+
+        let sb = ui_automation_status(Some(&make_info(HostProtocol::Sandbox, true, true, true)));
+        assert_eq!(sb.tone, UiAutomationUiTone::Live);
+        assert_eq!(sb.badge, "Sandbox UIA");
+
+        let disc = ui_automation_status(Some(&make_info(HostProtocol::Native, false, false, false)));
+        assert_eq!(disc.tone, UiAutomationUiTone::Muted);
+        assert_eq!(disc.badge, "Disconnected");
+
+        let native_live =
+            ui_automation_status(Some(&make_info(HostProtocol::Native, true, true, true)));
+        assert_eq!(native_live.tone, UiAutomationUiTone::Live);
+        assert_eq!(native_live.badge, "Native UIA");
+
+        let blocked =
+            ui_automation_status(Some(&make_info(HostProtocol::Native, true, true, false)));
+        assert_eq!(blocked.tone, UiAutomationUiTone::Amber);
+        assert_eq!(blocked.badge, "Blocked on Host");
+
+        let legacy =
+            ui_automation_status(Some(&make_info(HostProtocol::Native, true, false, false)));
+        assert_eq!(legacy.tone, UiAutomationUiTone::Amber);
+        assert_eq!(legacy.badge, "OCR Fallback");
+
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc] {
+            let ocr = ui_automation_status(Some(&make_info(proto, true, false, false)));
+            assert_eq!(ocr.tone, UiAutomationUiTone::Neutral);
+            assert_eq!(ocr.badge, "Local OCR");
+
+            let disc_proto = ui_automation_status(Some(&make_info(proto, false, false, false)));
+            assert_eq!(disc_proto.tone, UiAutomationUiTone::Muted);
+            assert_eq!(disc_proto.badge, "Disconnected");
         }
     }
 

@@ -25,7 +25,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
 ├── docs/
 │   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
-│   ├── AGENT-API.md                   # MCP server (16 tools), REST API, WebSockets, AI providers
+│   ├── AGENT-API.md                   # MCP server (17 tools), REST API, WebSockets, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
@@ -35,10 +35,11 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), native_proto,
+    │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # direct_native, direct_rdp, direct_vnc, sandbox, framebuffer,
     │   │   │                          # canvas, keysyms, protocol, visual_diff, guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
-    │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (16 tools)
+    │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (17 tools)
     │   │   ├── server/                # Axum HTTP/WS router + security_guard_middleware
     │   │   ├── store/config.rs        # Atomic JSON config, secret masking, owner-only ACLs
     │   │   ├── types.rs               # Shared domain types
@@ -46,8 +47,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, assets, audio (WASAPI loopback), capture (DXGI+GDI),
-    │                                  # input (SendInput), clipboard (text+PNG), telemetry (CPU/RAM),
-    │                                  # desktop_switch, service, ipc, tray, ui, update_ui
+    │                                  # input (SendInput), ui_automation (COM MTA IUIAutomation),
+    │                                  # clipboard (text+PNG), telemetry (CPU/RAM), desktop_switch,
+    │                                  # service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
                                        # state, theme, topbar, viewport, launcher, host_modal,

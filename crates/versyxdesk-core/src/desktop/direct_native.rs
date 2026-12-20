@@ -7,16 +7,18 @@ use crate::desktop::native_proto::{
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
     write_native_message,
 };
+use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
 const NATIVE_EVENT_CHANNEL_CAPACITY: usize = 4;
@@ -116,6 +118,8 @@ pub enum DirectNativeEvent {
         audio_allowed: bool,
         clipboard_image_supported: bool,
         telemetry_supported: bool,
+        ui_automation_supported: bool,
+        ui_automation_allowed: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorsChanged {
@@ -164,13 +168,35 @@ enum NativeOutbound {
         data: Vec<u8>,
     },
     SetAudio(bool),
+    UiTreeRequest(UiTreeRequestPayload),
     Close,
+}
+
+const MAX_PENDING_UI_TREE_REQUESTS: usize = 4;
+
+type PendingUiReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<UiTreeResponsePayload>>>>;
+
+struct PendingUiReqGuard {
+    map: PendingUiReqMap,
+    request_id: u64,
+}
+
+impl Drop for PendingUiReqGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
 }
 
 #[derive(Clone)]
 pub struct DirectNativeHandle {
     tx: mpsc::UnboundedSender<NativeOutbound>,
     shutdown_tx: watch::Sender<bool>,
+    ui_automation_supported: Arc<AtomicBool>,
+    next_ui_req_id: Arc<AtomicU64>,
+    pending_ui_reqs: PendingUiReqMap,
 }
 
 impl DirectNativeHandle {
@@ -222,6 +248,50 @@ impl DirectNativeHandle {
         let _ = self.tx.send(NativeOutbound::SetAudio(enabled));
     }
 
+    /// Queries the Versyx Native host's Win32 `IUIAutomation` tree (`0x29` / `0x1A`).
+    /// Never transmits `0x29` to legacy `<= v0.1.8` hosts that did not advertise capability.
+    pub async fn inspect_ui(
+        &self,
+        mut req: UiTreeRequestPayload,
+        timeout: Duration,
+    ) -> Result<UiTreeResponsePayload, String> {
+        if !self.ui_automation_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support native UI Automation (upgrade VersyxDesk-Host to v0.1.9+)."
+                    .into(),
+            );
+        }
+        let req_id = self.next_ui_req_id.fetch_add(1, Ordering::Relaxed);
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending_ui_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_UI_TREE_REQUESTS {
+                return Err("Too many concurrent UI inspection requests in flight.".into());
+            }
+            map.insert(req_id, resp_tx);
+        }
+        let _guard = PendingUiReqGuard {
+            map: self.pending_ui_reqs.clone(),
+            request_id: req_id,
+        };
+        req.request_id = req_id;
+        let clean_req = req.sanitized();
+        if self.tx.send(NativeOutbound::UiTreeRequest(clean_req)).is_err() {
+            return Err("Versyx Native connection is closed.".into());
+        }
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err("Versyx Native connection closed before UI tree response arrived.".into()),
+            Err(_) => Err(format!(
+                "Timed out waiting for host UI tree response ({} ms).",
+                timeout.as_millis()
+            )),
+        }
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -243,7 +313,12 @@ pub fn connect_direct_native_with_audio(
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ui_automation_supported = Arc::new(AtomicBool::new(false));
+    let next_ui_req_id = Arc::new(AtomicU64::new(1));
+    let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
 
+    let loop_ui_supported = ui_automation_supported.clone();
+    let loop_pending_ui = pending_ui_reqs.clone();
     tokio::spawn(async move {
         if let Err(err) = run_direct_native_loop(
             host,
@@ -252,11 +327,19 @@ pub fn connect_direct_native_with_audio(
             ev_tx.clone(),
             out_rx,
             shutdown_rx,
+            loop_ui_supported.clone(),
+            loop_pending_ui.clone(),
         )
         .await
         {
             let _ = ev_tx.send(DirectNativeEvent::Error(err)).await;
         }
+        // Mark UI Automation unsupported and wake any in-flight UI queries immediately on disconnect.
+        loop_ui_supported.store(false, Ordering::Release);
+        loop_pending_ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let _ = ev_tx.send(DirectNativeEvent::Closed).await;
     });
 
@@ -264,11 +347,15 @@ pub fn connect_direct_native_with_audio(
         DirectNativeHandle {
             tx: out_tx,
             shutdown_tx,
+            ui_automation_supported,
+            next_ui_req_id,
+            pending_ui_reqs,
         },
         ev_rx,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_direct_native_loop(
     host: HostConfig,
     initial_audio_enabled: bool,
@@ -276,6 +363,8 @@ async fn run_direct_native_loop(
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut shutdown_rx: watch::Receiver<bool>,
+    ui_automation_supported_flag: Arc<AtomicBool>,
+    pending_ui_reqs: PendingUiReqMap,
 ) -> Result<(), String> {
     let port = if host.port == 0 {
         NATIVE_DEFAULT_PORT
@@ -363,6 +452,7 @@ async fn run_direct_native_loop(
             enable_audio: initial_audio_enabled,
             clipboard_image_capable: true,
             telemetry_capable: true,
+            ui_automation_capable: true,
         }),
     )
     .await?;
@@ -407,6 +497,9 @@ async fn run_direct_native_loop(
     let host_audio_allowed = auth.audio_supported && auth.audio_allowed;
     let host_clipboard_image_supported = auth.clipboard_image_supported;
     let host_telemetry_supported = auth.telemetry_supported;
+    let host_ui_automation_supported = auth.ui_automation_supported;
+    let host_ui_automation_allowed = auth.ui_automation_supported && auth.ui_automation_allowed;
+    ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -462,6 +555,8 @@ async fn run_direct_native_loop(
             audio_allowed: host_audio_allowed,
             clipboard_image_supported: host_clipboard_image_supported,
             telemetry_supported: host_telemetry_supported,
+            ui_automation_supported: host_ui_automation_supported,
+            ui_automation_allowed: host_ui_automation_allowed,
         })
         .await;
 
@@ -534,6 +629,13 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::SetAudio(enabled)
                             }
+                            NativeOutbound::UiTreeRequest(req) => {
+                                // Never send 0x29 UiTreeRequest to legacy <= v0.1.8 hosts.
+                                if !host_ui_automation_supported {
+                                    continue;
+                                }
+                                NativeMessage::UiTreeRequest(req)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -559,6 +661,7 @@ async fn run_direct_native_loop(
     let reader_ev_tx = ev_tx.clone();
     let reader_shutdown = shutdown_rx.clone();
     let reader_last_ping_us = last_ping_us.clone();
+    let reader_pending_ui_reqs = pending_ui_reqs.clone();
     let reader_task = tokio::spawn(async move {
         let mut decode_scratch = FrameDecodeScratch::default();
         let mut win_start = Instant::now();
@@ -697,6 +800,17 @@ async fn run_direct_native_loop(
                         return Err(format!("Disconnected by host: {clean_reason}"));
                     }
                     return Ok::<(), String>(());
+                }
+                NativeMessage::UiTreeResponse(resp) => {
+                    if host_ui_automation_supported {
+                        let tx = reader_pending_ui_reqs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&resp.request_id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(resp.sanitized());
+                        }
+                    }
                 }
                 NativeMessage::Pong(echo_us) => {
                     let now_us = conn_epoch.elapsed().as_micros() as u64;

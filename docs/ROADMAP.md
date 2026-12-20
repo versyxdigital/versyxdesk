@@ -34,9 +34,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 3. Windows UI Automation *(Up Next)*
+## 3. Windows UI Automation *(In Progress)*
 
-- `[ ]` **Native Windows UI Automation + Local OCR (`desktop_inspect_ui`)**
+- `[~]` **Native Windows UI Automation + Local OCR (`desktop_inspect_ui`)**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
   - **Scope:** Add an opt-in Versyx Native query backed by Win32 `IUIAutomation` (and optional Windows OCR fallback) so built-in agents and external MCP clients can inspect the active window's semantic element tree (names, roles, states, bounding rects) without spending vision tokens on dense UIs.
 

@@ -31,7 +31,7 @@ pub(crate) const UI_FONT: &str = "Geist";
 pub(crate) const MONO_FONT: &str = "Geist Mono";
 
 pub(crate) const CARD_WIDTH: f32 = 408.0;
-pub(crate) const CARD_HEIGHT: f32 = 678.0;
+pub(crate) const CARD_HEIGHT: f32 = 712.0;
 const TITLEBAR_HEIGHT: f32 = 38.0;
 
 pub(crate) const RADIUS_XS: f32 = 3.0;
@@ -1001,6 +1001,18 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::UiAutomation => {
+                let next = !self.snapshot.allow_ui_automation;
+                (
+                    next,
+                    if next {
+                        "UI inspection enabled"
+                    } else {
+                        "UI inspection blocked"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1022,6 +1034,7 @@ impl HostCardView {
                     PermissionKind::Clipboard => shared.set_allow_clipboard(next),
                     PermissionKind::Files => shared.set_allow_files(next),
                     PermissionKind::Audio => shared.set_allow_audio(next),
+                    PermissionKind::UiAutomation => shared.set_allow_ui_automation(next),
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -1031,6 +1044,14 @@ impl HostCardView {
                 if kind == PermissionKind::Audio && self.service_lacks_audio_ipc() {
                     self.show_toast(
                         "Update the SYSTEM service to toggle System audio",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if kind == PermissionKind::UiAutomation && self.service_lacks_ui_automation_ipc() {
+                    self.show_toast(
+                        "Update the SYSTEM service to toggle UI inspection",
                         true,
                         cx,
                     );
@@ -1581,6 +1602,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_audio_ipc(&self) -> bool {
         update_ui::service_lacks_audio_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_ui_automation_ipc(&self) -> bool {
+        update_ui::service_lacks_ui_automation_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -2536,6 +2566,7 @@ impl Render for HostCardView {
         let allow_clipboard = self.snapshot.allow_clipboard;
         let allow_files = self.snapshot.allow_files;
         let allow_audio = self.snapshot.allow_audio;
+        let allow_ui_automation = self.snapshot.allow_ui_automation;
         let pause_screen = self.snapshot.pause_screen;
 
         let copied_addr = matches!(self.copied, Some((CopiedField::Address, _)));
@@ -2992,6 +3023,33 @@ impl Render for HostCardView {
                                                     cx.listener(|this, _, _, cx| {
                                                         this.toggle_permission(
                                                             PermissionKind::Audio,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                            })
+                                            .child({
+                                                let uia_ipc_unsupported =
+                                                    self.service_lacks_ui_automation_ipc();
+                                                let (uia_status, uia_active, uia_warn) =
+                                                    if uia_ipc_unsupported {
+                                                        ("Update service", false, true)
+                                                    } else if allow_ui_automation {
+                                                        ("Allowed", true, false)
+                                                    } else {
+                                                        ("Blocked", false, false)
+                                                    };
+                                                perm_row(
+                                                    "perm-uia",
+                                                    HostIcon::ScanSearch,
+                                                    "UI inspection",
+                                                    uia_status,
+                                                    uia_active,
+                                                    uia_warn,
+                                                    unreachable,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.toggle_permission(
+                                                            PermissionKind::UiAutomation,
                                                             cx,
                                                         );
                                                     }),

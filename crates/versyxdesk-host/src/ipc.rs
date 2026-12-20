@@ -24,6 +24,7 @@ pub enum PermissionKind {
     Clipboard,
     Files,
     Audio,
+    UiAutomation,
     PauseScreen,
 }
 
@@ -55,6 +56,8 @@ pub struct HostSnapshot {
     pub allow_files: bool,
     #[serde(default = "default_true")]
     pub allow_audio: bool,
+    #[serde(default = "default_true")]
+    pub allow_ui_automation: bool,
     pub pause_screen: bool,
     pub running_as_service: bool,
     pub active_desktop: String,
@@ -95,6 +98,7 @@ impl HostSnapshot {
             allow_clipboard: shared.allow_clipboard.load(Ordering::Relaxed),
             allow_files: shared.allow_files.load(Ordering::Relaxed),
             allow_audio: shared.allow_audio.load(Ordering::Relaxed),
+            allow_ui_automation: shared.allow_ui_automation.load(Ordering::Relaxed),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
             running_as_service: shared.running_as_service,
             active_desktop,
@@ -182,6 +186,7 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::Clipboard => shared.set_allow_clipboard(value),
                 PermissionKind::Files => shared.set_allow_files(value),
                 PermissionKind::Audio => shared.set_allow_audio(value),
+                PermissionKind::UiAutomation => shared.set_allow_ui_automation(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -1349,11 +1354,16 @@ mod tests {
         assert!(legacy.host_version.is_empty());
         assert_eq!(legacy.host_name, "WORKSTATION-01");
         assert!(legacy.allow_audio, "legacy snapshot without allowAudio must default to true");
+        assert!(
+            legacy.allow_ui_automation,
+            "legacy snapshot without allowUiAutomation must default to true"
+        );
 
-        // Modern payload with `hostVersion` and `allowAudio: false` round-trips cleanly via framed IPC.
+        // Modern payload with `hostVersion`, `allowAudio: false`, and `allowUiAutomation: false` round-trips cleanly.
         let mut modern = legacy;
-        modern.host_version = "0.1.7".to_string();
+        modern.host_version = "0.1.9".to_string();
         modern.allow_audio = false;
+        modern.allow_ui_automation = false;
         let resp = IpcResponse::State {
             snapshot: Box::new(modern),
             message: None,
@@ -1363,10 +1373,61 @@ mod tests {
             decode_framed_json(&encoded, MAX_IPC_RESPONSE_BYTES).expect("decode state");
         match decoded {
             IpcResponse::State { snapshot, .. } => {
-                assert_eq!(snapshot.host_version, "0.1.7");
+                assert_eq!(snapshot.host_version, "0.1.9");
                 assert!(!snapshot.allow_audio);
+                assert!(!snapshot.allow_ui_automation);
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // PermissionKind::UiAutomation IPC request round-trips cleanly
+        let perm_req = IpcRequest::SetPermission {
+            kind: PermissionKind::UiAutomation,
+            value: false,
+        };
+        let perm_bytes = encode_framed_json(&perm_req, MAX_IPC_REQUEST_BYTES).expect("encode perm");
+        let decoded_req: IpcRequest =
+            decode_framed_json(&perm_bytes, MAX_IPC_REQUEST_BYTES).expect("decode perm");
+        assert!(matches!(
+            decoded_req,
+            IpcRequest::SetPermission {
+                kind: PermissionKind::UiAutomation,
+                value: false
+            }
+        ));
+    }
+
+    #[test]
+    fn dispatch_ipc_request_toggles_ui_automation_and_reflects_in_snapshot() {
+        let shared = SharedHostState::new_test_fixture();
+        assert!(HostSnapshot::from_shared(&shared).allow_ui_automation);
+
+        match dispatch_ipc_request(
+            &shared,
+            IpcRequest::SetPermission {
+                kind: PermissionKind::UiAutomation,
+                value: false,
+            },
+        ) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(!snapshot.allow_ui_automation);
+                assert!(!shared.allow_ui_automation.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
+        }
+
+        match dispatch_ipc_request(
+            &shared,
+            IpcRequest::SetPermission {
+                kind: PermissionKind::UiAutomation,
+                value: true,
+            },
+        ) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(snapshot.allow_ui_automation);
+                assert!(shared.allow_ui_automation.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
         }
     }
 }

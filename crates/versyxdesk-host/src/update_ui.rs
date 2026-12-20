@@ -236,6 +236,32 @@ pub fn service_lacks_audio_ipc(
     SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_audio_ver)
 }
 
+/// Minimum `SYSTEM` service version that supports `PermissionKind::UiAutomation` IPC (`v0.1.9`).
+pub fn service_lacks_ui_automation_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    if detect_service_version_mismatch(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let min_uia_ver = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 9,
+        pre: Vec::new(),
+    };
+    SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_uia_ver)
+}
+
 /// Computes the effective current version to compare against GitHub Releases.
 ///
 /// In reachable `RemoteIpc` mode, compares against `min(card_ver, service_ver)` when both parse
@@ -2672,6 +2698,18 @@ mod tests {
         // Forward compatibility: a 0.1.7 service behind a future 0.1.8+ card DOES support audio IPC
         assert!(!service_lacks_audio_ipc(true, true, "0.1.7", "0.1.8"));
         assert!(!service_lacks_audio_ipc(true, true, "0.1.7", "0.1.7"));
+    }
+
+    #[test]
+    fn service_lacks_ui_automation_ipc_gates_only_pre_0_1_9_mismatched_services() {
+        assert!(!service_lacks_ui_automation_ipc(false, true, "0.1.8", "0.1.9"));
+        assert!(!service_lacks_ui_automation_ipc(true, false, "0.1.8", "0.1.9"));
+        assert!(!service_lacks_ui_automation_ipc(true, true, "0.1.8", "0.1.8"));
+        assert!(service_lacks_ui_automation_ipc(true, true, "", "0.1.9"));
+        assert!(service_lacks_ui_automation_ipc(true, true, "0.1.8", "0.1.9"));
+        assert!(service_lacks_ui_automation_ipc(true, true, "0.1.8", "0.2.0"));
+        assert!(!service_lacks_ui_automation_ipc(true, true, "0.1.9", "0.2.0"));
+        assert!(!service_lacks_ui_automation_ipc(true, true, "0.1.9", "0.1.9"));
     }
 
     #[test]

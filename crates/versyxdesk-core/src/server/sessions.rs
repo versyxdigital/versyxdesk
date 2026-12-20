@@ -1,7 +1,8 @@
 use crate::desktop::session_manager::SESSION_MANAGER;
 use crate::types::{
     ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, McpApprovalMode,
-    MonitorPreset, ScreenRegion, VisualWaitOptions,
+    MonitorPreset, OcrFallbackMode, ScreenRegion, UiInspectOptions, UiInspectScope,
+    VisualWaitOptions,
 };
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
 use axum::http::{StatusCode, header};
@@ -20,6 +21,10 @@ pub fn router() -> Router<()> {
             get(get_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/screenshot", get(screenshot))
+        .route(
+            "/api/sessions/{id}/ui-tree",
+            get(ui_tree_get).post(ui_tree_post),
+        )
         .route("/api/sessions/{id}/wait-for-change", post(wait_for_change))
         .route("/api/sessions/{id}/action", post(execute_action))
         .route(
@@ -145,7 +150,14 @@ async fn screenshot(
             width: w,
             height: h,
         }),
-        _ => None,
+        (None, None, None, None) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Region query requires all four parameters: x, y, width, and height." })),
+            )
+                .into_response();
+        }
     };
 
     match sess
@@ -184,6 +196,124 @@ async fn screenshot(
             )
                 .into_response()
         }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiTreeQuery {
+    scope: Option<String>,
+    max_depth: Option<u8>,
+    max_nodes: Option<u16>,
+    include_offscreen: Option<String>,
+    point_x: Option<i32>,
+    point_y: Option<i32>,
+    region_name: Option<String>,
+    x: Option<u32>,
+    y: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    ocr_fallback: Option<String>,
+    ocr_include_words: Option<String>,
+    filter_text: Option<String>,
+    roles: Option<String>,
+}
+
+async fn ui_tree_get(
+    Path(id): Path<String>,
+    Query(q): Query<UiTreeQuery>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+
+    let scope = match q.scope.as_deref() {
+        Some("foreground") | None => UiInspectScope::Foreground,
+        Some("desktop") => UiInspectScope::Desktop,
+        Some("point") => UiInspectScope::Point,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid scope \"{other}\"") })),
+            )
+                .into_response();
+        }
+    };
+    let ocr_fallback = match q.ocr_fallback.as_deref() {
+        Some("auto") | None => OcrFallbackMode::Auto,
+        Some("always") => OcrFallbackMode::Always,
+        Some("off") => OcrFallbackMode::Off,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid ocrFallback \"{other}\"") })),
+            )
+                .into_response();
+        }
+    };
+    let region = match (q.x, q.y, q.width, q.height) {
+        (Some(x), Some(y), Some(w), Some(h)) => Some(ScreenRegion {
+            x,
+            y,
+            width: w,
+            height: h,
+        }),
+        (None, None, None, None) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Region query requires all four parameters: x, y, width, and height." })),
+            )
+                .into_response();
+        }
+    };
+    let roles = q.roles.as_deref().map(|csv| {
+        csv.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    });
+    let opts = UiInspectOptions {
+        scope,
+        max_depth: q.max_depth,
+        max_nodes: q.max_nodes,
+        include_offscreen: truthy_flag(q.include_offscreen.as_deref()),
+        point_x: q.point_x,
+        point_y: q.point_y,
+        region,
+        region_name: q.region_name,
+        ocr_fallback,
+        ocr_include_words: truthy_flag(q.ocr_include_words.as_deref()),
+        filter_text: q.filter_text.filter(|s| !s.trim().is_empty()),
+        roles,
+    };
+
+    match sess.inspect_ui(opts).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn ui_tree_post(
+    Path(id): Path<String>,
+    Json(opts): Json<UiInspectOptions>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        )
+            .into_response();
+    };
+
+    match sess.inspect_ui(opts).await {
+        Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

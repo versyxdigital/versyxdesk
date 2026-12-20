@@ -7,6 +7,7 @@ const REFRESH_CW_SVG: &[u8] = include_bytes!("../assets/icons/refresh-cw.svg");
 const DOWNLOAD_SVG: &[u8] = include_bytes!("../assets/icons/download.svg");
 const VOLUME_2_SVG: &[u8] = include_bytes!("../assets/icons/volume-2.svg");
 const VOLUME_X_SVG: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
+const SCAN_SEARCH_SVG: &[u8] = include_bytes!("../assets/icons/scan-search.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -14,6 +15,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/download.svg", DOWNLOAD_SVG),
     ("icons/volume-2.svg", VOLUME_2_SVG),
     ("icons/volume-x.svg", VOLUME_X_SVG),
+    ("icons/scan-search.svg", SCAN_SEARCH_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -52,6 +54,7 @@ pub enum VersyxIcon {
     Download,
     Volume2,
     VolumeX,
+    ScanSearch,
 }
 
 impl IconNamed for VersyxIcon {
@@ -62,6 +65,7 @@ impl IconNamed for VersyxIcon {
             Self::Download => "icons/download.svg".into(),
             Self::Volume2 => "icons/volume-2.svg".into(),
             Self::VolumeX => "icons/volume-x.svg".into(),
+            Self::ScanSearch => "icons/scan-search.svg".into(),
         }
     }
 }
@@ -78,6 +82,7 @@ mod tests {
             (VersyxIcon::Download, "icons/download.svg"),
             (VersyxIcon::Volume2, "icons/volume-2.svg"),
             (VersyxIcon::VolumeX, "icons/volume-x.svg"),
+            (VersyxIcon::ScanSearch, "icons/scan-search.svg"),
         ];
 
         for (icon, expected_path) in icons {
@@ -129,6 +134,7 @@ mod tests {
         assert!(listed.iter().any(|p| p.as_ref() == "icons/download.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-2.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/volume-x.svg"));
+        assert!(listed.iter().any(|p| p.as_ref() == "icons/scan-search.svg"));
         assert!(listed.iter().any(|p| p.as_ref() == "icons/info.svg"));
 
         let filtered = VersyxAssets

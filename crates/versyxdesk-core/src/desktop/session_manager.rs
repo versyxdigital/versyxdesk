@@ -1,7 +1,8 @@
+use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
 use crate::desktop::direct_native::{
     AudioSinkSlot, DirectNativeEvent, DirectNativeHandle, connect_direct_native_with_audio,
 };
-use crate::desktop::native_proto::NativeAudioFrame;
+use crate::desktop::native_proto::{NativeAudioFrame, NativeClipboardImage};
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::framebuffer::{
@@ -20,11 +21,12 @@ use crate::store::config::CONFIG_STORE;
 use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
-    ActionSource, CapturedScreenshot, ControlMode, DesktopAction, HostConfig, HostProtocol,
-    McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton,
-    NewlineMode, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
-    SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod, VisualWaitMode,
-    VisualWaitOptions, VisualWaitResult,
+    ActionSource, CapturedScreenshot, ClipboardImageMeta, ControlMode, DesktopAction, HostConfig,
+    HostProtocol, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo,
+    MonitorPreset, MouseButton, NewlineMode, ReconnectStatus, RecordedAction, RgbaFrame,
+    ScreenRegion, SequenceStepStatus, SessionInfo, SessionStreamEvent, SessionTelemetry,
+    TimelineFrame, TransferredFileInfo, TypeMethod, VisualWaitMode, VisualWaitOptions,
+    VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -44,6 +46,98 @@ const MAX_SESSION_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const MAX_DESKTOP_WIDTH: u32 = 7680;
 const MAX_DESKTOP_HEIGHT: u32 = 4320;
 const BROWSER_TUNNEL_CHANNEL_CAPACITY: usize = 256;
+/// Maximum exponential-backoff auto-reconnect attempts (~5 minutes total retry window:
+/// 1s + 2s + 4s + 8s + 18 × 15s = 285s) so sessions recover automatically across Windows reboots.
+pub const AUTO_RECONNECT_MAX_ATTEMPTS: u32 = 22;
+
+/// Computes exponential backoff delay (ms) with ±15% jitter (`jitter_unit` in `0.0..=1.0`).
+/// Schedule: 1s → 2s → 4s → 8s → 15s (capped at 15s).
+pub fn compute_reconnect_backoff_ms(attempt: u32, jitter_unit: f64) -> u64 {
+    let base_ms: u64 = match attempt {
+        0 | 1 => 1_000,
+        2 => 2_000,
+        3 => 4_000,
+        4 => 8_000,
+        _ => 15_000,
+    };
+    let clamped_jitter = if jitter_unit.is_finite() {
+        jitter_unit.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let factor = 0.85 + 0.30 * clamped_jitter;
+    ((base_ms as f64) * factor).round().clamp(500.0, 18_000.0) as u64
+}
+
+/// Classifies terminal auth/security/configuration disconnect errors that MUST NOT auto-reconnect
+/// (prevents triggering host IP brute-force lockouts or bypassing MITM certificate warnings).
+pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "invalid versyxdesk host access token",
+        "invalid access token",
+        "authentication rejected",
+        "authentication failed",
+        "authentication failure",
+        "too many authentication failures",
+        "check access token",
+        "temporarily locked out",
+        "locked out",
+        "too many failed",
+        "blacklisted",
+        "mutual tls certificate authentication",
+        "presented no tls certificate",
+        "possible mitm",
+        "certificate mismatch",
+        "fingerprint mismatch",
+        "invalid peer certificate",
+        "certificate verify",
+        "certificate chain",
+        "not trusted",
+        "target principal",
+        "certificate has expired",
+        "cn name",
+        "cert_e_",
+        "sec_e_",
+        "rdp authentication/finalization failed",
+        "incompatible versyxdesk native protocol version",
+        "mutual auth required",
+        "access token / password is required",
+        "password is required",
+        "wrong password",
+        "wrong_password",
+        "invalid password",
+        "bad password",
+        "invalid credentials",
+        "invalid_credentials",
+        "password expired",
+        "password_expired",
+        "logon failure",
+        "logon_failure",
+        "status_logon_failure",
+        "sec_e_logon_denied",
+        "credssp",
+        "legacy standard rdp security",
+        "access denied",
+        "account_locked",
+        "status_account_locked_out",
+        "account disabled",
+        "account_expired",
+        "account_restriction",
+        "vnc auth",
+        "vncauth",
+        "security type",
+        "securitytype::none",
+        "refusing silent downgrade",
+        "refusing unauthenticated fallback",
+        "unsupported tight auth",
+        "reached maximum of",
+        "max authenticated clients",
+        "disconnected by host",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 fn random_hex(bytes_len: usize) -> String {
     let mut buf = vec![0u8; bytes_len];
@@ -92,6 +186,16 @@ impl TransportHandle {
             TransportHandle::Native(h) => h.send_clipboard(text),
             TransportHandle::Vnc(h) => h.send_clipboard(text),
             TransportHandle::Rdp(h) => h.send_clipboard(text),
+        }
+    }
+
+    fn send_clipboard_image(&self, img: Arc<NativeClipboardImage>) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.send_clipboard_image(img);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -183,7 +287,9 @@ pub struct DesktopSession {
 
     state: Mutex<SessionMutableState>,
     sandbox: Option<Arc<Mutex<SandboxDesktopSession>>>,
-    transport_handle: Mutex<Option<TransportHandle>>,
+    /// Lock ordering invariant: never acquire `transport_handle` while holding `state`.
+    /// Tagged with `conn_id` so stale close/cancel paths can never clobber a newer transport.
+    transport_handle: Mutex<Option<(u64, TransportHandle)>>,
 
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -203,6 +309,11 @@ pub struct DesktopSession {
     control_mode_atomic: AtomicU8,
     last_activity_ms: AtomicI64,
     active_conn_id: Arc<AtomicU64>,
+    ever_connected: AtomicBool,
+    reconnect_cancelled: AtomicBool,
+    reconnect_gen: Arc<AtomicU64>,
+    reconnect_notify: Arc<Notify>,
+    reconnect_backoff_override_ms: Mutex<Option<u64>>,
     disposed: AtomicBool,
 }
 
@@ -242,6 +353,16 @@ struct SessionMutableState {
     pub audio_active: bool,
     pub audio_status_message: Option<String>,
     pub clipboard_text: String,
+    pub clipboard_image_supported: bool,
+    pub clipboard_image: Option<Arc<NativeClipboardImage>>,
+    pub clipboard_image_meta: Option<ClipboardImageMeta>,
+    pub telemetry_supported: bool,
+    pub telemetry: Option<SessionTelemetry>,
+    pub fps_window_start: Instant,
+    pub fps_window_frames: u32,
+    pub last_frame_at: Option<Instant>,
+    pub reconnect: Option<ReconnectStatus>,
+    pub reconnect_attempt: u32,
     pub recorded_actions: Vec<RecordedAction>,
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
@@ -306,6 +427,16 @@ impl DesktopSession {
                 audio_active: false,
                 audio_status_message: None,
                 clipboard_text: String::new(),
+                clipboard_image_supported: false,
+                clipboard_image: None,
+                clipboard_image_meta: None,
+                telemetry_supported: false,
+                telemetry: None,
+                fps_window_start: Instant::now(),
+                fps_window_frames: 0,
+                last_frame_at: None,
+                reconnect: None,
+                reconnect_attempt: 0,
                 recorded_actions: Vec::new(),
                 mcp_activities: Vec::new(),
                 timeline_frames: Vec::new(),
@@ -333,6 +464,11 @@ impl DesktopSession {
             control_mode_atomic: AtomicU8::new(control_mode_to_u8(ControlMode::Human)),
             last_activity_ms: AtomicI64::new(Utc::now().timestamp_millis()),
             active_conn_id: Arc::new(AtomicU64::new(0)),
+            ever_connected: AtomicBool::new(is_sandbox),
+            reconnect_cancelled: AtomicBool::new(false),
+            reconnect_gen: Arc::new(AtomicU64::new(0)),
+            reconnect_notify: Arc::new(Notify::new()),
+            reconnect_backoff_override_ms: Mutex::new(None),
             disposed: AtomicBool::new(false),
         });
 
@@ -360,44 +496,7 @@ impl DesktopSession {
         self.frame_tx.borrow().clone()
     }
 
-    fn try_get_info(&self) -> Result<SessionInfo, ()> {
-        let st = self.state.lock().map_err(|_| ())?;
-        let fb_ready = self.has_frame.load(Ordering::Acquire);
-        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
-        let last_activity_at = chrono::DateTime::from_timestamp_millis(last_ms)
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_else(|| st.last_activity_at.clone());
-        Ok(SessionInfo {
-            id: self.id.clone(),
-            host_id: self.host.id.clone(),
-            host_name: self.host.name.clone(),
-            host_version: st.host_version.clone(),
-            protocol: self.host.protocol,
-            width: st.width,
-            height: st.height,
-            connected: st.connected,
-            browser_attached: self.browser_attached_count.load(Ordering::Relaxed) > 0,
-            headless_ready: self.sandbox.is_some() || fb_ready,
-            control_mode: st.control_mode,
-            mcp_approval_mode: st.mcp_approval_mode,
-            monitor_preset: st.monitor_preset,
-            remote_monitors: st.remote_monitors.clone(),
-            active_monitor_index: st.active_monitor_index,
-            audio_supported: st.audio_supported,
-            audio_allowed: st.audio_allowed,
-            audio_active: st.audio_active,
-            audio_streaming: self.audio_streaming.load(Ordering::Relaxed),
-            audio_status_message: st.audio_status_message.clone(),
-            created_at: self.created_at.clone(),
-            last_activity_at,
-            clipboard_text: st.clipboard_text.clone(),
-            recorded_action_count: st.recorded_actions.len(),
-            timeline_count: st.timeline_frames.len(),
-        })
-    }
-
-    pub fn get_info(&self) -> SessionInfo {
-        let st = self.state.lock().unwrap();
+    fn build_session_info_locked(&self, st: &SessionMutableState) -> SessionInfo {
         let fb_ready = self.has_frame.load(Ordering::Acquire);
         let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
         let last_activity_at = chrono::DateTime::from_timestamp_millis(last_ms)
@@ -424,12 +523,27 @@ impl DesktopSession {
             audio_active: st.audio_active,
             audio_streaming: self.audio_streaming.load(Ordering::Relaxed),
             audio_status_message: st.audio_status_message.clone(),
+            clipboard_image_supported: st.clipboard_image_supported,
+            clipboard_image: st.clipboard_image_meta.clone(),
+            telemetry_supported: st.telemetry_supported,
+            telemetry: st.telemetry,
+            reconnect: st.reconnect.clone(),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
             recorded_action_count: st.recorded_actions.len(),
             timeline_count: st.timeline_frames.len(),
         }
+    }
+
+    fn try_get_info(&self) -> Result<SessionInfo, ()> {
+        let st = self.state.lock().map_err(|_| ())?;
+        Ok(self.build_session_info_locked(&st))
+    }
+
+    pub fn get_info(&self) -> SessionInfo {
+        let st = self.state.lock().unwrap();
+        self.build_session_info_locked(&st)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -448,42 +562,233 @@ impl DesktopSession {
     }
 
     pub fn reconnect(self: &Arc<Self>) {
-        if self.sandbox.is_some() {
+        self.initiate_connection_attempt(None);
+    }
+
+    /// Cancels any active exponential-backoff auto-reconnect timer (and any in-flight reconnect
+    /// attempt if disconnected), returning the session to manual disconnected state.
+    pub fn cancel_auto_reconnect(&self) {
+        let cancel_transition = {
             let mut st = self.state.lock().unwrap();
-            st.connected = true;
-            st.connecting = false;
-            st.last_error = None;
-            drop(st);
+            if st.connected {
+                // Already connected: never poison `reconnect_cancelled` or kill the live transport.
+                st.reconnect = None;
+                st.reconnect_attempt = 0;
+                None
+            } else {
+                self.reconnect_cancelled.store(true, Ordering::SeqCst);
+                self.reconnect_gen.fetch_add(1, Ordering::SeqCst);
+                let cancel_conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+                st.reconnect = None;
+                st.reconnect_attempt = 0;
+                st.connecting = false;
+                Some((cancel_conn_id, self.build_session_info_locked(&st)))
+            }
+        };
+        let Some((cancel_conn_id, info)) = cancel_transition else {
+            return;
+        };
+        self.reconnect_notify.notify_waiters();
+        let prev = {
+            let mut th = self.transport_handle.lock().unwrap();
+            if th.as_ref().is_some_and(|(id, _)| *id < cancel_conn_id) {
+                th.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, handle)) = prev {
+            handle.close();
+        }
+        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+    }
+
+    /// Overrides backoff delay for deterministic integration tests (clamped `>= 10 ms`).
+    #[doc(hidden)]
+    pub fn set_reconnect_backoff_override_ms(&self, ms: Option<u64>) {
+        *self.reconnect_backoff_override_ms.lock().unwrap() = ms.map(|v| v.max(10));
+    }
+
+    fn next_reconnect_delay_ms(&self, attempt: u32) -> u64 {
+        if let Some(ms) = *self.reconnect_backoff_override_ms.lock().unwrap() {
+            return ms;
+        }
+        let jitter = (rand::rng().next_u32() as f64) / (u32::MAX as f64);
+        compute_reconnect_backoff_ms(attempt, jitter)
+    }
+
+    fn initiate_connection_attempt(self: &Arc<Self>, expected_auto_gen: Option<u64>) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.sandbox.is_some() {
+            let info = {
+                let mut st = self.state.lock().unwrap();
+                st.connected = true;
+                st.connecting = false;
+                st.last_error = None;
+                st.reconnect = None;
+                st.reconnect_attempt = 0;
+                self.build_session_info_locked(&st)
+            };
             if let Some(ref sb) = self.sandbox {
                 sb.lock().unwrap().start();
             }
-            self.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: self.get_info(),
-            });
+            self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
             return;
         }
-        // Invalidate the previous connection ID BEFORE closing & resetting has_frame so no late
-        // frame from the old transport can race and flip `has_frame` back to true.
-        self.active_conn_id.fetch_add(1, Ordering::SeqCst);
-        if let Some(prev) = self.transport_handle.lock().unwrap().take() {
-            prev.close();
-        }
-        self.has_frame.store(false, Ordering::SeqCst);
-        {
+        let is_auto = expected_auto_gen.is_some();
+        let (conn_id, info) = {
             let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(expected_gen) = expected_auto_gen {
+                if self.reconnect_cancelled.load(Ordering::Acquire)
+                    || self.reconnect_gen.load(Ordering::SeqCst) != expected_gen
+                    || st.connected
+                {
+                    return;
+                }
+            } else {
+                self.reconnect_cancelled.store(false, Ordering::SeqCst);
+                self.reconnect_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            // Invalidate the previous connection ID under `state.lock()` BEFORE resetting state
+            // so no late Ready/Error/Closed/Frame from the old transport can race past this point.
+            let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+            self.has_frame.store(false, Ordering::SeqCst);
             st.connected = false;
             st.connecting = true;
-            st.last_error = None;
+            if !is_auto {
+                st.last_error = None;
+                st.reconnect = None;
+                st.reconnect_attempt = 0;
+            }
             st.host_version = None;
             st.audio_supported = false;
             st.audio_allowed = false;
             st.audio_active = false;
             st.audio_status_message = None;
+            st.clipboard_image_supported = false;
+            st.telemetry_supported = false;
+            st.telemetry = None;
+            st.fps_window_start = Instant::now();
+            st.fps_window_frames = 0;
+            st.last_frame_at = None;
+            (conn_id, self.build_session_info_locked(&st))
+        };
+        if !is_auto {
+            self.reconnect_notify.notify_waiters();
         }
-        self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
-        });
-        self.ensure_remote_connection();
+        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+        self.start_remote_transport(conn_id);
+    }
+
+    fn handle_transport_closed(self: &Arc<Self>, conn_id: u64) {
+        if self.disposed.load(Ordering::Acquire)
+            || self.active_conn_id.load(Ordering::SeqCst) != conn_id
+        {
+            return;
+        }
+        {
+            let mut th = self.transport_handle.lock().unwrap();
+            if th.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                *th = None;
+            }
+        }
+
+        let Some((info, schedule)) = ({
+            let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || self.active_conn_id.load(Ordering::SeqCst) != conn_id
+            {
+                None
+            } else {
+                st.connected = false;
+                st.connecting = false;
+                st.audio_supported = false;
+                st.audio_allowed = false;
+                st.audio_active = false;
+                st.audio_status_message = None;
+                st.clipboard_image_supported = false;
+                st.telemetry_supported = false;
+                st.telemetry = None;
+                st.last_frame_at = None;
+
+                let non_recoverable = st
+                    .last_error
+                    .as_deref()
+                    .is_some_and(is_non_recoverable_disconnect_error);
+                let can_auto_retry = self.host.protocol != HostProtocol::Sandbox
+                    && self.ever_connected.load(Ordering::Acquire)
+                    && !self.reconnect_cancelled.load(Ordering::Acquire)
+                    && !non_recoverable
+                    && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
+
+                let sched = if can_auto_retry {
+                    st.reconnect_attempt = st.reconnect_attempt.saturating_add(1);
+                    let attempt = st.reconnect_attempt;
+                    let delay_ms = self.next_reconnect_delay_ms(attempt);
+                    let next_retry_at_ms = Utc::now()
+                        .timestamp_millis()
+                        .saturating_add(delay_ms as i64);
+                    st.reconnect = Some(ReconnectStatus {
+                        attempt,
+                        max_attempts: AUTO_RECONNECT_MAX_ATTEMPTS,
+                        next_retry_at_ms,
+                        last_error: st.last_error.clone(),
+                    });
+                    let expected_gen = self.reconnect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    Some((Duration::from_millis(delay_ms), expected_gen))
+                } else {
+                    st.reconnect = None;
+                    st.reconnect_attempt = 0;
+                    None
+                };
+                Some((self.build_session_info_locked(&st), sched))
+            }
+        }) else {
+            return;
+        };
+
+        if self.active_conn_id.load(Ordering::SeqCst) == conn_id {
+            *self.browser_stream_tx.lock().unwrap() = None;
+        }
+
+        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+
+        if let Some((delay, expected_gen)) = schedule {
+            let notify = self.reconnect_notify.clone();
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(sess) = weak.upgrade() {
+                    if sess.disposed.load(Ordering::Acquire)
+                        || sess.reconnect_gen.load(Ordering::SeqCst) != expected_gen
+                        || sess.reconnect_cancelled.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = &mut notified => return,
+                }
+                let Some(sess) = weak.upgrade() else { return };
+                if sess.disposed.load(Ordering::Acquire)
+                    || sess.reconnect_gen.load(Ordering::SeqCst) != expected_gen
+                    || sess.reconnect_cancelled.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                sess.initiate_connection_attempt(Some(expected_gen));
+            });
+        }
     }
 
     /// Attaches a local audio playback sink to this session and updates remote audio streaming state.
@@ -526,7 +831,7 @@ impl DesktopSession {
             // `initial_audio` and `SetAudio` can never lose an update during connect/reconnect.
             let th = self.transport_handle.lock().unwrap();
             let prev = self.audio_streaming.swap(effective, Ordering::SeqCst);
-            if let Some(ref handle) = *th {
+            if let Some((_, ref handle)) = *th {
                 handle.set_audio_enabled(effective);
             }
             prev
@@ -597,7 +902,7 @@ impl DesktopSession {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|h| h.select_monitor(monitor_index))
+            .map(|(_, h)| h.select_monitor(monitor_index))
             .unwrap_or(false);
         if sent {
             let label = {
@@ -653,7 +958,7 @@ impl DesktopSession {
 
         // For Direct VNC / Direct RDP, do NOT mutate width/height eagerly — wait for the remote
         // server's Resize event or Frame dimension update so mouse/screenshot coords stay exact!
-        if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_resize(next_w, next_h);
         }
         self.broadcast_event(SessionStreamEvent::AgentHud {
@@ -677,17 +982,45 @@ impl DesktopSession {
     fn start_keepalive_loop(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + Duration::from_secs(5);
-            let mut interval = tokio::time::interval_at(start, Duration::from_secs(5));
+            let start = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut interval = tokio::time::interval_at(start, Duration::from_secs(2));
+            let mut ticks: u64 = 0;
             loop {
                 interval.tick().await;
+                ticks = ticks.wrapping_add(1);
                 let Some(sess) = weak.upgrade() else {
                     break;
                 };
                 if sess.disposed.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some((_, ref tx)) = *sess.browser_stream_tx.lock().unwrap() {
+                // Decay idle VNC/RDP FPS to 0.0 when no new frames arrive for >= 2 seconds.
+                if matches!(sess.host.protocol, HostProtocol::Vnc | HostProtocol::Rdp) {
+                    let decayed = {
+                        let mut st = sess.state.lock().unwrap();
+                        if st.connected
+                            && st.telemetry.is_some_and(|t| t.fps > 0.0)
+                            && st
+                                .last_frame_at
+                                .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                        {
+                            let mut tel = st.telemetry.unwrap_or_default();
+                            tel.fps = 0.0;
+                            st.telemetry = Some(tel);
+                            st.fps_window_start = Instant::now();
+                            st.fps_window_frames = 0;
+                            Some(tel)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(telemetry) = decayed {
+                        sess.broadcast_event(SessionStreamEvent::TelemetryUpdate { telemetry });
+                    }
+                }
+                if ticks.is_multiple_of(3)
+                    && let Some((_, ref tx)) = *sess.browser_stream_tx.lock().unwrap()
+                {
                     let _ = tx.try_send(encode_instruction_owned("nop", [""; 0]));
                 }
             }
@@ -758,7 +1091,10 @@ impl DesktopSession {
                     Ok(SandboxEvent::Clipboard(text)) => {
                         let Some(sess) = weak2.upgrade() else { break };
                         sess.state.lock().unwrap().clipboard_text = text.clone();
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
+                            text,
+                            from_remote: true,
+                        });
                     }
                     Ok(SandboxEvent::Closed) | Err(broadcast::error::RecvError::Closed) => {
                         if let Some(sess) = weak2.upgrade() {
@@ -776,28 +1112,42 @@ impl DesktopSession {
     }
 
     fn ensure_remote_connection(self: &Arc<Self>) {
-        if self.disposed.load(Ordering::Relaxed) {
+        if self.disposed.load(Ordering::Acquire) {
             return;
         }
         if self.transport_handle.lock().unwrap().is_some() {
             return;
         }
+        let conn_id = {
+            let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire) || st.connected {
+                return;
+            }
+            st.connecting = true;
+            self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        self.start_remote_transport(conn_id);
+    }
+
+    fn start_remote_transport(self: &Arc<Self>, conn_id: u64) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
         match self.host.protocol {
-            HostProtocol::Native => self.connect_direct_native_transport(),
-            HostProtocol::Vnc => self.connect_direct_vnc_transport(),
-            HostProtocol::Rdp => self.connect_direct_rdp_transport(),
+            HostProtocol::Native => self.connect_direct_native_transport(conn_id),
+            HostProtocol::Vnc => self.connect_direct_vnc_transport(conn_id),
+            HostProtocol::Rdp => self.connect_direct_rdp_transport(conn_id),
             HostProtocol::Sandbox => {}
         }
     }
 
-    fn connect_direct_native_transport(self: &Arc<Self>) {
-        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+    fn connect_direct_native_transport(self: &Arc<Self>, conn_id: u64) {
         // Always pull latest saved credentials/hostname/port so editing a host + clicking Reconnect works immediately!
         let latest_host = CONFIG_STORE
             .get_host(&self.host.id)
             .filter(|h| h.protocol == HostProtocol::Native)
             .unwrap_or_else(|| self.host.clone());
-        let mut ev_rx = {
+        let (mut ev_rx, prev_handle) = {
             // Hold `transport_handle` while snapshotting `audio_streaming` and publishing the handle
             // so concurrent `attach_audio_sink` / `detach_audio_sink` / `set_audio_streaming` calls
             // can never race between reading `initial_audio` and registering `handle`.
@@ -807,19 +1157,23 @@ impl DesktopSession {
             {
                 return;
             }
+            let prev = th.take();
             let initial_audio = self.audio_streaming.load(Ordering::SeqCst);
             let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
             let (handle, ev_rx) =
                 connect_direct_native_with_audio(latest_host, initial_audio, Some(scoped_sink));
-            *th = Some(TransportHandle::Native(handle));
-            ev_rx
+            *th = Some((conn_id, TransportHandle::Native(handle)));
+            (ev_rx, prev)
         };
+        if let Some((_, prev)) = prev_handle {
+            prev.close();
+        }
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 let Some(sess) = weak.upgrade() else { break };
-                if sess.disposed.load(Ordering::Relaxed)
+                if sess.disposed.load(Ordering::Acquire)
                     || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
                 {
                     break;
@@ -833,35 +1187,53 @@ impl DesktopSession {
                         active_monitor,
                         audio_supported,
                         audio_allowed,
+                        clipboard_image_supported,
+                        telemetry_supported,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
                         let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
-                        sess.width_atomic.store(width, Ordering::Relaxed);
-                        sess.height_atomic.store(height, Ordering::Relaxed);
-                        {
+                        let Some(info) = ({
                             let mut st = sess.state.lock().unwrap();
-                            st.width = width;
-                            st.height = height;
-                            st.host_version = host_version;
-                            st.remote_monitors = monitors;
-                            st.active_monitor_index = active_monitor;
-                            st.audio_supported = audio_supported;
-                            st.audio_allowed = audio_allowed;
-                            // Wait for the host's authoritative post-auth `0x16 AudioStatus` before
-                            // marking capture active so headless/starting hosts never flash live.
-                            st.audio_active = false;
-                            st.audio_status_message = None;
-                            st.connected = true;
-                            st.connecting = false;
-                            st.last_error = None;
-                        }
-                        if !audio_supported {
-                            sess.audio_streaming.store(false, Ordering::SeqCst);
-                        }
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                sess.width_atomic.store(width, Ordering::Relaxed);
+                                sess.height_atomic.store(height, Ordering::Relaxed);
+                                sess.ever_connected.store(true, Ordering::Release);
+                                sess.reconnect_cancelled.store(false, Ordering::Release);
+                                sess.reconnect_gen.fetch_add(1, Ordering::SeqCst);
+                                st.width = width;
+                                st.height = height;
+                                st.host_version = host_version;
+                                st.remote_monitors = monitors;
+                                st.active_monitor_index = active_monitor;
+                                st.audio_supported = audio_supported;
+                                st.audio_allowed = audio_allowed;
+                                // Wait for the host's authoritative post-auth `0x16 AudioStatus` before
+                                // marking capture active so headless/starting hosts never flash live.
+                                st.audio_active = false;
+                                st.audio_status_message = None;
+                                st.clipboard_image_supported = clipboard_image_supported;
+                                st.telemetry_supported = telemetry_supported;
+                                st.telemetry = None;
+                                st.connected = true;
+                                st.connecting = false;
+                                st.last_error = None;
+                                st.reconnect = None;
+                                st.reconnect_attempt = 0;
+                                if !audio_supported {
+                                    sess.audio_streaming.store(false, Ordering::SeqCst);
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        }) else {
+                            break;
+                        };
+                        sess.reconnect_notify.notify_waiters();
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
                     }
                     DirectNativeEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
@@ -898,8 +1270,69 @@ impl DesktopSession {
                         });
                     }
                     DirectNativeEvent::Clipboard(text) => {
-                        sess.state.lock().unwrap().clipboard_text = text.clone();
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                false
+                            } else {
+                                st.clipboard_text = text.clone();
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
+                            text,
+                            from_remote: true,
+                        });
+                    }
+                    DirectNativeEvent::ClipboardImage(img) => {
+                        let meta = ClipboardImageMeta {
+                            width: img.width,
+                            height: img.height,
+                            bytes_len: img.png_bytes.len(),
+                            sha256_hex: sha256_hex(&img.png_bytes),
+                            updated_at: Utc::now().to_rfc3339(),
+                        };
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                false
+                            } else {
+                                st.clipboard_image = Some(Arc::new(img));
+                                st.clipboard_image_meta = Some(meta.clone());
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::ClipboardImageUpdate {
+                            meta,
+                            from_remote: true,
+                        });
+                    }
+                    DirectNativeEvent::Telemetry(tel) => {
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                false
+                            } else {
+                                st.telemetry = Some(tel);
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::TelemetryUpdate { telemetry: tel });
                     }
                     DirectNativeEvent::FileTransferAck {
                         filename,
@@ -970,31 +1403,33 @@ impl DesktopSession {
                     }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
-                        {
+                        let maybe_info = {
                             let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                break;
+                            }
                             st.connected = false;
                             st.connecting = false;
-                            st.last_error = Some(err);
+                            st.last_error = Some(err.clone());
+                            let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
+                                && !sess.reconnect_cancelled.load(Ordering::Acquire)
+                                && !is_non_recoverable_disconnect_error(&err)
+                                && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
+                            if will_auto_reconnect {
+                                None
+                            } else {
+                                st.reconnect = None;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = maybe_info {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
                         }
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
                     }
                     DirectNativeEvent::Closed => {
-                        *sess.transport_handle.lock().unwrap() = None;
-                        {
-                            let mut st = sess.state.lock().unwrap();
-                            st.connected = false;
-                            st.connecting = false;
-                            st.audio_supported = false;
-                            st.audio_allowed = false;
-                            st.audio_active = false;
-                            st.audio_status_message = None;
-                        }
-                        *sess.browser_stream_tx.lock().unwrap() = None;
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
+                        sess.handle_transport_closed(conn_id);
                         break;
                     }
                 }
@@ -1008,10 +1443,31 @@ impl DesktopSession {
         let prev_w = self.width_atomic.swap(fw, Ordering::Relaxed);
         let prev_h = self.height_atomic.swap(fh, Ordering::Relaxed);
         let dims_changed = prev_w != fw || prev_h != fh;
-        if dims_changed {
+        let mut telemetry_updated: Option<SessionTelemetry> = None;
+        let track_non_native_fps = matches!(self.host.protocol, HostProtocol::Vnc | HostProtocol::Rdp);
+        if dims_changed || track_non_native_fps {
             let mut st = self.state.lock().unwrap();
-            st.width = fw;
-            st.height = fh;
+            if dims_changed {
+                st.width = fw;
+                st.height = fh;
+            }
+            if track_non_native_fps {
+                let now = Instant::now();
+                st.last_frame_at = Some(now);
+                st.fps_window_frames = st.fps_window_frames.saturating_add(1);
+                let elapsed = now.saturating_duration_since(st.fps_window_start);
+                if elapsed >= Duration::from_secs(1) {
+                    let fps = ((st.fps_window_frames as f64 / elapsed.as_secs_f64()) * 10.0)
+                        .round() as f32
+                        / 10.0;
+                    st.fps_window_start = now;
+                    st.fps_window_frames = 0;
+                    let mut tel = st.telemetry.unwrap_or_default();
+                    tel.fps = fps;
+                    st.telemetry = Some(tel);
+                    telemetry_updated = Some(tel);
+                }
+            }
         }
         let first = !self.has_frame.swap(true, Ordering::Release);
         self.frame_tx.send_replace(frame);
@@ -1019,42 +1475,73 @@ impl DesktopSession {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
                 session: self.get_info(),
             });
+        } else if let Some(telemetry) = telemetry_updated {
+            self.broadcast_event(SessionStreamEvent::TelemetryUpdate { telemetry });
         }
     }
 
-    fn connect_direct_vnc_transport(self: &Arc<Self>) {
-        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+    fn connect_direct_vnc_transport(self: &Arc<Self>, conn_id: u64) {
         let latest_host = CONFIG_STORE
             .get_host(&self.host.id)
             .filter(|h| h.protocol == HostProtocol::Vnc)
             .unwrap_or_else(|| self.host.clone());
-        let (handle, mut ev_rx) = connect_direct_vnc(latest_host);
-        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Vnc(handle));
+        let (mut ev_rx, prev_handle) = {
+            let mut th = self.transport_handle.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || self.active_conn_id.load(Ordering::SeqCst) != conn_id
+            {
+                return;
+            }
+            let prev = th.take();
+            let (handle, ev_rx) = connect_direct_vnc(latest_host);
+            *th = Some((conn_id, TransportHandle::Vnc(handle)));
+            (ev_rx, prev)
+        };
+        if let Some((_, prev)) = prev_handle {
+            prev.close();
+        }
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 let Some(sess) = weak.upgrade() else { break };
-                if sess.disposed.load(Ordering::Relaxed)
+                if sess.disposed.load(Ordering::Acquire)
                     || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
                 {
                     break;
                 }
                 match ev {
                     DirectVncEvent::Ready { width, height, .. } => {
-                        sess.width_atomic.store(width, Ordering::Relaxed);
-                        sess.height_atomic.store(height, Ordering::Relaxed);
-                        {
+                        let Some(info) = ({
                             let mut st = sess.state.lock().unwrap();
-                            st.width = width;
-                            st.height = height;
-                            st.connected = true;
-                            st.connecting = false;
-                            st.last_error = None;
-                        }
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                sess.width_atomic.store(width, Ordering::Relaxed);
+                                sess.height_atomic.store(height, Ordering::Relaxed);
+                                sess.ever_connected.store(true, Ordering::Release);
+                                sess.reconnect_cancelled.store(false, Ordering::Release);
+                                sess.reconnect_gen.fetch_add(1, Ordering::SeqCst);
+                                st.width = width;
+                                st.height = height;
+                                st.connected = true;
+                                st.connecting = false;
+                                st.last_error = None;
+                                st.reconnect = None;
+                                st.reconnect_attempt = 0;
+                                st.telemetry = None;
+                                st.fps_window_start = Instant::now();
+                                st.fps_window_frames = 0;
+                                st.last_frame_at = None;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        }) else {
+                            break;
+                        };
+                        sess.reconnect_notify.notify_waiters();
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
                     }
                     DirectVncEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
@@ -1072,32 +1559,54 @@ impl DesktopSession {
                         });
                     }
                     DirectVncEvent::Clipboard(text) => {
-                        sess.state.lock().unwrap().clipboard_text = text.clone();
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                false
+                            } else {
+                                st.clipboard_text = text.clone();
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
+                            text,
+                            from_remote: true,
+                        });
                     }
                     DirectVncEvent::Error(err) => {
                         tracing::warn!("Direct VNC session {} error: {err}", sess.id);
-                        {
+                        let maybe_info = {
                             let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                break;
+                            }
                             st.connected = false;
                             st.connecting = false;
-                            st.last_error = Some(err);
+                            st.last_error = Some(err.clone());
+                            let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
+                                && !sess.reconnect_cancelled.load(Ordering::Acquire)
+                                && !is_non_recoverable_disconnect_error(&err)
+                                && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
+                            if will_auto_reconnect {
+                                None
+                            } else {
+                                st.reconnect = None;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = maybe_info {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
                         }
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
                     }
                     DirectVncEvent::Closed => {
-                        *sess.transport_handle.lock().unwrap() = None;
-                        {
-                            let mut st = sess.state.lock().unwrap();
-                            st.connected = false;
-                            st.connecting = false;
-                        }
-                        *sess.browser_stream_tx.lock().unwrap() = None;
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
+                        sess.handle_transport_closed(conn_id);
                         break;
                     }
                 }
@@ -1105,8 +1614,7 @@ impl DesktopSession {
         });
     }
 
-    fn connect_direct_rdp_transport(self: &Arc<Self>) {
-        let conn_id = self.active_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
+    fn connect_direct_rdp_transport(self: &Arc<Self>, conn_id: u64) {
         let mut rdp_host = CONFIG_STORE
             .get_host(&self.host.id)
             .filter(|h| h.protocol == HostProtocol::Rdp)
@@ -1114,33 +1622,63 @@ impl DesktopSession {
         let (w, h) = self.dimensions();
         rdp_host.width = Some(w);
         rdp_host.height = Some(h);
-        let (handle, mut ev_rx) = connect_direct_rdp(rdp_host);
-        *self.transport_handle.lock().unwrap() = Some(TransportHandle::Rdp(handle));
+        let (mut ev_rx, prev_handle) = {
+            let mut th = self.transport_handle.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || self.active_conn_id.load(Ordering::SeqCst) != conn_id
+            {
+                return;
+            }
+            let prev = th.take();
+            let (handle, ev_rx) = connect_direct_rdp(rdp_host);
+            *th = Some((conn_id, TransportHandle::Rdp(handle)));
+            (ev_rx, prev)
+        };
+        if let Some((_, prev)) = prev_handle {
+            prev.close();
+        }
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(ev) = ev_rx.recv().await {
                 let Some(sess) = weak.upgrade() else { break };
-                if sess.disposed.load(Ordering::Relaxed)
+                if sess.disposed.load(Ordering::Acquire)
                     || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
                 {
                     break;
                 }
                 match ev {
                     DirectRdpEvent::Ready { width, height, .. } => {
-                        sess.width_atomic.store(width, Ordering::Relaxed);
-                        sess.height_atomic.store(height, Ordering::Relaxed);
-                        {
+                        let Some(info) = ({
                             let mut st = sess.state.lock().unwrap();
-                            st.width = width;
-                            st.height = height;
-                            st.connected = true;
-                            st.connecting = false;
-                            st.last_error = None;
-                        }
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                sess.width_atomic.store(width, Ordering::Relaxed);
+                                sess.height_atomic.store(height, Ordering::Relaxed);
+                                sess.ever_connected.store(true, Ordering::Release);
+                                sess.reconnect_cancelled.store(false, Ordering::Release);
+                                sess.reconnect_gen.fetch_add(1, Ordering::SeqCst);
+                                st.width = width;
+                                st.height = height;
+                                st.connected = true;
+                                st.connecting = false;
+                                st.last_error = None;
+                                st.reconnect = None;
+                                st.reconnect_attempt = 0;
+                                st.telemetry = None;
+                                st.fps_window_start = Instant::now();
+                                st.fps_window_frames = 0;
+                                st.last_frame_at = None;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        }) else {
+                            break;
+                        };
+                        sess.reconnect_notify.notify_waiters();
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
                     }
                     DirectRdpEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
@@ -1158,32 +1696,54 @@ impl DesktopSession {
                         });
                     }
                     DirectRdpEvent::Clipboard(text) => {
-                        sess.state.lock().unwrap().clipboard_text = text.clone();
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate { text });
+                        let accepted = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                false
+                            } else {
+                                st.clipboard_text = text.clone();
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
+                            text,
+                            from_remote: true,
+                        });
                     }
                     DirectRdpEvent::Error(err) => {
                         tracing::warn!("Direct RDP session {} error: {err}", sess.id);
-                        {
+                        let maybe_info = {
                             let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                break;
+                            }
                             st.connected = false;
                             st.connecting = false;
-                            st.last_error = Some(err);
+                            st.last_error = Some(err.clone());
+                            let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
+                                && !sess.reconnect_cancelled.load(Ordering::Acquire)
+                                && !is_non_recoverable_disconnect_error(&err)
+                                && st.reconnect_attempt < AUTO_RECONNECT_MAX_ATTEMPTS;
+                            if will_auto_reconnect {
+                                None
+                            } else {
+                                st.reconnect = None;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = maybe_info {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
                         }
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
                     }
                     DirectRdpEvent::Closed => {
-                        *sess.transport_handle.lock().unwrap() = None;
-                        {
-                            let mut st = sess.state.lock().unwrap();
-                            st.connected = false;
-                            st.connecting = false;
-                        }
-                        *sess.browser_stream_tx.lock().unwrap() = None;
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
-                        });
+                        sess.handle_transport_closed(conn_id);
                         break;
                     }
                 }
@@ -1194,7 +1754,7 @@ impl DesktopSession {
     pub fn forward_raw_to_target(&self, raw: &str) {
         if let Some(ref sb) = self.sandbox {
             sb.lock().unwrap().receive_from_client(raw);
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        } else if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_raw_instruction(raw);
         }
     }
@@ -1206,7 +1766,7 @@ impl DesktopSession {
                 "mouse",
                 [x.to_string(), y.to_string(), mask.to_string()],
             ));
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        } else if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_mouse(x, y, mask.max(0) as u32);
         }
     }
@@ -1221,7 +1781,7 @@ impl DesktopSession {
                     (if pressed { "1" } else { "0" }).to_string(),
                 ],
             ));
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        } else if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_key(keysym_val, pressed);
         }
     }
@@ -1261,7 +1821,7 @@ impl DesktopSession {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|h| h.send_wheel(cx, cy, mask.max(0) as u32, delta_y, delta_x))
+            .map(|(_, h)| h.send_wheel(cx, cy, mask.max(0) as u32, delta_y, delta_x))
             .unwrap_or(false);
         if !handled && delta_y != 0 {
             let wheel_bit = if delta_y > 0 { 8 } else { 16 };
@@ -1305,7 +1865,17 @@ impl DesktopSession {
             sb_guard.set_wire_stream_enabled(true);
             sb_guard.start();
         } else {
-            self.ensure_remote_connection();
+            let should_connect = {
+                let st = self.state.lock().unwrap();
+                !self.disposed.load(Ordering::Acquire)
+                    && !self.reconnect_cancelled.load(Ordering::Acquire)
+                    && st.reconnect.is_none()
+                    && !st.connected
+                    && !st.connecting
+            };
+            if should_connect {
+                self.ensure_remote_connection();
+            }
             // Single-flight coalescing JPEG frame pusher for browser /ws/stream with deadline pacing
             let weak_push = Arc::downgrade(self);
             let push_tx = out_tx.clone();
@@ -2339,7 +2909,7 @@ impl DesktopSession {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|h| h.send_wheel(cx, cy, 0, native_wheel_delta, 0))
+                    .map(|(_, h)| h.send_wheel(cx, cy, 0, native_wheel_delta, 0))
                     .unwrap_or(false);
                 if !sent_native {
                     let mask = if *delta_y < 0 { 8 } else { 16 };
@@ -2781,7 +3351,7 @@ impl DesktopSession {
         ensure_safe_transfer_target(&dir, &target_path)?;
         fs::write(&target_path, content).map_err(|e| format!("Failed writing file: {e}"))?;
         let meta = fs::symlink_metadata(&target_path).map_err(|e| format!("Stat failed: {e}"))?;
-        if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             let _ = handle.send_file(clean.clone(), content.to_vec());
         }
         Ok(self.finish_transferred_file_info(clean, target_path, meta))
@@ -2808,7 +3378,7 @@ impl DesktopSession {
         let meta = tokio::fs::symlink_metadata(&target_path)
             .await
             .map_err(|e| format!("Stat failed: {e}"))?;
-        if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             let _ = handle.send_file(clean.clone(), content);
         }
         Ok(self.finish_transferred_file_info(clean, target_path, meta))
@@ -2900,12 +3470,61 @@ impl DesktopSession {
                 ["900", &STANDARD.encode(bounded.as_bytes())],
             ));
             guard.receive_from_client(&encode_instruction_owned("end", ["900"]));
-        } else if let Some(ref handle) = *self.transport_handle.lock().unwrap() {
+        } else if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_clipboard(bounded);
         }
         self.broadcast_event(SessionStreamEvent::ClipboardUpdate {
             text: bounded.to_string(),
+            from_remote: false,
         });
+    }
+
+    /// Returns the latest synced clipboard image on this session, if any.
+    pub fn clipboard_image(&self) -> Option<Arc<NativeClipboardImage>> {
+        self.state.lock().unwrap().clipboard_image.clone()
+    }
+
+    /// Returns the latest synced clipboard image paired atomically with its precomputed metadata
+    /// (allowing O(1) hash matching on the UI thread without re-hashing up to 16 MiB of PNG data).
+    pub fn clipboard_image_with_meta(&self) -> Option<(Arc<NativeClipboardImage>, ClipboardImageMeta)> {
+        let st = self.state.lock().unwrap();
+        Some((st.clipboard_image.clone()?, st.clipboard_image_meta.clone()?))
+    }
+
+    /// Validates, stores, and pushes a PNG clipboard image to a Versyx Native host (when supported).
+    pub fn set_clipboard_image(
+        &self,
+        img: NativeClipboardImage,
+    ) -> Result<ClipboardImageMeta, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session disposed".into());
+        }
+        validate_clipboard_png_payload(img.width, img.height, &img.png_bytes)?;
+        let meta = ClipboardImageMeta {
+            width: img.width,
+            height: img.height,
+            bytes_len: img.png_bytes.len(),
+            sha256_hex: sha256_hex(&img.png_bytes),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let img = Arc::new(img);
+        let can_send = {
+            let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire) {
+                return Err("Session disposed".into());
+            }
+            st.clipboard_image = Some(Arc::clone(&img));
+            st.clipboard_image_meta = Some(meta.clone());
+            st.clipboard_image_supported
+        };
+        if can_send && let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
+            handle.send_clipboard_image(img);
+        }
+        self.broadcast_event(SessionStreamEvent::ClipboardImageUpdate {
+            meta: meta.clone(),
+            from_remote: false,
+        });
+        Ok(meta)
     }
 
     fn broadcast_cursor(&self, x: i32, y: i32, action: &str, label: &str) {
@@ -2922,6 +3541,9 @@ impl DesktopSession {
 
     pub fn dispose(&self) {
         self.disposed.store(true, Ordering::SeqCst);
+        self.reconnect_cancelled.store(true, Ordering::SeqCst);
+        self.reconnect_gen.fetch_add(1, Ordering::SeqCst);
+        self.reconnect_notify.notify_waiters();
         self.timeline_notify.notify_waiters();
         if let Ok(mut slot) = self.timeline_slot.lock() {
             *slot = None;
@@ -2942,8 +3564,9 @@ impl DesktopSession {
             sb_guard.close();
         }
         if let Ok(mut th) = self.transport_handle.lock()
-            && let Some(handle) = th.take()
+            && let Some((_, handle)) = th.take()
         {
+            drop(th);
             handle.close();
         }
         if let Ok(mut btx) = self.browser_stream_tx.lock() {
@@ -2952,11 +3575,21 @@ impl DesktopSession {
         self.audio_sink.detach();
         self.audio_streaming.store(false, Ordering::SeqCst);
         if let Ok(mut st) = self.state.lock() {
+            self.active_conn_id.fetch_add(1, Ordering::SeqCst);
             st.connected = false;
+            st.connecting = false;
             st.audio_supported = false;
             st.audio_allowed = false;
             st.audio_active = false;
             st.audio_status_message = None;
+            st.clipboard_image_supported = false;
+            st.clipboard_image = None;
+            st.clipboard_image_meta = None;
+            st.telemetry_supported = false;
+            st.telemetry = None;
+            st.last_frame_at = None;
+            st.reconnect = None;
+            st.reconnect_attempt = 0;
         }
     }
 }

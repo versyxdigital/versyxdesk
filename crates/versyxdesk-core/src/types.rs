@@ -372,6 +372,8 @@ pub struct UiPreferences {
     pub audio_muted: bool,
     #[serde(default = "default_audio_volume_percent")]
     pub audio_volume_percent: u8,
+    #[serde(default = "default_true")]
+    pub clipboard_auto_sync: bool,
 }
 
 impl Default for UiPreferences {
@@ -380,6 +382,7 @@ impl Default for UiPreferences {
             show_sandbox: true,
             audio_muted: false,
             audio_volume_percent: 100,
+            clipboard_auto_sync: true,
         }
     }
 }
@@ -815,6 +818,50 @@ pub struct AgentRunState {
     pub pending_approval_step_id: Option<String>,
 }
 
+/// Live per-session network, frame rate, and optional remote host resource telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub fps: f32,
+    #[serde(default)]
+    pub rx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub audio_bytes_per_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpu_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_used_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_total_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_percent: Option<f32>,
+}
+
+/// Lightweight metadata describing the latest synced clipboard image on a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub bytes_len: usize,
+    pub sha256_hex: String,
+    pub updated_at: String,
+}
+
+/// Active exponential-backoff auto-reconnect status exposed to UI and REST/MCP observers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconnectStatus {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub next_retry_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -851,6 +898,16 @@ pub struct SessionInfo {
     pub audio_streaming: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_status_message: Option<String>,
+    #[serde(default)]
+    pub clipboard_image_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_image: Option<ClipboardImageMeta>,
+    #[serde(default)]
+    pub telemetry_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<SessionTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect: Option<ReconnectStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -886,8 +943,20 @@ pub enum SessionStreamEvent {
     },
     #[serde(rename = "recorded_action")]
     RecordedAction { record: RecordedAction },
-    #[serde(rename = "clipboard_update")]
-    ClipboardUpdate { text: String },
+    #[serde(rename = "clipboard_update", rename_all = "camelCase")]
+    ClipboardUpdate {
+        text: String,
+        #[serde(default)]
+        from_remote: bool,
+    },
+    #[serde(rename = "clipboard_image_update", rename_all = "camelCase")]
+    ClipboardImageUpdate {
+        meta: ClipboardImageMeta,
+        #[serde(default)]
+        from_remote: bool,
+    },
+    #[serde(rename = "telemetry_update")]
+    TelemetryUpdate { telemetry: SessionTelemetry },
     #[serde(rename = "mcp_activity")]
     McpActivity { activity: McpActivityRecord },
     #[serde(rename = "timeline_frame")]

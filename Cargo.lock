@@ -8712,6 +8712,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "versyxdesk-core",
+ "windows 0.61.3",
  "winresource",
 ]
 

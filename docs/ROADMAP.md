@@ -20,15 +20,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 2. Rich Clipboard, Live Telemetry & Auto-Reconnect *(Up Next)*
+## 2. Rich Clipboard, Live Telemetry & Auto-Reconnect *(In Progress)*
 
-- `[ ]` **Rich Clipboard Sync (Images & Screenshots)**
+- `[~]` **Rich Clipboard Sync (Images & Screenshots)**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Extend clipboard sync beyond UTF-8 text to transfer PNG/DIB images (with size bounds, echo suppression, and Secure Desktop suppression) so `Win+Shift+S` snips paste seamlessly across machines.
-- `[ ]` **Live Telemetry Strip (RTT, FPS, Bandwidth, Optional Host CPU/RAM)**
+- `[~]` **Live Telemetry Strip (RTT, FPS, Bandwidth, Optional Host CPU/RAM)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Surface live round-trip latency (from existing `Ping`/`Pong` packets), render FPS, stream bitrate (`KB/s`), and optional host CPU/RAM telemetry in the topbar metadata strip.
-- `[ ]` **Auto-Reconnect Across Reboots & Network Blips**
+- `[~]` **Auto-Reconnect Across Reboots & Network Blips**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add exponential-backoff auto-reconnect (with cancel button and clear status HUD) so sessions recover automatically from Wi-Fi drops, Tailscale roaming, or remote Windows reboots straight back onto the Lock Screen.
 

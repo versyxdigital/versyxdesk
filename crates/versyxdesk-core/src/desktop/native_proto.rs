@@ -23,6 +23,8 @@ pub const MAX_NATIVE_PACKET_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PREAUTH_PACKET_BYTES: usize = 8 * 1024;
 pub const MAX_NATIVE_FILE_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
+/// Maximum JSON bytes permitted in a single `0x18 HostTelemetry` packet.
+pub const MAX_NATIVE_TELEMETRY_BYTES: usize = 1024;
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
 /// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
 pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
@@ -48,6 +50,9 @@ const TAG_FILE_TRANSFER_ACK: u8 = 0x13;
 const TAG_PONG: u8 = 0x14;
 const TAG_AUDIO_FRAME: u8 = 0x15;
 const TAG_AUDIO_STATUS: u8 = 0x16;
+const TAG_CLIPBOARD_IMAGE_UPDATE: u8 = 0x17;
+const TAG_HOST_TELEMETRY: u8 = 0x18;
+const TAG_DISCONNECT_NOTICE: u8 = 0x19;
 const TAG_MOUSE_EVENT: u8 = 0x20;
 const TAG_KEY_EVENT: u8 = 0x21;
 const TAG_CLIPBOARD_SET: u8 = 0x22;
@@ -56,6 +61,7 @@ const TAG_REQUEST_KEYFRAME: u8 = 0x24;
 const TAG_FILE_UPLOAD: u8 = 0x25;
 const TAG_PING: u8 = 0x26;
 const TAG_SET_AUDIO: u8 = 0x27;
+const TAG_CLIPBOARD_IMAGE_SET: u8 = 0x28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -108,6 +114,62 @@ pub struct AudioStatusPayload {
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// Bounded PNG clipboard image transferred over Versyx Native v2 (`0x17` / `0x28`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: Vec<u8>,
+}
+
+/// Optional host CPU/RAM telemetry emitted periodically over `0x18 HostTelemetry` when negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTelemetryPayload {
+    pub cpu_percent: f32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub ram_percent: f32,
+}
+
+impl HostTelemetryPayload {
+    /// Clamps and sanitizes untrusted floats/counters from remote hosts (eliminates NaN/Inf/-0.0).
+    pub fn sanitized(self) -> Self {
+        let raw_cpu = if self.cpu_percent.is_finite() {
+            self.cpu_percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let cpu = if raw_cpu == 0.0 { 0.0 } else { raw_cpu };
+        let ram_total = self.ram_total_mb.min(16 * 1024 * 1024);
+        let ram_used = self.ram_used_mb.min(ram_total);
+        let raw_ram_pct = if ram_total == 0 {
+            0.0
+        } else if self.ram_percent.is_finite() {
+            self.ram_percent.clamp(0.0, 100.0)
+        } else {
+            ((ram_used as f64 / ram_total as f64) * 100.0).clamp(0.0, 100.0) as f32
+        };
+        let ram_pct = if raw_ram_pct == 0.0 { 0.0 } else { raw_ram_pct };
+        Self {
+            cpu_percent: cpu,
+            ram_used_mb: ram_used,
+            ram_total_mb: ram_total,
+            ram_percent: ram_pct,
+        }
+    }
+}
+
+/// Optional host-to-client disconnect notice (`0x19`) distinguishing explicit host-owner
+/// disconnection (`allow_reconnect: false`) from graceful restarts/reboots (`allow_reconnect: true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisconnectNoticePayload {
+    pub reason: String,
+    #[serde(default)]
+    pub allow_reconnect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +234,13 @@ pub struct ClientAuthPayload {
     /// Whether this client requests audio streaming immediately after authentication.
     #[serde(default)]
     pub enable_audio: bool,
+    /// True on clients that understand `0x17 ClipboardImageUpdate` and `0x28 ClipboardImageSet`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.7` clients so hosts never emit unknown tags.
+    #[serde(default)]
+    pub clipboard_image_capable: bool,
+    /// True on clients that understand `0x18 HostTelemetry` packets.
+    #[serde(default)]
+    pub telemetry_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +272,12 @@ pub struct AuthResultPayload {
     pub audio_sample_rate: u32,
     #[serde(default)]
     pub audio_channels: u8,
+    /// Post-auth rich clipboard image capability (`0x17` / `0x28`, defaults to false on `<= v0.1.7` hosts).
+    #[serde(default)]
+    pub clipboard_image_supported: bool,
+    /// Post-auth optional host CPU/RAM telemetry capability (`0x18`, defaults to false on `<= v0.1.7` or `--no-telemetry` hosts).
+    #[serde(default)]
+    pub telemetry_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +310,9 @@ pub enum NativeMessage {
     Pong(u64),
     AudioFrame(NativeAudioFrame),
     AudioStatus(AudioStatusPayload),
+    ClipboardImageUpdate(NativeClipboardImage),
+    HostTelemetry(HostTelemetryPayload),
+    DisconnectNotice(DisconnectNoticePayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -255,6 +333,7 @@ pub enum NativeMessage {
     },
     Ping(u64),
     SetAudio(bool),
+    ClipboardImageSet(NativeClipboardImage),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -549,12 +628,61 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one length-prefixed framed `NativeMessage` with an explicit maximum packet byte cap,
-/// returning `Ok(None)` when the peer closes cleanly at a frame boundary (e.g. TLS `close_notify`).
-pub async fn read_native_message_or_eof_with_limit<R: AsyncRead + Unpin>(
+/// Writes a `0x28 ClipboardImageSet` directly from a borrowed `NativeClipboardImage` without
+/// copying the compressed PNG payload into an intermediate buffer.
+pub async fn write_clipboard_image_set<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    img: &NativeClipboardImage,
+) -> Result<(), String> {
+    write_clipboard_image_frame(writer, TAG_CLIPBOARD_IMAGE_SET, img).await
+}
+
+async fn write_clipboard_image_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    tag: u8,
+    img: &NativeClipboardImage,
+) -> Result<(), String> {
+    crate::desktop::clipboard_image::validate_clipboard_png_payload(
+        img.width,
+        img.height,
+        &img.png_bytes,
+    )?;
+    let total_len = 1usize
+        .checked_add(8)
+        .and_then(|n| n.checked_add(img.png_bytes.len()))
+        .ok_or_else(|| "Packet length overflow".to_string())?;
+    if total_len > MAX_NATIVE_PACKET_BYTES {
+        return Err(format!(
+            "Outbound native packet exceeds {} bytes ({total_len})",
+            MAX_NATIVE_PACKET_BYTES
+        ));
+    }
+    let mut header = [0u8; 13];
+    header[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
+    header[4] = tag;
+    header[5..9].copy_from_slice(&img.width.to_be_bytes());
+    header[9..13].copy_from_slice(&img.height.to_be_bytes());
+    writer
+        .write_all(&header)
+        .await
+        .map_err(|e| format!("Native write failed: {e}"))?;
+    writer
+        .write_all(&img.png_bytes)
+        .await
+        .map_err(|e| format!("Native write failed: {e}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("Native flush failed: {e}"))?;
+    Ok(())
+}
+
+/// Reads one length-prefixed framed `NativeMessage` along with its exact wire frame size in
+/// bytes (`4 + total_len`), returning `Ok(None)` when the peer closes cleanly at a frame boundary.
+pub async fn read_native_message_or_eof_with_size<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_packet_bytes: usize,
-) -> Result<Option<NativeMessage>, String> {
+) -> Result<Option<(NativeMessage, usize)>, String> {
     let mut first = [0u8; 1];
     match reader.read(&mut first).await {
         Ok(0) => return Ok(None),
@@ -577,7 +705,19 @@ pub async fn read_native_message_or_eof_with_limit<R: AsyncRead + Unpin>(
         .read_exact(&mut body)
         .await
         .map_err(|e| format!("Native read body failed: {e}"))?;
-    decode_native_payload(body[0], &body[1..]).map(Some)
+    let msg = decode_native_payload(body[0], &body[1..])?;
+    Ok(Some((msg, total_len.saturating_add(4))))
+}
+
+/// Reads one length-prefixed framed `NativeMessage` with an explicit maximum packet byte cap,
+/// returning `Ok(None)` when the peer closes cleanly at a frame boundary (e.g. TLS `close_notify`).
+pub async fn read_native_message_or_eof_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_packet_bytes: usize,
+) -> Result<Option<NativeMessage>, String> {
+    read_native_message_or_eof_with_size(reader, max_packet_bytes)
+        .await
+        .map(|opt| opt.map(|(m, _)| m))
 }
 
 /// Reads one length-prefixed framed `NativeMessage`, returning `Ok(None)` on clean peer EOF.
@@ -666,8 +806,46 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_AUDIO_STATUS, bytes))
         }
+        NativeMessage::ClipboardImageUpdate(img) => {
+            crate::desktop::clipboard_image::validate_clipboard_png_payload(
+                img.width,
+                img.height,
+                &img.png_bytes,
+            )?;
+            let mut out = Vec::with_capacity(8 + img.png_bytes.len());
+            out.extend_from_slice(&img.width.to_be_bytes());
+            out.extend_from_slice(&img.height.to_be_bytes());
+            out.extend_from_slice(&img.png_bytes);
+            Ok((TAG_CLIPBOARD_IMAGE_UPDATE, out))
+        }
+        NativeMessage::HostTelemetry(p) => {
+            let bytes = serde_json::to_vec(&p.sanitized()).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_NATIVE_TELEMETRY_BYTES {
+                return Err("HostTelemetry payload exceeds limit".into());
+            }
+            Ok((TAG_HOST_TELEMETRY, bytes))
+        }
+        NativeMessage::DisconnectNotice(p) => {
+            let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_NATIVE_TELEMETRY_BYTES {
+                return Err("DisconnectNotice payload exceeds limit".into());
+            }
+            Ok((TAG_DISCONNECT_NOTICE, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
+        NativeMessage::ClipboardImageSet(img) => {
+            crate::desktop::clipboard_image::validate_clipboard_png_payload(
+                img.width,
+                img.height,
+                &img.png_bytes,
+            )?;
+            let mut out = Vec::with_capacity(8 + img.png_bytes.len());
+            out.extend_from_slice(&img.width.to_be_bytes());
+            out.extend_from_slice(&img.height.to_be_bytes());
+            out.extend_from_slice(&img.png_bytes);
+            Ok((TAG_CLIPBOARD_IMAGE_SET, out))
+        }
         NativeMessage::ClipboardSet(text) => Ok((TAG_CLIPBOARD_SET, text.as_bytes().to_vec())),
         NativeMessage::SelectMonitor(idx) => Ok((TAG_SELECT_MONITOR, idx.to_be_bytes().to_vec())),
         NativeMessage::RequestKeyframe => Ok((TAG_REQUEST_KEYFRAME, Vec::new())),
@@ -822,6 +1000,41 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             Ok(NativeMessage::AudioStatus(
                 serde_json::from_slice(data).map_err(|e| format!("Invalid AudioStatus: {e}"))?,
             ))
+        }
+        TAG_CLIPBOARD_IMAGE_UPDATE | TAG_CLIPBOARD_IMAGE_SET => {
+            if data.len() < 8 {
+                return Err("Truncated ClipboardImage header".into());
+            }
+            let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            let png = &data[8..];
+            crate::desktop::clipboard_image::validate_clipboard_png_payload(width, height, png)?;
+            let img = NativeClipboardImage {
+                width,
+                height,
+                png_bytes: png.to_vec(),
+            };
+            if tag == TAG_CLIPBOARD_IMAGE_UPDATE {
+                Ok(NativeMessage::ClipboardImageUpdate(img))
+            } else {
+                Ok(NativeMessage::ClipboardImageSet(img))
+            }
+        }
+        TAG_HOST_TELEMETRY => {
+            if data.len() > MAX_NATIVE_TELEMETRY_BYTES {
+                return Err("HostTelemetry exceeds packet limit".into());
+            }
+            let payload: HostTelemetryPayload =
+                serde_json::from_slice(data).map_err(|e| format!("Invalid HostTelemetry: {e}"))?;
+            Ok(NativeMessage::HostTelemetry(payload.sanitized()))
+        }
+        TAG_DISCONNECT_NOTICE => {
+            if data.len() > MAX_NATIVE_TELEMETRY_BYTES {
+                return Err("DisconnectNotice exceeds packet limit".into());
+            }
+            let payload: DisconnectNoticePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid DisconnectNotice: {e}"))?;
+            Ok(NativeMessage::DisconnectNotice(payload))
         }
         TAG_PING => {
             if data.len() < 8 {

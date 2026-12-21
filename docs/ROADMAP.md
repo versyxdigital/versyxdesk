@@ -53,20 +53,33 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 5. Interactive Viewport Drawing & DVR Replay Export *(Shipped in v0.1.11)*
+## 5. Interactive Viewport Drawing & DVR Replay Export *(Shipped in v0.1.11 · Enhanced in v0.1.12–v0.1.13)*
 
 - `[x]` **Interactive Viewport Drawing for Saved Regions & Protected Zones** *(v0.1.11)*
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Allow drag-selecting rectangles directly over the remote desktop canvas to create/edit Saved Regions and Protected Zones (with toggleable translucent viewport overlays) instead of typing raw pixel coordinates.
-- `[x]` **Exportable Session DVR Replays** *(v0.1.11)*
+- `[x]` **Exportable Session DVR Replays** *(v0.1.11 · Enhanced in v0.1.12–v0.1.13)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Export the 120-frame DVR timeline and recorded action history as an animated WebP/GIF or MP4 with click highlights plus a Markdown audit summary for QA reports and AI run reviews.
+  - **Scope:** Two-tier 120-frame capture (`480px` Q74 RAM thumbnails + owner-restricted `1920px` Q84 ephemeral disk cache) with streaming Animated WebP, GIF, optional H.264 MP4 (with Windows Registry/WinGet/Scoop `ffmpeg` auto-detection), and redacted GFM Markdown audit exports, `640w`/`1280w`/`1920w` presets, desktop region cropping, proportional click/drag highlights, and adaptive `24px`/`38px` HUD captions.
 
 ---
 
-## 6. Backlog & Future Releases
+## 6. "Feels Local" Daily Remote UX *(Next Up)*
 
-### AI Co-Pilot & MCP
+- `[ ]` **Native Remote Cursor Shape Sync**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Capture DXGI pointer shape updates (`GetFramePointerShape`) on the host and apply matching cursors (I-beam, resize handles, pointer, custom shapes) in the client GPUI viewport to remove double-cursor lag.
+- `[ ]` **"Grab All Keys" Fullscreen Mode & Auto-Hiding Floating Pill**
+  - **Target crates:** `versyxdesk-app`
+  - **Scope:** Add a keyboard-grab mode (with configurable escape chord) to forward OS-intercepted shortcuts (`Alt+Tab`, `Win+D`, `Win+1..9`) to the remote PC while fullscreen, paired with a minimal auto-hiding top-center toolbar pill.
+- `[ ]` **Multi-Session Tabs & Multi-Monitor Simultaneous View**
+  - **Target crates:** `versyxdesk-app`
+  - **Scope:** Add compact session tabs (and optional live thumbnail previews in Mission Control) for switching active hosts quickly, plus side-by-side multi-monitor viewing or popping secondary monitors into separate GPUI windows.
+
+---
+
+## 7. AI Co-Pilot Visual Trust, Workflows & Multi-Host MCP *(Planned)*
+
 - `[ ]` **Ghost Action Preview Before Approval (Co-Pilot & MCP Gate)**
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Render the exact pending click reticle, drag vector arrow, or text preview directly onto the live remote viewport while an agent step or MCP call is `AwaitingApproval`, making approval a half-second visual glance.
@@ -77,38 +90,16 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
   - **Target crates:** `versyxdesk-core`
   - **Scope:** Add `desktop_list_sessions`, `desktop_list_hosts`, and `desktop_connect_host` MCP tools plus MCP resource subscriptions for session metadata, action logs, and live snapshots so external orchestrators can coordinate across multiple Windows PCs.
 
-### Versyx Native Protocol & Media
+---
+
+## 8. Power-User Transfers, Power Control & Polish *(Planned)*
+
 - `[ ]` **Bidirectional & Chunked File Transfers (>25 MiB)**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Add chunked file streaming with progress bars and cancellation to lift the 25 MiB single-packet cap, plus host-to-client file pull (lightweight remote `VersyxDesk Transfers` browser / drag-out) while preserving strict path-traversal sanitization and `allow_files` enforcement.
-- `[ ]` **Adaptive Hardware Video Codec Mode (H.264 / HEVC) + Lossless Text Fallback**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
-  - **Scope:** Add an optional hardware-accelerated video stream mode (Windows Media Foundation / NVENC / QuickSync / AMF) with adaptive bitrate for full-screen motion and 4K60 over WAN/Tailscale, automatically refining static text/IDE regions with lossless LZ4 tiles.
-- `[ ]` **Native Remote Cursor Shape Sync**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Capture DXGI pointer shape updates (`GetFramePointerShape`) on the host and apply matching cursors (I-beam, resize handles, pointer, custom shapes) in the client GPUI viewport to remove double-cursor lag.
-- `[ ]` **Dynamic Display Resolution Matching & Headless Virtual Display Support**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Support matching host resolution/DPI to the client viewport on demand, plus optional Virtual Display Driver integration for headless Windows hosts without a physical monitor or HDMI dummy plug.
-- `[ ]` **Direct RDP Audio Playback (`RDPSND`)**
-  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Wire `ironrdp-rdpsnd` playback into the shared client audio engine so `HostConfig.enable_audio` works across both Versyx Native and Direct RDP sessions.
-
-### Remote Admin & Host Operations
-- `[ ]` **Privacy Curtain Mode & Attended "Knock to Connect"**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Add a Privacy Curtain toggle to blank/dim the remote physical display (with local `Ctrl+Alt+Del` safety escape), plus an optional Host Card "Require Approval to Connect" prompt for attended support without sharing a permanent unattended token.
 - `[ ]` **Wake-on-LAN (WoL) & Remote Power Actions**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Store an optional MAC address per saved host to wake sleeping PCs directly from Mission Control, alongside safe confirmed Lock / Sleep / Restart actions.
-
-### Client Workbench & Host Card UX
-- `[ ]` **Multi-Session Tabs & Multi-Monitor Simultaneous View**
-  - **Target crates:** `versyxdesk-app`
-  - **Scope:** Add compact session tabs (and optional live thumbnail previews in Mission Control) for switching active hosts quickly, plus side-by-side multi-monitor viewing or popping secondary monitors into separate GPUI windows.
-- `[ ]` **"Grab All Keys" Fullscreen Mode & Auto-Hiding Floating Pill**
-  - **Target crates:** `versyxdesk-app`
-  - **Scope:** Add a keyboard-grab mode (with configurable escape chord) to forward OS-intercepted shortcuts (`Alt+Tab`, `Win+D`, `Win+1..9`) to the remote PC while fullscreen, paired with a minimal auto-hiding top-center toolbar pill.
 - `[ ]` **Help, About, Shortcuts & MCP Quick-Setup Drawer**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Replace the reserved `About VersyxDesk` placeholder in the Help menu with an interactive drawer covering keyboard shortcuts, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity), engine port/auth status, and a sanitized diagnostics bundle export.
@@ -116,7 +107,27 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
   - **Target crates:** `versyxdesk-host`
   - **Scope:** Display recent authenticated connections (client name, IP, duration, received files) inside the Host Card so host owners have clear visibility into remote access activity.
 
-### Cross-Platform Reach
+---
+
+## 9. Advanced Display, Privacy & Media Codec *(Planned)*
+
+- `[ ]` **Dynamic Display Resolution Matching & Headless Virtual Display Support**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Support matching host resolution/DPI to the client viewport on demand, plus optional Virtual Display Driver integration for headless Windows hosts without a physical monitor or HDMI dummy plug.
+- `[ ]` **Privacy Curtain Mode & Attended "Knock to Connect"**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Add a Privacy Curtain toggle to blank/dim the remote physical display (with local `Ctrl+Alt+Del` safety escape), plus an optional Host Card "Require Approval to Connect" prompt for attended support without sharing a permanent unattended token.
+- `[ ]` **Adaptive Hardware Video Codec Mode (H.264 / HEVC) + Lossless Text Fallback**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
+  - **Scope:** Add an optional hardware-accelerated video stream mode (Windows Media Foundation / NVENC / QuickSync / AMF) with adaptive bitrate for full-screen motion and 4K60 over WAN/Tailscale, automatically refining static text/IDE regions with lossless LZ4 tiles.
+- `[ ]` **Direct RDP Audio Playback (`RDPSND`)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Wire `ironrdp-rdpsnd` playback into the shared client audio engine so `HostConfig.enable_audio` works across both Versyx Native and Direct RDP sessions.
+
+---
+
+## 10. Cross-Platform Reach *(Planned)*
+
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`
   - **Scope:** Extend `versyxdesk` client builds and CI/release packaging to macOS and Linux (leveraging pure-Rust `versyxdesk-core`, cross-platform GPUI, and `cpal` audio playback) so Mac and Linux machines can control Windows `VersyxDesk-Host` PCs natively.

@@ -9,6 +9,9 @@ const VOLUME_2_SVG: &[u8] = include_bytes!("../assets/icons/volume-2.svg");
 const VOLUME_X_SVG: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
 const SCAN_SEARCH_SVG: &[u8] = include_bytes!("../assets/icons/scan-search.svg");
 const LINK_2_SVG: &[u8] = include_bytes!("../assets/icons/link-2.svg");
+const KEYBOARD_SVG: &[u8] = include_bytes!("../assets/icons/keyboard.svg");
+const PIN_SVG: &[u8] = include_bytes!("../assets/icons/pin.svg");
+const PIN_OFF_SVG: &[u8] = include_bytes!("../assets/icons/pin-off.svg");
 
 const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/circle-help.svg", CIRCLE_HELP_SVG),
@@ -18,6 +21,9 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
     ("icons/volume-x.svg", VOLUME_X_SVG),
     ("icons/scan-search.svg", SCAN_SEARCH_SVG),
     ("icons/link-2.svg", LINK_2_SVG),
+    ("icons/keyboard.svg", KEYBOARD_SVG),
+    ("icons/pin.svg", PIN_SVG),
+    ("icons/pin-off.svg", PIN_OFF_SVG),
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
@@ -58,6 +64,9 @@ pub enum VersyxIcon {
     VolumeX,
     ScanSearch,
     Link2,
+    Keyboard,
+    Pin,
+    PinOff,
 }
 
 impl IconNamed for VersyxIcon {
@@ -70,6 +79,9 @@ impl IconNamed for VersyxIcon {
             Self::VolumeX => "icons/volume-x.svg".into(),
             Self::ScanSearch => "icons/scan-search.svg".into(),
             Self::Link2 => "icons/link-2.svg".into(),
+            Self::Keyboard => "icons/keyboard.svg".into(),
+            Self::Pin => "icons/pin.svg".into(),
+            Self::PinOff => "icons/pin-off.svg".into(),
         }
     }
 }
@@ -88,6 +100,9 @@ mod tests {
             (VersyxIcon::VolumeX, "icons/volume-x.svg"),
             (VersyxIcon::ScanSearch, "icons/scan-search.svg"),
             (VersyxIcon::Link2, "icons/link-2.svg"),
+            (VersyxIcon::Keyboard, "icons/keyboard.svg"),
+            (VersyxIcon::Pin, "icons/pin.svg"),
+            (VersyxIcon::PinOff, "icons/pin-off.svg"),
         ];
 
         for (icon, expected_path) in icons {

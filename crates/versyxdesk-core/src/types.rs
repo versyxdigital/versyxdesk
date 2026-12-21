@@ -377,6 +377,71 @@ impl Default for UpdatePreferences {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardGrabEscapeChord {
+    #[default]
+    CtrlAltG,
+    CtrlAltHome,
+    CtrlAltF12,
+    ScrollLock,
+}
+
+impl KeyboardGrabEscapeChord {
+    pub const ALL: [Self; 4] = [
+        Self::CtrlAltG,
+        Self::CtrlAltHome,
+        Self::CtrlAltF12,
+        Self::ScrollLock,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CtrlAltG => "Ctrl+Alt+G",
+            Self::CtrlAltHome => "Ctrl+Alt+Home",
+            Self::CtrlAltF12 => "Ctrl+Alt+F12",
+            Self::ScrollLock => "ScrollLock",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::CtrlAltG => "Ctrl+Alt+G",
+            Self::CtrlAltHome => "Ctrl+Alt+Home",
+            Self::CtrlAltF12 => "Ctrl+Alt+F12",
+            Self::ScrollLock => "ScrLk",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::CtrlAltG => 0,
+            Self::CtrlAltHome => 1,
+            Self::CtrlAltF12 => 2,
+            Self::ScrollLock => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CtrlAltHome,
+            2 => Self::CtrlAltF12,
+            3 => Self::ScrollLock,
+            _ => Self::CtrlAltG,
+        }
+    }
+}
+
+fn deserialize_escape_chord_or_default<'de, D>(
+    deserializer: D,
+) -> Result<KeyboardGrabEscapeChord, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPreferences {
@@ -392,6 +457,12 @@ pub struct UiPreferences {
     pub show_overlays: bool,
     #[serde(default = "default_true")]
     pub remote_cursor_sync: bool,
+    #[serde(default, deserialize_with = "deserialize_escape_chord_or_default")]
+    pub keyboard_grab_escape_chord: KeyboardGrabEscapeChord,
+    #[serde(default = "default_true")]
+    pub auto_grab_in_fullscreen: bool,
+    #[serde(default)]
+    pub fullscreen_pill_pinned: bool,
 }
 
 impl Default for UiPreferences {
@@ -403,6 +474,9 @@ impl Default for UiPreferences {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: KeyboardGrabEscapeChord::default(),
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     }
 }

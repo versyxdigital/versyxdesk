@@ -1,3 +1,4 @@
+use crate::assets::VersyxIcon;
 use crate::color_picker;
 use crate::state::{
     MIN_DRAW_RECT_PX, OverlayHighlightTarget, VersyxDeskWorkbench, ViewportDrawTarget,
@@ -16,6 +17,7 @@ use gpui::{
     point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 #[derive(Debug, Clone, Copy)]
@@ -2245,18 +2247,461 @@ pub fn render_viewport(
                     .into_any_element()
             };
 
+            let top_offset = if window.is_fullscreen() && wb.is_fullscreen_pill_shown() {
+                50.
+            } else {
+                12.
+            };
             stage.child(
                 div()
                     .absolute()
                     .left_0()
                     .right_0()
                     .when(dock_bottom, |d| d.bottom(px(52.)))
-                    .when(!dock_bottom, |d| d.top(px(12.)))
+                    .when(!dock_bottom, |d| d.top(px(top_offset)))
                     .flex()
                     .justify_center()
                     .px(px(12.))
                     .child(hud_card),
             )
+        })
+        // ---------------- FULLSCREEN AUTO-HIDING TOP-CENTER FLOATING PILL ----------------
+        .when(window.is_fullscreen(), |stage| {
+            if wb.is_fullscreen_pill_shown() {
+                let grab_on = wb.keyboard_grab_enabled;
+                let grab_armed = wb.is_keyboard_grab_armed(window);
+                let esc_badge = wb.keyboard_grab_escape_chord.short_badge();
+                let esc_full = wb.keyboard_grab_escape_chord.label();
+                let status_dot = if !info.connected {
+                    theme::rose_400()
+                } else if info.control_mode == ControlMode::Watch {
+                    theme::amber_400()
+                } else {
+                    theme::signal_live()
+                };
+                let pinned = wb.fullscreen_pill_pinned;
+                let show_sidebar = wb.show_sidebar;
+                let scale_label = match wb.scale_mode {
+                    ScaleMode::Fit => "Fit",
+                    ScaleMode::Fill => "Fill",
+                    ScaleMode::Native => "1:1",
+                };
+                let multi_mon_label = (info.remote_monitors.len() > 1).then(|| {
+                    let cur_num = info
+                        .remote_monitors
+                        .iter()
+                        .position(|m| m.index == info.active_monitor_index)
+                        .map(|i| i + 1)
+                        .unwrap_or(1);
+                    format!("Disp {}/{}", cur_num, info.remote_monitors.len())
+                });
+
+                let is_draw_dragging = wb.is_viewport_draw_dragging();
+                let show_esc_badge = stage_w >= 640.0;
+                let pill_max_w = (stage_w - 16.0).max(240.0);
+
+                // Non-occluding top-edge hover bridge (`pt(8.)`) eliminates the 0..8px Fitts's-Law
+                // gap so parking the pointer at y = 0 keeps the pill open seamlessly, while only
+                // the inner pill card carries `.occlude()`.
+                stage.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(8.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("vp-fullscreen-pill-bridge")
+                                .pt(px(8.))
+                                .max_w_full()
+                                .flex()
+                                .justify_center()
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    this.on_fullscreen_pill_hover(*hovered, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .id("vp-fullscreen-pill")
+                                        .max_w(px(pill_max_w))
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .h(px(32.))
+                                        .px(px(9.))
+                                        .rounded(px(theme::RADIUS_MD))
+                                        .bg(rgba(0x0c0c0cf2))
+                                        .border_1()
+                                        .border_color(theme::border_strong())
+                                        .shadow_lg()
+                                        .occlude()
+                                        .cursor_default()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .when(!is_draw_dragging, |el| {
+                                            el.on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_mouse_up(MouseButton::Middle, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_mouse_up(MouseButton::Right, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                        })
+                                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        // Host identity + live status dot
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .size(px(6.5))
+                                                .rounded_full()
+                                                .bg(status_dot),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .max_w(px(150.))
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(info.host_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(1.))
+                                                .h(px(14.))
+                                                .bg(theme::border_subtle()),
+                                        )
+                                        // Keyboard Grab toggle + Escape chord badge
+                                        .child(
+                                            div()
+                                                .id("fsp-grab")
+                                                .flex_none()
+                                                .h(px(22.))
+                                                .px(px(7.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if grab_armed {
+                                                    theme::signal_live_bg()
+                                                } else if grab_on {
+                                                    theme::bg_selected()
+                                                } else {
+                                                    theme::bg_pill()
+                                                })
+                                                .border_1()
+                                                .border_color(if grab_armed {
+                                                    theme::signal_live_border()
+                                                } else {
+                                                    theme::border_subtle()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if grab_armed {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_pill_hover())
+                                                    }
+                                                })
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(if grab_on {
+                                                        format!(
+                                                            "Keyboard Grab active — release with {esc_full} or click"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Grab All Keys (Alt+Tab, Win+*) — escape with {esc_full}"
+                                                        )
+                                                    })
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_keyboard_grab(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(VersyxIcon::Keyboard)
+                                                        .size(px(11.5))
+                                                        .text_color(if grab_armed {
+                                                            theme::signal_live()
+                                                        } else if grab_on {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_muted()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(if grab_armed {
+                                                            theme::signal_live_text()
+                                                        } else if grab_on {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        })
+                                                        .child(if grab_on {
+                                                            "Grabbed"
+                                                        } else {
+                                                            "Grab"
+                                                        }),
+                                                )
+                                                .when(show_esc_badge, |btn| {
+                                                    btn.child(
+                                                        div()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(theme::text_dim())
+                                                            .child(esc_badge),
+                                                    )
+                                                }),
+                                        )
+                                        // Quick Monitor cycle (only when >1 monitor)
+                                        .when_some(multi_mon_label, |row, mon_lbl| {
+                                            row.child(
+                                                div()
+                                                    .id("fsp-monitor")
+                                                    .flex_none()
+                                                    .h(px(22.))
+                                                    .px(px(7.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(theme::bg_pill())
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .flex()
+                                                    .items_center()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_secondary())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    })
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new(
+                                                            "Switch active remote monitor",
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.cycle_active_monitor(window, cx);
+                                                    }))
+                                                    .child(mon_lbl),
+                                            )
+                                        })
+                                        // Fit / Fill quick toggle
+                                        .child(
+                                            div()
+                                                .id("fsp-scale")
+                                                .flex_none()
+                                                .h(px(22.))
+                                                .px(px(7.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::bg_pill())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .flex()
+                                                .items_center()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_secondary())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_pill_hover())
+                                                        .text_color(theme::text_white())
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Toggle Fit / Fill scaling")
+                                                        .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.scale_mode = match this.scale_mode {
+                                                        ScaleMode::Fill => ScaleMode::Fit,
+                                                        ScaleMode::Fit | ScaleMode::Native => {
+                                                            ScaleMode::Fill
+                                                        }
+                                                    };
+                                                    this.restore_viewport_focus_if_unblocked(
+                                                        window,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(scale_label),
+                                        )
+                                        // Sidebar toggle
+                                        .child(
+                                            div()
+                                                .id("fsp-sidebar")
+                                                .flex_none()
+                                                .size(px(22.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if show_sidebar {
+                                                    theme::bg_selected()
+                                                } else {
+                                                    rgba(0x00000000).into()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(if show_sidebar {
+                                                        "Hide AI sidebar"
+                                                    } else {
+                                                        "Show AI sidebar"
+                                                    })
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.show_sidebar = !this.show_sidebar;
+                                                    if !this.show_sidebar {
+                                                        this.hovered_overlay = None;
+                                                        this.restore_viewport_focus_if_unblocked(
+                                                            window,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Bot)
+                                                        .size(px(12.))
+                                                        .text_color(if show_sidebar {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_muted()
+                                                        }),
+                                                ),
+                                        )
+                                        // Pin pill toggle
+                                        .child(
+                                            div()
+                                                .id("fsp-pin")
+                                                .flex_none()
+                                                .size(px(22.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if pinned {
+                                                    theme::bg_selected()
+                                                } else {
+                                                    rgba(0x00000000).into()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme::bg_hover()))
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(if pinned {
+                                                        "Unpin floating toolbar (auto-hide)"
+                                                    } else {
+                                                        "Pin floating toolbar"
+                                                    })
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_fullscreen_pill_pinned(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(if pinned {
+                                                        VersyxIcon::Pin
+                                                    } else {
+                                                        VersyxIcon::PinOff
+                                                    })
+                                                    .size(px(11.5))
+                                                    .text_color(if pinned {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }),
+                                                ),
+                                        )
+                                        // Exit Fullscreen
+                                        .child(
+                                            div()
+                                                .id("fsp-exit")
+                                                .flex_none()
+                                                .h(px(22.))
+                                                .px(px(7.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::bg_pill())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_secondary())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_pill_hover())
+                                                        .text_color(theme::text_white())
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_fullscreen_mode(window, cx);
+                                                }))
+                                                .child(Icon::new(IconName::Minimize).size(px(11.)))
+                                                .child("Exit"),
+                                        ),
+                                ),
+                        ),
+                )
+            } else {
+                // Non-occluding 6px x 360px top-center hover hotzone (leaves remote browser tabs
+                // completely unobstructed and clickable while revealing the floating pill on hover).
+                stage.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("vp-fullscreen-hotzone")
+                                .w(px(360.))
+                                .h(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.on_fullscreen_pill_hotzone_hover(cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .h(px(2.))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff38)),
+                                ),
+                        ),
+                )
+            }
         })
 }
 

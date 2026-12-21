@@ -3957,6 +3957,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
     assert_eq!(
@@ -3968,6 +3971,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
 
@@ -3982,6 +3988,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
 
@@ -3995,6 +4004,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
     assert_eq!(
@@ -4006,6 +4018,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
     assert!(
@@ -4027,6 +4042,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
     let reloaded2 = ConfigStore::new_at(tmp_dir.clone());
@@ -4039,6 +4057,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
 
@@ -4060,6 +4081,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
 
@@ -4080,6 +4104,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
 
@@ -4105,6 +4132,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
     assert!(!malformed_ui_store.get_update_preferences().check_on_launch);
@@ -4129,6 +4159,9 @@ fn config_store_ui_preferences_backwards_compat_and_roundtrip() {
             clipboard_auto_sync: true,
             show_overlays: false,
             remote_cursor_sync: true,
+            keyboard_grab_escape_chord: versyxdesk_core::types::KeyboardGrabEscapeChord::CtrlAltG,
+            auto_grab_in_fullscreen: true,
+            fullscreen_pill_pinned: false,
         }
     );
     let sandbox_count = restore_store
@@ -10026,4 +10059,96 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
 
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[test]
+fn ui_preferences_keyboard_grab_and_fullscreen_pill_roundtrip_and_compat() {
+    use versyxdesk_core::store::config::ConfigStore;
+    use versyxdesk_core::types::{KeyboardGrabEscapeChord, UiPreferences};
+
+    // Old config JSON omitting Phase 2 fields deserializes cleanly with defaults
+    let legacy: UiPreferences = serde_json::from_value(serde_json::json!({
+        "showSandbox": true,
+        "remoteCursorSync": false
+    }))
+    .expect("legacy UiPreferences deserializes");
+    assert_eq!(
+        legacy.keyboard_grab_escape_chord,
+        KeyboardGrabEscapeChord::CtrlAltG
+    );
+    assert!(legacy.auto_grab_in_fullscreen);
+    assert!(!legacy.fullscreen_pill_pinned);
+    assert!(!legacy.remote_cursor_sync);
+
+    // Unrecognized chord string (e.g. from a newer version downgrade) falls back per-field
+    // without wiping unrelated UiPreferences!
+    let unknown_chord: UiPreferences = serde_json::from_value(serde_json::json!({
+        "showSandbox": false,
+        "remoteCursorSync": false,
+        "keyboardGrabEscapeChord": "future_chord_v99",
+        "autoGrabInFullscreen": false,
+        "fullscreenPillPinned": true
+    }))
+    .expect("unknown chord string falls back cleanly");
+    assert_eq!(
+        unknown_chord.keyboard_grab_escape_chord,
+        KeyboardGrabEscapeChord::CtrlAltG
+    );
+    assert!(!unknown_chord.show_sandbox);
+    assert!(!unknown_chord.remote_cursor_sync);
+    assert!(!unknown_chord.auto_grab_in_fullscreen);
+    assert!(unknown_chord.fullscreen_pill_pinned);
+
+    // camelCase + snake_case wire contract
+    let json_val = serde_json::to_value(&UiPreferences {
+        keyboard_grab_escape_chord: KeyboardGrabEscapeChord::ScrollLock,
+        auto_grab_in_fullscreen: false,
+        fullscreen_pill_pinned: true,
+        ..UiPreferences::default()
+    })
+    .unwrap();
+    assert_eq!(json_val["keyboardGrabEscapeChord"], "scroll_lock");
+    assert_eq!(json_val["autoGrabInFullscreen"], false);
+    assert_eq!(json_val["fullscreenPillPinned"], true);
+
+    // Atomic ConfigStore persistence round-trip
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-grab-prefs-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert_eq!(
+        store.get_ui_preferences().keyboard_grab_escape_chord,
+        KeyboardGrabEscapeChord::CtrlAltG
+    );
+    assert!(store.get_ui_preferences().auto_grab_in_fullscreen);
+    assert!(!store.get_ui_preferences().fullscreen_pill_pinned);
+
+    let p1 = store.set_keyboard_grab_escape_chord(KeyboardGrabEscapeChord::CtrlAltF12);
+    assert_eq!(p1.keyboard_grab_escape_chord, KeyboardGrabEscapeChord::CtrlAltF12);
+    let p2 = store.set_auto_grab_in_fullscreen(false);
+    assert!(!p2.auto_grab_in_fullscreen);
+    let p3 = store.set_fullscreen_pill_pinned(true);
+    assert!(p3.fullscreen_pill_pinned);
+
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    let prefs = reloaded.get_ui_preferences();
+    assert_eq!(
+        prefs.keyboard_grab_escape_chord,
+        KeyboardGrabEscapeChord::CtrlAltF12
+    );
+    assert!(!prefs.auto_grab_in_fullscreen);
+    assert!(prefs.fullscreen_pill_pinned);
+
+    // u8 encoding round-trip for lock-free hook atomic storage
+    for chord in KeyboardGrabEscapeChord::ALL {
+        assert_eq!(KeyboardGrabEscapeChord::from_u8(chord.to_u8()), chord);
+    }
+    assert_eq!(
+        KeyboardGrabEscapeChord::from_u8(255),
+        KeyboardGrabEscapeChord::CtrlAltG
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

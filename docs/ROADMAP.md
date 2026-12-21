@@ -69,7 +69,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Native Remote Cursor Shape Sync**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Capture DXGI pointer shape updates (`GetFramePointerShape`) on the host and apply matching cursors (I-beam, resize handles, pointer, custom shapes) in the client GPUI viewport to remove double-cursor lag.
-- `[ ]` **"Grab All Keys" Fullscreen Mode & Auto-Hiding Floating Pill**
+- `[~]` **"Grab All Keys" Fullscreen Mode & Auto-Hiding Floating Pill**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Add a keyboard-grab mode (with configurable escape chord) to forward OS-intercepted shortcuts (`Alt+Tab`, `Win+D`, `Win+1..9`) to the remote PC while fullscreen, paired with a minimal auto-hiding top-center toolbar pill.
 - `[ ]` **Multi-Session Tabs & Multi-Monitor Simultaneous View**

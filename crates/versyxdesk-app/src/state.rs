@@ -6,6 +6,7 @@ use crate::color_picker::{
     ColorInputMode, GridColorDrag, build_hsv_spectrum_image, format_hex, hsv_to_rgb,
     normalized_point_in_bounds, parse_hex_color, rgb_to_hsv,
 };
+use crate::keyboard_grab::{GrabEvent, KeyboardGrabManager, extract_win32_hwnd};
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
     keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_to_render_image,
@@ -33,9 +34,10 @@ use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ol
 use versyxdesk_core::types::{
     ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, ControlMode, DesktopAction,
     DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol,
-    HostPublicConfig, McpActivityRecord, NewlineMode, OpenAISubMode, ProtectedZone, ProviderId,
-    RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion,
-    SessionInfo, SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
+    HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord, NewlineMode, OpenAISubMode,
+    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
+    SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
+    TransferredFileInfo, TypeMethod,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -778,6 +780,23 @@ pub struct VersyxDeskWorkbench {
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub viewport_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub viewport_focus: FocusHandle,
+    pub window_hwnd: isize,
+    pub is_fullscreen: bool,
+    pub keyboard_grab_enabled: bool,
+    pub keyboard_grab_auto_engaged: bool,
+    pub pending_fullscreen_auto_grab: bool,
+    pub keyboard_grab_escape_chord: KeyboardGrabEscapeChord,
+    pub auto_grab_in_fullscreen: bool,
+    pub fullscreen_pill_pinned: bool,
+    pub fullscreen_pill_visible: bool,
+    pub fullscreen_pill_hovered: bool,
+    pub fullscreen_pill_hide_at: Option<Instant>,
+    keyboard_grab: KeyboardGrabManager,
+    _grab_event_task: Task<()>,
+    grab_drain_task: Option<Task<()>>,
+    pub f11_key_held: bool,
+    last_f11_event: Option<Instant>,
+    pub grabbed_pressed_keys: HashSet<u32>,
     pub pressed_mouse_mask: u8,
     pub held_modifier_syms: HashSet<u32>,
     /// Tracks exact X11 keysym sent on KeyDown per physical key so Shift-release ordering never leaves stuck keys.
@@ -1199,8 +1218,26 @@ impl VersyxDeskWorkbench {
         let initial_clipboard_auto_sync = cfg.ui.clipboard_auto_sync;
         let initial_show_overlays = cfg.ui.show_overlays;
         let initial_remote_cursor_sync = cfg.ui.remote_cursor_sync;
+        let initial_escape_chord = cfg.ui.keyboard_grab_escape_chord;
+        let initial_auto_grab = cfg.ui.auto_grab_in_fullscreen;
+        let initial_pill_pinned = cfg.ui.fullscreen_pill_pinned;
         let (remote_cursor_sync_tx, _) = tokio::sync::watch::channel(initial_remote_cursor_sync);
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
+        let window_hwnd = extract_win32_hwnd(window);
+        let (keyboard_grab, mut grab_rx) = KeyboardGrabManager::new(initial_escape_chord);
+        let grab_event_task = cx.spawn(async move |weak, cx| {
+            while let Some(ev) = grab_rx.recv().await {
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.handle_grab_event(ev, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        });
 
         let mut wb = Self {
             tokio_rt,
@@ -1232,6 +1269,23 @@ impl VersyxDeskWorkbench {
             viewport_bounds: Rc::new(Cell::new(None)),
             viewport_canvas_bounds,
             viewport_focus,
+            window_hwnd,
+            is_fullscreen: window.is_fullscreen(),
+            keyboard_grab_enabled: false,
+            keyboard_grab_auto_engaged: false,
+            pending_fullscreen_auto_grab: false,
+            keyboard_grab_escape_chord: initial_escape_chord,
+            auto_grab_in_fullscreen: initial_auto_grab,
+            fullscreen_pill_pinned: initial_pill_pinned,
+            fullscreen_pill_visible: false,
+            fullscreen_pill_hovered: false,
+            fullscreen_pill_hide_at: None,
+            keyboard_grab,
+            _grab_event_task: grab_event_task,
+            grab_drain_task: None,
+            f11_key_held: false,
+            last_f11_event: None,
+            grabbed_pressed_keys: HashSet::new(),
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
             pressed_keys: HashMap::new(),
@@ -1383,20 +1437,55 @@ impl VersyxDeskWorkbench {
 
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.keyboard_grab.set_window_armed(0, this.window_hwnd, false);
+                this.f11_key_held = false;
+                if this.fullscreen_pill_hovered {
+                    this.fullscreen_pill_hovered = false;
+                    if this.is_fullscreen
+                        && !this.fullscreen_pill_pinned
+                        && this.fullscreen_pill_visible
+                    {
+                        this.fullscreen_pill_hide_at =
+                            Some(Instant::now() + Duration::from_millis(1200));
+                    }
+                }
                 this.release_held_modifiers(cx);
                 this.grid_dragging = GridColorDrag::None;
                 this.commit_audio_volume_drag(cx);
                 this.abort_active_draw_drag(cx);
             } else {
-                // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap.
+                // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap,
+                // and bump the hook reset epoch so any swallowed LWin/RWin key-up lost to UAC or
+                // Secure Desktop can never remain latched upon returning to VersyxDesk.
                 this.prev_capslock = window.capslock().on;
+                this.keyboard_grab.bump_reset_epoch();
+                this.sync_keyboard_grab_arming(window);
             }
+        })
+        .detach();
+
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.sync_fullscreen_and_grab(window, cx);
+        })
+        .detach();
+
+        cx.on_focus(&wb.viewport_focus, window, |this, window, cx| {
+            this.sync_keyboard_grab_arming(window);
+            cx.notify();
+        })
+        .detach();
+
+        cx.on_blur(&wb.viewport_focus, window, |this, window, cx| {
+            this.sync_keyboard_grab_arming(window);
+            this.release_held_modifiers(cx);
         })
         .detach();
 
         // Global keystroke interceptor:
         // 1. Escape dismisses any active modal/popover OR stops an active autonomous agent run.
-        // 2. Ctrl+Enter while focused in the AI Agent chat textbox submits the prompt cleanly
+        // 2. F11 toggles Fullscreen locally whenever Keyboard Grab is NOT armed (when Grab IS armed,
+        //    F11 forwards straight to the remote PC!).
+        // 3. Ctrl+Enter while focused in the AI Agent chat textbox submits the prompt cleanly
         //    without inserting a stray newline.
         let wb_weak_keys = cx.entity().downgrade();
         cx.intercept_keystrokes(move |evt, window, cx| {
@@ -1404,6 +1493,48 @@ impl VersyxDeskWorkbench {
             if key.eq_ignore_ascii_case("escape")
                 && let Ok(handled) =
                     wb_weak_keys.update(cx, |this, cx| this.handle_global_escape(window, cx))
+                && handled
+            {
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("f11")
+                && !evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    // Reset stale hold flag if an unfocused KeyUp wasn't delivered after release
+                    // (1100 ms covers Windows max KeyboardDelay = 3 / 1000 ms).
+                    if this.f11_key_held
+                        && this
+                            .last_f11_event
+                            .is_some_and(|t| now.duration_since(t) > Duration::from_millis(1100))
+                    {
+                        this.f11_key_held = false;
+                    }
+                    // Swallow F11 auto-repeat while held so holding F11 never bounces fullscreen
+                    // or leaks F11 into the remote PC once auto-grab engages mid-hold!
+                    if this.f11_key_held {
+                        this.last_f11_event = Some(now);
+                        return true;
+                    }
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                    {
+                        return false;
+                    }
+                    if this
+                        .last_f11_event
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(300))
+                    {
+                        return true;
+                    }
+                    this.f11_key_held = true;
+                    this.last_f11_event = Some(now);
+                    this.suppressed_keyups.insert("f11".to_string());
+                    this.toggle_fullscreen_mode(window, cx);
+                    true
+                })
                 && handled
             {
                 cx.stop_propagation();
@@ -1434,13 +1565,6 @@ impl VersyxDeskWorkbench {
                 }
             },
         )
-        .detach();
-
-        // Release held remote modifiers & keys whenever focus leaves the remote canvas
-        // (e.g. clicking into a sidebar input while Shift/Ctrl is held).
-        cx.on_blur(&wb.viewport_focus, window, |this, _, cx| {
-            this.release_held_modifiers(cx);
-        })
         .detach();
 
         // Apply Quick Pair URI immediately on Enter inside the Add Windows Target modal
@@ -1902,6 +2026,441 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
+    /// Matches `DesktopSession::send_human_key()` — only `Human` and `Copilot` forward human keys
+    /// (`Watch` and `Autonomous` discard them, so Keyboard Grab must never swallow OS chords then).
+    pub fn is_human_input_mode(mode: ControlMode) -> bool {
+        matches!(mode, ControlMode::Human | ControlMode::Copilot)
+    }
+
+    /// True when the top-center fullscreen floating pill should be painted.
+    pub fn is_fullscreen_pill_shown(&self) -> bool {
+        self.is_fullscreen && (self.fullscreen_pill_pinned || self.fullscreen_pill_visible)
+    }
+
+    /// True when Keyboard Grab is actively armed for this window (foreground, viewport focused,
+    /// connected interactive session, no blocking overlays).
+    pub fn is_keyboard_grab_armed(&self, window: &Window) -> bool {
+        self.keyboard_grab_enabled
+            && self.window_hwnd != 0
+            && window.is_window_active()
+            && self.viewport_focus.is_focused(window)
+            && !self.has_blocking_modal_or_popover()
+            && self.viewport_draw.is_none()
+            && self.active_session.as_ref().is_some_and(|s| {
+                let info = s.get_info();
+                info.connected && Self::is_human_input_mode(info.control_mode)
+            })
+    }
+
+    /// Lock-free update of the background hook's armed HWND slot (safe to call from `render()`).
+    pub fn sync_keyboard_grab_arming(&self, window: &Window) {
+        let armed = self.is_keyboard_grab_armed(window);
+        self.keyboard_grab
+            .set_window_armed(0, self.window_hwnd, armed);
+    }
+
+    /// Disarms the hook slot immediately and releases any remote held modifiers/keys (used when
+    /// switching to `Watch`/`Autonomous` or losing transport connection).
+    pub fn disarm_keyboard_grab_and_release(&mut self, cx: &mut Context<Self>) {
+        self.keyboard_grab.set_window_armed(0, self.window_hwnd, false);
+        if !self.held_modifier_syms.is_empty()
+            || !self.grabbed_pressed_keys.is_empty()
+            || !self.pressed_keys.is_empty()
+        {
+            self.release_held_modifiers(cx);
+        }
+    }
+
+    /// Reconciles GPUI's asynchronous `window.toggle_fullscreen()` state transitions with
+    /// topbar collapse, floating pill reveal, and optional auto-grab in fullscreen.
+    pub fn sync_fullscreen_and_grab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now_fs = window.is_fullscreen();
+        if now_fs != self.is_fullscreen {
+            self.is_fullscreen = now_fs;
+            if now_fs {
+                self.close_topbar_popovers();
+                self.fullscreen_pill_visible = true;
+                self.fullscreen_pill_hovered = false;
+                self.fullscreen_pill_hide_at = if self.fullscreen_pill_pinned {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(2500))
+                };
+                if self.auto_grab_in_fullscreen && !self.keyboard_grab_enabled {
+                    if let Some(ref s) = self.active_session {
+                        let info = s.get_info();
+                        if Self::is_human_input_mode(info.control_mode) {
+                            if info.connected {
+                                if let Err(err) =
+                                    self.set_keyboard_grab_inner(true, true, Some(window), cx)
+                                {
+                                    self.show_toast(err, "warning", cx);
+                                }
+                            } else {
+                                self.pending_fullscreen_auto_grab = true;
+                                self.restore_viewport_focus_if_unblocked(window);
+                            }
+                        } else {
+                            self.restore_viewport_focus_if_unblocked(window);
+                        }
+                    }
+                } else {
+                    self.restore_viewport_focus_if_unblocked(window);
+                }
+            } else {
+                self.fullscreen_pill_visible = false;
+                self.fullscreen_pill_hovered = false;
+                self.fullscreen_pill_hide_at = None;
+                self.pending_fullscreen_auto_grab = false;
+                if self.keyboard_grab_auto_engaged {
+                    let _ = self.set_keyboard_grab_inner(false, false, Some(window), cx);
+                }
+            }
+            cx.notify();
+        }
+        self.sync_keyboard_grab_arming(window);
+    }
+
+    /// Safe to invoke at the top of `render()` without calling `cx.notify()` synchronously:
+    /// updates lock-free grab arming and schedules `sync_fullscreen_and_grab` on the next window
+    /// tick if GPUI flipped fullscreen outside `observe_window_bounds`.
+    pub fn sync_render_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_keyboard_grab_arming(window);
+        if window.is_fullscreen() != self.is_fullscreen {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.sync_fullscreen_and_grab(window, cx);
+                });
+            });
+        }
+    }
+
+    pub fn toggle_fullscreen_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_topbar_popovers();
+        self.release_held_modifiers(cx);
+        window.toggle_fullscreen();
+        cx.notify();
+    }
+
+    pub fn toggle_keyboard_grab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_fullscreen_auto_grab = false;
+        let next = !self.keyboard_grab_enabled;
+        match self.set_keyboard_grab_inner(next, false, Some(window), cx) {
+            Ok(()) => {
+                if next {
+                    self.show_toast(
+                        format!(
+                            "Keyboard Grab ON — Escape with {}",
+                            self.keyboard_grab_escape_chord.label()
+                        ),
+                        "info",
+                        cx,
+                    );
+                } else {
+                    self.show_toast("Keyboard Grab OFF", "info", cx);
+                }
+            }
+            Err(err) => {
+                self.show_toast(err, "error", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn schedule_grab_drain_cleanup(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        self.grab_drain_task = Some(cx.spawn(async move |weak, cx| {
+            let _ = rt
+                .spawn(async {
+                    tokio::time::sleep(Duration::from_millis(650)).await;
+                })
+                .await;
+            let _ = weak.update(cx, |this, _cx| {
+                if !this.keyboard_grab_enabled {
+                    this.keyboard_grab.stop();
+                }
+                this.grab_drain_task = None;
+            });
+        }));
+    }
+
+    fn set_keyboard_grab_inner(
+        &mut self,
+        enabled: bool,
+        auto_engaged: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if enabled {
+            let Some(ref s) = self.active_session else {
+                return Err("Connect to a remote session to enable Keyboard Grab".into());
+            };
+            if !Self::is_human_input_mode(s.get_info().control_mode) {
+                return Err("Switch to Human or Co-Pilot mode to enable Keyboard Grab".into());
+            }
+            self.grab_drain_task = None;
+            self.pending_fullscreen_auto_grab = false;
+            self.keyboard_grab
+                .set_escape_chord(self.keyboard_grab_escape_chord);
+            self.keyboard_grab.set_hook_running(true)?;
+            self.keyboard_grab_enabled = true;
+            self.keyboard_grab_auto_engaged = auto_engaged;
+            if let Some(w) = window {
+                self.restore_viewport_focus_if_unblocked(w);
+                self.sync_keyboard_grab_arming(w);
+            }
+        } else {
+            self.keyboard_grab_enabled = false;
+            self.keyboard_grab_auto_engaged = false;
+            self.pending_fullscreen_auto_grab = false;
+            if self.keyboard_grab.request_graceful_stop() {
+                self.schedule_grab_drain_cleanup(cx);
+            } else {
+                self.grab_drain_task = None;
+            }
+            self.release_held_modifiers(cx);
+        }
+        Ok(())
+    }
+
+    pub fn disable_keyboard_grab(&mut self, cx: &mut Context<Self>) {
+        self.grab_drain_task = None;
+        self.pending_fullscreen_auto_grab = false;
+        self.keyboard_grab_enabled = false;
+        self.keyboard_grab_auto_engaged = false;
+        self.keyboard_grab.stop();
+        self.release_held_modifiers(cx);
+    }
+
+    pub fn set_keyboard_grab_escape_chord(
+        &mut self,
+        chord: KeyboardGrabEscapeChord,
+        cx: &mut Context<Self>,
+    ) {
+        self.keyboard_grab_escape_chord = chord;
+        self.keyboard_grab.set_escape_chord(chord);
+        self.sanitized_config.ui = CONFIG_STORE.set_keyboard_grab_escape_chord(chord);
+        self.show_toast(
+            format!("Keyboard Grab escape chord set to {}", chord.label()),
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_auto_grab_in_fullscreen(&mut self, cx: &mut Context<Self>) {
+        let next = !self.auto_grab_in_fullscreen;
+        self.auto_grab_in_fullscreen = next;
+        if !next {
+            self.pending_fullscreen_auto_grab = false;
+        }
+        self.sanitized_config.ui = CONFIG_STORE.set_auto_grab_in_fullscreen(next);
+        self.show_toast(
+            if next {
+                "Auto-Grab in Fullscreen enabled"
+            } else {
+                "Auto-Grab in Fullscreen disabled"
+            },
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_fullscreen_pill_pinned(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.fullscreen_pill_pinned;
+        self.fullscreen_pill_pinned = next;
+        self.sanitized_config.ui = CONFIG_STORE.set_fullscreen_pill_pinned(next);
+        if next {
+            self.fullscreen_pill_visible = true;
+            self.fullscreen_pill_hide_at = None;
+        } else if !self.fullscreen_pill_hovered {
+            self.fullscreen_pill_hide_at = Some(Instant::now() + Duration::from_millis(1200));
+        }
+        self.restore_viewport_focus_if_unblocked(window);
+        cx.notify();
+    }
+
+    pub fn on_fullscreen_pill_hotzone_hover(&mut self, cx: &mut Context<Self>) {
+        if !self.is_fullscreen {
+            return;
+        }
+        let was_visible = self.fullscreen_pill_visible;
+        self.fullscreen_pill_visible = true;
+        self.fullscreen_pill_hide_at = if self.fullscreen_pill_pinned {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(2200))
+        };
+        if !was_visible {
+            cx.notify();
+        }
+    }
+
+    pub fn on_fullscreen_pill_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.fullscreen_pill_hovered = hovered;
+        if hovered {
+            self.fullscreen_pill_visible = true;
+            self.fullscreen_pill_hide_at = None;
+            self.update_remote_cursor_local_pos(None, cx);
+        } else if !self.fullscreen_pill_pinned && self.is_fullscreen {
+            self.fullscreen_pill_hide_at = Some(Instant::now() + Duration::from_millis(1200));
+        }
+    }
+
+    pub fn reveal_fullscreen_pill(&mut self, hold_for: Duration, cx: &mut Context<Self>) {
+        if !self.is_fullscreen {
+            return;
+        }
+        self.fullscreen_pill_visible = true;
+        self.fullscreen_pill_hide_at = if self.fullscreen_pill_pinned || self.fullscreen_pill_hovered
+        {
+            None
+        } else {
+            Some(Instant::now() + hold_for)
+        };
+        cx.notify();
+    }
+
+    pub fn cycle_active_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref s) = self.active_session {
+            let info = s.get_info();
+            if info.remote_monitors.len() > 1 {
+                let cur_pos = info
+                    .remote_monitors
+                    .iter()
+                    .position(|m| m.index == info.active_monitor_index)
+                    .unwrap_or(0);
+                let next_mon = &info.remote_monitors[(cur_pos + 1) % info.remote_monitors.len()];
+                s.select_monitor(next_mon.index);
+                self.show_toast(
+                    format!(
+                        "Switched to Display {} ({}×{})",
+                        next_mon.index + 1,
+                        next_mon.width,
+                        next_mon.height
+                    ),
+                    "info",
+                    cx,
+                );
+                self.restore_viewport_focus_if_unblocked(window);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_grab_event(&mut self, ev: GrabEvent, cx: &mut Context<Self>) {
+        match ev {
+            GrabEvent::EscapeChord { hwnd, chord } => {
+                if hwnd != self.window_hwnd {
+                    return;
+                }
+                self.keyboard_grab_enabled = false;
+                self.keyboard_grab_auto_engaged = false;
+                self.pending_fullscreen_auto_grab = false;
+                // Record the escape trigger key as suppressed in case the fallback timer unhooks
+                // early before the user lifts their finger.
+                let esc_key = match chord {
+                    KeyboardGrabEscapeChord::CtrlAltG => "g",
+                    KeyboardGrabEscapeChord::CtrlAltHome => "home",
+                    KeyboardGrabEscapeChord::CtrlAltF12 => "f12",
+                    KeyboardGrabEscapeChord::ScrollLock => "scrolllock",
+                };
+                self.suppressed_keyups.insert(esc_key.to_string());
+                // Drain gracefully so holding the escape chord key (or LWin) keeps swallowing
+                // auto-repeat and key-up 1:1 until released, with a 650 ms safety fallback!
+                if self.keyboard_grab.request_graceful_stop() {
+                    self.schedule_grab_drain_cleanup(cx);
+                } else {
+                    self.grab_drain_task = None;
+                }
+                // Release remote held keys while preserving `prev_mods` so lifting physical
+                // Ctrl/Alt ~50ms later never synthesizes a phantom remote Ctrl/Alt press!
+                self.release_held_modifiers_preserving_prev_mods(cx);
+                if self.is_fullscreen {
+                    self.reveal_fullscreen_pill(Duration::from_secs(4), cx);
+                }
+                self.show_toast(
+                    format!(
+                        "Keyboard grab released ({}) — click Grab to resume",
+                        chord.label()
+                    ),
+                    "info",
+                    cx,
+                );
+                cx.notify();
+            }
+            GrabEvent::Key {
+                hwnd,
+                keysym: ks,
+                pressed,
+                required_mods,
+            } => {
+                if hwnd != self.window_hwnd {
+                    return;
+                }
+                let Some(ref s) = self.active_session else {
+                    return;
+                };
+                let is_win_ks = ks == keysym::WIN || ks == keysym::SUPER_RIGHT;
+                if !pressed {
+                    let was_tracked = if is_win_ks {
+                        self.held_modifier_syms.remove(&ks)
+                    } else {
+                        self.grabbed_pressed_keys.remove(&ks)
+                    };
+                    if was_tracked {
+                        s.send_human_key(false, ks);
+                    }
+                    return;
+                }
+                if !self.keyboard_grab_enabled || self.has_active_overlay() {
+                    return;
+                }
+                let info = s.get_info();
+                if !info.connected || !Self::is_human_input_mode(info.control_mode) {
+                    return;
+                }
+                // Synchronize required non-Win modifiers first in case the fast hook event arrived
+                // ahead of GPUI's `ModifiersChangedEvent`.
+                if required_mods.ctrl && !self.held_modifier_syms.contains(&keysym::CTRL) {
+                    s.send_human_key(true, keysym::CTRL);
+                    self.held_modifier_syms.insert(keysym::CTRL);
+                    self.prev_mods.control = true;
+                }
+                if required_mods.alt && !self.held_modifier_syms.contains(&keysym::ALT) {
+                    s.send_human_key(true, keysym::ALT);
+                    self.held_modifier_syms.insert(keysym::ALT);
+                    self.prev_mods.alt = true;
+                }
+                if required_mods.shift && !self.held_modifier_syms.contains(&keysym::SHIFT) {
+                    s.send_human_key(true, keysym::SHIFT);
+                    self.held_modifier_syms.insert(keysym::SHIFT);
+                    self.prev_mods.shift = true;
+                }
+                if required_mods.win
+                    && !self.held_modifier_syms.contains(&keysym::WIN)
+                    && !self.held_modifier_syms.contains(&keysym::SUPER_RIGHT)
+                {
+                    s.send_human_key(true, keysym::WIN);
+                    self.held_modifier_syms.insert(keysym::WIN);
+                }
+
+                s.send_human_key(true, ks);
+                if is_win_ks {
+                    self.held_modifier_syms.insert(ks);
+                } else {
+                    self.grabbed_pressed_keys.insert(ks);
+                }
+            }
+        }
+    }
+
     fn background_tick(&mut self, cx: &mut Context<Self>) -> u64 {
         let mut changed = false;
         self.tick_counter = self.tick_counter.wrapping_add(1);
@@ -1911,6 +2470,7 @@ impl VersyxDeskWorkbench {
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
+            || self.fullscreen_pill_hide_at.is_some()
             || self.dvr_playing
             || self.oauth_status.state == "pending";
 
@@ -1953,8 +2513,20 @@ impl VersyxDeskWorkbench {
             {
                 self.sessions = next_sessions;
                 if let Some(ref active) = self.active_session {
-                    self.clipboard_watcher
-                        .set_connected(active.get_info().connected);
+                    let active_info = active.get_info();
+                    self.clipboard_watcher.set_connected(active_info.connected);
+                    if !active_info.connected
+                        || !Self::is_human_input_mode(active_info.control_mode)
+                    {
+                        self.disarm_keyboard_grab_and_release(cx);
+                    } else if self.pending_fullscreen_auto_grab
+                        && self.is_fullscreen
+                        && self.auto_grab_in_fullscreen
+                        && !self.keyboard_grab_enabled
+                        && let Err(err) = self.set_keyboard_grab_inner(true, true, None, cx)
+                    {
+                        self.show_toast(err, "warning", cx);
+                    }
                 }
                 self.sync_audio_player_active();
                 sessions_polled_changed = true;
@@ -2069,6 +2641,7 @@ impl VersyxDeskWorkbench {
                     }
                     let is_active = self.active_session_id.as_deref() == Some(session.id.as_str());
                     let is_connected = session.connected;
+                    let control_mode = session.control_mode;
                     let has_reconnect = session.reconnect.is_some();
                     let host_name = session.host_name.clone();
                     let session_id = session.id.clone();
@@ -2082,6 +2655,16 @@ impl VersyxDeskWorkbench {
                     }
                     if is_active {
                         self.clipboard_watcher.set_connected(is_connected);
+                        if !is_connected || !Self::is_human_input_mode(control_mode) {
+                            self.disarm_keyboard_grab_and_release(cx);
+                        } else if self.pending_fullscreen_auto_grab
+                            && self.is_fullscreen
+                            && self.auto_grab_in_fullscreen
+                            && !self.keyboard_grab_enabled
+                            && let Err(err) = self.set_keyboard_grab_inner(true, true, None, cx)
+                        {
+                            self.show_toast(err, "warning", cx);
+                        }
                         if !is_connected && self.viewport_draw.is_some() {
                             self.viewport_draw = None;
                         }
@@ -2255,6 +2838,15 @@ impl VersyxDeskWorkbench {
         {
             self.pending_delete_host = None;
             changed = true;
+        }
+        if let Some(hide_at) = self.fullscreen_pill_hide_at
+            && now >= hide_at
+        {
+            self.fullscreen_pill_hide_at = None;
+            if !self.fullscreen_pill_pinned && !self.fullscreen_pill_hovered {
+                self.fullscreen_pill_visible = false;
+                changed = true;
+            }
         }
 
         if self.dvr_playing && now.duration_since(self.dvr_last_tick) >= Duration::from_millis(850)
@@ -2649,6 +3241,27 @@ impl VersyxDeskWorkbench {
         self.start_cursor_watcher(sess, cx);
         self.refresh_all_snapshots(cx);
         window.focus(&self.viewport_focus);
+        self.pending_fullscreen_auto_grab = false;
+        if self.is_fullscreen {
+            self.reveal_fullscreen_pill(Duration::from_millis(2500), cx);
+            if self.auto_grab_in_fullscreen
+                && !self.keyboard_grab_enabled
+                && Self::is_human_input_mode(initial_info.control_mode)
+            {
+                if initial_info.connected {
+                    if let Err(err) = self.set_keyboard_grab_inner(true, true, Some(window), cx) {
+                        self.show_toast(err, "warning", cx);
+                    }
+                } else {
+                    self.pending_fullscreen_auto_grab = true;
+                    self.sync_keyboard_grab_arming(window);
+                }
+            } else {
+                self.sync_keyboard_grab_arming(window);
+            }
+        } else {
+            self.sync_keyboard_grab_arming(window);
+        }
     }
 
     pub fn reconnect_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2891,7 +3504,10 @@ impl VersyxDeskWorkbench {
         self.audio_player.set_active(false);
         self.clipboard_watcher.set_active_session(None, false);
         self.was_reconnecting = false;
-        self.release_held_modifiers(cx);
+        self.fullscreen_pill_visible = false;
+        self.fullscreen_pill_hovered = false;
+        self.fullscreen_pill_hide_at = None;
+        self.disable_keyboard_grab(cx);
         self.frame_watcher_task = None;
         self.cursor_watcher_task = None;
         self.remote_cursor_style = CursorStyle::Arrow;
@@ -3456,6 +4072,9 @@ impl VersyxDeskWorkbench {
 
     pub fn handle_viewport_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
+        if key_lower == "f11" {
+            self.f11_key_held = false;
+        }
         if self.suppressed_keyups.remove(&key_lower) {
             cx.stop_propagation();
             return;
@@ -3503,11 +4122,11 @@ impl VersyxDeskWorkbench {
         if let Some(ref s) = self.active_session {
             for (was, is_now, sym) in checks {
                 if was != is_now {
-                    s.send_human_key(is_now, sym);
                     if is_now {
+                        s.send_human_key(true, sym);
                         self.held_modifier_syms.insert(sym);
-                    } else {
-                        self.held_modifier_syms.remove(&sym);
+                    } else if self.held_modifier_syms.remove(&sym) {
+                        s.send_human_key(false, sym);
                     }
                 }
             }
@@ -3522,8 +4141,19 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn release_held_modifiers(&mut self, cx: &mut Context<Self>) {
+        self.release_held_modifiers_inner(true, cx);
+    }
+
+    fn release_held_modifiers_preserving_prev_mods(&mut self, cx: &mut Context<Self>) {
+        self.release_held_modifiers_inner(false, cx);
+    }
+
+    fn release_held_modifiers_inner(&mut self, reset_prev_mods: bool, cx: &mut Context<Self>) {
         if let Some(ref s) = self.active_session {
             for (_, sym) in self.pressed_keys.drain() {
+                s.send_human_key(false, sym);
+            }
+            for sym in self.grabbed_pressed_keys.drain() {
                 s.send_human_key(false, sym);
             }
             for &sym in &self.held_modifier_syms {
@@ -3536,10 +4166,13 @@ impl VersyxDeskWorkbench {
             }
         } else {
             self.pressed_keys.clear();
+            self.grabbed_pressed_keys.clear();
             self.pressed_mouse_mask = 0;
         }
         self.held_modifier_syms.clear();
-        self.prev_mods = Modifiers::default();
+        if reset_prev_mods {
+            self.prev_mods = Modifiers::default();
+        }
         cx.notify();
     }
 

@@ -8706,6 +8706,7 @@ dependencies = [
  "gpui-component-assets",
  "image",
  "markdown",
+ "raw-window-handle",
  "serde_json",
  "smallvec",
  "tokio",

@@ -976,6 +976,7 @@ fn render_ghost_spatial_overlay(
 fn render_ghost_non_spatial_card(
     preview: &GhostActionPreview,
     stage_w: f32,
+    cx: &mut Context<VersyxDeskWorkbench>,
 ) -> Option<AnyElement> {
     if is_spatial_ghost_action(preview.action.as_ref()) {
         return None;
@@ -1234,6 +1235,11 @@ fn render_ghost_non_spatial_card(
         card.id("vp-ghost-card")
             .occlude()
             .cursor_default()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.update_remote_cursor_local_pos(None, cx);
+                }
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -2808,7 +2814,7 @@ pub fn render_viewport(
             |stage| {
                 let non_spatial_ghost = ghost_preview
                     .as_ref()
-                    .and_then(|p| render_ghost_non_spatial_card(p, stage_w));
+                    .and_then(|p| render_ghost_non_spatial_card(p, stage_w, cx));
                 let banner_bg = if ghost_guardrail_blocked {
                     rgba(0x1f0b0ef2).into()
                 } else {

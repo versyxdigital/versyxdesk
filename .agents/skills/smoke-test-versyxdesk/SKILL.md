@@ -50,7 +50,7 @@ $sess = Invoke-RestMethod -Method Post -Uri "$base/api/sessions" `
   -ContentType "application/json" -Body '{"hostId":"sandbox-win11"}'
 $sid = $sess.session.id
 
-# 3. MCP initialize + tools/list (expect 17 desktop tools)
+# 3. MCP initialize + tools/list (expect 20 desktop & multi-host tools)
 Invoke-RestMethod -Method Post -Uri "$base/mcp" -ContentType "application/json" `
   -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.1"}}}'
 
@@ -72,7 +72,7 @@ Invoke-RestMethod -Method Delete -Uri "$base/api/sessions/$sid"
 ```
 
 Verify:
-- `tools.Count` equals `17`.
+- `tools.Count` equals `20`.
 - `desktop_screenshot` succeeds even with zero GUI/WebSocket clients attached (confirms `watch::Sender::send_replace()` invariant).
 - Cross-origin `Origin: https://evil.example` or non-loopback `Host:` header is rejected by `security_guard_middleware`.
 

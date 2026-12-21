@@ -699,6 +699,12 @@ pub fn parse_strict_sequence_action(
             if keys.is_empty() {
                 return Err("Action \"hotkey\" requires a non-empty \"keys\" array.".to_string());
             }
+            if keys.len() > crate::types::MAX_ACTION_PREVIEW_HOTKEY_KEYS {
+                return Err(format!(
+                    "Action \"hotkey\" exceeds maximum of {} keys.",
+                    crate::types::MAX_ACTION_PREVIEW_HOTKEY_KEYS
+                ));
+            }
             for k in &keys {
                 if resolve_keysym(k).is_none() {
                     return Err(format!("Unknown key in hotkey: \"{k}\""));

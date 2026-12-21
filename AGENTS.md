@@ -37,8 +37,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
     │   │   │                          # native_proto, ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
     │   │   │                          # direct_native, direct_rdp, direct_vnc, sandbox, framebuffer, canvas,
-    │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), keysyms, protocol, visual_diff,
-    │   │   │                          # guardrails, session_manager
+    │   │   │                          # dvr_cache (two-tier 1920px cache), dvr_export (WebP/GIF/MP4/Markdown),
+    │   │   │                          # keysyms, protocol, visual_diff, guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
     │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (17 tools)
     │   │   ├── server/                # Axum HTTP/WS router + security_guard_middleware

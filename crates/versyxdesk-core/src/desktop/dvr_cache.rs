@@ -241,7 +241,10 @@ impl CachedFrameFile {
                 "Cached DVR frame is not a regular local file.",
             ));
         }
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CACHED_DVR_JPEG_BYTES));
+        let cap = usize::try_from(meta.len())
+            .unwrap_or(MAX_CACHED_DVR_JPEG_BYTES)
+            .min(MAX_CACHED_DVR_JPEG_BYTES);
+        let mut buf = Vec::with_capacity(cap);
         file.take((MAX_CACHED_DVR_JPEG_BYTES as u64) + 1)
             .read_to_end(&mut buf)?;
         if buf.len() > MAX_CACHED_DVR_JPEG_BYTES {
@@ -473,7 +476,7 @@ pub fn cleanup_stale_dvr_caches_in(base_dir: &Path) {
 
 #[cfg(windows)]
 fn is_process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -491,8 +494,9 @@ fn is_process_alive(pid: u32) -> bool {
                 !ok || exit_code == STILL_ACTIVE.0 as u32
             }
             Err(err) => {
-                // Fail-safe: `ERROR_ACCESS_DENIED` means the PID exists (e.g. elevated process).
-                err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                // Fail-closed: only treat `ERROR_INVALID_PARAMETER` (non-existent PID) as
+                // definitively dead; `ERROR_ACCESS_DENIED` or transient errors keep the dir safe.
+                err.code() != ERROR_INVALID_PARAMETER.to_hresult()
             }
         }
     }
@@ -683,5 +687,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn read_bytes_rejects_oversized_or_tampered_cached_file() {
+        let root = std::env::temp_dir().join(format!(
+            "versyxdesk-dvr-cache-cap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache = DvrSessionCache::with_base_dir(root.clone(), "sess-cap");
+        let f = cache
+            .write_frame("dvr-cap", b"\xFF\xD8\xFF\xE0ok")
+            .expect("write initial frame");
+        // Tamper the cached file on disk to exceed MAX_CACHED_DVR_JPEG_BYTES (8 MiB)
+        let oversized = vec![0xAAu8; MAX_CACHED_DVR_JPEG_BYTES + 16];
+        fs::write(f.path(), &oversized).expect("tamper oversized file");
+        let err = f.read_bytes().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        drop(f);
+        cache.close();
+        let _ = fs::remove_dir_all(&root);
     }
 }

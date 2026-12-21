@@ -810,3 +810,67 @@ fn draw_coordinate_grid(
         gy += step;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::encode_dvr_frame_pair;
+    use crate::types::RgbaFrame;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    fn jpeg_dims(bytes: &[u8]) -> (u32, u32) {
+        image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .expect("guess jpeg")
+            .into_dimensions()
+            .expect("jpeg dims")
+    }
+
+    #[test]
+    fn encode_dvr_frame_pair_handles_4k_portrait_small_fastpath_and_zero_dims() {
+        // 1. Zero dimensions rejected cleanly
+        let zero = RgbaFrame {
+            width: 0,
+            height: 100,
+            data: Arc::new(Vec::new()),
+            seq: 0,
+        };
+        assert!(encode_dvr_frame_pair(&zero, 1920, 1920, 84, 480, 74).is_err());
+
+        // 2. 4K landscape cascades to 1920x1080 high-res + 480x270 thumbnail
+        let uhd = RgbaFrame {
+            width: 3840,
+            height: 2160,
+            data: Arc::new(vec![32u8; 3840 * 2160 * 4]),
+            seq: 1,
+        };
+        let (hi_4k, th_4k) =
+            encode_dvr_frame_pair(&uhd, 1920, 1920, 84, 480, 74).expect("4k pair");
+        assert_eq!(jpeg_dims(&hi_4k), (1920, 1080));
+        assert_eq!(jpeg_dims(&th_4k), (480, 270));
+
+        // 3. Portrait 1080x1920 stays native 1080x1920 high-res + 480x853 thumbnail
+        let portrait = RgbaFrame {
+            width: 1080,
+            height: 1920,
+            data: Arc::new(vec![48u8; 1080 * 1920 * 4]),
+            seq: 2,
+        };
+        let (hi_p, th_p) =
+            encode_dvr_frame_pair(&portrait, 1920, 1920, 84, 480, 74).expect("portrait pair");
+        assert_eq!(jpeg_dims(&hi_p), (1080, 1920));
+        assert_eq!(jpeg_dims(&th_p), (480, 853));
+
+        // 4. Small frame (<=480w) never upscales; same-quality reuses bytes directly
+        let small = RgbaFrame {
+            width: 320,
+            height: 200,
+            data: Arc::new(vec![64u8; 320 * 200 * 4]),
+            seq: 3,
+        };
+        let (hi_s, th_s) =
+            encode_dvr_frame_pair(&small, 1920, 1920, 80, 480, 80).expect("small pair");
+        assert_eq!(jpeg_dims(&hi_s), (320, 200));
+        assert_eq!(hi_s, th_s);
+    }
+}

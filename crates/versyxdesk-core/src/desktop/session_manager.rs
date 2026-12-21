@@ -349,6 +349,7 @@ fn extract_action_highlight(action: &DesktopAction) -> Option<TimelineActionHigh
 
 struct PendingTimelineJob {
     frame: Arc<RgbaFrame>,
+    expected_gen: u64,
     source: ActionSource,
     action_type: String,
     label: String,
@@ -1358,7 +1359,7 @@ impl DesktopSession {
                 let frame_rgba = job.frame;
                 let desk_w = frame_rgba.width;
                 let desk_h = frame_rgba.height;
-                let expected_gen = sess.timeline_gen.load(Ordering::Acquire);
+                let expected_gen = job.expected_gen;
                 let frame_id = format!("dvr-{}", random_hex(6));
                 let frame_id_bg = frame_id.clone();
                 let dvr_cache = sess.dvr_cache.clone();
@@ -4040,9 +4041,11 @@ impl DesktopSession {
             if self.sandbox.is_none() && !self.has_frame.load(Ordering::Acquire) {
                 return None;
             }
+            let expected_gen = self.timeline_gen.load(Ordering::Acquire);
             let frame_rgba = self.frame_tx.borrow().clone();
             *self.timeline_slot.lock().unwrap() = Some(PendingTimelineJob {
                 frame: frame_rgba,
+                expected_gen,
                 source,
                 action_type: action_type.to_string(),
                 label: label.to_string(),
@@ -4052,10 +4055,10 @@ impl DesktopSession {
             return None;
         }
 
+        let expected_gen = self.timeline_gen.load(Ordering::Acquire);
         let frame_rgba = self.capture_raw_rgba().await.ok()?;
         let desk_w = frame_rgba.width;
         let desk_h = frame_rgba.height;
-        let expected_gen = self.timeline_gen.load(Ordering::Acquire);
         let frame_id = format!("dvr-{}", random_hex(6));
         let frame_id_bg = frame_id.clone();
         let dvr_cache = self.dvr_cache.clone();
@@ -4475,7 +4478,19 @@ fn drop_dvr_files_off_thread(
 
 impl Drop for DesktopSession {
     fn drop(&mut self) {
-        self.dvr_cache.close();
+        // If `dispose()` / `dispose_all()` already ran, cleanup was either executed synchronously
+        // (process shutdown) or already offloaded to the blocking pool — never race `close()` on
+        // the dropping UI/async thread.
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
+        self.dvr_cache.mark_closed();
+        let remaining: Vec<Arc<CachedFrameFile>> = self
+            .state
+            .get_mut()
+            .map(|st| st.dvr_frame_files.drain().map(|(_, f)| f).collect())
+            .unwrap_or_default();
+        drop_dvr_files_off_thread(remaining, Some(self.dvr_cache.clone()));
     }
 }
 

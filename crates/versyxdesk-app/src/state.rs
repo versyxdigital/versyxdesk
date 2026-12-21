@@ -1492,7 +1492,11 @@ impl VersyxDeskWorkbench {
                 changed = true;
             }
             if self.active_session.is_some()
-                && (self.show_overlays || self.viewport_draw.is_some())
+                && (self.show_overlays
+                    || self.viewport_draw.is_some()
+                    || (self.show_sidebar
+                        && self.sidebar_tab == SidebarTab::Dvr
+                        && self.dvr_export_panel_open))
                 && self.refresh_active_host_cache()
             {
                 changed = true;
@@ -4200,7 +4204,21 @@ impl VersyxDeskWorkbench {
         };
         // Refresh host regions before building options so REST/MCP region edits/deletions
         // made while the Export card stayed open are never exported with stale coordinates.
+        let prev_crop_name = self.dvr_export_region_name.clone();
         self.refresh_active_host_cache();
+        if let Some(removed_name) = prev_crop_name
+            && self.dvr_export_format.is_animated()
+            && self.dvr_export_region_name.is_none()
+        {
+            self.show_toast(
+                format!(
+                    "Crop region \"{removed_name}\" was removed — switched to Full screen; click Export again to confirm"
+                ),
+                "warning",
+                cx,
+            );
+            return;
+        }
         let snapshot = sess.dvr_export_snapshot();
         if snapshot.frames.is_empty() {
             self.show_toast("Capture at least 1 DVR frame before exporting", "warning", cx);
@@ -5125,7 +5143,11 @@ impl VersyxDeskWorkbench {
                             {
                                 self.dvr_export_region_name = Some(name.clone());
                             }
-                        } else if self.dvr_export_panel_open && editing_name.is_none() {
+                        } else if self.show_sidebar
+                            && self.sidebar_tab == SidebarTab::Dvr
+                            && self.dvr_export_panel_open
+                            && editing_name.is_none()
+                        {
                             self.dvr_export_region_name = Some(name.clone());
                         }
                         self.control_inputs
@@ -5311,8 +5333,6 @@ impl VersyxDeskWorkbench {
                     {
                         self.dvr_export_region_name = Some(name.clone());
                     }
-                } else if self.dvr_export_panel_open && editing_name.is_none() {
-                    self.dvr_export_region_name = Some(name.clone());
                 }
                 self.control_inputs
                     .region_name

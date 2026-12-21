@@ -681,26 +681,33 @@ pub fn export_dvr_replay(
     let suggested_filename = build_dvr_export_filename(&snapshot.host_name, options.format);
     let frames_slice = bounded_frames_slice(&snapshot.frames);
 
-    // Validate optional crop region upfront for BOTH Markdown and animated exports against the
-    // maximum desktop bounds across the timeline (handles mid-session display resizes cleanly).
+    // Validate optional crop region upfront for BOTH Markdown and animated exports so both modes
+    // agree on bounds: when frames exist, at least one frame's desktop must intersect `reg`
+    // (preventing synthetic portrait+landscape or pre-capture-resize bounding boxes).
     if let Some(reg) = options.region {
         if reg.width == 0 || reg.height == 0 {
             return Err(DvrExportError::InvalidOptions(
                 "Export region width and height must be greater than zero.".into(),
             ));
         }
-        let (max_desk_w, max_desk_h) = frames_slice.iter().fold(
-            (snapshot.desktop_width.max(1), snapshot.desktop_height.max(1)),
-            |(mw, mh), f| {
-                (
-                    mw.max(f.desktop_width.unwrap_or(0)),
-                    mh.max(f.desktop_height.unwrap_or(0)),
-                )
-            },
-        );
-        if reg.x >= max_desk_w || reg.y >= max_desk_h {
+        let any_intersects = if frames_slice.is_empty() {
+            reg.x < snapshot.desktop_width.max(1) && reg.y < snapshot.desktop_height.max(1)
+        } else {
+            frames_slice.iter().any(|f| {
+                let dw = f
+                    .desktop_width
+                    .filter(|&w| w > 0)
+                    .unwrap_or(snapshot.desktop_width.max(1));
+                let dh = f
+                    .desktop_height
+                    .filter(|&h| h > 0)
+                    .unwrap_or(snapshot.desktop_height.max(1));
+                reg.x < dw && reg.y < dh
+            })
+        };
+        if !any_intersects {
             return Err(DvrExportError::InvalidOptions(format!(
-                "Export region ({}, {}, {}×{}) lies outside desktop bounds ({max_desk_w}×{max_desk_h}).",
+                "Export region ({}, {}, {}×{}) lies outside all captured frame bounds.",
                 reg.x, reg.y, reg.width, reg.height
             )));
         }
@@ -815,16 +822,18 @@ fn hud_layout_for_width(video_w: u32) -> (u32, i32) {
     }
 }
 
-/// Picks the best single frame index to lock the export canvas geometry: prefers frames whose
-/// desktop dimensions cover `region` (maximizing overlap area), breaking ties in favor of frames
-/// backed by the high-resolution disk cache and larger desktop dimensions.
+/// Picks the best single frame index to lock the export canvas geometry:
+/// - When cropping, prefers frames intersecting `region` (maximizing overlap area, then high-res
+///   cache availability and desktop area).
+/// - When uncropped, prioritizes high-res cached frames ahead of raw desktop area so an uncached
+///   larger frame falling back to a `480px` thumbnail never downsizes an otherwise HD/FHD timeline.
 fn select_reference_frame_index(
     snapshot: &DvrExportSnapshot,
     frames: &[TimelineFrame],
     region: Option<ScreenRegion>,
 ) -> usize {
     let mut best_idx = 0usize;
-    let mut best_key: (u8, u64, u8, u64) = (0, 0, 0, 0);
+    let mut best_key: (u8, u64, u64, u64) = (0, 0, 0, 0);
     for (idx, frame) in frames.iter().enumerate() {
         let dw = frame
             .desktop_width
@@ -834,17 +843,17 @@ fn select_reference_frame_index(
             .desktop_height
             .filter(|&h| h > 0)
             .unwrap_or(snapshot.desktop_height.max(1));
-        let has_hi = u8::from(snapshot.high_res_frames.contains_key(&frame.id));
-        let (intersects, overlap_area) = match region {
+        let desk_area = u64::from(dw) * u64::from(dh);
+        let has_hi = u64::from(snapshot.high_res_frames.contains_key(&frame.id));
+        let key = match region {
             Some(reg) if reg.x < dw && reg.y < dh => {
                 let ow = reg.width.min(dw - reg.x);
                 let oh = reg.height.min(dh - reg.y);
-                (1u8, u64::from(ow) * u64::from(oh))
+                (1u8, u64::from(ow) * u64::from(oh), has_hi, desk_area)
             }
-            Some(_) => (0u8, 0u64),
-            None => (1u8, u64::from(dw) * u64::from(dh)),
+            Some(_) => (0u8, 0u64, has_hi, desk_area),
+            None => (1u8, has_hi, desk_area, 0u64),
         };
-        let key = (intersects, overlap_area, has_hi, u64::from(dw) * u64::from(dh));
         if idx == 0 || key > best_key {
             best_key = key;
             best_idx = idx;
@@ -2963,6 +2972,38 @@ mod tests {
         .expect("narrow crop with HUD");
         assert_eq!(narrow.width, 48);
         assert_eq!(narrow.height, 200 + HUD_BAR_HEIGHT_SM);
+
+        // Portrait + landscape frames must NOT form a synthetic 1920x1920 union box:
+        // crop at (1200, 1200) intersects NEITHER 1080x1920 NOR 1920x1080 and must fail for both
+        // Markdown and animated exports consistently.
+        let mut p_frame = snap.frames[0].clone();
+        p_frame.id = "dvr-portrait".into();
+        p_frame.desktop_width = Some(1080);
+        p_frame.desktop_height = Some(1920);
+        p_frame.thumbnail_data_url = make_solid_frame_data_url(270, 480, [20, 20, 20, 255]);
+        snap.frames = vec![p_frame, snap.frames[1].clone()];
+        let synthetic_region = ScreenRegion {
+            x: 1200,
+            y: 1200,
+            width: 200,
+            height: 200,
+        };
+        for fmt in [DvrExportFormat::Markdown, DvrExportFormat::Webp] {
+            let err = export_dvr_replay(
+                &snap,
+                DvrExportOptions {
+                    format: fmt,
+                    region: Some(synthetic_region),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, DvrExportError::InvalidOptions(_)),
+                "synthetic bounding box crop must fail consistently for {fmt:?}"
+            );
+        }
     }
 
     #[test]

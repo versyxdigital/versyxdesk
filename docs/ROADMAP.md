@@ -73,8 +73,8 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Add a keyboard-grab mode (with configurable escape chord) to forward OS-intercepted shortcuts (`Alt+Tab`, `Win+D`, `Win+1..9`) to the remote PC while fullscreen, paired with a minimal auto-hiding top-center toolbar pill.
 - `[~]` **Multi-Session Tabs & Multi-Monitor Simultaneous View**
-  - **Target crates:** `versyxdesk-app`
-  - **Scope:** Add compact session tabs (and optional live thumbnail previews in Mission Control) for switching active hosts quickly, plus side-by-side multi-monitor viewing or popping secondary monitors into separate GPUI windows.
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Add compact session tabs (and live thumbnail previews in Mission Control) for switching active hosts quickly, plus single-TLS multiplexed side-by-side multi-monitor viewing and dedicated pop-out GPUI windows for secondary monitors.
 
 ---
 

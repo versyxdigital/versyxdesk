@@ -3814,6 +3814,26 @@ impl VersyxDeskWorkbench {
             }
         }
 
+        // Reconcile open pop-out window subscriptions against live remote monitor topology so
+        // hot-unplugged monitors drop cleanly and automatically resume streaming on hot-replug.
+        if !self.open_monitor_windows.is_empty() {
+            let popout_sids: HashSet<String> = self
+                .open_monitor_windows
+                .keys()
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in popout_sids {
+                if let Some(sess) = SESSION_MANAGER.get_session(&sid) {
+                    let info = sess.get_info();
+                    let transient_reconnect =
+                        !info.connected && (info.reconnect.is_some() || sess.is_connecting());
+                    if !transient_reconnect {
+                        self.sync_multi_monitor_subscriptions_for_session(&sess);
+                    }
+                }
+            }
+        }
+
         // Apply any finished off-thread DVR preview decode
         if let Some((id, next_img)) = self.pending_dvr_preview.take() {
             if let Some(prev) = self.dvr_preview_image.replace(next_img) {

@@ -357,6 +357,7 @@ fn main() -> anyhow::Result<()> {
                     let wb_close = wb.downgrade();
                     window.on_window_should_close(cx, move |_window, cx| {
                         let _ = wb_close.update(cx, |this, cx| {
+                            this.disable_keyboard_grab(cx);
                             this.close_all_popout_windows(cx);
                         });
                         true

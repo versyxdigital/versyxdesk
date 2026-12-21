@@ -3472,6 +3472,7 @@ async fn handle_client(
     let secondary_captures: Arc<Mutex<HashMap<u32, SecondaryCaptureSlot>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let desired_subscriptions: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let reconcile_lock = Arc::new(tokio::sync::Mutex::new(()));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
 
     // Task A: Outbound TLS writer (preemptive disconnect notice > control > audio > clipboard image > video)
@@ -3524,6 +3525,7 @@ async fn handle_client(
     let cap_mon_idx = active_monitor_idx.clone();
     let cap_mon_info = active_monitor_info.clone();
     let cap_known_monitors = known_monitors.clone();
+    let cap_secondary_captures = secondary_captures.clone();
     let cap_keyframe = keyframe_flag.clone();
     let target_fps = shared.fps.clamp(5, 120);
     let capture_task = tokio::task::spawn_blocking(move || {
@@ -3536,6 +3538,7 @@ async fn handle_client(
             cap_mon_info,
             primary_mon_tx,
             cap_known_monitors,
+            cap_secondary_captures,
             cap_keyframe,
             target_fps,
             quality,
@@ -3592,6 +3595,66 @@ async fn handle_client(
         ))
     });
 
+    // Task C5: Autonomous secondary-capture topology reconciler (wakes when `run_capture_thread`
+    // detects monitor hot-unplug/replug or primary fallback without placing the inbound TCP reader
+    // inside `tokio::select!`). Serialized with `reader_task` via `reconcile_lock`.
+    let topology_reconcile_task = if client_multi_monitor_capable {
+        let mut topo_primary_rx = primary_mon_rx.clone();
+        let mut topo_shutdown_rx = shutdown_rx.clone();
+        let topo_reconcile_lock = reconcile_lock.clone();
+        let topo_secondary = secondary_captures.clone();
+        let topo_desired = desired_subscriptions.clone();
+        let topo_known = known_monitors.clone();
+        let topo_mon_info = active_monitor_info.clone();
+        let topo_frame_tx = frame_tx.clone();
+        let topo_ctrl_tx = ctrl_tx.clone();
+        let topo_shared = shared.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = topo_shutdown_rx.changed() => {
+                        if *topo_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = topo_primary_rx.changed() => {
+                        if res.is_err() || *topo_shutdown_rx.borrow() {
+                            break;
+                        }
+                        let _guard = topo_reconcile_lock.lock().await;
+                        let effective_primary = topo_primary_rx.borrow_and_update().1;
+                        let desired = topo_desired.lock().unwrap().clone();
+                        let has_secondary = !topo_secondary.lock().unwrap().is_empty();
+                        if !desired.is_empty() || has_secondary {
+                            let available = tokio::task::spawn_blocking(enumerate_monitors)
+                                .await
+                                .unwrap_or_default();
+                            let stopped = reconcile_secondary_captures(
+                                &topo_secondary,
+                                &available,
+                                &desired,
+                                effective_primary,
+                                &topo_known,
+                                &topo_mon_info,
+                                &topo_frame_tx,
+                                &topo_ctrl_tx,
+                                &topo_shutdown_rx,
+                                &topo_shared,
+                                target_fps,
+                                quality,
+                            );
+                            for t in stopped {
+                                let _ = t.await;
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // Task D: Dedicated cancel-safe inbound reader (never cancelled mid-packet!)
     let reader_shared = shared.clone();
     let reader_mon_idx = active_monitor_idx.clone();
@@ -3599,6 +3662,7 @@ async fn handle_client(
     let reader_known_monitors = known_monitors.clone();
     let reader_secondary_captures = secondary_captures.clone();
     let reader_desired_subs = desired_subscriptions.clone();
+    let reader_reconcile_lock = reconcile_lock.clone();
     let reader_frame_tx = frame_tx.clone();
     let reader_keyframe = keyframe_flag.clone();
     let reader_ctrl_tx = ctrl_tx.clone();
@@ -3704,6 +3768,7 @@ async fn handle_client(
                     }
                 }
                 Ok(Some(NativeMessage::SelectMonitor(monitor_index))) => {
+                    let _reconcile_guard = reader_reconcile_lock.lock().await;
                     if client_multi_monitor_capable {
                         // Stop & await any companion capture thread currently holding `monitor_index`
                         // BEFORE promoting it to primary so two threads never duplicate the same output.
@@ -3769,6 +3834,7 @@ async fn handle_client(
                 }
                 Ok(Some(NativeMessage::SubscribeMonitors(payload))) => {
                     if client_multi_monitor_capable {
+                        let _reconcile_guard = reader_reconcile_lock.lock().await;
                         let clean = payload.sanitized();
                         *reader_desired_subs.lock().unwrap() = clean.clone();
                         // Always read the monitor ACTUALLY owned by `run_capture_thread` (never the
@@ -3915,6 +3981,9 @@ async fn handle_client(
     drop(clip_img_tx);
     drop(frame_tx);
     shared.input.release_all();
+    if let Some(t) = topology_reconcile_task {
+        t.abort();
+    }
     let _ = capture_task.await;
     let remaining_secondary: Vec<tokio::task::JoinHandle<()>> = {
         let mut map = secondary_captures.lock().unwrap();
@@ -4344,6 +4413,30 @@ fn effective_primary_monitor(primary_mon_rx: &mut watch::Receiver<(u64, u32)>) -
     primary_mon_rx.borrow_and_update().1
 }
 
+fn monitors_topology_changed(prev: &[MonitorInfo], next: &[MonitorInfo]) -> bool {
+    prev.len() != next.len()
+        || prev.iter().zip(next.iter()).any(|(a, b)| {
+            a.index != b.index
+                || a.width != b.width
+                || a.height != b.height
+                || a.x != b.x
+                || a.y != b.y
+                || a.primary != b.primary
+                || a.name != b.name
+        })
+}
+
+fn signal_stop_colliding_secondary(
+    secondary_captures: &Arc<Mutex<HashMap<u32, SecondaryCaptureSlot>>>,
+    monitor_index: u32,
+) {
+    if let Ok(map) = secondary_captures.lock()
+        && let Some(slot) = map.get(&monitor_index)
+    {
+        let _ = slot.stop_tx.send(true);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
     frame_tx: mpsc::Sender<NativeMessage>,
@@ -4354,6 +4447,7 @@ fn run_capture_thread(
     active_monitor_info: Arc<Mutex<MonitorInfo>>,
     primary_mon_tx: watch::Sender<(u64, u32)>,
     known_monitors: Arc<Mutex<Vec<MonitorInfo>>>,
+    secondary_captures: Arc<Mutex<HashMap<u32, SecondaryCaptureSlot>>>,
     keyframe_flag: Arc<AtomicBool>,
     fps: u32,
     quality: u8,
@@ -4549,7 +4643,7 @@ fn run_capture_thread(
                         paused_notice_sent = false;
                     }
                     frame_seq = next_seq;
-                    // Natural DXGI backpressure via tight capacity-2 `frame_tx`: if the network is
+                    // Natural DXGI backpressure via bounded capacity-4 `frame_tx`: if the network is
                     // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
                     // waits — zero dropped deltas and zero congestion keyframe storms!
                     if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
@@ -4646,12 +4740,18 @@ fn run_capture_thread(
                 drop(capturer);
                 let _ = desktop_tracker.sync_to_input_desktop();
                 shared.set_active_desktop_name(desktop_tracker.current_desktop_name());
-                monitors = enumerate_monitors();
-                *known_monitors.lock().unwrap() =
+                let prev_monitors_info: Vec<MonitorInfo> =
                     monitors.iter().map(|m| m.info.clone()).collect();
+                monitors = enumerate_monitors();
+                let next_monitors_info: Vec<MonitorInfo> =
+                    monitors.iter().map(|m| m.info.clone()).collect();
+                *known_monitors.lock().unwrap() = next_monitors_info.clone();
+                let topology_changed =
+                    monitors_topology_changed(&prev_monitors_info, &next_monitors_info);
                 let next_mon = pick_monitor(&monitors, current_idx);
                 let prev_idx = current_idx;
-                let mon_changed = next_mon.info.index != current_mon.info.index
+                let mon_changed = topology_changed
+                    || next_mon.info.index != current_mon.info.index
                     || next_mon.info.width != current_mon.info.width
                     || next_mon.info.height != current_mon.info.height
                     || next_mon.info.x != current_mon.info.x
@@ -4660,7 +4760,12 @@ fn run_capture_thread(
                 current_idx = current_mon.info.index;
                 *active_monitor_info.lock().unwrap() = current_mon.info.clone();
                 if current_idx != prev_idx {
+                    // Signal any secondary capture slot holding the fallback primary output to stop
+                    // before opening primary DXGI capture on `current_idx`.
+                    signal_stop_colliding_secondary(&secondary_captures, current_idx);
                     active_monitor_idx.store(current_idx, Ordering::SeqCst);
+                }
+                if current_idx != prev_idx || topology_changed {
                     primary_switch_gen = primary_switch_gen.wrapping_add(1);
                     let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
                 }
@@ -4669,7 +4774,7 @@ fn run_capture_thread(
                 if mon_changed {
                     let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
                         MonitorsChangedPayload {
-                            monitors: monitors.iter().map(|m| m.info.clone()).collect(),
+                            monitors: next_monitors_info,
                             active_monitor: current_idx,
                             width: current_mon.info.width,
                             height: current_mon.info.height,
@@ -5205,6 +5310,17 @@ mod tests {
             // Once `run_capture_thread` confirms switching primary to 1, `effective_primary_monitor` updates.
             let _ = pm_tx.send((1, 1));
             assert_eq!(super::effective_primary_monitor(&mut pm_rx), 1);
+
+            // 4. `monitors_topology_changed` detects secondary unplug/replug even when primary is unchanged,
+            //    and `signal_stop_colliding_secondary` signals a colliding secondary slot on primary fallback.
+            let info_2: Vec<MonitorInfo> = available[0..2].iter().map(|m| m.info.clone()).collect();
+            let info_1: Vec<MonitorInfo> = available[0..1].iter().map(|m| m.info.clone()).collect();
+            assert!(!super::monitors_topology_changed(&info_2, &info_2));
+            assert!(super::monitors_topology_changed(&info_2, &info_1));
+            assert!(super::monitors_topology_changed(&info_1, &info_2));
+            super::signal_stop_colliding_secondary(&slots, 1);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            assert!(slots.lock().unwrap().get(&1).unwrap().task.is_finished());
 
             // Cleanup
             let cleanup = reconcile_secondary_captures_with_spawner(

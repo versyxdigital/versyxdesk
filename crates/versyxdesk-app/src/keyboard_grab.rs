@@ -230,7 +230,7 @@ pub fn vk_to_x11_keysym(vk: u16, extended: bool) -> Option<u32> {
 /// changes while a key (such as `LWin`) is physically held down.
 pub struct GrabDecisionEngine {
     phys_down: [bool; 256],
-    swallowed_remote: [Option<u32>; 256],
+    swallowed_remote: [Option<(u32, isize)>; 256],
     swallowed_local_only: [bool; 256],
     altgr_fake_lctrl_down: bool,
 }
@@ -373,6 +373,8 @@ impl GrabDecisionEngine {
     }
 
     /// Evaluates a single non-injected `WH_KEYBOARD_LL` event and updates internal tracking tables.
+    /// Convenience wrapper using `target_hwnd = 0` for single-window tests.
+    #[cfg(test)]
     pub fn process_key(
         &mut self,
         vk: u16,
@@ -382,9 +384,27 @@ impl GrabDecisionEngine {
         is_target_armed: bool,
         escape_chord: KeyboardGrabEscapeChord,
     ) -> HookDecision {
+        self.process_key_for_hwnd(vk, scan_code, extended, is_down, is_target_armed, 0, escape_chord)
+            .0
+    }
+
+    /// Evaluates a single non-injected `WH_KEYBOARD_LL` event with explicit target HWND tracking,
+    /// returning `(decision, route_hwnd)` so key-up releases always route back to the exact window
+    /// that swallowed the originating key-down even across microsecond pre-blur focus races.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_key_for_hwnd(
+        &mut self,
+        vk: u16,
+        scan_code: u16,
+        extended: bool,
+        is_down: bool,
+        is_target_armed: bool,
+        target_hwnd: isize,
+        escape_chord: KeyboardGrabEscapeChord,
+    ) -> (HookDecision, isize) {
         let vki = vk as usize;
         if vki >= 256 {
-            return HookDecision::PassThrough;
+            return (HookDecision::PassThrough, target_hwnd);
         }
 
         // Windows emits a synthetic `VK_LCONTROL` with scan code `0x021D` alongside `VK_RMENU`
@@ -395,7 +415,7 @@ impl GrabDecisionEngine {
             if !is_down {
                 self.phys_down[VK_LCONTROL as usize] = false;
             }
-            return HookDecision::PassThrough;
+            return (HookDecision::PassThrough, target_hwnd);
         }
 
         self.phys_down[vki] = is_down;
@@ -406,43 +426,52 @@ impl GrabDecisionEngine {
         if !is_down {
             if self.swallowed_local_only[vki] {
                 self.swallowed_local_only[vki] = false;
-                return HookDecision::SwallowLocalOnly;
+                return (HookDecision::SwallowLocalOnly, target_hwnd);
             }
-            if let Some(ks) = self.swallowed_remote[vki].take() {
-                return HookDecision::ForwardKey {
-                    keysym: ks,
-                    pressed: false,
-                    required_mods: GrabModifiers::default(),
-                };
+            if let Some((ks, orig_hwnd)) = self.swallowed_remote[vki].take() {
+                return (
+                    HookDecision::ForwardKey {
+                        keysym: ks,
+                        pressed: false,
+                        required_mods: GrabModifiers::default(),
+                    },
+                    orig_hwnd,
+                );
             }
-            return HookDecision::PassThrough;
+            return (HookDecision::PassThrough, target_hwnd);
         }
 
         // Key-DOWN auto-repeat handling for already-swallowed VKs
         if self.swallowed_local_only[vki] {
-            return HookDecision::SwallowLocalOnly;
+            return (HookDecision::SwallowLocalOnly, target_hwnd);
         }
-        if let Some(ks) = self.swallowed_remote[vki] {
+        if let Some((ks, orig_hwnd)) = self.swallowed_remote[vki] {
             if is_win_vk(vk) || !is_target_armed {
-                return HookDecision::SwallowLocalOnly;
+                return (HookDecision::SwallowLocalOnly, orig_hwnd);
             }
-            return HookDecision::ForwardKey {
-                keysym: ks,
-                pressed: true,
-                required_mods: self.required_mods_for_vk(vk),
-            };
+            return (
+                HookDecision::ForwardKey {
+                    keysym: ks,
+                    pressed: true,
+                    required_mods: self.required_mods_for_vk(vk),
+                },
+                orig_hwnd,
+            );
         }
 
         if !is_target_armed {
-            return HookDecision::PassThrough;
+            return (HookDecision::PassThrough, target_hwnd);
         }
 
         // 1. Escape Chord always has top priority (even if Win is held) so users can never be trapped.
         if self.matches_escape_chord(vk, escape_chord) {
             self.swallowed_local_only[vki] = true;
-            return HookDecision::EscapeTriggered {
-                chord: escape_chord,
-            };
+            return (
+                HookDecision::EscapeTriggered {
+                    chord: escape_chord,
+                },
+                target_hwnd,
+            );
         }
 
         // 2. Determine whether this keystroke is an OS-reserved shortcut that local Windows would
@@ -456,19 +485,22 @@ impl GrabDecisionEngine {
         };
 
         if !should_intercept {
-            return HookDecision::PassThrough;
+            return (HookDecision::PassThrough, target_hwnd);
         }
 
         let Some(ks) = vk_to_x11_keysym(vk, extended) else {
-            return HookDecision::PassThrough;
+            return (HookDecision::PassThrough, target_hwnd);
         };
 
-        self.swallowed_remote[vki] = Some(ks);
-        HookDecision::ForwardKey {
-            keysym: ks,
-            pressed: true,
-            required_mods: self.required_mods_for_vk(vk),
-        }
+        self.swallowed_remote[vki] = Some((ks, target_hwnd));
+        (
+            HookDecision::ForwardKey {
+                keysym: ks,
+                pressed: true,
+                required_mods: self.required_mods_for_vk(vk),
+            },
+            target_hwnd,
+        )
     }
 }
 
@@ -753,9 +785,9 @@ mod win_hook {
                 });
             }
             let chord = ctx.shared.escape_chord();
-            let decision =
-                ctx.engine
-                    .process_key(vk, scan_code, extended, is_down, is_armed, chord);
+            let (decision, route_hwnd) = ctx.engine.process_key_for_hwnd(
+                vk, scan_code, extended, is_down, is_armed, fg_hwnd, chord,
+            );
             let still_swallowed = ctx.engine.has_swallowed_keys();
             // Dekker Store-Load pair with `request_graceful_stop`: SeqCst guarantees neither side
             // can miss the other's store on x86-64 or ARM64.
@@ -772,7 +804,7 @@ mod win_hook {
                     required_mods,
                 } => {
                     let _ = ctx.event_tx.send(GrabEvent::Key {
-                        hwnd: fg_hwnd,
+                        hwnd: route_hwnd,
                         keysym,
                         pressed,
                         required_mods,
@@ -782,9 +814,9 @@ mod win_hook {
                 HookDecision::EscapeTriggered { chord } => {
                     // Disarm atomically inside the hook callback immediately so even rapid
                     // follow-up keys pass through before GPUI drains the channel.
-                    ctx.shared.disarm_hwnd(fg_hwnd);
+                    ctx.shared.disarm_hwnd(route_hwnd);
                     let _ = ctx.event_tx.send(GrabEvent::EscapeChord {
-                        hwnd: fg_hwnd,
+                        hwnd: route_hwnd,
                         chord,
                     });
                     true
@@ -1419,6 +1451,38 @@ mod tests {
         // Subsequent activation without another external focus loss does not double-bump
         shared.note_window_activated();
         assert_eq!(shared.reset_epoch.load(Ordering::Acquire), ep0 + 1);
+    }
+
+    #[test]
+    fn swallowed_key_up_routes_back_to_originating_hwnd_across_focus_race() {
+        let mut eng = GrabDecisionEngine::new();
+        let chord = KeyboardGrabEscapeChord::CtrlAltG;
+
+        let (dec_down, hwnd_down) =
+            eng.process_key_for_hwnd(VK_LWIN, 0x5B, true, true, true, 1001, chord);
+        assert_eq!(hwnd_down, 1001);
+        assert_eq!(
+            dec_down,
+            HookDecision::ForwardKey {
+                keysym: keysym::WIN,
+                pressed: true,
+                required_mods: GrabModifiers::default(),
+            }
+        );
+
+        // Even if Windows switches foreground HWND to 2002 before key-UP arrives, the release
+        // routes back to originating HWND 1001 so the right remote window clears its held key!
+        let (dec_up, hwnd_up) =
+            eng.process_key_for_hwnd(VK_LWIN, 0x5B, true, false, false, 2002, chord);
+        assert_eq!(hwnd_up, 1001);
+        assert_eq!(
+            dec_up,
+            HookDecision::ForwardKey {
+                keysym: keysym::WIN,
+                pressed: false,
+                required_mods: GrabModifiers::default(),
+            }
+        );
     }
 
     #[test]

@@ -72,7 +72,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **"Grab All Keys" Fullscreen Mode & Auto-Hiding Floating Pill**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Add a keyboard-grab mode (with configurable escape chord) to forward OS-intercepted shortcuts (`Alt+Tab`, `Win+D`, `Win+1..9`) to the remote PC while fullscreen, paired with a minimal auto-hiding top-center toolbar pill.
-- `[ ]` **Multi-Session Tabs & Multi-Monitor Simultaneous View**
+- `[~]` **Multi-Session Tabs & Multi-Monitor Simultaneous View**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Add compact session tabs (and optional live thumbnail previews in Mission Control) for switching active hosts quickly, plus side-by-side multi-monitor viewing or popping secondary monitors into separate GPUI windows.
 

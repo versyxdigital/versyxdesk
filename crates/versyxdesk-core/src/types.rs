@@ -1114,6 +1114,10 @@ pub struct SessionInfo {
     pub host_install_mode: Option<HostInstallMode>,
     #[serde(default)]
     pub cursor_shape_supported: bool,
+    #[serde(default)]
+    pub multi_monitor_supported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_update: Option<Box<HostUpdateStatusPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1126,7 +1130,7 @@ pub struct SessionInfo {
 #[serde(tag = "type")]
 pub enum SessionStreamEvent {
     #[serde(rename = "session_update")]
-    SessionUpdate { session: SessionInfo },
+    SessionUpdate { session: Box<SessionInfo> },
     #[serde(rename = "agent_cursor", rename_all = "camelCase")]
     AgentCursor {
         x: i32,

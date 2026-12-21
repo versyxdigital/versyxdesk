@@ -480,6 +480,7 @@ pub struct HookSharedState {
     drain_requested: AtomicBool,
     thread_exited: AtomicBool,
     reset_epoch: AtomicU64,
+    external_focus_lost: AtomicBool,
 }
 
 impl HookSharedState {
@@ -491,11 +492,32 @@ impl HookSharedState {
             drain_requested: AtomicBool::new(false),
             thread_exited: AtomicBool::new(true),
             reset_epoch: AtomicU64::new(0),
+            external_focus_lost: AtomicBool::new(false),
         }
     }
 
     pub fn bump_reset_epoch(&self) {
         self.reset_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn note_window_deactivated_with(&self, foreground_is_current_process: bool) {
+        if !foreground_is_current_process {
+            self.external_focus_lost.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn note_window_deactivated(&self) {
+        self.note_window_deactivated_with(is_foreground_in_current_process());
+    }
+
+    /// Bumps the hook reset epoch ONLY when focus previously left VersyxDesk for an external
+    /// process or Secure Desktop (UAC / Lock Screen). Same-app transitions (main <-> pop-out)
+    /// preserve in-flight `swallowed_remote` keys (e.g. a physically held `LWin`) so releasing
+    /// `LWin` still pairs 1:1 instead of popping the local Start Menu.
+    pub fn note_window_activated(&self) {
+        if self.external_focus_lost.swap(false, Ordering::AcqRel) {
+            self.bump_reset_epoch();
+        }
     }
 
     pub fn set_window_armed(&self, slot: usize, hwnd: isize, armed: bool) {
@@ -805,6 +827,50 @@ mod win_hook {
     }
 }
 
+/// Returns `true` when the current OS foreground window belongs to this VersyxDesk process
+/// (used to distinguish same-app main <-> pop-out switches from external app / UAC focus loss).
+fn is_foreground_in_current_process() -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Lock-free handle allowing secondary pop-out windows to arm/disarm their own `WH_KEYBOARD_LL`
+/// HWND slot directly without borrowing the parent `VersyxDeskWorkbench` entity.
+#[derive(Clone)]
+pub struct KeyboardGrabSlotHandle {
+    shared: Arc<HookSharedState>,
+}
+
+impl KeyboardGrabSlotHandle {
+    pub fn set_window_armed(&self, slot: usize, hwnd: isize, armed: bool) {
+        self.shared.set_window_armed(slot, hwnd, armed);
+    }
+
+    pub fn note_window_deactivated(&self) {
+        self.shared.note_window_deactivated();
+    }
+
+    pub fn note_window_activated(&self) {
+        self.shared.note_window_activated();
+    }
+}
+
 /// Manages the lazy Win32 `WH_KEYBOARD_LL` lifecycle and lock-free armed-window state.
 pub struct KeyboardGrabManager {
     shared: Arc<HookSharedState>,
@@ -825,6 +891,12 @@ impl KeyboardGrabManager {
         (mgr, event_rx)
     }
 
+    pub fn slot_handle(&self) -> KeyboardGrabSlotHandle {
+        KeyboardGrabSlotHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
     pub fn set_escape_chord(&self, chord: KeyboardGrabEscapeChord) {
         self.shared.set_escape_chord(chord);
     }
@@ -833,8 +905,12 @@ impl KeyboardGrabManager {
         self.shared.set_window_armed(slot, hwnd, armed);
     }
 
-    pub fn bump_reset_epoch(&self) {
-        self.shared.bump_reset_epoch();
+    pub fn note_window_deactivated(&self) {
+        self.shared.note_window_deactivated();
+    }
+
+    pub fn note_window_activated(&self) {
+        self.shared.note_window_activated();
     }
 
     /// Starts or stops the background `WH_KEYBOARD_LL` hook thread to match `should_run`.
@@ -1303,7 +1379,7 @@ mod tests {
         assert!(!mgr.shared.drain_requested.load(Ordering::SeqCst));
         assert!(!mgr.shared.thread_exited.load(Ordering::Acquire));
 
-        mgr.bump_reset_epoch();
+        mgr.shared.bump_reset_epoch();
         assert_eq!(mgr.shared.reset_epoch.load(Ordering::Acquire), 1);
 
         mgr.stop();
@@ -1329,6 +1405,20 @@ mod tests {
 
         shared.clear_all_armed();
         assert!(!shared.is_hwnd_armed(2002));
+
+        // Same-app window switch (main <-> pop-out) must NOT bump reset_epoch (preserving held LWin),
+        // while external app / UAC focus loss MUST bump reset_epoch on reactivation!
+        let ep0 = shared.reset_epoch.load(Ordering::Acquire);
+        shared.note_window_deactivated_with(true);
+        shared.note_window_activated();
+        assert_eq!(shared.reset_epoch.load(Ordering::Acquire), ep0);
+
+        shared.note_window_deactivated_with(false);
+        shared.note_window_activated();
+        assert_eq!(shared.reset_epoch.load(Ordering::Acquire), ep0 + 1);
+        // Subsequent activation without another external focus loss does not double-bump
+        shared.note_window_activated();
+        assert_eq!(shared.reset_epoch.load(Ordering::Acquire), ep0 + 1);
     }
 
     #[test]

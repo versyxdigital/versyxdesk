@@ -1,20 +1,21 @@
 use crate::desktop::native_proto::{
     ClientAuthPayload, FrameDecodeScratch, HostInstallMode, HostTelemetryPayload,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
-    MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT,
-    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeMessage,
-    RemoteCursorShape, apply_frame_update_to_rgba_with_scratch, build_client_tls_config,
-    cert_sha256_bytes, compute_client_auth_hmac, decode_cursor_shape_update,
-    read_native_message_or_eof_with_size, read_native_message_with_limit, verify_server_auth_hmac,
-    write_clipboard_image_set, write_native_message,
+    MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_SUBSCRIBED_MONITORS,
+    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage,
+    NativeMessage, RemoteCursorShape, SubscribeMonitorsPayload,
+    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
+    compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
+    read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
+    write_native_message,
 };
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -172,8 +173,13 @@ pub enum DirectNativeEvent {
         remote_update_allowed: bool,
         host_install_mode: Option<HostInstallMode>,
         cursor_shape_supported: bool,
+        multi_monitor_supported: bool,
     },
     Frame(Arc<RgbaFrame>),
+    MonitorFrame {
+        monitor_index: u32,
+        frame: Arc<RgbaFrame>,
+    },
     MonitorsChanged {
         monitors: Vec<MonitorInfo>,
         active_monitor: u32,
@@ -215,6 +221,15 @@ enum NativeOutbound {
     Clipboard(String),
     ClipboardImage(Arc<NativeClipboardImage>),
     SelectMonitor(u32),
+    SubscribeMonitors(Vec<u32>),
+    MonitorMouse {
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    },
     RequestKeyframe,
     FileUpload {
         filename: String,
@@ -289,6 +304,30 @@ impl DirectNativeHandle {
 
     pub fn select_monitor(&self, monitor_index: u32) {
         let _ = self.tx.send(NativeOutbound::SelectMonitor(monitor_index));
+    }
+
+    pub fn subscribe_monitors(&self, monitors: Vec<u32>) {
+        let clean = SubscribeMonitorsPayload::new(monitors).monitors;
+        let _ = self.tx.send(NativeOutbound::SubscribeMonitors(clean));
+    }
+
+    pub fn send_monitor_mouse(
+        &self,
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        mask: u32,
+        delta_y: i16,
+        delta_x: i16,
+    ) {
+        let _ = self.tx.send(NativeOutbound::MonitorMouse {
+            monitor_index,
+            x,
+            y,
+            button_mask: (mask & 0x07) as u8,
+            wheel_delta_y: delta_y,
+            wheel_delta_x: delta_x,
+        });
     }
 
     pub fn request_keyframe(&self) {
@@ -558,6 +597,7 @@ async fn run_direct_native_loop(
             ui_automation_capable: true,
             remote_update_capable: true,
             cursor_shape_capable: true,
+            multi_monitor_capable: true,
         }),
     )
     .await?;
@@ -608,6 +648,7 @@ async fn run_direct_native_loop(
     let host_remote_update_allowed = auth.remote_update_supported && auth.remote_update_allowed;
     let host_install_mode = normalize_host_install_mode(auth.host_install_mode.as_deref());
     let host_cursor_shape_supported = auth.cursor_shape_supported;
+    let host_multi_monitor_supported = auth.multi_monitor_supported;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
 
@@ -671,16 +712,20 @@ async fn run_direct_native_loop(
             remote_update_allowed: host_remote_update_allowed,
             host_install_mode,
             cursor_shape_supported: host_cursor_shape_supported,
+            multi_monitor_supported: host_multi_monitor_supported,
         })
         .await;
 
     let conn_epoch = Instant::now();
     let last_ping_us = Arc::new(AtomicU64::new(0));
+    let active_primary_mon = Arc::new(AtomicU32::new(init_active_mon));
+    let subscribed_monitors_set: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
 
     // Dedicated writer task (never shares select! with read_native_message so large multi-chunk
     // TLS frames can NEVER be cancelled mid-packet by keepalives or mouse input!).
     let mut writer_shutdown = shutdown_rx.clone();
     let writer_last_ping_us = last_ping_us.clone();
+    let writer_subscribed_set = subscribed_monitors_set.clone();
     let writer_task = tokio::spawn(async move {
         // Send an initial ping quickly (~250ms) so live RTT populates immediately, then every 2s.
         let first_tick = tokio::time::Instant::now() + Duration::from_millis(250);
@@ -716,6 +761,31 @@ async fn run_direct_native_loop(
                             trailing_cmd = Some(next_cmd);
                             break;
                         }
+                    } else if let NativeOutbound::MonitorMouse {
+                        monitor_index: mon0,
+                        button_mask: mask0,
+                        wheel_delta_y: 0,
+                        wheel_delta_x: 0,
+                        ..
+                    } = cmd
+                    {
+                        while let Ok(next_cmd) = out_rx.try_recv() {
+                            if let NativeOutbound::MonitorMouse {
+                                monitor_index: mon2,
+                                button_mask: m2,
+                                wheel_delta_y: 0,
+                                wheel_delta_x: 0,
+                                ..
+                            } = next_cmd
+                                && mon2 == mon0
+                                && m2 == mask0
+                            {
+                                cmd = next_cmd;
+                                continue;
+                            }
+                            trailing_cmd = Some(next_cmd);
+                            break;
+                        }
                     }
                     let mut pending = [Some(cmd), trailing_cmd];
                     for slot in &mut pending {
@@ -723,6 +793,27 @@ async fn run_direct_native_loop(
                         let wire_msg = match item {
                             NativeOutbound::Mouse { x, y, button_mask, wheel_delta_y, wheel_delta_x } => {
                                 NativeMessage::MouseEvent { x, y, button_mask, wheel_delta_y, wheel_delta_x }
+                            }
+                            NativeOutbound::MonitorMouse {
+                                monitor_index,
+                                x,
+                                y,
+                                button_mask,
+                                wheel_delta_y,
+                                wheel_delta_x,
+                            } => {
+                                // Never send 0x2C MonitorMouseEvent to legacy <= v0.1.13 hosts.
+                                if !host_multi_monitor_supported {
+                                    continue;
+                                }
+                                NativeMessage::MonitorMouseEvent {
+                                    monitor_index,
+                                    x,
+                                    y,
+                                    button_mask,
+                                    wheel_delta_y,
+                                    wheel_delta_x,
+                                }
                             }
                             NativeOutbound::Key { keysym, pressed } => NativeMessage::KeyEvent { keysym, pressed },
                             NativeOutbound::Clipboard(text) => NativeMessage::ClipboardSet(text),
@@ -734,6 +825,23 @@ async fn run_direct_native_loop(
                                 continue;
                             }
                             NativeOutbound::SelectMonitor(idx) => NativeMessage::SelectMonitor(idx),
+                            NativeOutbound::SubscribeMonitors(monitors) => {
+                                // Never send 0x2B SubscribeMonitors to legacy <= v0.1.13 hosts.
+                                if !host_multi_monitor_supported {
+                                    continue;
+                                }
+                                let payload = SubscribeMonitorsPayload::new(monitors);
+                                {
+                                    let mut guard = writer_subscribed_set
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard.clear();
+                                    for &m in &payload.monitors {
+                                        guard.insert(m);
+                                    }
+                                }
+                                NativeMessage::SubscribeMonitors(payload)
+                            }
                             NativeOutbound::RequestKeyframe => NativeMessage::RequestKeyframe,
                             NativeOutbound::FileUpload { filename, data } => NativeMessage::FileUpload { filename, data },
                             NativeOutbound::SetAudio(enabled) => {
@@ -783,8 +891,13 @@ async fn run_direct_native_loop(
     let reader_shutdown = shutdown_rx.clone();
     let reader_last_ping_us = last_ping_us.clone();
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
+    let reader_primary_mon = active_primary_mon.clone();
+    let reader_subscribed_set = subscribed_monitors_set.clone();
     let reader_task = tokio::spawn(async move {
         let mut decode_scratch = FrameDecodeScratch::default();
+        // Per-monitor secondary RGBA framebuffers (only allocated while subscribed, pruned
+        // immediately on unsubscribe so 8-33 MB buffers are never retained!).
+        let mut secondary_bufs: HashMap<u32, (Vec<u8>, u32, u32, u64)> = HashMap::new();
         let mut win_start = Instant::now();
         let mut win_frames: u32 = 0;
         let mut win_rx_bytes: u64 = 0;
@@ -832,27 +945,74 @@ async fn run_direct_native_loop(
 
             match msg {
                 NativeMessage::FrameUpdate(update) => {
-                    apply_frame_update_to_rgba_with_scratch(
-                        &mut rgba_buf,
-                        &mut cur_w,
-                        &mut cur_h,
-                        &update,
-                        &mut decode_scratch,
-                    )?;
-                    frame_seq += 1;
-                    win_frames = win_frames.saturating_add(1);
-                    // Check channel capacity BEFORE cloning the 8-33 MB RGBA buffer!
-                    if let Ok(permit) = reader_ev_tx.try_reserve() {
-                        let frame = Arc::new(RgbaFrame {
-                            width: cur_w,
-                            height: cur_h,
-                            data: Arc::new(rgba_buf.clone()),
-                            seq: frame_seq,
-                        });
-                        permit.send(DirectNativeEvent::Frame(frame));
+                    let primary_mon = reader_primary_mon.load(Ordering::SeqCst);
+                    if !secondary_bufs.is_empty() {
+                        let allowed = reader_subscribed_set
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        secondary_bufs.retain(|m, _| *m != primary_mon && allowed.contains(m));
+                    }
+                    if !host_multi_monitor_supported || update.monitor_index == primary_mon {
+                        apply_frame_update_to_rgba_with_scratch(
+                            &mut rgba_buf,
+                            &mut cur_w,
+                            &mut cur_h,
+                            &update,
+                            &mut decode_scratch,
+                        )?;
+                        frame_seq += 1;
+                        win_frames = win_frames.saturating_add(1);
+                        // Check channel capacity BEFORE cloning the 8-33 MB RGBA buffer!
+                        if let Ok(permit) = reader_ev_tx.try_reserve() {
+                            let frame = Arc::new(RgbaFrame {
+                                width: cur_w,
+                                height: cur_h,
+                                data: Arc::new(rgba_buf.clone()),
+                                seq: frame_seq,
+                            });
+                            permit.send(DirectNativeEvent::Frame(frame));
+                        }
+                    } else {
+                        let mon_idx = update.monitor_index;
+                        let is_allowed = {
+                            let allowed = reader_subscribed_set
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            allowed.contains(&mon_idx)
+                        };
+                        if is_allowed
+                            && (secondary_bufs.contains_key(&mon_idx)
+                                || secondary_bufs.len() < MAX_SUBSCRIBED_MONITORS)
+                        {
+                            let entry = secondary_bufs
+                                .entry(mon_idx)
+                                .or_insert_with(|| (Vec::new(), 0, 0, 0));
+                            apply_frame_update_to_rgba_with_scratch(
+                                &mut entry.0,
+                                &mut entry.1,
+                                &mut entry.2,
+                                &update,
+                                &mut decode_scratch,
+                            )?;
+                            entry.3 = entry.3.wrapping_add(1);
+                            if let Ok(permit) = reader_ev_tx.try_reserve() {
+                                let frame = Arc::new(RgbaFrame {
+                                    width: entry.1,
+                                    height: entry.2,
+                                    data: Arc::new(entry.0.clone()),
+                                    seq: entry.3,
+                                });
+                                permit.send(DirectNativeEvent::MonitorFrame {
+                                    monitor_index: mon_idx,
+                                    frame,
+                                });
+                            }
+                        }
                     }
                 }
                 NativeMessage::MonitorsChanged(mc) => {
+                    reader_primary_mon.store(mc.active_monitor, Ordering::SeqCst);
+                    secondary_bufs.remove(&mc.active_monitor);
                     let mw = mc.width.clamp(1, MAX_NATIVE_FB_WIDTH);
                     let mh = mc.height.clamp(1, MAX_NATIVE_FB_HEIGHT);
                     let _ = reader_ev_tx

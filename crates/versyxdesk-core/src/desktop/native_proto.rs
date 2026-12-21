@@ -31,6 +31,10 @@ pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
 pub const MAX_NATIVE_TELEMETRY_BYTES: usize = 1024;
 /// Maximum JSON bytes permitted in a single `0x2A HostUpdateRequest` packet.
 pub const MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES: usize = 512;
+/// Hard cap on simultaneous subscribed remote displays per TLS connection.
+pub const MAX_SUBSCRIBED_MONITORS: usize = 4;
+/// Hard cap on `0x2B SubscribeMonitors` JSON payload bytes.
+pub const MAX_SUBSCRIBE_MONITORS_PACKET_BYTES: usize = 256;
 /// Maximum JSON bytes permitted in a single `0x1B HostUpdateStatus` packet.
 pub const MAX_NATIVE_HOST_UPDATE_STATUS_BYTES: usize = 4 * 1024;
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
@@ -86,6 +90,8 @@ const TAG_SET_AUDIO: u8 = 0x27;
 const TAG_CLIPBOARD_IMAGE_SET: u8 = 0x28;
 const TAG_UI_TREE_REQUEST: u8 = 0x29;
 const TAG_HOST_UPDATE_REQUEST: u8 = 0x2A;
+const TAG_SUBSCRIBE_MONITORS: u8 = 0x2B;
+const TAG_MONITOR_MOUSE_EVENT: u8 = 0x2C;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -924,6 +930,10 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.13` clients so hosts never emit unknown tags.
     #[serde(default)]
     pub cursor_shape_capable: bool,
+    /// True on clients that understand `0x2B SubscribeMonitors` and `0x2C MonitorMouseEvent`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.13` clients.
+    #[serde(default)]
+    pub multi_monitor_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -979,6 +989,37 @@ pub struct AuthResultPayload {
     /// Post-auth remote cursor shape sync capability (`0x1C CursorShapeUpdate`, defaults to false on `<= v0.1.13` hosts).
     #[serde(default)]
     pub cursor_shape_supported: bool,
+    /// Post-auth simultaneous multi-monitor multiplexing capability (`0x2B`/`0x2C`, defaults to false on `<= v0.1.13` hosts).
+    #[serde(default)]
+    pub multi_monitor_supported: bool,
+}
+
+/// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
+/// Deduplicated and capped at [`MAX_SUBSCRIBED_MONITORS`] (`4`) displays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeMonitorsPayload {
+    #[serde(default)]
+    pub monitors: Vec<u32>,
+}
+
+impl SubscribeMonitorsPayload {
+    pub fn new(monitors: Vec<u32>) -> Self {
+        let mut out = Vec::with_capacity(monitors.len().min(MAX_SUBSCRIBED_MONITORS));
+        for m in monitors {
+            if !out.contains(&m) {
+                out.push(m);
+                if out.len() >= MAX_SUBSCRIBED_MONITORS {
+                    break;
+                }
+            }
+        }
+        Self { monitors: out }
+    }
+
+    pub fn sanitized(&self) -> Vec<u32> {
+        Self::new(self.monitors.clone()).monitors
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1040,6 +1081,15 @@ pub enum NativeMessage {
     ClipboardImageSet(NativeClipboardImage),
     UiTreeRequest(UiTreeRequestPayload),
     HostUpdateRequest(HostUpdateRequestPayload),
+    SubscribeMonitors(SubscribeMonitorsPayload),
+    MonitorMouseEvent {
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        button_mask: u8,
+        wheel_delta_y: i16,
+        wheel_delta_x: i16,
+    },
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -1619,6 +1669,31 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_HOST_UPDATE_REQUEST, bytes))
         }
+        NativeMessage::SubscribeMonitors(p) => {
+            let clean = SubscribeMonitorsPayload::new(p.monitors.clone());
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_SUBSCRIBE_MONITORS_PACKET_BYTES {
+                return Err("SubscribeMonitors payload exceeds 256 B limit".into());
+            }
+            Ok((TAG_SUBSCRIBE_MONITORS, bytes))
+        }
+        NativeMessage::MonitorMouseEvent {
+            monitor_index,
+            x,
+            y,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => {
+            let mut out = Vec::with_capacity(17);
+            out.extend_from_slice(&monitor_index.to_be_bytes());
+            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&y.to_be_bytes());
+            out.push(*button_mask);
+            out.extend_from_slice(&wheel_delta_y.to_be_bytes());
+            out.extend_from_slice(&wheel_delta_x.to_be_bytes());
+            Ok((TAG_MONITOR_MOUSE_EVENT, out))
+        }
         NativeMessage::ClipboardImageSet(img) => {
             crate::desktop::clipboard_image::validate_clipboard_png_payload(
                 img.width,
@@ -1912,6 +1987,39 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: HostUpdateRequestPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid HostUpdateRequest: {e}"))?;
             Ok(NativeMessage::HostUpdateRequest(payload.validated()?))
+        }
+        TAG_SUBSCRIBE_MONITORS => {
+            if data.len() > MAX_SUBSCRIBE_MONITORS_PACKET_BYTES {
+                return Err("SubscribeMonitors exceeds 256 B limit".into());
+            }
+            let payload: SubscribeMonitorsPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid SubscribeMonitors: {e}"))?;
+            if payload.monitors.len() > MAX_SUBSCRIBED_MONITORS {
+                return Err(format!(
+                    "SubscribeMonitors monitor count {} exceeds max {}",
+                    payload.monitors.len(),
+                    MAX_SUBSCRIBED_MONITORS
+                ));
+            }
+            Ok(NativeMessage::SubscribeMonitors(
+                SubscribeMonitorsPayload::new(payload.monitors),
+            ))
+        }
+        TAG_MONITOR_MOUSE_EVENT => {
+            if data.len() != 17 {
+                return Err(format!(
+                    "Invalid MonitorMouseEvent length {} (expected 17)",
+                    data.len()
+                ));
+            }
+            Ok(NativeMessage::MonitorMouseEvent {
+                monitor_index: u32::from_be_bytes(data[0..4].try_into().unwrap()),
+                x: i32::from_be_bytes(data[4..8].try_into().unwrap()),
+                y: i32::from_be_bytes(data[8..12].try_into().unwrap()),
+                button_mask: data[12],
+                wheel_delta_y: i16::from_be_bytes(data[13..15].try_into().unwrap()),
+                wheel_delta_x: i16::from_be_bytes(data[15..17].try_into().unwrap()),
+            })
         }
         TAG_PING => {
             if data.len() < 8 {

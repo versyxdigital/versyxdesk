@@ -8,10 +8,11 @@ use crate::theme::{self, ScaleMode};
 use crate::{ViewportShiftTab, ViewportTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::types::{
-    AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, ScreenRegion, SessionInfo,
+    AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, MonitorInfo, ScreenRegion,
+    SessionInfo,
 };
 use gpui::{
-    Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
     ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
     point, prelude::FluentBuilder as _, px, rgba, size,
@@ -1193,38 +1194,43 @@ pub fn render_viewport(
     );
 
     // Wrap frame box:
+    // - Side-by-Side multi-monitor stage when 2+ monitors are active simultaneously
     // - `Native` (1:1): safe centering ONLY when remote fits inside stage (prevents Taffy negative scroll clipping!)
     // - `Fill`: direct full-size container
     // - `Fit`: centered stage
-    let desktop_content = match wb.scale_mode {
-        ScaleMode::Native => {
-            let center_x = (remote_w as f32) <= stage_w;
-            let center_y = (remote_h as f32) <= stage_h;
-            div()
-                .id("viewport-native-scroll")
+    let desktop_content = if wb.is_side_by_side_active(info) {
+        render_side_by_side_stage(wb, info, stage_w, stage_h, window, cx)
+    } else {
+        match wb.scale_mode {
+            ScaleMode::Native => {
+                let center_x = (remote_w as f32) <= stage_w;
+                let center_y = (remote_h as f32) <= stage_h;
+                div()
+                    .id("viewport-native-scroll")
+                    .size_full()
+                    .overflow_scrollbar()
+                    .child(
+                        div()
+                            .min_w_full()
+                            .min_h_full()
+                            .flex()
+                            .when(center_x, |d| d.justify_center())
+                            .when(!center_x, |d| d.justify_start())
+                            .when(center_y, |d| d.items_center())
+                            .when(!center_y, |d| d.items_start())
+                            .child(frame_box),
+                    )
+                    .into_any_element()
+            }
+            ScaleMode::Fill => div().size_full().flex().child(frame_box).into_any_element(),
+            ScaleMode::Fit => div()
                 .size_full()
-                .overflow_scrollbar()
-                .child(
-                    div()
-                        .min_w_full()
-                        .min_h_full()
-                        .flex()
-                        .when(center_x, |d| d.justify_center())
-                        .when(!center_x, |d| d.justify_start())
-                        .when(center_y, |d| d.items_center())
-                        .when(!center_y, |d| d.items_start())
-                        .child(frame_box),
-                )
-                .into_any_element()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(frame_box)
+                .into_any_element(),
         }
-        ScaleMode::Fill => div().size_full().flex().child(frame_box).into_any_element(),
-        ScaleMode::Fit => div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(frame_box)
-            .into_any_element(),
     };
 
     // Focus status telemetry label
@@ -2703,6 +2709,560 @@ pub fn render_viewport(
                 )
             }
         })
+}
+
+/// Renders 2..=4 remote displays simultaneously in Side-by-Side (2 displays) or 2×2 grid (3–4
+/// displays) layout, with isolated `DesktopFrameView` entities per monitor and atomic per-monitor
+/// mouse/wheel dispatch (`0x2C MonitorMouseEvent`).
+fn render_side_by_side_stage(
+    wb: &VersyxDeskWorkbench,
+    info: &SessionInfo,
+    stage_w: f32,
+    stage_h: f32,
+    _window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> AnyElement {
+    let monitors: Vec<MonitorInfo> = wb
+        .side_by_side_monitors
+        .iter()
+        .filter_map(|&idx| info.remote_monitors.iter().find(|m| m.index == idx).cloned())
+        .collect();
+    if monitors.len() < 2 {
+        return div().size_full().into_any_element();
+    }
+
+    let pad = 12.0_f32;
+    let gap = 10.0_f32;
+    let bar_h = 26.0_f32;
+    let tile_hdr_h = 26.0_f32;
+    let cols = 2usize;
+    let rows = monitors.len().div_ceil(cols);
+    let avail_w = (stage_w - pad * 2.0 - gap * (cols.saturating_sub(1) as f32)).max(160.0);
+    let avail_h = (stage_h - bar_h - pad * 2.0 - gap * (rows.saturating_sub(1) as f32)).max(120.0);
+    let cell_w = (avail_w / cols as f32).max(120.0);
+    let cell_h = (avail_h / rows as f32).max(90.0);
+    let canvas_avail_h = (cell_h - tile_hdr_h - 4.0).max(60.0);
+    let canvas_avail_w = (cell_w - 4.0).max(80.0);
+
+    let apply_cursor = wb.should_apply_remote_cursor(info);
+    // Side-by-Side does not mount the single-monitor `RemoteCursorView` bitmap overlay, so
+    // fall back to `Arrow` whenever the remote PC is showing a custom bitmap cursor (avoiding
+    // `CursorStyle::None` making the local pointer vanish completely!).
+    let canvas_cursor = if apply_cursor && !wb.remote_cursor_has_custom_image {
+        wb.remote_cursor_style
+    } else {
+        gpui::CursorStyle::Arrow
+    };
+
+    let render_tile = |mon: MonitorInfo, cx: &mut Context<VersyxDeskWorkbench>| {
+        let mon_idx = mon.index;
+        let rw = mon.width.max(1);
+        let rh = mon.height.max(1);
+        let is_primary = mon_idx == info.active_monitor_index;
+        let is_popped = wb
+            .open_monitor_windows
+            .contains_key(&(info.id.clone(), mon_idx));
+        let is_hovered_mon = wb.hovered_monitor_index == Some(mon_idx);
+
+        let scale = (canvas_avail_w / rw as f32)
+            .min(canvas_avail_h / rh as f32)
+            .max(0.05);
+        let draw_w = (rw as f32 * scale).floor().max(64.0);
+        let draw_h = (rh as f32 * scale).floor().max(48.0);
+
+        let frame_entity = if is_primary {
+            Some(wb.desktop_frame_view.clone())
+        } else {
+            wb.secondary_frame_views.get(&mon_idx).cloned()
+        };
+        let bounds_cell = if is_primary {
+            wb.viewport_canvas_bounds.clone()
+        } else {
+            wb.secondary_canvas_bounds
+                .get(&mon_idx)
+                .cloned()
+                .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(None)))
+        };
+
+        let cb_measure = bounds_cell.clone();
+        let cb_move = bounds_cell.clone();
+        let cb_down_l = bounds_cell.clone();
+        let cb_down_m = bounds_cell.clone();
+        let cb_down_r = bounds_cell.clone();
+        let cb_up_l = bounds_cell.clone();
+        let cb_up_m = bounds_cell.clone();
+        let cb_up_r = bounds_cell.clone();
+        let cb_scroll = bounds_cell;
+
+        div()
+            .id(("sbs-tile", mon_idx as usize))
+            .flex_none()
+            .w(px(draw_w + 2.0))
+            .rounded(px(theme::RADIUS_MD))
+            .bg(theme::bg_topbar())
+            .border_1()
+            .border_color(if is_hovered_mon {
+                theme::border_strong()
+            } else {
+                theme::border_hairline()
+            })
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // Compact 26px tile header strip
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(tile_hdr_h))
+                    .w_full()
+                    .px(px(8.))
+                    .bg(theme::bg_card())
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(
+                                if is_primary {
+                                    theme::signal_live()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(format!("Display {} · {rw}×{rh}", mon_idx + 1)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id(("sbs-focus", mon_idx as usize))
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.focus_single_monitor(mon_idx, window, cx);
+                                    }))
+                                    .child("Focus"),
+                            )
+                            .child(
+                                div()
+                                    .id(("sbs-popout", mon_idx as usize))
+                                    .size(px(19.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if is_popped {
+                                        theme::bg_selected()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if is_popped {
+                                        theme::signal_live()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if is_popped {
+                                            "Focus pop-out window"
+                                        } else {
+                                            "Pop out display into its own window"
+                                        })
+                                        .build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_or_focus_monitor_window(mon_idx, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::ExternalLink).size(px(10.))),
+                            ),
+                    ),
+            )
+            // Live remote canvas for this monitor
+            .child(
+                div()
+                    .id(("sbs-canvas", mon_idx as usize))
+                    .relative()
+                    .flex_none()
+                    .w(px(draw_w))
+                    .h(px(draw_h))
+                    .bg(rgba(0x000000ff))
+                    .overflow_hidden()
+                    .cursor(canvas_cursor)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| cb_measure.set(Some(bounds)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .when_some(frame_entity, |box_div, fv| {
+                        box_div.child(div().absolute().inset_0().child(fv))
+                    })
+                    .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
+                        let Some(cb) = cb_move.get() else {
+                            return;
+                        };
+                        if let Some((rx, ry)) = map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                        {
+                            this.handle_side_by_side_mouse_move(mon_idx, rx, ry, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                            this.focus_viewport(window, cx);
+                            this.hovered_monitor_index = Some(mon_idx);
+                            this.pressed_mouse_mask |=
+                                VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
+                            if let Some(cb) = cb_down_l.get()
+                                && let Some((rx, ry)) =
+                                    map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                this.update_hover_coords_now(rx, ry, cx);
+                                if let Some(ref s) = this.active_session {
+                                    s.send_human_mouse_on_monitor(
+                                        mon_idx,
+                                        rx,
+                                        ry,
+                                        i32::from(this.pressed_mouse_mask),
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                            this.focus_viewport(window, cx);
+                            this.hovered_monitor_index = Some(mon_idx);
+                            this.pressed_mouse_mask |=
+                                VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
+                            if let Some(cb) = cb_down_m.get()
+                                && let Some((rx, ry)) =
+                                    map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                this.update_hover_coords_now(rx, ry, cx);
+                                if let Some(ref s) = this.active_session {
+                                    s.send_human_mouse_on_monitor(
+                                        mon_idx,
+                                        rx,
+                                        ry,
+                                        i32::from(this.pressed_mouse_mask),
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, evt: &MouseDownEvent, window, cx| {
+                            this.focus_viewport(window, cx);
+                            this.hovered_monitor_index = Some(mon_idx);
+                            this.pressed_mouse_mask |=
+                                VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
+                            if let Some(cb) = cb_down_r.get()
+                                && let Some((rx, ry)) =
+                                    map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                this.update_hover_coords_now(rx, ry, cx);
+                                if let Some(ref s) = this.active_session {
+                                    s.send_human_mouse_on_monitor(
+                                        mon_idx,
+                                        rx,
+                                        ry,
+                                        i32::from(this.pressed_mouse_mask),
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, evt: &MouseUpEvent, _, _| {
+                            this.pressed_mouse_mask &=
+                                !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
+                            if let (Some(cb), Some(s)) = (cb_up_l.get(), &this.active_session)
+                                && let Some((rx, ry)) =
+                                    map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                s.send_human_mouse_on_monitor(
+                                    mon_idx,
+                                    rx,
+                                    ry,
+                                    i32::from(this.pressed_mouse_mask),
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, evt: &MouseUpEvent, _, _| {
+                            this.pressed_mouse_mask &=
+                                !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
+                            if let (Some(cb), Some(s)) = (cb_up_m.get(), &this.active_session)
+                                && let Some((rx, ry)) =
+                                    map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                s.send_human_mouse_on_monitor(
+                                    mon_idx,
+                                    rx,
+                                    ry,
+                                    i32::from(this.pressed_mouse_mask),
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, evt: &MouseUpEvent, _, _| {
+                            this.pressed_mouse_mask &=
+                                !VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
+                            if let (Some(cb), Some(s)) = (cb_up_r.get(), &this.active_session)
+                                && let Some((rx, ry)) =
+                                    map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                            {
+                                s.send_human_mouse_on_monitor(
+                                    mon_idx,
+                                    rx,
+                                    ry,
+                                    i32::from(this.pressed_mouse_mask),
+                                );
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            // Only release on this tile if it was the last hovered tile — prevents
+                            // cross-tile drags from warping button-up back onto the origin monitor!
+                            if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
+                                return;
+                            }
+                            let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
+                            if this.pressed_mouse_mask & bit != 0 {
+                                this.pressed_mouse_mask &= !bit;
+                                if let Some(ref s) = this.active_session {
+                                    let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
+                                    s.send_human_mouse_on_monitor(
+                                        mon_idx,
+                                        rx,
+                                        ry,
+                                        i32::from(this.pressed_mouse_mask),
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, _| {
+                            if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
+                                return;
+                            }
+                            let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
+                            if this.pressed_mouse_mask & bit != 0 {
+                                this.pressed_mouse_mask &= !bit;
+                                if let Some(ref s) = this.active_session {
+                                    let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
+                                    s.send_human_mouse_on_monitor(
+                                        mon_idx,
+                                        rx,
+                                        ry,
+                                        i32::from(this.pressed_mouse_mask),
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, _| {
+                            if !this.hovered_monitor_index.is_none_or(|m| m == mon_idx) {
+                                return;
+                            }
+                            let bit = VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
+                            if this.pressed_mouse_mask & bit != 0 {
+                                this.pressed_mouse_mask &= !bit;
+                                if let Some(ref s) = this.active_session {
+                                    let (rx, ry) = this.hover_coords.unwrap_or((0, 0));
+                                    s.send_human_mouse_on_monitor(
+                                        mon_idx,
+                                        rx,
+                                        ry,
+                                        i32::from(this.pressed_mouse_mask),
+                                    );
+                                }
+                            }
+                        }),
+                    )
+                    .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
+                        let Some(cb) = cb_scroll.get() else {
+                            return;
+                        };
+                        let Some((rx, ry)) =
+                            map_canvas_point_to_remote(evt.position, cb, rw, rh)
+                        else {
+                            return;
+                        };
+                        let Some(ref s) = this.active_session else {
+                            return;
+                        };
+                        let delta = evt.delta.pixel_delta(px(24.));
+                        let dy: f32 = delta.y.into();
+                        let dx: f32 = delta.x.into();
+                        if dy.abs() > 0.5 || dx.abs() > 0.5 {
+                            let wy = if dy.abs() > 0.5 {
+                                let scaled =
+                                    (dy / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16;
+                                if scaled == 0 {
+                                    if dy > 0.0 { 120 } else { -120 }
+                                } else {
+                                    scaled
+                                }
+                            } else {
+                                0
+                            };
+                            let wx = if dx.abs() > 0.5 {
+                                (dx / 24.0 * 120.0).round().clamp(-600.0, 600.0) as i16
+                            } else {
+                                0
+                            };
+                            s.send_human_wheel_on_monitor(
+                                mon_idx,
+                                rx,
+                                ry,
+                                i32::from(this.pressed_mouse_mask),
+                                wy,
+                                wx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    })),
+            )
+    };
+
+    let mon_count = monitors.len();
+    let row_chunks: Vec<Vec<MonitorInfo>> = monitors.chunks(cols).map(|c| c.to_vec()).collect();
+    let rows_el: Vec<AnyElement> = row_chunks
+        .into_iter()
+        .map(|chunk| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(gap))
+                .children(chunk.into_iter().map(|m| render_tile(m, cx)))
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // Subtle 26px Side-by-Side bar with 1-click Exit back to Single Display
+        .child(
+            div()
+                .flex_none()
+                .h(px(bar_h))
+                .w_full()
+                .px(px(12.))
+                .bg(rgba(0x0b0b0be8))
+                .border_b_1()
+                .border_color(theme::border_subtle())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(6.)).rounded_full().bg(theme::signal_live()))
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_secondary())
+                                .child(format!("SIDE-BY-SIDE · {mon_count} DISPLAYS STREAMING")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("sbs-exit")
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .bg(theme::bg_pill())
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.exit_side_by_side_monitors(window, cx);
+                            this.restore_viewport_focus_if_unblocked(window);
+                            cx.notify();
+                        }))
+                        .child("Exit Side-by-Side"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .p(px(pad))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(gap))
+                .overflow_hidden()
+                .children(rows_el),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

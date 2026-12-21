@@ -6,10 +6,14 @@ use crate::color_picker::{
     ColorInputMode, GridColorDrag, build_hsv_spectrum_image, format_hex, hsv_to_rgb,
     normalized_point_in_bounds, parse_hex_color, rgb_to_hsv,
 };
-use crate::keyboard_grab::{GrabEvent, KeyboardGrabManager, extract_win32_hwnd};
+use crate::keyboard_grab::{
+    GrabEvent, KeyboardGrabManager, MAX_GRAB_WINDOWS, extract_win32_hwnd,
+};
+use crate::monitor_window::MonitorWindowView;
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
-    keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_to_render_image,
+    keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_frame_to_thumbnail_render_image,
+    rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
 use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
@@ -27,16 +31,16 @@ use versyxdesk_core::desktop::dvr_export::{
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{
-    HostUpdatePhase, HostUpdateStatusPayload, StandardCursorKind,
+    HostUpdatePhase, HostUpdateStatusPayload, MAX_SUBSCRIBED_MONITORS, StandardCursorKind,
 };
 use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
     ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, ControlMode, DesktopAction,
     DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol,
-    HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord, NewlineMode, OpenAISubMode,
-    ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod, SanitizedConfig,
-    SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
+    HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, NewlineMode,
+    OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
+    SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
     TransferredFileInfo, TypeMethod,
 };
 use versyxdesk_core::updater::{
@@ -44,18 +48,21 @@ use versyxdesk_core::updater::{
     UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Corners, CursorStyle, Entity, FocusHandle,
-    Focusable as _, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent,
-    MouseButton, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle, Styled as _,
-    Task, Window, canvas, div, point, px, rgba, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Corners, CursorStyle, Entity,
+    FocusHandle, Focusable as _, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, ParentElement as _, Pixels, Point, Render, RenderImage,
+    ScrollHandle, Styled as _, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas,
+    div, point, px, rgba, size,
 };
+use gpui_component::Root;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::ResizableState;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -745,6 +752,108 @@ pub struct ProviderInputs {
     pub ollama_pull_model: Entity<InputState>,
 }
 
+/// Tracks an open secondary pop-out GPUI monitor window so focus, grab slot lifecycle,
+/// preference sync, and subscription cleanup stay 100% deterministic without ever calling
+/// `Entity::read(cx)` on a leased `MonitorWindowView`.
+pub struct OpenMonitorWindowEntry {
+    pub window: AnyWindowHandle,
+    pub view: Entity<MonitorWindowView>,
+    pub window_hwnd: isize,
+    pub grab_slot: usize,
+    pub grab_enabled: Arc<AtomicBool>,
+}
+
+type PendingSessionThumbnails = Arc<Mutex<Vec<(String, u64, Arc<RenderImage>)>>>;
+
+/// Orders remote displays left-to-right (breaking ties top-to-bottom, then monitor index)
+/// to match the remote Windows virtual desktop layout in Side-by-Side mode.
+pub fn sort_monitors_by_layout(monitors: &[MonitorInfo]) -> Vec<MonitorInfo> {
+    let mut sorted = monitors.to_vec();
+    sorted.sort_by_key(|m| (m.x, m.y, m.index));
+    sorted
+}
+
+/// Selects up to `MAX_SUBSCRIBED_MONITORS` (4) layout-ordered displays for Side-by-Side mode,
+/// guaranteeing that `active_monitor_index` and any already-open pop-out monitors are always
+/// preserved inside the 4-monitor subscription budget (zero black tiles, zero pop-out eviction).
+pub fn select_side_by_side_monitors(
+    remote_monitors: &[MonitorInfo],
+    active_monitor_index: u32,
+    open_popouts: &[u32],
+) -> Vec<u32> {
+    let ordered = sort_monitors_by_layout(remote_monitors);
+    let mut allowed: Vec<u32> = Vec::with_capacity(MAX_SUBSCRIBED_MONITORS);
+    let mut push_valid = |idx: u32| {
+        if allowed.len() < MAX_SUBSCRIBED_MONITORS
+            && !allowed.contains(&idx)
+            && ordered.iter().any(|m| m.index == idx)
+        {
+            allowed.push(idx);
+        }
+    };
+    push_valid(active_monitor_index);
+    let mut popouts_sorted = open_popouts.to_vec();
+    popouts_sorted.sort_unstable();
+    for idx in popouts_sorted {
+        push_valid(idx);
+    }
+    for m in &ordered {
+        push_valid(m.index);
+    }
+    ordered
+        .into_iter()
+        .map(|m| m.index)
+        .filter(|idx| allowed.contains(idx))
+        .collect()
+}
+
+/// Computes the exact `0x2B SubscribeMonitors` subscription list for a Native session.
+/// Returns an empty `Vec` in single-monitor mode (zero pop-outs and Side-by-Side off) so the
+/// host never spawns stray secondary DXGI capture streams on `--monitor N` hosts or REST/UI
+/// display switches. Filters out hot-unplugged monitors when `remote_monitors` is populated.
+pub fn compute_desired_monitor_subscriptions(
+    remote_monitors: &[MonitorInfo],
+    active_monitor_index: u32,
+    open_popouts: &[u32],
+    side_by_side_monitors: &[u32],
+) -> Vec<u32> {
+    let valid_mon = |idx: u32| {
+        remote_monitors.is_empty() || remote_monitors.iter().any(|m| m.index == idx)
+    };
+    let mut popout_indices: Vec<u32> = open_popouts
+        .iter()
+        .copied()
+        .filter(|&idx| valid_mon(idx))
+        .collect();
+    popout_indices.sort_unstable();
+    popout_indices.dedup();
+
+    let sbs_indices: Vec<u32> = side_by_side_monitors
+        .iter()
+        .copied()
+        .filter(|&idx| valid_mon(idx))
+        .collect();
+
+    if popout_indices.is_empty() && sbs_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut desired: Vec<u32> = Vec::with_capacity(MAX_SUBSCRIBED_MONITORS);
+    let push_unique = |list: &mut Vec<u32>, idx: u32| {
+        if list.len() < MAX_SUBSCRIBED_MONITORS && !list.contains(&idx) {
+            list.push(idx);
+        }
+    };
+    push_unique(&mut desired, active_monitor_index);
+    for idx in popout_indices {
+        push_unique(&mut desired, idx);
+    }
+    for idx in sbs_indices {
+        push_unique(&mut desired, idx);
+    }
+    desired
+}
+
 pub struct VersyxDeskWorkbench {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
     pub server_port: u16,
@@ -776,6 +885,20 @@ pub struct VersyxDeskWorkbench {
     pub hover_coords_view: Entity<HoverCoordsView>,
     frame_watcher_task: Option<Task<()>>,
     cursor_watcher_task: Option<Task<()>>,
+
+    // Multi-monitor simultaneous viewing (Pop-Out windows & Side-by-Side stage)
+    pub open_monitor_windows: HashMap<(String, u32), OpenMonitorWindowEntry>,
+    pub side_by_side_monitors: Vec<u32>,
+    pub secondary_frame_views: HashMap<u32, Entity<DesktopFrameView>>,
+    secondary_frame_tasks: HashMap<u32, Task<()>>,
+    pub secondary_canvas_bounds: HashMap<u32, Rc<Cell<Option<Bounds<Pixels>>>>>,
+    pub hovered_monitor_index: Option<u32>,
+
+    // Mission Control live session thumbnails (320×180 GPU textures, freed immediately on attach)
+    pub session_thumbnails: HashMap<String, (u64, Arc<RenderImage>)>,
+    pending_session_thumbnails: PendingSessionThumbnails,
+    last_thumbnail_refresh: Option<Instant>,
+    thumbnail_refresh_in_flight: Arc<AtomicBool>,
 
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub viewport_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1266,6 +1389,16 @@ impl VersyxDeskWorkbench {
             hover_coords_view,
             frame_watcher_task: None,
             cursor_watcher_task: None,
+            open_monitor_windows: HashMap::new(),
+            side_by_side_monitors: Vec::new(),
+            secondary_frame_views: HashMap::new(),
+            secondary_frame_tasks: HashMap::new(),
+            secondary_canvas_bounds: HashMap::new(),
+            hovered_monitor_index: None,
+            session_thumbnails: HashMap::new(),
+            pending_session_thumbnails: Arc::new(Mutex::new(Vec::new())),
+            last_thumbnail_refresh: None,
+            thumbnail_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             viewport_bounds: Rc::new(Cell::new(None)),
             viewport_canvas_bounds,
             viewport_focus,
@@ -1438,6 +1571,7 @@ impl VersyxDeskWorkbench {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.keyboard_grab.set_window_armed(0, this.window_hwnd, false);
+                this.keyboard_grab.note_window_deactivated();
                 this.f11_key_held = false;
                 if this.fullscreen_pill_hovered {
                     this.fullscreen_pill_hovered = false;
@@ -1455,10 +1589,10 @@ impl VersyxDeskWorkbench {
                 this.abort_active_draw_drag(cx);
             } else {
                 // Re-sync local CapsLock state without synthesizing a phantom remote CAPS_LOCK tap,
-                // and bump the hook reset epoch so any swallowed LWin/RWin key-up lost to UAC or
-                // Secure Desktop can never remain latched upon returning to VersyxDesk.
+                // and reset hook state ONLY if focus previously left VersyxDesk (preserving held
+                // `LWin` across same-app main <-> pop-out transitions).
                 this.prev_capslock = window.capslock().on;
-                this.keyboard_grab.bump_reset_epoch();
+                this.keyboard_grab.note_window_activated();
                 this.sync_keyboard_grab_arming(window);
             }
         })
@@ -1487,8 +1621,15 @@ impl VersyxDeskWorkbench {
         //    F11 forwards straight to the remote PC!).
         // 3. Ctrl+Enter while focused in the AI Agent chat textbox submits the prompt cleanly
         //    without inserting a stray newline.
+        let main_win_handle = window.window_handle();
         let wb_weak_keys = cx.entity().downgrade();
         cx.intercept_keystrokes(move |evt, window, cx| {
+            // Strictly scope main-workbench global shortcuts to the main window so secondary
+            // pop-out monitor windows handle their own F11/Escape/Ctrl+Tab without cross-window
+            // focus or GPU texture corruption!
+            if window.window_handle() != main_win_handle {
+                return;
+            }
             let key = evt.keystroke.key.as_str();
             if key.eq_ignore_ascii_case("escape")
                 && let Ok(handled) =
@@ -1533,6 +1674,26 @@ impl VersyxDeskWorkbench {
                     this.last_f11_event = Some(now);
                     this.suppressed_keyups.insert("f11".to_string());
                     this.toggle_fullscreen_mode(window, cx);
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("tab")
+                && evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                        || this.sessions.len() < 2
+                    {
+                        return false;
+                    }
+                    this.cycle_session_tab(evt.keystroke.modifiers.shift, window, cx);
+                    // Insert AFTER `cycle_session_tab` -> `attach_session` clears `suppressed_keyups`
+                    // so releasing Tab ~50 ms later never leaks an orphan key-UP to the new session!
+                    this.suppressed_keyups.insert("tab".to_string());
                     true
                 })
                 && handled
@@ -2014,6 +2175,7 @@ impl VersyxDeskWorkbench {
             self.remote_cursor_view
                 .update(cx, |cv, cx| cv.clear_custom_shape(cx));
         }
+        self.sync_popout_preferences(cx);
         self.show_toast(
             if next {
                 "Remote cursor shape sync enabled"
@@ -2177,12 +2339,55 @@ impl VersyxDeskWorkbench {
                 })
                 .await;
             let _ = weak.update(cx, |this, _cx| {
-                if !this.keyboard_grab_enabled {
+                if !this.keyboard_grab_enabled && !this.any_popout_grab_enabled() {
                     this.keyboard_grab.stop();
                 }
                 this.grab_drain_task = None;
             });
         }));
+    }
+
+    pub fn ensure_popout_grab_hook_running(&mut self) -> Result<(), String> {
+        self.grab_drain_task = None;
+        self.keyboard_grab
+            .set_escape_chord(self.keyboard_grab_escape_chord);
+        self.keyboard_grab.set_hook_running(true)
+    }
+
+    /// Lock-free check of whether any open pop-out monitor window currently has Keyboard Grab
+    /// enabled (uses shared `AtomicBool` flags — never calls `Entity::read(cx)` so it is 100%
+    /// re-entrancy safe even when invoked from inside a `MonitorWindowView` update!).
+    pub fn any_popout_grab_enabled(&self) -> bool {
+        self.open_monitor_windows
+            .values()
+            .any(|e| e.grab_enabled.load(Ordering::Acquire))
+    }
+
+    pub fn maybe_stop_grab_hook_if_idle(&mut self, cx: &mut Context<Self>) {
+        if self.keyboard_grab_enabled || self.any_popout_grab_enabled() {
+            return;
+        }
+        if self.keyboard_grab.request_graceful_stop() {
+            self.schedule_grab_drain_cleanup(cx);
+        } else {
+            self.grab_drain_task = None;
+        }
+    }
+
+    fn sync_popout_preferences(&self, cx: &mut Context<Self>) {
+        let cursor_sync = self.remote_cursor_sync;
+        let chord = self.keyboard_grab_escape_chord;
+        let auto_grab = self.auto_grab_in_fullscreen;
+        let views: Vec<Entity<MonitorWindowView>> = self
+            .open_monitor_windows
+            .values()
+            .map(|e| e.view.clone())
+            .collect();
+        for view in views {
+            view.update(cx, |mv, cx| {
+                mv.sync_preferences(cursor_sync, chord, auto_grab, cx);
+            });
+        }
     }
 
     fn set_keyboard_grab_inner(
@@ -2214,22 +2419,24 @@ impl VersyxDeskWorkbench {
             self.keyboard_grab_enabled = false;
             self.keyboard_grab_auto_engaged = false;
             self.pending_fullscreen_auto_grab = false;
-            if self.keyboard_grab.request_graceful_stop() {
-                self.schedule_grab_drain_cleanup(cx);
-            } else {
-                self.grab_drain_task = None;
-            }
+            self.keyboard_grab
+                .set_window_armed(0, self.window_hwnd, false);
+            self.maybe_stop_grab_hook_if_idle(cx);
             self.release_held_modifiers(cx);
         }
         Ok(())
     }
 
     pub fn disable_keyboard_grab(&mut self, cx: &mut Context<Self>) {
-        self.grab_drain_task = None;
         self.pending_fullscreen_auto_grab = false;
         self.keyboard_grab_enabled = false;
         self.keyboard_grab_auto_engaged = false;
-        self.keyboard_grab.stop();
+        self.keyboard_grab
+            .set_window_armed(0, self.window_hwnd, false);
+        if !self.any_popout_grab_enabled() {
+            self.grab_drain_task = None;
+            self.keyboard_grab.stop();
+        }
         self.release_held_modifiers(cx);
     }
 
@@ -2241,6 +2448,7 @@ impl VersyxDeskWorkbench {
         self.keyboard_grab_escape_chord = chord;
         self.keyboard_grab.set_escape_chord(chord);
         self.sanitized_config.ui = CONFIG_STORE.set_keyboard_grab_escape_chord(chord);
+        self.sync_popout_preferences(cx);
         self.show_toast(
             format!("Keyboard Grab escape chord set to {}", chord.label()),
             "info",
@@ -2256,6 +2464,7 @@ impl VersyxDeskWorkbench {
             self.pending_fullscreen_auto_grab = false;
         }
         self.sanitized_config.ui = CONFIG_STORE.set_auto_grab_in_fullscreen(next);
+        self.sync_popout_preferences(cx);
         self.show_toast(
             if next {
                 "Auto-Grab in Fullscreen enabled"
@@ -2328,7 +2537,8 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn cycle_active_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ref s) = self.active_session {
+        self.exit_side_by_side_monitors(window, cx);
+        if let Some(s) = self.active_session.clone() {
             let info = s.get_info();
             if info.remote_monitors.len() > 1 {
                 let cur_pos = info
@@ -2338,6 +2548,7 @@ impl VersyxDeskWorkbench {
                     .unwrap_or(0);
                 let next_mon = &info.remote_monitors[(cur_pos + 1) % info.remote_monitors.len()];
                 s.select_monitor(next_mon.index);
+                self.sync_multi_monitor_subscriptions_for_session(&s);
                 self.show_toast(
                     format!(
                         "Switched to Display {} ({}×{})",
@@ -2354,7 +2565,546 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    /// Returns the deduplicated number of distinct active monitors for a session across
+    /// `subscribed_monitors`, `active_monitor_index`, and open pop-out windows (shared by
+    /// both the Session Tab Bar and Mission Control badges).
+    pub fn session_active_monitor_count(&self, sess: &SessionInfo) -> usize {
+        let mut distinct_mons: Vec<u32> = sess.subscribed_monitors.clone();
+        if distinct_mons.is_empty() {
+            distinct_mons.push(sess.active_monitor_index);
+        }
+        for (s, mon_idx) in self.open_monitor_windows.keys() {
+            if s == &sess.id && !distinct_mons.contains(mon_idx) {
+                distinct_mons.push(*mon_idx);
+            }
+        }
+        distinct_mons.len()
+    }
+
+    pub fn is_side_by_side_active(&self, info: &SessionInfo) -> bool {
+        self.side_by_side_monitors.len() >= 2
+            && info.multi_monitor_supported
+            && info.remote_monitors.len() >= 2
+            && self.viewport_draw.is_none()
+    }
+
+    pub fn cycle_session_tab(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sessions.len() < 2 {
+            return;
+        }
+        let len = self.sessions.len();
+        let next_idx = match self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.sessions.iter().position(|s| s.id == sid))
+        {
+            Some(cur) if reverse => (cur + len - 1) % len,
+            Some(cur) => (cur + 1) % len,
+            None if reverse => len - 1,
+            None => 0,
+        };
+        let next_id = self.sessions[next_idx].id.clone();
+        if let Some(sess) = SESSION_MANAGER.get_session(&next_id) {
+            self.attach_session(sess, window, cx);
+        }
+    }
+
+    pub fn toggle_side_by_side_monitors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.side_by_side_monitors.is_empty() {
+            self.exit_side_by_side_monitors(window, cx);
+            self.display_popover_open = false;
+            self.restore_viewport_focus_if_unblocked(window);
+            self.show_toast("Switched back to Single Monitor view", "info", cx);
+            cx.notify();
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.multi_monitor_supported {
+            self.show_toast(
+                "Side-by-Side requires VersyxDesk-Host v0.1.14+",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if info.remote_monitors.len() < 2 {
+            self.show_toast("Only 1 display detected on remote PC", "info", cx);
+            return;
+        }
+        self.viewport_draw = None;
+        let open_popouts: Vec<u32> = self
+            .open_monitor_windows
+            .keys()
+            .filter(|(sid, _)| sid == &sess.id)
+            .map(|(_, mon)| *mon)
+            .collect();
+        let indices = select_side_by_side_monitors(
+            &info.remote_monitors,
+            info.active_monitor_index,
+            &open_popouts,
+        );
+        let count = indices.len();
+        self.side_by_side_monitors = indices;
+        self.sync_secondary_frame_watchers(sess.clone(), window, cx);
+        self.sync_multi_monitor_subscriptions_for_session(&sess);
+        self.display_popover_open = false;
+        self.restore_viewport_focus_if_unblocked(window);
+        self.show_toast(format!("Side-by-Side view ({count} displays)"), "info", cx);
+        cx.notify();
+    }
+
+    pub fn exit_side_by_side_monitors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side_by_side_monitors.is_empty()
+            && self.secondary_frame_views.is_empty()
+            && self.secondary_frame_tasks.is_empty()
+        {
+            return;
+        }
+        self.side_by_side_monitors.clear();
+        self.secondary_frame_tasks.clear();
+        for (_, fv) in self.secondary_frame_views.drain() {
+            fv.update(cx, |view, cx| view.clear(window, cx));
+        }
+        self.secondary_canvas_bounds.clear();
+        self.hovered_monitor_index = None;
+        if let Some(sess) = self.active_session.clone() {
+            self.sync_multi_monitor_subscriptions_for_session(&sess);
+        }
+    }
+
+    pub fn focus_single_monitor(
+        &mut self,
+        monitor_index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.exit_side_by_side_monitors(window, cx);
+        if let Some(sess) = self.active_session.clone() {
+            sess.select_monitor(monitor_index);
+            self.sync_multi_monitor_subscriptions_for_session(&sess);
+            self.display_popover_open = false;
+            self.restore_viewport_focus_if_unblocked(window);
+            self.refresh_all_snapshots(cx);
+        }
+    }
+
+    pub fn open_or_focus_monitor_window(
+        &mut self,
+        monitor_index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let info = sess.get_info();
+        if !info.multi_monitor_supported {
+            self.show_toast(
+                "Pop-out monitor windows require VersyxDesk-Host v0.1.14+",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let key = (sess.id.clone(), monitor_index);
+        if let Some(existing) = self.open_monitor_windows.get(&key) {
+            let handle = existing.window;
+            let ok = cx.update_window(handle, |_, win, _| win.activate_window()).is_ok();
+            if ok {
+                self.display_popover_open = false;
+                cx.notify();
+                return;
+            }
+            self.open_monitor_windows.remove(&key);
+        }
+
+        let used_slots: HashSet<usize> = self
+            .open_monitor_windows
+            .values()
+            .map(|e| e.grab_slot)
+            .collect();
+        let Some(grab_slot) = (1..MAX_GRAB_WINDOWS).find(|s| !used_slots.contains(s)) else {
+            self.show_toast(
+                "Maximum 7 pop-out display windows are already open",
+                "warning",
+                cx,
+            );
+            return;
+        };
+
+        // Enforce the protocol's 4-display simultaneous streaming cap BEFORE opening a new pop-out
+        // window so a 5th display never opens with a dropped watch channel and black canvas.
+        let valid_mon = |idx: u32| {
+            info.remote_monitors.is_empty()
+                || info.remote_monitors.iter().any(|m| m.index == idx)
+        };
+        let mut active_set: HashSet<u32> = HashSet::new();
+        active_set.insert(info.active_monitor_index);
+        if self.active_session_id.as_deref() == Some(sess.id.as_str()) {
+            for &idx in &self.side_by_side_monitors {
+                if valid_mon(idx) {
+                    active_set.insert(idx);
+                }
+            }
+        }
+        for (sid, mon_idx) in self.open_monitor_windows.keys() {
+            if sid == &sess.id && valid_mon(*mon_idx) {
+                active_set.insert(*mon_idx);
+            }
+        }
+        if !active_set.contains(&monitor_index) && active_set.len() >= MAX_SUBSCRIBED_MONITORS {
+            self.show_toast(
+                format!(
+                    "Maximum {MAX_SUBSCRIBED_MONITORS} simultaneous displays per session — close another pop-out or exit Side-by-Side first"
+                ),
+                "warning",
+                cx,
+            );
+            return;
+        }
+
+        let mon_label = info
+            .remote_monitors
+            .iter()
+            .find(|m| m.index == monitor_index)
+            .map(|m| format!("Display {} ({}×{})", m.index + 1, m.width, m.height))
+            .unwrap_or_else(|| format!("Display {}", monitor_index + 1));
+        let title = format!("{} — {mon_label} — VersyxDesk", info.host_name);
+        let bounds = Bounds::centered(None, size(px(1180.), px(720.)), cx);
+        let grab_handle = self.keyboard_grab.slot_handle();
+        let grab_enabled_flag = Arc::new(AtomicBool::new(false));
+        let grab_enabled_for_view = grab_enabled_flag.clone();
+        let cursor_sync_rx = self.remote_cursor_sync_tx.subscribe();
+        let rt = self.tokio_rt.clone();
+        let parent_wb = cx.entity().downgrade();
+        let remote_cursor_sync = self.remote_cursor_sync;
+        let escape_chord = self.keyboard_grab_escape_chord;
+        let auto_grab = self.auto_grab_in_fullscreen;
+        let sess_for_win = sess.clone();
+        let title_for_win = title.clone();
+
+        type CreatedPopout = Option<(Entity<MonitorWindowView>, isize)>;
+        let created_view: Rc<RefCell<CreatedPopout>> = Rc::new(RefCell::new(None));
+        let created_view_c = created_view.clone();
+
+        match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(640.), px(400.))),
+                ..Default::default()
+            },
+            move |win, cx| {
+                crate::theme::apply_versyx_theme(win, cx);
+                win.set_window_title(&title_for_win);
+                let pop_hwnd = extract_win32_hwnd(win);
+                let view = cx.new(|cx| {
+                    MonitorWindowView::new(
+                        sess_for_win,
+                        monitor_index,
+                        grab_slot,
+                        grab_handle,
+                        grab_enabled_for_view,
+                        cursor_sync_rx,
+                        rt,
+                        parent_wb,
+                        remote_cursor_sync,
+                        escape_chord,
+                        auto_grab,
+                        win,
+                        cx,
+                    )
+                });
+                *created_view_c.borrow_mut() = Some((view.clone(), pop_hwnd));
+                cx.new(|cx| Root::new(view, win, cx))
+            },
+        ) {
+            Ok(win_handle) => {
+                if let Some((view, pop_hwnd)) = created_view.borrow_mut().take() {
+                    self.open_monitor_windows.insert(
+                        key,
+                        OpenMonitorWindowEntry {
+                            window: win_handle.into(),
+                            view,
+                            window_hwnd: pop_hwnd,
+                            grab_slot,
+                            grab_enabled: grab_enabled_flag,
+                        },
+                    );
+                    self.sync_multi_monitor_subscriptions_for_session(&sess);
+                    self.display_popover_open = false;
+                    self.restore_viewport_focus_if_unblocked(window);
+                    self.show_toast(format!("Popped out {mon_label}"), "info", cx);
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.show_toast(
+                    format!("Failed opening pop-out display window: {err}"),
+                    "error",
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub fn on_monitor_window_closed(
+        &mut self,
+        session_id: &str,
+        monitor_index: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_monitor_windows
+            .remove(&(session_id.to_string(), monitor_index));
+        self.maybe_stop_grab_hook_if_idle(cx);
+        if let Some(sess) = SESSION_MANAGER.get_session(session_id) {
+            self.sync_multi_monitor_subscriptions_for_session(&sess);
+        }
+        cx.notify();
+    }
+
+    pub fn close_popout_windows_for_session(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let keys: Vec<(String, u32)> = self
+            .open_monitor_windows
+            .keys()
+            .filter(|(sid, _)| sid == session_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(entry) = self.open_monitor_windows.remove(&key) {
+                let view = entry.view.clone();
+                let _ = cx.update_window(entry.window, |_, win, cx| {
+                    // Pass `notify_parent = false` — we already hold a mutable lease on
+                    // `VersyxDeskWorkbench` and removed `key` above!
+                    view.update(cx, |mv, cx| mv.cleanup_before_close(false, win, cx));
+                    win.remove_window();
+                });
+            }
+        }
+        self.maybe_stop_grab_hook_if_idle(cx);
+    }
+
+    pub fn close_all_popout_windows(&mut self, cx: &mut Context<Self>) {
+        let entries: Vec<OpenMonitorWindowEntry> = self
+            .open_monitor_windows
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for entry in entries {
+            let view = entry.view.clone();
+            let _ = cx.update_window(entry.window, |_, win, cx| {
+                view.update(cx, |mv, cx| mv.cleanup_before_close(false, win, cx));
+                win.remove_window();
+            });
+        }
+        self.maybe_stop_grab_hook_if_idle(cx);
+    }
+
+    pub fn sync_multi_monitor_subscriptions_for_session(&self, sess: &DesktopSession) {
+        if sess.host.protocol != HostProtocol::Native {
+            return;
+        }
+        // Always update `sess.set_subscribed_monitors` even while transiently disconnected so
+        // closing a pop-out or exiting Side-by-Side while offline never leaves stale subscriptions
+        // that auto-resubscribe on reconnect (`DesktopSession` gates wire sends on connected + supported).
+        let info = sess.get_info();
+        let popout_indices: Vec<u32> = self
+            .open_monitor_windows
+            .keys()
+            .filter(|(sid, _)| sid == &sess.id)
+            .map(|(_, mon)| *mon)
+            .collect();
+        let sbs = if self.active_session_id.as_deref() == Some(sess.id.as_str()) {
+            self.side_by_side_monitors.as_slice()
+        } else {
+            &[]
+        };
+        let desired = compute_desired_monitor_subscriptions(
+            &info.remote_monitors,
+            info.active_monitor_index,
+            &popout_indices,
+            sbs,
+        );
+        sess.set_subscribed_monitors(desired);
+    }
+
+    fn sync_secondary_frame_watchers(
+        &mut self,
+        sess: Arc<DesktopSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let primary_idx = sess.get_info().active_monitor_index;
+        let needed: HashSet<u32> = self
+            .side_by_side_monitors
+            .iter()
+            .copied()
+            .filter(|&idx| idx != primary_idx)
+            .collect();
+
+        // Tear down any watcher/texture no longer needed
+        let stale: Vec<u32> = self
+            .secondary_frame_views
+            .keys()
+            .copied()
+            .filter(|idx| !needed.contains(idx))
+            .collect();
+        for idx in stale {
+            self.secondary_frame_tasks.remove(&idx);
+            if let Some(fv) = self.secondary_frame_views.remove(&idx) {
+                fv.update(cx, |v, cx| v.clear(window, cx));
+            }
+            self.secondary_canvas_bounds.remove(&idx);
+        }
+
+        // Spawn watcher + DesktopFrameView for newly needed secondary tiles
+        for idx in needed {
+            if self.secondary_frame_views.contains_key(&idx) {
+                continue;
+            }
+            let fv = cx.new(|_| DesktopFrameView::new());
+            self.secondary_frame_views.insert(idx, fv.clone());
+            self.secondary_canvas_bounds
+                .entry(idx)
+                .or_insert_with(|| Rc::new(Cell::new(None)));
+
+            let rt = self.tokio_rt.clone();
+            let mut frame_rx = sess.subscribe_monitor_frames(idx);
+            let (img_tx, mut img_rx) =
+                tokio::sync::watch::channel::<Option<(u64, Arc<RenderImage>)>>(None);
+            let rt_handle = rt.spawn(async move {
+                let mut last_seq = 0u64;
+                let mut last_ptr = 0usize;
+                loop {
+                    if img_tx.is_closed() {
+                        break;
+                    }
+                    let frame = frame_rx.borrow_and_update().clone();
+                    let ptr = Arc::as_ptr(&frame) as usize;
+                    if frame.seq > 0
+                        && (frame.seq != last_seq || ptr != last_ptr)
+                        && frame.width > 1
+                        && frame.height > 1
+                    {
+                        let seq = frame.seq;
+                        last_seq = seq;
+                        last_ptr = ptr;
+                        let img_opt =
+                            tokio::task::spawn_blocking(move || rgba_to_render_image(&frame))
+                                .await
+                                .ok()
+                                .flatten();
+                        if let Some(img) = img_opt {
+                            img_tx.send_replace(Some((seq, img)));
+                        }
+                    }
+                    tokio::select! {
+                        changed = frame_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        _ = img_tx.closed() => {
+                            break;
+                        }
+                    }
+                }
+            });
+            let expected_sid = sess.id.clone();
+            let task = cx.spawn(async move |weak, cx| {
+                while img_rx.changed().await.is_ok() {
+                    let Some((seq, img)) = img_rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    let alive = weak
+                        .update(cx, |this, cx| {
+                            if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                                return false;
+                            }
+                            fv.update(cx, |view, cx| view.set_pending(seq, img, cx));
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                }
+                drop(img_rx);
+                rt_handle.abort();
+            });
+            self.secondary_frame_tasks.insert(idx, task);
+        }
+    }
+
+    pub fn handle_side_by_side_mouse_move(
+        &mut self,
+        monitor_index: u32,
+        rx: i32,
+        ry: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let tile_changed = self.hovered_monitor_index != Some(monitor_index);
+        self.hovered_monitor_index = Some(monitor_index);
+        if tile_changed {
+            cx.notify();
+        }
+        if self.hover_coords != Some((rx, ry)) {
+            self.hover_coords = Some((rx, ry));
+            if now.duration_since(self.last_hover_notify) >= Duration::from_millis(66) {
+                self.last_hover_notify = now;
+                self.hover_coords_view
+                    .update(cx, |hv, cx| hv.set_coords(Some((rx, ry)), cx));
+            }
+        }
+        if let Some(ref s) = self.active_session
+            && (self.pressed_mouse_mask != 0
+                || now.duration_since(self.last_hover_send) >= Duration::from_millis(16))
+        {
+            self.last_hover_send = now;
+            s.send_human_mouse_on_monitor(
+                monitor_index,
+                rx,
+                ry,
+                i32::from(self.pressed_mouse_mask),
+            );
+        }
+    }
+
     fn handle_grab_event(&mut self, ev: GrabEvent, cx: &mut Context<Self>) {
+        let target_hwnd = match ev {
+            GrabEvent::EscapeChord { hwnd, .. } | GrabEvent::Key { hwnd, .. } => hwnd,
+        };
+        if target_hwnd != self.window_hwnd {
+            let popout_view = self
+                .open_monitor_windows
+                .values()
+                .find(|e| e.window_hwnd == target_hwnd)
+                .map(|e| e.view.clone());
+            if let Some(view) = popout_view {
+                let disarmed_by_escape = view.update(cx, |mv, cx| mv.handle_grab_event(ev, cx));
+                if disarmed_by_escape {
+                    self.maybe_stop_grab_hook_if_idle(cx);
+                }
+            }
+            return;
+        }
         match ev {
             GrabEvent::EscapeChord { hwnd, chord } => {
                 if hwnd != self.window_hwnd {
@@ -2363,8 +3113,6 @@ impl VersyxDeskWorkbench {
                 self.keyboard_grab_enabled = false;
                 self.keyboard_grab_auto_engaged = false;
                 self.pending_fullscreen_auto_grab = false;
-                // Record the escape trigger key as suppressed in case the fallback timer unhooks
-                // early before the user lifts their finger.
                 let esc_key = match chord {
                     KeyboardGrabEscapeChord::CtrlAltG => "g",
                     KeyboardGrabEscapeChord::CtrlAltHome => "home",
@@ -2372,13 +3120,9 @@ impl VersyxDeskWorkbench {
                     KeyboardGrabEscapeChord::ScrollLock => "scrolllock",
                 };
                 self.suppressed_keyups.insert(esc_key.to_string());
-                // Drain gracefully so holding the escape chord key (or LWin) keeps swallowing
-                // auto-repeat and key-up 1:1 until released, with a 650 ms safety fallback!
-                if self.keyboard_grab.request_graceful_stop() {
-                    self.schedule_grab_drain_cleanup(cx);
-                } else {
-                    self.grab_drain_task = None;
-                }
+                self.keyboard_grab
+                    .set_window_armed(0, self.window_hwnd, false);
+                self.maybe_stop_grab_hook_if_idle(cx);
                 // Release remote held keys while preserving `prev_mods` so lifting physical
                 // Ctrl/Alt ~50ms later never synthesizes a phantom remote Ctrl/Alt press!
                 self.release_held_modifiers_preserving_prev_mods(cx);
@@ -2507,11 +3251,28 @@ impl VersyxDeskWorkbench {
                             || a.remote_update_allowed != b.remote_update_allowed
                             || a.host_install_mode != b.host_install_mode
                             || a.cursor_shape_supported != b.cursor_shape_supported
+                            || a.multi_monitor_supported != b.multi_monitor_supported
+                            || a.subscribed_monitors != b.subscribed_monitors
+                            || a.remote_monitors != b.remote_monitors
+                            || a.active_monitor_index != b.active_monitor_index
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
             {
                 self.sessions = next_sessions;
+                // Close any pop-out windows whose session was terminated externally (REST / MCP)
+                let live_sids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+                let orphan_sids: Vec<String> = self
+                    .open_monitor_windows
+                    .keys()
+                    .filter(|(sid, _)| !live_sids.contains(sid.as_str()))
+                    .map(|(sid, _)| sid.clone())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                for orphan in orphan_sids {
+                    self.close_popout_windows_for_session(&orphan, cx);
+                }
                 if let Some(ref active) = self.active_session {
                     let active_info = active.get_info();
                     self.clipboard_watcher.set_connected(active_info.connected);
@@ -2651,7 +3412,7 @@ impl VersyxDeskWorkbench {
                         None
                     };
                     if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
-                        *existing = session;
+                        *existing = *session;
                     }
                     if is_active {
                         self.clipboard_watcher.set_connected(is_connected);
@@ -2894,6 +3655,70 @@ impl VersyxDeskWorkbench {
             changed = true;
         }
 
+        // Refresh Mission Control live 320×180 session thumbnails every ~2s ONLY while Mission
+        // Control is visible and at least 1 persistent session is running.
+        if self.active_session.is_none()
+            && !self.sessions.is_empty()
+            && self
+                .last_thumbnail_refresh
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+            && !self.thumbnail_refresh_in_flight.swap(true, Ordering::AcqRel)
+        {
+            self.last_thumbnail_refresh = Some(now);
+            let targets: Vec<(String, u64)> = self
+                .sessions
+                .iter()
+                .take(16)
+                .map(|s| {
+                    let prev_seq = self
+                        .session_thumbnails
+                        .get(&s.id)
+                        .map(|(seq, _)| *seq)
+                        .unwrap_or(0);
+                    (s.id.clone(), prev_seq)
+                })
+                .collect();
+            let pending_q = self.pending_session_thumbnails.clone();
+            let in_flight = self.thumbnail_refresh_in_flight.clone();
+            let rt = self.tokio_rt.clone();
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let any_updated = rt
+                    .spawn_blocking(move || {
+                        let mut updates = Vec::new();
+                        for (sid, prev_seq) in targets {
+                            let Some(sess) = SESSION_MANAGER.get_session(&sid) else {
+                                continue;
+                            };
+                            let frame = sess.latest_rgba_frame();
+                            if frame.seq > 0
+                                && frame.seq != prev_seq
+                                && frame.width > 1
+                                && frame.height > 1
+                                && let Some(img) =
+                                    rgba_frame_to_thumbnail_render_image(&frame, 320, 180)
+                            {
+                                updates.push((sid, frame.seq, img));
+                            }
+                        }
+                        let updated = !updates.is_empty();
+                        if updated
+                            && let Ok(mut guard) = pending_q.lock()
+                        {
+                            guard.extend(updates);
+                        }
+                        in_flight.store(false, Ordering::Release);
+                        updated
+                    })
+                    .await
+                    .unwrap_or(false);
+                if any_updated {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+
         if changed {
             cx.notify();
         }
@@ -2920,6 +3745,73 @@ impl VersyxDeskWorkbench {
         if self.active_session.is_none() && cv_has_img {
             self.remote_cursor_view
                 .update(cx, |cv, cx| cv.clear(window, cx));
+        }
+
+        // Mission Control live thumbnail GPU texture lifecycle:
+        // - While viewing an active session, drop every Mission Control thumbnail immediately (0 VRAM).
+        // - On Mission Control, swap newly decoded 320×180 textures & prune closed sessions.
+        if self.active_session.is_some() {
+            if let Ok(mut pending) = self.pending_session_thumbnails.lock() {
+                pending.clear();
+            }
+            for (_, (_, img)) in self.session_thumbnails.drain() {
+                let _ = window.drop_image(img);
+            }
+        } else {
+            let live_sids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
+            let stale_sids: Vec<String> = self
+                .session_thumbnails
+                .keys()
+                .filter(|sid| !live_sids.contains(sid.as_str()))
+                .cloned()
+                .collect();
+            for sid in stale_sids {
+                if let Some((_, prev)) = self.session_thumbnails.remove(&sid) {
+                    let _ = window.drop_image(prev);
+                }
+            }
+            let drained: Vec<(String, u64, Arc<RenderImage>)> = self
+                .pending_session_thumbnails
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            for (sid, seq, img) in drained {
+                if live_sids.contains(sid.as_str()) {
+                    if let Some((_, prev)) = self.session_thumbnails.insert(sid, (seq, img)) {
+                        let _ = window.drop_image(prev);
+                    }
+                } else {
+                    let _ = window.drop_image(img);
+                }
+            }
+        }
+
+        // Reconcile Side-by-Side secondary monitor watchers if remote monitor topology or active
+        // primary monitor changed underneath us (preserving Side-by-Side across transient
+        // auto-reconnects so brief network blips don't unexpectedly collapse multi-monitor view!).
+        if !self.side_by_side_monitors.is_empty() {
+            if let Some(sess) = self.active_session.clone() {
+                let info = sess.get_info();
+                let transient_reconnect =
+                    !info.connected && (info.reconnect.is_some() || sess.is_connecting());
+                if !transient_reconnect {
+                    let valid_set: HashSet<u32> =
+                        info.remote_monitors.iter().map(|m| m.index).collect();
+                    let before_len = self.side_by_side_monitors.len();
+                    self.side_by_side_monitors
+                        .retain(|idx| valid_set.contains(idx));
+                    if !info.multi_monitor_supported || self.side_by_side_monitors.len() < 2 {
+                        self.exit_side_by_side_monitors(window, cx);
+                    } else {
+                        self.sync_secondary_frame_watchers(sess.clone(), window, cx);
+                        if self.side_by_side_monitors.len() != before_len {
+                            self.sync_multi_monitor_subscriptions_for_session(&sess);
+                        }
+                    }
+                }
+            } else {
+                self.exit_side_by_side_monitors(window, cx);
+            }
         }
 
         // Apply any finished off-thread DVR preview decode
@@ -3154,6 +4046,7 @@ impl VersyxDeskWorkbench {
                 if self.active_session_id.as_deref() == Some(ex.id.as_str()) {
                     self.end_session(&ex.id, window, cx);
                 } else {
+                    self.close_popout_windows_for_session(&ex.id, cx);
                     self.pending_remote_updates.remove(&ex.id);
                     self.dismissed_remote_update_status.remove(&ex.id);
                     SESSION_MANAGER.delete_session(&ex.id);
@@ -3180,10 +4073,19 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         // Detach audio from any previously active session so background PCs stay completely silent.
-        if let Some(prev) = self.active_session.as_ref()
+        let prev_session = self.active_session.clone();
+        if let Some(prev) = prev_session.as_ref()
             && prev.id != sess.id
         {
             prev.detach_audio_sink();
+        }
+        let had_sbs = !self.side_by_side_monitors.is_empty();
+        self.exit_side_by_side_monitors(window, cx);
+        if !had_sbs
+            && let Some(prev) = prev_session.as_ref()
+            && prev.id != sess.id
+        {
+            self.sync_multi_monitor_subscriptions_for_session(prev);
         }
         // Release any held keys/mouse on previous session & flush stale GPU textures cleanly
         self.release_held_modifiers(cx);
@@ -3238,7 +4140,8 @@ impl VersyxDeskWorkbench {
             .set_active_session(Some(sess.clone()), initial_info.connected);
         self.attach_audio_for_session(&sess);
         self.start_frame_watcher(sess.clone(), cx);
-        self.start_cursor_watcher(sess, cx);
+        self.start_cursor_watcher(sess.clone(), cx);
+        self.sync_multi_monitor_subscriptions_for_session(&sess);
         self.refresh_all_snapshots(cx);
         window.focus(&self.viewport_focus);
         self.pending_fullscreen_auto_grab = false;
@@ -3498,9 +4401,12 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn detach_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prev) = self.active_session.as_ref() {
+        let prev_session = self.active_session.clone();
+        if let Some(prev) = prev_session.as_ref() {
             prev.detach_audio_sink();
         }
+        let had_sbs = !self.side_by_side_monitors.is_empty();
+        self.exit_side_by_side_monitors(window, cx);
         self.audio_player.set_active(false);
         self.clipboard_watcher.set_active_session(None, false);
         self.was_reconnecting = false;
@@ -3514,6 +4420,10 @@ impl VersyxDeskWorkbench {
         self.remote_cursor_has_custom_image = false;
         self.active_session_id = None;
         self.active_session = None;
+        if !had_sbs && let Some(prev) = prev_session.as_ref() {
+            self.sync_multi_monitor_subscriptions_for_session(prev);
+        }
+        self.last_thumbnail_refresh = None;
         self.active_host_regions.clear();
         self.active_host_guardrails = HostGuardrails::default();
         self.event_rx = None;
@@ -3563,6 +4473,7 @@ impl VersyxDeskWorkbench {
             AGENT_RUNNER.stop_run();
         }
         let is_active = self.active_session_id.as_deref() == Some(session_id);
+        self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
         SESSION_MANAGER.delete_session(session_id);
@@ -4011,7 +4922,7 @@ impl VersyxDeskWorkbench {
         }
     }
 
-    fn physical_key_id(keystroke: &gpui::Keystroke, sym: Option<u32>) -> PhysicalKeyId {
+    pub fn physical_key_id(keystroke: &gpui::Keystroke, sym: Option<u32>) -> PhysicalKeyId {
         if let Some(ks) = sym
             && let Some((ext, code)) = keysym_to_rdp_scancode(ks)
         {
@@ -4161,7 +5072,11 @@ impl VersyxDeskWorkbench {
             }
             if self.pressed_mouse_mask != 0 {
                 let (rx, ry) = self.hover_coords.unwrap_or((0, 0));
-                s.send_human_mouse(rx, ry, 0);
+                if let Some(mon_idx) = self.hovered_monitor_index {
+                    s.send_human_mouse_on_monitor(mon_idx, rx, ry, 0);
+                } else {
+                    s.send_human_mouse(rx, ry, 0);
+                }
                 self.pressed_mouse_mask = 0;
             }
         } else {
@@ -5955,6 +6870,7 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        self.exit_side_by_side_monitors(window, cx);
         self.refresh_active_host_cache();
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -7239,6 +8155,7 @@ impl VersyxDeskWorkbench {
                             .into_iter()
                             .map(|s| s.id)
                             .collect();
+                        this.close_all_popout_windows(cx);
                         if this.active_session.is_some() {
                             this.detach_session(window, cx);
                         }
@@ -7321,5 +8238,170 @@ mod cursor_tests {
         assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Wait), None);
         assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Custom), None);
         assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Hidden), None);
+    }
+
+    #[test]
+    fn sort_monitors_by_layout_orders_left_to_right_then_top_to_bottom() {
+        use super::sort_monitors_by_layout;
+        use versyxdesk_core::types::MonitorInfo;
+
+        let monitors = vec![
+            MonitorInfo {
+                index: 2,
+                name: "Right".into(),
+                width: 1920,
+                height: 1080,
+                x: 1920,
+                y: 0,
+                primary: false,
+            },
+            MonitorInfo {
+                index: 0,
+                name: "Center".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "Left".into(),
+                width: 1920,
+                height: 1080,
+                x: -1920,
+                y: 0,
+                primary: false,
+            },
+            MonitorInfo {
+                index: 3,
+                name: "TopCenter".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: -1080,
+                primary: false,
+            },
+        ];
+        let ordered: Vec<u32> = sort_monitors_by_layout(&monitors)
+            .into_iter()
+            .map(|m| m.index)
+            .collect();
+        assert_eq!(ordered, vec![1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn select_side_by_side_monitors_preserves_active_and_open_popouts_within_cap() {
+        use super::select_side_by_side_monitors;
+        use versyxdesk_core::desktop::native_proto::MAX_SUBSCRIBED_MONITORS;
+        use versyxdesk_core::types::MonitorInfo;
+
+        let five_mons: Vec<MonitorInfo> = (0..5)
+            .map(|idx| MonitorInfo {
+                index: idx,
+                name: format!("Display {}", idx + 1),
+                width: 1920,
+                height: 1080,
+                x: (idx as i32) * 1920,
+                y: 0,
+                primary: idx == 0,
+            })
+            .collect();
+
+        // Active is 5th monitor (index 4), no pop-outs -> includes 4 + first 3 layout monitors
+        let sbs1 = select_side_by_side_monitors(&five_mons, 4, &[]);
+        assert_eq!(sbs1, vec![0, 1, 2, 4]);
+        assert!(sbs1.len() <= MAX_SUBSCRIBED_MONITORS);
+
+        // Active is 0, pop-out open on 4 -> keeps 0 and 4, fills remaining 2 slots cleanly
+        let sbs2 = select_side_by_side_monitors(&five_mons, 0, &[4]);
+        assert_eq!(sbs2, vec![0, 1, 2, 4]);
+
+        // Active is 0, 3 pop-outs open on [2, 3, 4] -> zero pop-outs evicted, exact 4 cap
+        let sbs3 = select_side_by_side_monitors(&five_mons, 0, &[4, 2, 3]);
+        assert_eq!(sbs3, vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn compute_desired_monitor_subscriptions_stays_empty_in_single_monitor_and_filters_unplugged() {
+        use super::compute_desired_monitor_subscriptions;
+        use versyxdesk_core::types::MonitorInfo;
+
+        let two_mons: Vec<MonitorInfo> = (0..2)
+            .map(|idx| MonitorInfo {
+                index: idx,
+                name: format!("Display {}", idx + 1),
+                width: 1920,
+                height: 1080,
+                x: (idx as i32) * 1920,
+                y: 0,
+                primary: idx == 0,
+            })
+            .collect();
+
+        // Single-monitor mode (even on `--monitor 1` hosts or pre-Ready empty list) must stay empty!
+        assert!(compute_desired_monitor_subscriptions(&[], 0, &[], &[]).is_empty());
+        assert!(compute_desired_monitor_subscriptions(&two_mons, 1, &[], &[]).is_empty());
+
+        // Pop-out on Display 0 while active is Display 1 -> subscribes [1, 0]
+        assert_eq!(
+            compute_desired_monitor_subscriptions(&two_mons, 1, &[0], &[]),
+            vec![1, 0]
+        );
+
+        // Hot-unplugged pop-out (Display 4 not in `two_mons`) is ignored -> returns empty!
+        assert!(compute_desired_monitor_subscriptions(&two_mons, 0, &[4], &[]).is_empty());
+
+        // Side-by-Side active -> includes primary + layout tiles
+        assert_eq!(
+            compute_desired_monitor_subscriptions(&two_mons, 0, &[], &[0, 1]),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn rgba_frame_to_thumbnail_downscales_preserves_aspect_and_rejects_empty() {
+        use crate::theme::rgba_frame_to_thumbnail_render_image;
+        use std::sync::Arc;
+        use versyxdesk_core::types::RgbaFrame;
+
+        let empty = RgbaFrame {
+            width: 0,
+            height: 0,
+            seq: 1,
+            data: Arc::new(Vec::new()),
+        };
+        assert!(rgba_frame_to_thumbnail_render_image(&empty, 320, 180).is_none());
+
+        // 1920x1080 solid RGBA frame -> fits cleanly into 320x180
+        let mut rgba = vec![0u8; 640 * 360 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 40;
+            px[1] = 180;
+            px[2] = 90;
+            px[3] = 255;
+        }
+        let frame = RgbaFrame {
+            width: 640,
+            height: 360,
+            seq: 5,
+            data: Arc::new(rgba),
+        };
+        let img = rgba_frame_to_thumbnail_render_image(&frame, 320, 180).expect("valid thumb");
+        let sz = img.size(0);
+        assert_eq!((sz.width.0, sz.height.0), (320, 180));
+
+        // Vertical portrait 360x640 -> aspect-preserved 101x180 (never exceeds max bounds)
+        let portrait = RgbaFrame {
+            width: 360,
+            height: 640,
+            seq: 6,
+            data: frame.data.clone(),
+        };
+        let p_img =
+            rgba_frame_to_thumbnail_render_image(&portrait, 320, 180).expect("valid portrait");
+        let psz = p_img.size(0);
+        assert!(psz.width.0 <= 320 && psz.height.0 == 180);
+        assert!((psz.width.0 - 101).abs() <= 1);
     }
 }

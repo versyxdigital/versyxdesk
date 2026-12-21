@@ -1975,6 +1975,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                         remote_update_allowed: false,
                         host_install_mode: None,
                         cursor_shape_supported: false,
+                        multi_monitor_supported: false,
                     }),
                 )
                 .await
@@ -2013,6 +2014,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -2215,7 +2217,8 @@ async fn direct_native_tls_end_to_end_live_session() {
             DirectNativeEvent::AudioStatus { .. }
             | DirectNativeEvent::ClipboardImage(_)
             | DirectNativeEvent::Telemetry(_)
-            | DirectNativeEvent::HostUpdateStatus(_) => {}
+            | DirectNativeEvent::HostUpdateStatus(_)
+            | DirectNativeEvent::MonitorFrame { .. } => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
         }
@@ -2374,6 +2377,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 remote_update_allowed: false,
                 host_install_mode: None,
                 cursor_shape_supported: false,
+                multi_monitor_supported: false,
             }),
         )
         .await
@@ -4416,6 +4420,7 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         remote_update_allowed: false,
         host_install_mode: None,
         cursor_shape_supported: false,
+        multi_monitor_supported: false,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4480,6 +4485,8 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         remote_update_allowed: false,
         host_install_mode: None,
         cursor_shape_supported: false,
+        multi_monitor_supported: false,
+        subscribed_monitors: Vec::new(),
         remote_update: None,
         reconnect: None,
     };
@@ -4602,6 +4609,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -5046,6 +5054,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -5341,6 +5350,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -5872,6 +5882,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         remote_update_allowed: false,
                         host_install_mode: None,
                         cursor_shape_supported: false,
+                        multi_monitor_supported: false,
                     }),
                 )
                 .await
@@ -5915,6 +5926,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -6330,6 +6342,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -6561,6 +6574,8 @@ fn milestone2_json_camel_case_wire_contract() {
         remote_update_allowed: false,
         host_install_mode: None,
         cursor_shape_supported: false,
+        multi_monitor_supported: false,
+        subscribed_monitors: Vec::new(),
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -6876,6 +6891,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -7456,6 +7472,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -7976,6 +7993,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     remote_update_allowed: false,
                     host_install_mode: Some("standalone".into()),
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await;
@@ -8168,6 +8186,7 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     remote_update_allowed: true,
                     host_install_mode: Some("service".into()),
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -8426,6 +8445,7 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     remote_update_allowed: mode == 2,
                     host_install_mode: (mode >= 1).then(|| "standalone".into()),
                     cursor_shape_supported: false,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -9606,6 +9626,7 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: host_supports_cursor,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -9875,6 +9896,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: true,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -9946,6 +9968,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     remote_update_allowed: false,
                     host_install_mode: None,
                     cursor_shape_supported: true,
+                    multi_monitor_supported: false,
                 }),
             )
             .await
@@ -10151,4 +10174,936 @@ fn ui_preferences_keyboard_grab_and_fullscreen_pill_roundtrip_and_compat() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn multi_monitor_wire_protocol_roundtrip_dedupe_and_bounds() {
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, MAX_SUBSCRIBED_MONITORS,
+        MAX_SUBSCRIBE_MONITORS_PACKET_BYTES, NativeMessage, SubscribeMonitorsPayload,
+        decode_native_payload, encode_native_payload,
+    };
+
+    // 1. SubscribeMonitors deduplicates and caps at MAX_SUBSCRIBED_MONITORS (4)
+    let deduped = SubscribeMonitorsPayload::new(vec![0, 2, 0, 1, 3, 4, 5]);
+    assert_eq!(deduped.monitors, vec![0, 2, 1, 3]);
+    assert_eq!(deduped.monitors.len(), MAX_SUBSCRIBED_MONITORS);
+
+    let (tag, wire) = encode_native_payload(&NativeMessage::SubscribeMonitors(
+        SubscribeMonitorsPayload {
+            monitors: vec![1, 0, 1, 2],
+        },
+    ))
+    .expect("encode SubscribeMonitors");
+    assert_eq!(tag, 0x2B);
+    let decoded = decode_native_payload(tag, &wire).expect("decode SubscribeMonitors");
+    let NativeMessage::SubscribeMonitors(sub) = decoded else {
+        panic!("expected SubscribeMonitors");
+    };
+    assert_eq!(sub.monitors, vec![1, 0, 2]);
+
+    // Reject oversized packet (> 256 bytes) and raw JSON array exceeding MAX_SUBSCRIBED_MONITORS
+    let oversized = vec![b' '; MAX_SUBSCRIBE_MONITORS_PACKET_BYTES + 1];
+    assert!(decode_native_payload(0x2B, &oversized).is_err());
+    let too_many = br#"{"monitors":[0,1,2,3,4]}"#;
+    assert!(decode_native_payload(0x2B, too_many).is_err());
+
+    // 2. MonitorMouseEvent exact 17-byte binary round-trip + strict length check
+    let (mtag, mwire) = encode_native_payload(&NativeMessage::MonitorMouseEvent {
+        monitor_index: 2,
+        x: -10,
+        y: 840,
+        button_mask: 0x05,
+        wheel_delta_y: -120,
+        wheel_delta_x: 60,
+    })
+    .expect("encode MonitorMouseEvent");
+    assert_eq!(mtag, 0x2C);
+    assert_eq!(mwire.len(), 17);
+    let decoded_mouse = decode_native_payload(mtag, &mwire).expect("decode MonitorMouseEvent");
+    match decoded_mouse {
+        NativeMessage::MonitorMouseEvent {
+            monitor_index,
+            x,
+            y,
+            button_mask,
+            wheel_delta_y,
+            wheel_delta_x,
+        } => {
+            assert_eq!(monitor_index, 2);
+            assert_eq!((x, y), (-10, 840));
+            assert_eq!(button_mask, 0x05);
+            assert_eq!((wheel_delta_y, wheel_delta_x), (-120, 60));
+        }
+        other => panic!("expected MonitorMouseEvent, got {other:?}"),
+    }
+    assert!(decode_native_payload(0x2C, &mwire[..16]).is_err());
+    let mut extra = mwire.clone();
+    extra.push(0);
+    assert!(decode_native_payload(0x2C, &extra).is_err());
+
+    // 3. camelCase JSON contract & legacy default false
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "Legacy",
+        "preferredQuality": 80
+    }))
+    .unwrap();
+    assert!(!legacy_auth.multi_monitor_capable);
+    let modern_auth_val = serde_json::to_value(&ClientAuthPayload {
+        multi_monitor_capable: true,
+        ..legacy_auth
+    })
+    .unwrap();
+    assert_eq!(modern_auth_val["multiMonitorCapable"], true);
+    assert!(modern_auth_val.get("multi_monitor_capable").is_none());
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Host",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1280,
+        "height": 720
+    }))
+    .unwrap();
+    assert!(!legacy_res.multi_monitor_supported);
+    let modern_res_val = serde_json::to_value(&AuthResultPayload {
+        multi_monitor_supported: true,
+        ..legacy_res
+    })
+    .unwrap();
+    assert_eq!(modern_res_val["multiMonitorSupported"], true);
+    assert!(modern_res_val.get("multi_monitor_supported").is_none());
+}
+
+#[tokio::test]
+async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, DirtyTile, NATIVE_PROTOCOL_VERSION, NativeFrameUpdate, NativeMessage,
+        ServerHelloPayload, TileEncoding, build_server_tls_config, cert_sha256_bytes,
+        compute_server_auth_hmac, load_or_generate_host_cert, read_native_message,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-multimon-tls-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let token = "VXD-DEMO-MMON-SYNC-2026";
+
+    let monitors = vec![
+        MonitorInfo {
+            index: 0,
+            name: "Display 1 (Primary)".into(),
+            width: 16,
+            height: 16,
+            x: 0,
+            y: 0,
+            primary: true,
+        },
+        MonitorInfo {
+            index: 1,
+            name: "Display 2".into(),
+            width: 16,
+            height: 16,
+            x: 16,
+            y: 0,
+            primary: false,
+        },
+    ];
+
+    for host_supports_mm in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor_c = acceptor.clone();
+        let mons_c = monitors.clone();
+        let (mouse_tx, mouse_rx) = tokio::sync::oneshot::channel::<(u32, i32, i32, u8)>();
+        let (legacy_violation_tx, legacy_violation_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor_c.accept(tcp).await.unwrap();
+            let nonce = [0x66u8; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(auth) = read_native_message(&mut tls).await.unwrap()
+            else {
+                panic!("expected ClientAuth");
+            };
+            assert!(auth.multi_monitor_capable);
+            assert!(verify_client_auth_hmac(
+                token,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256,
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "MultiMonMockHost".into(),
+                    host_version: if host_supports_mm { "0.1.14" } else { "0.1.13" }.into(),
+                    monitors: mons_c,
+                    active_monitor: 0,
+                    width: 16,
+                    height: 16,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
+                    ui_automation_supported: false,
+                    ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
+                    cursor_shape_supported: false,
+                    multi_monitor_supported: host_supports_mm,
+                }),
+            )
+            .await
+            .unwrap();
+
+            let mut mouse_tx = Some(mouse_tx);
+            let mut saw_forbidden = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(msg)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    read_native_message(&mut tls),
+                )
+                .await
+                else {
+                    if !host_supports_mm {
+                        break;
+                    }
+                    continue;
+                };
+                match msg {
+                    NativeMessage::SubscribeMonitors(sub) => {
+                        if !host_supports_mm {
+                            saw_forbidden = true;
+                            break;
+                        }
+                        if sub.monitors.contains(&1) {
+                            let mut rgba = vec![0u8; 16 * 16 * 4];
+                            for px in rgba.as_chunks_mut::<4>().0 {
+                                px[0] = 10; // R
+                                px[1] = 20; // G
+                                px[2] = 240; // B
+                                px[3] = 255; // A
+                            }
+                            let compressed = lz4_flex::compress_prepend_size(&rgba);
+                            write_native_message(
+                                &mut tls,
+                                &NativeMessage::FrameUpdate(NativeFrameUpdate {
+                                    seq: 1,
+                                    width: 16,
+                                    height: 16,
+                                    monitor_index: 1,
+                                    moves: Vec::new(),
+                                    tiles: vec![DirtyTile {
+                                        x: 0,
+                                        y: 0,
+                                        w: 16,
+                                        h: 16,
+                                        encoding: TileEncoding::Lz4Rgba,
+                                        payload: compressed,
+                                    }],
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    NativeMessage::MonitorMouseEvent {
+                        monitor_index,
+                        x,
+                        y,
+                        button_mask,
+                        ..
+                    } => {
+                        if !host_supports_mm {
+                            saw_forbidden = true;
+                            break;
+                        }
+                        if let Some(tx) = mouse_tx.take() {
+                            let _ = tx.send((monitor_index, x, y, button_mask));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = legacy_violation_tx.send(saw_forbidden);
+        });
+
+        let host = HostConfig {
+            id: "mock-mmon-host".into(),
+            name: "MultiMonMockHost".into(),
+            description: None,
+            protocol: HostProtocol::Native,
+            hostname: "127.0.0.1".into(),
+            port,
+            username: None,
+            password: Some(token.into()),
+            domain: None,
+            security: None,
+            ignore_cert: Some(true),
+            pinned_cert_sha256: None,
+            width: Some(16),
+            height: Some(16),
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: Some(false),
+            color_depth: None,
+            saved_regions: None,
+            guardrails: None,
+            tags: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let session = DesktopSession::new(host, Some(16), Some(16));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.get_info().connected {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("session connects");
+        assert_eq!(session.get_info().multi_monitor_supported, host_supports_mm);
+
+        if host_supports_mm {
+            let mut mon1_rx = session.subscribe_monitor_frames(1);
+            session.set_subscribed_monitors(vec![0, 1]);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let f = mon1_rx.borrow_and_update().clone();
+                    if f.width == 16 && f.height == 16 && f.seq > 0 {
+                        assert_eq!(&f.data[0..4], &[10, 20, 240, 255]);
+                        break;
+                    }
+                    mon1_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("secondary monitor 1 frame delivered");
+
+            session.send_human_mouse_on_monitor(1, 7, 9, 1);
+            let got = tokio::time::timeout(std::time::Duration::from_secs(3), mouse_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, (1, 7, 9, 1));
+        } else {
+            session.set_subscribed_monitors(vec![0, 1]);
+            session.send_human_mouse_on_monitor(1, 7, 9, 1);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let violated = legacy_violation_rx.await.unwrap_or(false);
+            assert!(!violated, "legacy host must never receive 0x2B/0x2C");
+        }
+
+        session.dispose();
+        let _ = server_task.await;
+    }
+
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscribe() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-multimon-resub-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let token = "VXD-DEMO-MMON-RESUB-2026";
+
+    let monitors = vec![
+        MonitorInfo {
+            index: 0,
+            name: "Display 1 (Primary)".into(),
+            width: 16,
+            height: 16,
+            x: 0,
+            y: 0,
+            primary: true,
+        },
+        MonitorInfo {
+            index: 1,
+            name: "Display 2".into(),
+            width: 16,
+            height: 16,
+            x: 16,
+            y: 0,
+            primary: false,
+        },
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (conn1_sub_tx, conn1_sub_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
+    let (conn2_resub_tx, conn2_resub_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
+    let (allow_conn3_tx, allow_conn3_rx) = tokio::sync::oneshot::channel::<()>();
+    let (conn3_saw_sub_tx, conn3_saw_sub_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    let server_task = tokio::spawn(async move {
+        // Helper closure for TLS 1.3 + HMAC-SHA256 handshake advertising multiMonitorSupported.
+        async fn accept_authed(
+            listener: &TcpListener,
+            acceptor: &TlsAcceptor,
+            token: &str,
+            cert_sha256: &[u8; 32],
+            monitors: &[MonitorInfo],
+            nonce_byte: u8,
+        ) -> tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let nonce = [nonce_byte; 32];
+            write_native_message(
+                &mut tls,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let NativeMessage::ClientAuth(auth) = read_native_message(&mut tls).await.unwrap()
+            else {
+                panic!("expected ClientAuth");
+            };
+            assert!(auth.multi_monitor_capable);
+            assert!(verify_client_auth_hmac(
+                token,
+                cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256,
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(token, cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut tls,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "MultiMonResubHost".into(),
+                    host_version: "0.1.14".into(),
+                    monitors: monitors.to_vec(),
+                    active_monitor: 0,
+                    width: 16,
+                    height: 16,
+                    audio_supported: false,
+                    audio_allowed: false,
+                    audio_sample_rate: 0,
+                    audio_channels: 0,
+                    clipboard_image_supported: false,
+                    telemetry_supported: false,
+                    ui_automation_supported: false,
+                    ui_automation_allowed: false,
+                    remote_update_supported: false,
+                    remote_update_allowed: false,
+                    host_install_mode: None,
+                    cursor_shape_supported: false,
+                    multi_monitor_supported: true,
+                }),
+            )
+            .await
+            .unwrap();
+            tls
+        }
+
+        // Connection 1: wait for initial SubscribeMonitors([0, 1]), then drop transport.
+        {
+            let mut tls =
+                accept_authed(&listener, &acceptor, token, &cert_sha256, &monitors, 0x11).await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(NativeMessage::SubscribeMonitors(sub))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    read_native_message(&mut tls),
+                )
+                .await
+                {
+                    let _ = conn1_sub_tx.send(sub.monitors);
+                    break;
+                }
+            }
+            // Drop TLS stream cleanly to trigger auto-reconnect.
+        }
+
+        // Connection 2: auto-reconnect must automatically re-send SubscribeMonitors([0, 1]).
+        {
+            let mut tls =
+                accept_authed(&listener, &acceptor, token, &cert_sha256, &monitors, 0x22).await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(NativeMessage::SubscribeMonitors(sub))) = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    read_native_message(&mut tls),
+                )
+                .await
+                {
+                    let _ = conn2_resub_tx.send(sub.monitors);
+                    break;
+                }
+            }
+            // Drop TLS stream cleanly; test will clear subscriptions before Connection 3.
+        }
+
+        // Wait until test confirms disconnect + clears subscribed_monitors while offline.
+        let _ = allow_conn3_rx.await;
+
+        // Connection 3: must NOT send SubscribeMonitors since subscriptions were cleared offline.
+        {
+            let mut tls =
+                accept_authed(&listener, &acceptor, token, &cert_sha256, &monitors, 0x33).await;
+            let mut saw_sub = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(350);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    read_native_message(&mut tls),
+                )
+                .await
+                {
+                    Ok(Ok(NativeMessage::SubscribeMonitors(_))) => {
+                        saw_sub = true;
+                        break;
+                    }
+                    Ok(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            let _ = conn3_saw_sub_tx.send(saw_sub);
+        }
+    });
+
+    let host = HostConfig {
+        id: "mock-mmon-resub-host".into(),
+        name: "MultiMonResubHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(16),
+        height: Some(16),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = DesktopSession::new(host, Some(16), Some(16));
+    session.set_reconnect_backoff_override_ms(Some(25));
+
+    // Wait for Connection 1
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !session.get_info().connected {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("connection 1 connects");
+
+    session.set_subscribed_monitors(vec![0, 1]);
+    let sub1 = tokio::time::timeout(std::time::Duration::from_secs(3), conn1_sub_rx)
+        .await
+        .expect("conn1 SubscribeMonitors timeout")
+        .expect("conn1 SubscribeMonitors channel");
+    assert_eq!(sub1, vec![0, 1]);
+
+    // Connection 1 drops -> auto-reconnect establishes Connection 2 and auto-resubscribes [0, 1].
+    let resub2 = tokio::time::timeout(std::time::Duration::from_secs(5), conn2_resub_rx)
+        .await
+        .expect("conn2 auto-resubscribe timeout")
+        .expect("conn2 auto-resubscribe channel");
+    assert_eq!(resub2, vec![0, 1]);
+
+    // Wait for Connection 2 to drop, then cancel auto-reconnect temporarily so we deterministically
+    // clear subscriptions while offline before triggering Connection 3.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while session.get_info().connected {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("connection 2 drops");
+    session.cancel_auto_reconnect();
+    session.set_subscribed_monitors(Vec::new());
+    assert!(session.get_info().subscribed_monitors.is_empty());
+
+    let _ = allow_conn3_tx.send(());
+    session.reconnect();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !session.get_info().connected {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("connection 3 connects");
+
+    let saw_sub3 = tokio::time::timeout(std::time::Duration::from_secs(3), conn3_saw_sub_rx)
+        .await
+        .expect("conn3 check timeout")
+        .expect("conn3 check channel");
+    assert!(
+        !saw_sub3,
+        "cleared subscriptions while disconnected must NOT be re-sent on reconnect"
+    );
+
+    session.dispose();
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced_channels() {
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol};
+
+    let sandbox_host = HostConfig {
+        id: "sandbox-mmon-chan".into(),
+        name: "Sandbox".into(),
+        description: None,
+        protocol: HostProtocol::Sandbox,
+        hostname: "sandbox".into(),
+        port: 0,
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = DesktopSession::new(sandbox_host, Some(1280), Some(720));
+    session.set_subscribed_monitors(vec![0, 1, 2]);
+
+    // Subscribe to both monitor 1 (stays mounted) and monitor 2 (will be dropped).
+    let mut rx1 = session.subscribe_monitor_frames(1);
+    let rx2 = session.subscribe_monitor_frames(2);
+    drop(rx2);
+
+    // Temporarily unsubscribe monitor 1 & 2 -> monitor 1's receiver must remain open (with 1x1
+    // memory-freed placeholder), while monitor 2's unreferenced sender is reclaimed.
+    session.set_subscribed_monitors(vec![0]);
+    assert!(rx1.has_changed().unwrap_or(false) || rx1.borrow().width == 1);
+    let cleared = rx1.borrow_and_update().clone();
+    assert_eq!((cleared.width, cleared.height, cleared.seq), (1, 1, 0));
+
+    // Re-subscribing monitor 1 reuses the SAME watch channel so `rx1` is still live!
+    session.set_subscribed_monitors(vec![0, 1]);
+    let rx1_again = session.subscribe_monitor_frames(1);
+    assert!(
+        std::sync::Arc::ptr_eq(&rx1.borrow(), &rx1_again.borrow()),
+        "existing live monitor receiver must stay connected across temporary unsubscribe"
+    );
+
+    // Once all receivers for monitor 1 drop and it is unsubscribed, the channel is removed.
+    drop(rx1);
+    drop(rx1_again);
+    session.set_subscribed_monitors(vec![0]);
+    let rx1_fresh = session.subscribe_monitor_frames(1);
+    assert_eq!(rx1_fresh.borrow().seq, 0);
+
+    session.dispose();
+}
+
+#[tokio::test]
+async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-singlemon-sub-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let token = "VXD-DEMO-SINGLE-MON-2026";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (initial_sub_tx, initial_sub_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (sub_events_tx, sub_events_rx) = tokio::sync::oneshot::channel::<Vec<Vec<u32>>>();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let nonce = [0x44u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(auth) = read_native_message(&mut tls).await.unwrap() else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256,
+        ));
+        let server_hmac = compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+        // Host starts on `--monitor 1` (non-zero primary!)
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Monitor1Host".into(),
+                host_version: "0.1.14".into(),
+                monitors: vec![
+                    MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 1920,
+                        height: 1080,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    },
+                    MonitorInfo {
+                        index: 1,
+                        name: "Display 2".into(),
+                        width: 1920,
+                        height: 1080,
+                        x: 1920,
+                        y: 0,
+                        primary: false,
+                    },
+                ],
+                active_monitor: 1,
+                width: 1920,
+                height: 1080,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Phase A: verify ZERO `0x2B SubscribeMonitors` arrives on a single-monitor connect.
+        let mut saw_initial = false;
+        let phase_a_end = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        while tokio::time::Instant::now() < phase_a_end {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                read_native_message(&mut tls),
+            )
+            .await
+            {
+                Ok(Ok(NativeMessage::SubscribeMonitors(_))) => {
+                    saw_initial = true;
+                    break;
+                }
+                Ok(Err(_)) => break,
+                _ => {}
+            }
+        }
+        let _ = initial_sub_tx.send(saw_initial);
+
+        // Phase B: collect the two explicit transitions `[1, 0]` then `[]` (exit multi-monitor).
+        let mut events = Vec::new();
+        let phase_b_end = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < phase_b_end && events.len() < 2 {
+            if let Ok(Ok(NativeMessage::SubscribeMonitors(sub))) = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                read_native_message(&mut tls),
+            )
+            .await
+            {
+                events.push(sub.monitors);
+            }
+        }
+        let _ = sub_events_tx.send(events);
+    });
+
+    let host = HostConfig {
+        id: "mock-mon1-host".into(),
+        name: "Monitor1Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1920),
+        height: Some(1080),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = DesktopSession::new(host, Some(1920), Some(1080));
+    // Simulate single-monitor `attach_session` calling `set_subscribed_monitors(Vec::new())` pre-Ready.
+    session.set_subscribed_monitors(Vec::new());
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !session.get_info().connected {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("session connects");
+    assert_eq!(session.get_info().active_monitor_index, 1);
+    assert!(session.get_info().subscribed_monitors.is_empty());
+
+    let saw_initial = tokio::time::timeout(std::time::Duration::from_secs(3), initial_sub_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !saw_initial,
+        "single-monitor session on --monitor 1 host must not send 0x2B on Ready"
+    );
+
+    // Enter multi-monitor -> sends [1, 0]; exit back to single-monitor -> sends [].
+    session.set_subscribed_monitors(vec![1, 0]);
+    session.set_subscribed_monitors(Vec::new());
+
+    let events = tokio::time::timeout(std::time::Duration::from_secs(3), sub_events_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events, vec![vec![1, 0], Vec::new()]);
+
+    session.dispose();
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
 }

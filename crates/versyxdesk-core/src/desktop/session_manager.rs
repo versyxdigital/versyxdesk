@@ -56,7 +56,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 const MAX_TIMELINE_FRAMES: usize = 120;
 const MAX_TRANSFER_BYTES: usize = 25 * 1024 * 1024;
-const MAX_CONCURRENT_SESSIONS: usize = 16;
+pub const MAX_CONCURRENT_SESSIONS: usize = 16;
 const MAX_SESSION_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const MAX_DESKTOP_WIDTH: u32 = 7680;
 const MAX_DESKTOP_HEIGHT: u32 = 4320;
@@ -438,6 +438,9 @@ pub struct DesktopSession {
 
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Serializes multi-step action sequences on this session so concurrent REST/UI triggers never
+    /// interleave clicks or keystrokes.
+    action_sequence_lock: tokio::sync::Mutex<()>,
 
     browser_stream_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     next_tunnel_id: AtomicU64,
@@ -503,6 +506,9 @@ struct SessionMutableState {
     pub audio_active: bool,
     pub audio_status_message: Option<String>,
     pub clipboard_text: String,
+    /// SHA-256 hex hashes of recently sent secret-parameter clipboard payloads (never plaintext)
+    /// whose remote echo must be dropped until the deadline expires.
+    pub suppressed_secret_clipboard_hashes: Vec<(String, Instant)>,
     pub clipboard_image_supported: bool,
     pub clipboard_image: Option<Arc<NativeClipboardImage>>,
     pub clipboard_image_meta: Option<ClipboardImageMeta>,
@@ -590,6 +596,7 @@ impl DesktopSession {
                 audio_active: false,
                 audio_status_message: None,
                 clipboard_text: String::new(),
+                suppressed_secret_clipboard_hashes: Vec::new(),
                 clipboard_image_supported: false,
                 clipboard_image: None,
                 clipboard_image_meta: None,
@@ -622,6 +629,7 @@ impl DesktopSession {
             transport_handle: Mutex::new(None),
             pending_screenshots: Mutex::new(HashMap::new()),
             pending_mcp_approvals: Mutex::new(HashMap::new()),
+            action_sequence_lock: tokio::sync::Mutex::new(()),
             browser_stream_tx: Mutex::new(None),
             next_tunnel_id: AtomicU64::new(0),
             browser_attached_count: AtomicUsize::new(0),
@@ -667,6 +675,27 @@ impl DesktopSession {
 
     pub fn subscribe_frames(&self) -> watch::Receiver<Arc<RgbaFrame>> {
         self.frame_tx.subscribe()
+    }
+
+    pub fn is_disposed(&self) -> bool {
+        self.disposed.load(Ordering::Acquire)
+    }
+
+    /// Returns `(connected, connecting, last_error)` atomically from session state.
+    pub fn connection_status(&self) -> (bool, bool, Option<String>) {
+        let st = self.state.lock().unwrap();
+        (st.connected, st.connecting, st.last_error.clone())
+    }
+
+    /// Returns `(SessionInfo, connecting, last_error)` under a single `state` lock to prevent
+    /// torn snapshots during initial connection transitions.
+    pub fn info_with_connection_status(&self) -> (SessionInfo, bool, Option<String>) {
+        let st = self.state.lock().unwrap();
+        (
+            self.build_session_info_locked(&st),
+            st.connecting,
+            st.last_error.clone(),
+        )
     }
 
     /// Subscribes to live 60 FPS frames for a specific remote `monitor_index`.
@@ -1581,11 +1610,7 @@ impl DesktopSession {
                     }
                     Ok(SandboxEvent::Clipboard(text)) => {
                         let Some(sess) = weak2.upgrade() else { break };
-                        sess.state.lock().unwrap().clipboard_text = text.clone();
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
-                            text,
-                            from_remote: true,
-                        });
+                        let _ = sess.ingest_remote_clipboard_text(None, text);
                     }
                     Ok(SandboxEvent::Closed) | Err(broadcast::error::RecvError::Closed) => {
                         if let Some(sess) = weak2.upgrade() {
@@ -1807,24 +1832,9 @@ impl DesktopSession {
                         });
                     }
                     DirectNativeEvent::Clipboard(text) => {
-                        let accepted = {
-                            let mut st = sess.state.lock().unwrap();
-                            if sess.disposed.load(Ordering::Acquire)
-                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
-                            {
-                                false
-                            } else {
-                                st.clipboard_text = text.clone();
-                                true
-                            }
-                        };
-                        if !accepted {
+                        if !sess.ingest_remote_clipboard_text(Some(conn_id), text) {
                             break;
                         }
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
-                            text,
-                            from_remote: true,
-                        });
                     }
                     DirectNativeEvent::ClipboardImage(img) => {
                         let meta = ClipboardImageMeta {
@@ -2166,24 +2176,9 @@ impl DesktopSession {
                         });
                     }
                     DirectVncEvent::Clipboard(text) => {
-                        let accepted = {
-                            let mut st = sess.state.lock().unwrap();
-                            if sess.disposed.load(Ordering::Acquire)
-                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
-                            {
-                                false
-                            } else {
-                                st.clipboard_text = text.clone();
-                                true
-                            }
-                        };
-                        if !accepted {
+                        if !sess.ingest_remote_clipboard_text(Some(conn_id), text) {
                             break;
                         }
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
-                            text,
-                            from_remote: true,
-                        });
                     }
                     DirectVncEvent::Error(err) => {
                         tracing::warn!("Direct VNC session {} error: {err}", sess.id);
@@ -2304,24 +2299,9 @@ impl DesktopSession {
                         });
                     }
                     DirectRdpEvent::Clipboard(text) => {
-                        let accepted = {
-                            let mut st = sess.state.lock().unwrap();
-                            if sess.disposed.load(Ordering::Acquire)
-                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
-                            {
-                                false
-                            } else {
-                                st.clipboard_text = text.clone();
-                                true
-                            }
-                        };
-                        if !accepted {
+                        if !sess.ingest_remote_clipboard_text(Some(conn_id), text) {
                             break;
                         }
-                        sess.broadcast_event(SessionStreamEvent::ClipboardUpdate {
-                            text,
-                            from_remote: true,
-                        });
                     }
                     DirectRdpEvent::Error(err) => {
                         tracing::warn!("Direct RDP session {} error: {err}", sess.id);
@@ -3435,6 +3415,36 @@ impl DesktopSession {
         checkpoint_max_width: Option<u32>,
         use_mcp_approver: bool,
     ) -> Result<ActionSequenceResult, String> {
+        self.execute_action_sequence_with_redaction(
+            steps,
+            source,
+            pause_before_submit,
+            settle_ms,
+            checkpoint_with_grid,
+            checkpoint_region,
+            checkpoint_region_name,
+            checkpoint_max_width,
+            use_mcp_approver,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_action_sequence_with_redaction(
+        &self,
+        steps: Vec<ActionSequenceStepInput>,
+        source: ActionSource,
+        pause_before_submit: bool,
+        settle_ms: Option<u64>,
+        checkpoint_with_grid: bool,
+        checkpoint_region: Option<ScreenRegion>,
+        checkpoint_region_name: Option<&str>,
+        checkpoint_max_width: Option<u32>,
+        use_mcp_approver: bool,
+        redact_text_telemetry: bool,
+    ) -> Result<ActionSequenceResult, String> {
+        let _seq_guard = self.action_sequence_lock.lock().await;
         if steps.is_empty() {
             return Err("Action sequence requires at least 1 step.".into());
         }
@@ -3537,7 +3547,7 @@ impl DesktopSession {
                     index: i,
                     requested_action,
                     status: SequenceStepStatus::PausedBeforeSubmit,
-                    label: format_action_label(&action),
+                    label: format_action_label_redacted(&action, redact_text_telemetry),
                     duration_ms: step_start.elapsed().as_millis() as u64,
                     note: Some("Paused before submit action so you can inspect the checkpoint screenshot first.".into()),
                     error: None,
@@ -3572,11 +3582,21 @@ impl DesktopSession {
             let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
             if use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true) {
                 let act_started = Instant::now();
+                let mcp_preview_act = if redact_text_telemetry {
+                    redact_action_text_payload(&action_to_run)
+                } else {
+                    action_to_run.clone()
+                };
+                let (preview_action, preview_meta) = mcp_preview_act.prepare_for_preview();
                 let mut act = McpActivityRecord {
                     id: format!("mcp-{}", random_hex(4)),
                     tool: "desktop_action_sequence".into(),
-                    label: format!("Step {}: {}", i + 1, format_action_label(&action_to_run)),
-                    args_summary: serde_json::to_string(&action_to_run)
+                    label: format!(
+                        "Step {}: {}",
+                        i + 1,
+                        format_action_label_redacted(&action_to_run, redact_text_telemetry)
+                    ),
+                    args_summary: serde_json::to_string(&mcp_preview_act)
                         .unwrap_or_default()
                         .chars()
                         .take(120)
@@ -3585,9 +3605,11 @@ impl DesktopSession {
                     timestamp: Utc::now().to_rfc3339(),
                     duration_ms: None,
                     error: None,
+                    action: Some(preview_action),
+                    action_meta: Some(preview_meta),
                 };
                 let approved = self
-                    .request_mcp_human_approval(&mut act, Some(&action_to_run))
+                    .request_mcp_human_approval(&mut act, Some(&mcp_preview_act))
                     .await;
                 if !approved {
                     act.status = McpActivityStatus::Denied;
@@ -3599,7 +3621,7 @@ impl DesktopSession {
                         index: i,
                         requested_action,
                         status: SequenceStepStatus::Denied,
-                        label: format_action_label(&action_to_run),
+                        label: format_action_label_redacted(&action_to_run, redact_text_telemetry),
                         duration_ms: step_start.elapsed().as_millis() as u64,
                         note: None,
                         error: Some("Step denied by approval policy.".into()),
@@ -3612,7 +3634,10 @@ impl DesktopSession {
                 tracked_mcp_act = Some((act, act_started));
             }
 
-            match self.execute_action(action_to_run.clone(), source).await {
+            match self
+                .execute_action_with_redaction(action_to_run.clone(), source, redact_text_telemetry)
+                .await
+            {
                 Ok(label) => {
                     if let Some((mut act, act_started)) = tracked_mcp_act.take() {
                         act.status = McpActivityStatus::Completed;
@@ -3664,7 +3689,7 @@ impl DesktopSession {
                         index: i,
                         requested_action,
                         status: SequenceStepStatus::Error,
-                        label: format_action_label(&action_to_run),
+                        label: format_action_label_redacted(&action_to_run, redact_text_telemetry),
                         duration_ms: step_start.elapsed().as_millis() as u64,
                         note: None,
                         error: Some(msg),
@@ -3733,6 +3758,16 @@ impl DesktopSession {
         action: DesktopAction,
         source: ActionSource,
     ) -> Result<String, String> {
+        self.execute_action_with_redaction(action, source, false)
+            .await
+    }
+
+    pub async fn execute_action_with_redaction(
+        &self,
+        action: DesktopAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+    ) -> Result<String, String> {
         let now_iso = Utc::now().to_rfc3339();
         let (dw, dh) = {
             let mut st = self.state.lock().unwrap();
@@ -3746,43 +3781,13 @@ impl DesktopSession {
 
         // Clamp action coordinates BEFORE guardrail evaluation so out-of-bounds clicks/drags
         // cannot bypass protected zones along screen edges.
-        let action = match action {
-            DesktopAction::MoveMouse { x, y } => DesktopAction::MoveMouse {
-                x: clamp_x(x),
-                y: clamp_y(y),
-            },
-            DesktopAction::Click { x, y, button } => DesktopAction::Click {
-                x: clamp_x(x),
-                y: clamp_y(y),
-                button,
-            },
-            DesktopAction::DoubleClick { x, y } => DesktopAction::DoubleClick {
-                x: clamp_x(x),
-                y: clamp_y(y),
-            },
-            DesktopAction::RightClick { x, y } => DesktopAction::RightClick {
-                x: clamp_x(x),
-                y: clamp_y(y),
-            },
-            DesktopAction::Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-            } => DesktopAction::Drag {
-                from_x: clamp_x(from_x),
-                from_y: clamp_y(from_y),
-                to_x: clamp_x(to_x),
-                to_y: clamp_y(to_y),
-            },
-            DesktopAction::Scroll { x, y, delta_y } => DesktopAction::Scroll {
-                x: clamp_x(x),
-                y: clamp_y(y),
-                delta_y,
-            },
-            other => other,
+        let action = action.clamp_to_desktop(dw, dh);
+        let recorded_action = if redact_text_telemetry {
+            redact_action_text_payload(&action)
+        } else {
+            action.clone()
         };
-        let label = format_action_label(&action);
+        let label = format_action_label(&recorded_action);
 
         if source != ActionSource::Human {
             let latest_host = CONFIG_STORE
@@ -3905,7 +3910,7 @@ impl DesktopSession {
             DesktopAction::Scroll { x, y, delta_y } => {
                 let cx = clamp_x(*x);
                 let cy = clamp_y(*y);
-                let raw_ticks = (delta_y.abs() as f64 / 100.0).round() as u32;
+                let raw_ticks = (delta_y.unsigned_abs() as f64 / 100.0).round() as u32;
                 let ticks = if raw_ticks == 0 { 3 } else { raw_ticks }.clamp(1, 10);
                 self.broadcast_cursor(cx, cy, "scroll", &label);
                 let native_wheel_delta = if *delta_y < 0 {
@@ -3940,16 +3945,28 @@ impl DesktopSession {
                 if *method == Some(TypeMethod::Paste) {
                     let prev_clip = self.clipboard_text();
                     let is_rdp = self.host.protocol == HostProtocol::Rdp;
-                    self.broadcast_event(SessionStreamEvent::AgentHud {
-                        text: format!(
+                    let paste_hud = if redact_text_telemetry {
+                        format!(
+                            "Paste (secret){}",
+                            if submit.unwrap_or(false) { " + Enter" } else { "" }
+                        )
+                    } else {
+                        format!(
                             "Paste ({} chars){}",
                             text.chars().count(),
                             if submit.unwrap_or(false) { " + Enter" } else { "" }
-                        ),
+                        )
+                    };
+                    self.broadcast_event(SessionStreamEvent::AgentHud {
+                        text: paste_hud,
                         kind: "type".into(),
                         timestamp: Utc::now().timestamp_millis(),
                     });
-                    self.set_clipboard(text);
+                    if redact_text_telemetry {
+                        self.send_clipboard_text_wire_only(text, true);
+                    } else {
+                        self.set_clipboard(text);
+                    }
                     // RDP pull-based clipboard (FormatList -> FormatDataRequest) needs slightly more settle time
                     tokio::time::sleep(Duration::from_millis(if is_rdp { 140 } else { 90 })).await;
                     for ev in hotkey_to_key_events(&["ctrl", "v"]) {
@@ -3964,14 +3981,23 @@ impl DesktopSession {
                     }
                     if restore_clipboard.unwrap_or(false) {
                         tokio::time::sleep(Duration::from_millis(if is_rdp { 450 } else { 180 })).await;
-                        self.set_clipboard(&prev_clip);
+                        if redact_text_telemetry {
+                            self.send_clipboard_text_wire_only(&prev_clip, false);
+                        } else {
+                            self.set_clipboard(&prev_clip);
+                        }
                     }
                 } else {
-                    let preview = text.replace("\r\n", "↵").replace('\n', "↵");
-                    let short: String = preview.chars().take(48).collect();
-                    let ellipsis = if preview.chars().count() > 48 { "…" } else { "" };
+                    let hud_text = if redact_text_telemetry {
+                        "Type: ••••".to_string()
+                    } else {
+                        let preview = text.replace("\r\n", "↵").replace('\n', "↵");
+                        let short: String = preview.chars().take(48).collect();
+                        let ellipsis = if preview.chars().count() > 48 { "…" } else { "" };
+                        format!("Type: {short}{ellipsis}")
+                    };
                     self.broadcast_event(SessionStreamEvent::AgentHud {
-                        text: format!("Type: {short}{ellipsis}"),
+                        text: hud_text,
                         kind: "type".into(),
                         timestamp: Utc::now().timestamp_millis(),
                     });
@@ -4016,9 +4042,18 @@ impl DesktopSession {
                 }
             }
             DesktopAction::ClipboardSet { text } => {
-                self.set_clipboard(text);
+                if redact_text_telemetry {
+                    self.send_clipboard_text_wire_only(text, true);
+                } else {
+                    self.set_clipboard(text);
+                }
+                let hud_text = if redact_text_telemetry {
+                    "Clipboard synced (secret)".to_string()
+                } else {
+                    format!("Clipboard synced ({} chars)", text.chars().count())
+                };
                 self.broadcast_event(SessionStreamEvent::AgentHud {
-                    text: format!("Clipboard synced ({} chars)", text.chars().count()),
+                    text: hud_text,
                     kind: "info".into(),
                     timestamp: Utc::now().timestamp_millis(),
                 });
@@ -4042,7 +4077,7 @@ impl DesktopSession {
                 id: format!("act-{}", random_hex(4)),
                 timestamp: Utc::now().to_rfc3339(),
                 source,
-                action: action.clone(),
+                action: recorded_action.clone(),
                 label: label.clone(),
             };
             {
@@ -4110,15 +4145,33 @@ impl DesktopSession {
         activity.status = McpActivityStatus::AwaitingApproval;
         self.upsert_mcp_activity(activity.clone());
 
-        if let Some(
-            DesktopAction::Click { x, y, .. }
-            | DesktopAction::DoubleClick { x, y }
-            | DesktopAction::RightClick { x, y }
-            | DesktopAction::MoveMouse { x, y }
-            | DesktopAction::Scroll { x, y, .. },
-        ) = action
-        {
-            self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+        match action {
+            Some(
+                DesktopAction::Click { x, y, .. }
+                | DesktopAction::DoubleClick { x, y }
+                | DesktopAction::RightClick { x, y }
+                | DesktopAction::MoveMouse { x, y }
+                | DesktopAction::Scroll { x, y, .. },
+            ) => {
+                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+            }
+            Some(DesktopAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            }) => {
+                self.broadcast_event(SessionStreamEvent::AgentCursor {
+                    x: *to_x,
+                    y: *to_y,
+                    action: "preview".into(),
+                    label: Some(format!("Approve MCP: {}", activity.label)),
+                    from_x: Some(*from_x),
+                    from_y: Some(*from_y),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
+            _ => {}
         }
 
         self.broadcast_event(SessionStreamEvent::AgentHud {
@@ -4173,6 +4226,13 @@ impl DesktopSession {
         Fut: std::future::Future<Output = Result<T, String>>,
     {
         let started = Instant::now();
+        let (preview_action, preview_meta) = match action {
+            Some(act) => {
+                let (p, m) = act.prepare_for_preview();
+                (Some(p), Some(m))
+            }
+            None => (None, None),
+        };
         let mut activity = McpActivityRecord {
             id: format!("mcp-{}", random_hex(4)),
             tool: tool.to_string(),
@@ -4182,6 +4242,8 @@ impl DesktopSession {
             timestamp: Utc::now().to_rfc3339(),
             duration_ms: None,
             error: None,
+            action: preview_action,
+            action_meta: preview_meta,
         };
 
         if self.needs_mcp_approval(action, mutating) {
@@ -4574,8 +4636,8 @@ impl DesktopSession {
         Some(full)
     }
 
-    pub fn set_clipboard(&self, text: &str) {
-        let bounded: &str = if text.len() > MAX_SESSION_CLIPBOARD_BYTES {
+    fn bound_clipboard_text(text: &str) -> &str {
+        if text.len() > MAX_SESSION_CLIPBOARD_BYTES {
             let mut end = MAX_SESSION_CLIPBOARD_BYTES;
             while end > 0 && !text.is_char_boundary(end) {
                 end -= 1;
@@ -4583,8 +4645,94 @@ impl DesktopSession {
             &text[..end]
         } else {
             text
+        }
+    }
+
+    fn secret_clipboard_hash(text: &str) -> String {
+        if text.contains('\r') {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            sha256_hex(normalized.as_bytes())
+        } else {
+            sha256_hex(text.as_bytes())
+        }
+    }
+
+    fn suppress_secret_clipboard_echo(&self, bounded: &str) {
+        const SECRET_CLIPBOARD_ECHO_TTL: Duration = Duration::from_secs(15);
+        const MAX_SUPPRESSED_SECRET_HASHES: usize = 8;
+        let hash = Self::secret_clipboard_hash(bounded);
+        let now = Instant::now();
+        let deadline = now + SECRET_CLIPBOARD_ECHO_TTL;
+        let mut st = self.state.lock().unwrap();
+        st.suppressed_secret_clipboard_hashes
+            .retain(|(_, exp)| *exp > now);
+        if let Some((_, exp)) = st
+            .suppressed_secret_clipboard_hashes
+            .iter_mut()
+            .find(|(h, _)| h == &hash)
+        {
+            *exp = deadline;
+        } else {
+            if st.suppressed_secret_clipboard_hashes.len() >= MAX_SUPPRESSED_SECRET_HASHES {
+                st.suppressed_secret_clipboard_hashes.remove(0);
+            }
+            st.suppressed_secret_clipboard_hashes.push((hash, deadline));
+        }
+    }
+
+    fn is_suppressed_secret_clipboard_echo(st: &mut SessionMutableState, text: &str) -> bool {
+        if st.suppressed_secret_clipboard_hashes.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        st.suppressed_secret_clipboard_hashes
+            .retain(|(_, exp)| *exp > now);
+        if st.suppressed_secret_clipboard_hashes.is_empty() {
+            return false;
+        }
+        let hash = Self::secret_clipboard_hash(text);
+        st.suppressed_secret_clipboard_hashes
+            .iter()
+            .any(|(h, _)| h == &hash)
+    }
+
+    /// Ingests remote clipboard text from a transport or sandbox. Returns `false` only if
+    /// the connection is disposed/stale (caller should break its event loop). Drops echoes of
+    /// recently sent secret-parameter clipboard writes without mutating `clipboard_text` or
+    /// broadcasting `ClipboardUpdate`.
+    fn ingest_remote_clipboard_text(&self, conn_id: Option<u64>, text: String) -> bool {
+        let should_broadcast = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(cid) = conn_id
+                && (self.disposed.load(Ordering::Acquire)
+                    || self.active_conn_id.load(Ordering::SeqCst) != cid)
+            {
+                return false;
+            }
+            if Self::is_suppressed_secret_clipboard_echo(&mut st, &text) {
+                false
+            } else {
+                st.clipboard_text = text.clone();
+                true
+            }
         };
-        self.state.lock().unwrap().clipboard_text = bounded.to_string();
+        if should_broadcast {
+            self.broadcast_event(SessionStreamEvent::ClipboardUpdate {
+                text,
+                from_remote: true,
+            });
+        }
+        true
+    }
+
+    /// Dispatches clipboard text directly to the remote transport/sandbox without persisting
+    /// plaintext into `SessionState.clipboard_text` or broadcasting `ClipboardUpdate` events.
+    /// Used for redacted secret-parameter playbook steps (`Paste` / `ClipboardSet`).
+    fn send_clipboard_text_wire_only(&self, text: &str, suppress_echo: bool) {
+        let bounded = Self::bound_clipboard_text(text);
+        if suppress_echo {
+            self.suppress_secret_clipboard_echo(bounded);
+        }
         if let Some(ref sb) = self.sandbox {
             let mut guard = sb.lock().unwrap();
             guard.receive_from_client(&encode_instruction_owned("clipboard", ["900", "text/plain"]));
@@ -4596,6 +4744,20 @@ impl DesktopSession {
         } else if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_clipboard(bounded);
         }
+    }
+
+    pub fn set_clipboard(&self, text: &str) {
+        let bounded = Self::bound_clipboard_text(text);
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.suppressed_secret_clipboard_hashes.is_empty() {
+                let hash = Self::secret_clipboard_hash(bounded);
+                st.suppressed_secret_clipboard_hashes
+                    .retain(|(h, _)| h != &hash);
+            }
+            st.clipboard_text = bounded.to_string();
+        }
+        self.send_clipboard_text_wire_only(bounded, false);
         self.broadcast_event(SessionStreamEvent::ClipboardUpdate {
             text: bounded.to_string(),
             from_remote: false,
@@ -4909,6 +5071,36 @@ impl Drop for TunnelDropGuard {
     }
 }
 
+pub fn redact_action_text_payload(action: &DesktopAction) -> DesktopAction {
+    match action {
+        DesktopAction::TypeText {
+            submit,
+            newline_mode,
+            method,
+            restore_clipboard,
+            ..
+        } => DesktopAction::TypeText {
+            text: "••••".to_string(),
+            submit: *submit,
+            newline_mode: *newline_mode,
+            method: *method,
+            restore_clipboard: *restore_clipboard,
+        },
+        DesktopAction::ClipboardSet { .. } => DesktopAction::ClipboardSet {
+            text: "••••".to_string(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn format_action_label_redacted(action: &DesktopAction, redact_text_telemetry: bool) -> String {
+    if redact_text_telemetry {
+        format_action_label(&redact_action_text_payload(action))
+    } else {
+        format_action_label(action)
+    }
+}
+
 pub fn format_action_label(action: &DesktopAction) -> String {
     match action {
         DesktopAction::Click { x, y, button } => {
@@ -4980,6 +5172,7 @@ struct SessionRegistry {
 
 pub struct SessionManager {
     registry: RwLock<SessionRegistry>,
+    sessions_revision: watch::Sender<u64>,
 }
 
 impl Default for SessionManager {
@@ -4993,12 +5186,25 @@ impl SessionManager {
         let _ = std::thread::Builder::new()
             .name("versyxdesk-dvr-cache-gc".into())
             .spawn(cleanup_stale_dvr_caches);
+        let (sessions_revision, _) = watch::channel(0u64);
         Self {
             registry: RwLock::new(SessionRegistry {
                 sessions: HashMap::new(),
                 latest_session_id: None,
             }),
+            sessions_revision,
         }
+    }
+
+    /// Subscribes to monotonic revision bumps emitted whenever sessions are created, deleted,
+    /// disposed, or switched as active. Used by MCP resource subscriptions (`versyxdesk://sessions`).
+    pub fn subscribe_sessions_revision(&self) -> watch::Receiver<u64> {
+        self.sessions_revision.subscribe()
+    }
+
+    fn bump_sessions_revision(&self) {
+        self.sessions_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub fn create_session(
@@ -5006,6 +5212,16 @@ impl SessionManager {
         host_id: &str,
         width: Option<u32>,
         height: Option<u32>,
+    ) -> Result<Arc<DesktopSession>, String> {
+        self.create_session_with_options(host_id, width, height, true)
+    }
+
+    pub fn create_session_with_options(
+        &self,
+        host_id: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        activate: bool,
     ) -> Result<Arc<DesktopSession>, String> {
         {
             let reg = self.registry.read().unwrap();
@@ -5030,8 +5246,11 @@ impl SessionManager {
                 ));
             }
             reg.sessions.insert(id.clone(), session.clone());
-            reg.latest_session_id = Some(id);
+            if activate || reg.latest_session_id.is_none() {
+                reg.latest_session_id = Some(id);
+            }
         }
+        self.bump_sessions_revision();
         Ok(session)
     }
 
@@ -5041,6 +5260,68 @@ impl SessionManager {
 
     pub fn get_session(&self, id: &str) -> Option<Arc<DesktopSession>> {
         self.registry.read().unwrap().sessions.get(id).cloned()
+    }
+
+    pub fn active_session_id(&self) -> Option<String> {
+        let reg = self.registry.read().unwrap();
+        if let Some(ref latest) = reg.latest_session_id
+            && reg.sessions.contains_key(latest)
+        {
+            return Some(latest.clone());
+        }
+        reg.sessions.keys().next().cloned()
+    }
+
+    pub fn set_active_session(&self, id: &str) -> bool {
+        let changed = {
+            let mut reg = self.registry.write().unwrap();
+            if !reg.sessions.contains_key(id) {
+                return false;
+            }
+            let prev = reg.latest_session_id.as_deref() == Some(id);
+            reg.latest_session_id = Some(id.to_string());
+            !prev
+        };
+        if changed {
+            self.bump_sessions_revision();
+        }
+        true
+    }
+
+    /// Finds an existing live (connected or connecting, non-disposed) session bound to `host_id`,
+    /// preferring the currently active session, connected sessions over connecting ones, and
+    /// breaking ties deterministically by `(created_at, id)`.
+    pub fn find_session_by_host_id(&self, host_id: &str) -> Option<Arc<DesktopSession>> {
+        let (active_id, mut candidates): (Option<String>, Vec<Arc<DesktopSession>>) = {
+            let reg = self.registry.read().unwrap();
+            let list = reg
+                .sessions
+                .values()
+                .filter(|s| s.host.id == host_id && !s.is_disposed())
+                .cloned()
+                .collect();
+            (reg.latest_session_id.clone(), list)
+        };
+        candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+        let mut best: Option<(u8, Arc<DesktopSession>)> = None;
+        for sess in candidates {
+            let (connected, connecting, _) = sess.connection_status();
+            if !connected && !connecting {
+                continue;
+            }
+            let mut score = 0u8;
+            if connected {
+                score += 2;
+            }
+            if active_id.as_deref() == Some(sess.id.as_str()) {
+                score += 1;
+            }
+            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+                best = Some((score, sess));
+            }
+        }
+        best.map(|(_, s)| s)
     }
 
     pub fn get_active_session(&self) -> Option<Arc<DesktopSession>> {
@@ -5078,6 +5359,7 @@ impl SessionManager {
         };
         if let Some(sess) = removed {
             sess.dispose();
+            self.bump_sessions_revision();
             true
         } else {
             false
@@ -5090,10 +5372,30 @@ impl SessionManager {
             reg.latest_session_id = None;
             reg.sessions.drain().map(|(_, s)| s).collect()
         };
+        let had_any = !all.is_empty();
         for sess in all {
             sess.dispose_inner(true);
+        }
+        if had_any {
+            self.bump_sessions_revision();
         }
     }
 }
 
 pub static SESSION_MANAGER: LazyLock<SessionManager> = LazyLock::new(SessionManager::new);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_clipboard_hash_normalizes_crlf_and_cr_line_endings() {
+        let crlf = DesktopSession::secret_clipboard_hash("line1\r\nline2\rline3");
+        let lf = DesktopSession::secret_clipboard_hash("line1\nline2\nline3");
+        assert_eq!(crlf, lf);
+        assert_ne!(
+            lf,
+            DesktopSession::secret_clipboard_hash("line1\nline2\ndifferent")
+        );
+    }
+}

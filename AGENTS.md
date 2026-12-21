@@ -25,7 +25,7 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
 │   └── release.yml                    # Main push: release builds, SHA256SUMS, GitHub Release
 ├── docs/
 │   ├── ARCHITECTURE.md                # 3-crate architecture, threading, storage, testing
-│   ├── AGENT-API.md                   # MCP server (17 tools), REST API, WebSockets, AI providers
+│   ├── AGENT-API.md                   # MCP server (20 tools, Prompts & Resources/SSE), REST API, WebSockets, AI providers
 │   ├── NATIVE-PROTOCOL.md             # Versyx Native v2 TLS 1.3 + DXGI protocol & host agent
 │   ├── UI-GUIDE.md                    # Versyx monochrome design system & GPUI/Taffy cookbook
 │   ├── ROADMAP.md                     # Tracked feature & release roadmap (keep updated)
@@ -40,8 +40,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   │                          # dvr_cache (two-tier 1920px cache), dvr_export (WebP/GIF/MP4/Markdown),
     │   │   │                          # keysyms, protocol, visual_diff, guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
-    │   │   ├── mcp/mod.rs             # Streamable HTTP JSON-RPC 2.0 MCP server (17 tools)
-    │   │   ├── server/                # Axum HTTP/WS router + security_guard_middleware
+    │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows, {{param}} interpolation, built-ins
+    │   │   ├── mcp/                   # mod.rs (20 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
+    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/playbooks, /mcp) + security_guard_middleware
     │   │   ├── store/config.rs        # Atomic JSON config, secret masking, owner-only ACLs
     │   │   ├── types.rs               # Shared domain types
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap

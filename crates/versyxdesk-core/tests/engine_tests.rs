@@ -564,7 +564,7 @@ async fn sandbox_session_primitives_and_guardrails() {
 }
 
 #[tokio::test]
-async fn live_http_and_mcp_17_tools_end_to_end() {
+async fn live_http_and_mcp_20_tools_end_to_end() {
     let handle = start_server("127.0.0.1", 0, None)
         .await
         .expect("bind ephemeral test server");
@@ -595,7 +595,7 @@ async fn live_http_and_mcp_17_tools_end_to_end() {
         .unwrap();
     let sess_id = created["session"]["id"].as_str().unwrap().to_string();
 
-    // 3. MCP discovery + initialize + tools/list verifying all 17 tools
+    // 3. MCP discovery + initialize + tools/list verifying all 20 tools
     let mcp_info: Value = client
         .get(format!("{base}/mcp"))
         .send()
@@ -604,7 +604,7 @@ async fn live_http_and_mcp_17_tools_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_info["tools"], 17);
+    assert_eq!(mcp_info["tools"], 20);
 
     let init_resp: Value = client
         .post(format!("{base}/mcp?sessionId={sess_id}"))
@@ -627,13 +627,18 @@ async fn live_http_and_mcp_17_tools_end_to_end() {
         .await
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
-    assert!(
-        tools
-            .iter()
-            .any(|t| t["name"].as_str() == Some("desktop_inspect_ui")),
-        "tools/list must include desktop_inspect_ui"
-    );
+    assert_eq!(tools.len(), 20);
+    for expected in [
+        "desktop_list_hosts",
+        "desktop_list_sessions",
+        "desktop_connect_host",
+        "desktop_inspect_ui",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"].as_str() == Some(expected)),
+            "tools/list must include {expected}"
+        );
+    }
 
     // 4. desktop_regions save + desktop_screenshot by regionName
     let reg_save: Value = client
@@ -11106,4 +11111,1944 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
     session.dispose();
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[test]
+fn test_desktop_action_prepare_for_preview_and_clamp_to_desktop() {
+    use versyxdesk_core::types::{
+        DesktopAction, MAX_ACTION_PREVIEW_HOTKEY_KEYS, MAX_ACTION_PREVIEW_TEXT_CHARS, MouseButton,
+        NewlineMode, TypeMethod,
+    };
+
+    let short = DesktopAction::TypeText {
+        text: "hello world".into(),
+        submit: Some(true),
+        newline_mode: None,
+        method: Some(TypeMethod::Keys),
+        restore_clipboard: None,
+    };
+    let (short_out, short_meta) = short.prepare_for_preview();
+    assert_eq!(short_out, short);
+    assert!(short_meta.will_submit);
+    assert!(!short_meta.has_newline);
+    assert_eq!(short_meta.truncated_text_chars, None);
+
+    // Multi-byte UTF-8 > 240 chars with trailing '\n' past char 240
+    let long_utf8: String = format!(
+        "{}\n",
+        "🚀日本語"
+            .chars()
+            .cycle()
+            .take(MAX_ACTION_PREVIEW_TEXT_CHARS + 59)
+            .collect::<String>()
+    );
+    let long_type = DesktopAction::TypeText {
+        text: long_utf8.clone(),
+        submit: Some(false),
+        newline_mode: Some(NewlineMode::Enter),
+        method: Some(TypeMethod::Paste),
+        restore_clipboard: Some(true),
+    };
+    let (prep_type, prep_meta) = long_type.prepare_for_preview();
+    assert!(prep_meta.will_submit);
+    assert!(prep_meta.has_newline);
+    assert_eq!(prep_meta.truncated_text_chars, Some(60));
+    match prep_type {
+        DesktopAction::TypeText {
+            text,
+            submit,
+            method,
+            restore_clipboard,
+            ..
+        } => {
+            assert_eq!(text.chars().count(), MAX_ACTION_PREVIEW_TEXT_CHARS);
+            assert_eq!(submit, Some(false));
+            assert_eq!(method, Some(TypeMethod::Paste));
+            assert_eq!(restore_clipboard, Some(true));
+        }
+        other => panic!("expected TypeText, got {other:?}"),
+    }
+
+    let long_clip = DesktopAction::ClipboardSet { text: long_utf8 };
+    let (prep_clip, clip_meta) = long_clip.prepare_for_preview();
+    assert_eq!(clip_meta.truncated_text_chars, Some(60));
+    match prep_clip {
+        DesktopAction::ClipboardSet { text } => {
+            assert_eq!(text.chars().count(), MAX_ACTION_PREVIEW_TEXT_CHARS);
+        }
+        other => panic!("expected ClipboardSet, got {other:?}"),
+    }
+
+    // Oversized Hotkey array is bounded and counts overflow keys
+    let big_hotkey = DesktopAction::Hotkey {
+        keys: (0..(MAX_ACTION_PREVIEW_HOTKEY_KEYS + 5))
+            .map(|i| format!("k{i}"))
+            .collect(),
+    };
+    let (prep_hk, hk_meta) = big_hotkey.prepare_for_preview();
+    assert_eq!(hk_meta.truncated_hotkey_count, Some(5));
+    match prep_hk {
+        DesktopAction::Hotkey { keys } => {
+            assert_eq!(keys.len(), MAX_ACTION_PREVIEW_HOTKEY_KEYS);
+        }
+        other => panic!("expected Hotkey, got {other:?}"),
+    }
+
+    // Out-of-bounds coordinates clamp identically to execute_action()
+    let oob_drag = DesktopAction::Drag {
+        from_x: -50,
+        from_y: 2000,
+        to_x: 5000,
+        to_y: -10,
+    };
+    assert_eq!(
+        oob_drag.clamp_to_desktop(1920, 1080),
+        DesktopAction::Drag {
+            from_x: 0,
+            from_y: 1079,
+            to_x: 1919,
+            to_y: 0,
+        }
+    );
+
+    let oob_click = DesktopAction::Click {
+        x: 9999,
+        y: -5,
+        button: Some(MouseButton::Right),
+    };
+    assert_eq!(
+        oob_click.clamp_to_desktop(1280, 720),
+        DesktopAction::Click {
+            x: 1279,
+            y: 0,
+            button: Some(MouseButton::Right),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_sequence() {
+    use std::collections::HashMap;
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{
+        ActionSequenceStepInput, ActionSource, DesktopAction, HostConfig, HostProtocol,
+        MAX_ACTION_PREVIEW_TEXT_CHARS, McpActivityStatus, McpApprovalMode, SessionStreamEvent,
+    };
+
+    let host = HostConfig {
+        id: "sandbox-ghost-test".into(),
+        name: "Ghost Preview Sandbox".into(),
+        description: None,
+        protocol: HostProtocol::Sandbox,
+        hostname: "sandbox.local".into(),
+        port: 0,
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = std::sync::Arc::new(DesktopSession::new(host, Some(1280), Some(720)));
+    session.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let mut events_rx = session.subscribe_events();
+
+    // 1. Single MCP call (`desktop_drag`) pauses in AwaitingApproval with exact Drag action & cursor vector
+    let drag_action = DesktopAction::Drag {
+        from_x: 100,
+        from_y: 120,
+        to_x: 420,
+        to_y: 360,
+    };
+    let s1 = session.clone();
+    let drag_clone = drag_action.clone();
+    let call_task = tokio::spawn(async move {
+        s1.track_mcp_call(
+            "desktop_drag",
+            "Drag (100, 120) -> (420, 360)",
+            "{\"fromX\":100}",
+            Some(&drag_clone),
+            true,
+            || async { Ok::<_, String>("dragged".to_string()) },
+        )
+        .await
+    });
+
+    let pending_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(rec) = session
+                .mcp_activities()
+                .into_iter()
+                .find(|r| r.status == McpActivityStatus::AwaitingApproval)
+            {
+                assert_eq!(rec.action, Some(drag_action.clone()));
+                assert!(rec.action_meta.is_some());
+                return rec.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending MCP drag activity");
+
+    // Verify AgentCursor broadcast carried drag start/end coordinates
+    let mut saw_drag_cursor = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        if let SessionStreamEvent::AgentCursor {
+            x,
+            y,
+            from_x: Some(fx),
+            from_y: Some(fy),
+            action,
+            ..
+        } = evt
+            && action == "preview"
+            && (fx, fy, x, y) == (100, 120, 420, 360)
+        {
+            saw_drag_cursor = true;
+        }
+    }
+    assert!(saw_drag_cursor, "expected preview AgentCursor with drag coordinates");
+
+    assert!(session.resolve_mcp_approval(&pending_id, true));
+    let drag_res = call_task.await.unwrap().expect("approved drag completes");
+    assert_eq!(drag_res, "dragged");
+
+    // 2. Action sequence step with long TypeText surfaces truncated head + exact ActionPreviewMeta
+    let long_text: String = format!("{}\n", "A".repeat(MAX_ACTION_PREVIEW_TEXT_CHARS + 24));
+    let mut step_args = HashMap::new();
+    step_args.insert("text".to_string(), serde_json::json!(long_text));
+    step_args.insert("submit".to_string(), serde_json::json!(false));
+    step_args.insert("newlineMode".to_string(), serde_json::json!("enter"));
+    let step = ActionSequenceStepInput {
+        action: "type_text".into(),
+        tool: None,
+        args: Some(step_args),
+        arguments: None,
+        delay_after_ms: None,
+        extra: HashMap::new(),
+    };
+
+    let s2 = session.clone();
+    let seq_task = tokio::spawn(async move {
+        s2.execute_action_sequence(
+            vec![step],
+            ActionSource::Mcp,
+            false,
+            Some(10),
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+    });
+
+    let seq_pending_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(rec) = session
+                .mcp_activities()
+                .into_iter()
+                .find(|r| r.status == McpActivityStatus::AwaitingApproval)
+            {
+                let meta = rec.action_meta.expect("action_meta present");
+                assert!(meta.will_submit);
+                assert!(meta.has_newline);
+                assert_eq!(meta.truncated_text_chars, Some(25));
+                match rec.action {
+                    Some(DesktopAction::TypeText { ref text, .. }) => {
+                        assert_eq!(text.chars().count(), MAX_ACTION_PREVIEW_TEXT_CHARS);
+                    }
+                    other => panic!("expected truncated TypeText preview, got {other:?}"),
+                }
+                return rec.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending sequence step");
+
+    assert!(session.resolve_mcp_approval(&seq_pending_id, true));
+    let seq_res = seq_task.await.unwrap().expect("approved sequence completes");
+    assert!(seq_res.ok);
+    assert_eq!(seq_res.completed_steps, 1);
+
+    session.dispose();
+}
+
+#[test]
+fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::{HostProtocol, PlaybookKind, PlaybookParam};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-pb-store-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+
+    let host = store.upsert_host(UpsertHostInput {
+        id: Some("pb-host-1".into()),
+        name: "Playbook Target".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.50".into(),
+        port: Some(4685),
+        ..Default::default()
+    });
+
+    // Built-in playbooks are listed by default and cannot be edited or deleted
+    let initial = store.list_playbooks(None);
+    assert!(initial.iter().any(|p| p.id == "builtin-launch-app" && p.builtin));
+    assert!(store.delete_playbook("builtin-launch-app").is_err());
+
+    // Host-scoped playbook with a secret param (default value MUST be stripped on save)
+    let saved = store
+        .upsert_playbook(UpsertPlaybookInput {
+            id: Some("pb-host-secret".into()),
+            name: "Unlock App".into(),
+            description: Some("Host-scoped secret playbook".into()),
+            host_id: Some(host.id.clone()),
+            tags: vec!["ops".into()],
+            params: vec![PlaybookParam {
+                name: "pin".into(),
+                label: Some("PIN".into()),
+                description: None,
+                default_value: Some("SHOULD-NEVER-PERSIST".into()),
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "Enter PIN {{pin}}".into(),
+                autonomy_mode: None,
+                max_steps: Some(8),
+            },
+        })
+        .expect("saved host playbook");
+    assert_eq!(saved.params[0].default_value, None);
+
+    // Global playbook
+    let global_pb = store
+        .upsert_playbook(UpsertPlaybookInput {
+            id: Some("pb-global-check".into()),
+            name: "Global Check".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "Check uptime".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("saved global playbook");
+
+    // Reload from disk and verify atomic persistence + zero secret leak on disk
+    let raw_disk = std::fs::read_to_string(tmp_dir.join("config.json")).expect("config.json");
+    assert!(!raw_disk.contains("SHOULD-NEVER-PERSIST"));
+
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert!(reloaded.get_playbook(&saved.id).is_some());
+    assert!(reloaded.get_playbook(&global_pb.id).is_some());
+
+    // Host filtering returns host-scoped first, excludes other hosts, keeps global + built-ins
+    let for_host = reloaded.list_playbooks(Some(&host.id));
+    assert_eq!(for_host[0].id, saved.id);
+    assert!(for_host.iter().any(|p| p.id == global_pb.id));
+
+    let for_other = reloaded.list_playbooks(Some("other-host"));
+    assert!(!for_other.iter().any(|p| p.id == saved.id));
+    assert!(for_other.iter().any(|p| p.id == global_pb.id));
+
+    // Deleting the host prunes its host-scoped playbooks while keeping global playbooks intact
+    assert!(reloaded.delete_host(&host.id));
+    assert!(reloaded.get_playbook(&saved.id).is_none());
+    assert!(reloaded.get_playbook(&global_pb.id).is_some());
+
+    // Saving a playbook targeting a non-existent host fails cleanly
+    assert!(
+        reloaded
+            .upsert_playbook(UpsertPlaybookInput {
+                id: None,
+                name: "Orphan".into(),
+                description: None,
+                host_id: Some("does-not-exist".into()),
+                tags: vec![],
+                params: vec![],
+                kind: PlaybookKind::Prompt {
+                    prompt: "Hi".into(),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            })
+            .is_err()
+    );
+
+    // Loading a hand-edited config with bogus builtin-*, duplicate IDs, secret defaults,
+    // oversized prompts, over-limit sequences, and orphaned hostIds sanitizes cleanly
+    let oversized_prompt = "P".repeat(versyxdesk_core::playbooks::MAX_PLAYBOOK_PROMPT_BYTES + 64);
+    let nine_steps: Vec<serde_json::Value> = (0..9)
+        .map(|_| serde_json::json!({ "action": "wait", "args": { "ms": 10 } }))
+        .collect();
+    let raw_corrupt_pbs = serde_json::json!({
+        "hosts": [{ "id": "sandbox-win11", "name": "Sandbox", "protocol": "sandbox", "hostname": "sandbox.local", "port": 3389 }],
+        "playbooks": [
+            {
+                "id": "builtin-launch-app",
+                "name": "Shadow Builtin",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": "evil" }
+            },
+            {
+                "id": "pb-valid-1",
+                "name": "Valid One",
+                "params": [{ "name": "tok", "secret": true, "defaultValue": "LEAKED" }],
+                "kind": { "type": "prompt", "prompt": "Use {{tok}}" }
+            },
+            {
+                "id": "pb-valid-1",
+                "name": "Duplicate ID",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": "dup" }
+            },
+            {
+                "id": "pb-oversized-prompt",
+                "name": "Too Large",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": oversized_prompt }
+            },
+            {
+                "id": "pb-orphan-host",
+                "name": "Orphaned Host",
+                "hostId": "deleted-host-999",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": "hello" }
+            },
+            {
+                "id": "pb-too-many-steps",
+                "name": "Too Many Steps",
+                "params": [],
+                "kind": { "type": "action_sequence", "steps": nine_steps }
+            }
+        ]
+    });
+    std::fs::write(
+        tmp_dir.join("config.json"),
+        serde_json::to_string_pretty(&raw_corrupt_pbs).unwrap(),
+    )
+    .unwrap();
+    let hydrated = ConfigStore::new_at(tmp_dir.clone());
+    let loaded_list = hydrated.list_playbooks(None);
+    assert_eq!(
+        loaded_list.iter().filter(|p| p.id == "builtin-launch-app").count(),
+        1,
+        "hand-edited builtin-* shadow must be dropped"
+    );
+    assert_eq!(
+        loaded_list.iter().filter(|p| p.id == "pb-valid-1").count(),
+        1,
+        "duplicate playbook IDs must be deduplicated"
+    );
+    assert!(hydrated.get_playbook("pb-oversized-prompt").is_none());
+    assert!(hydrated.get_playbook("pb-orphan-host").is_none());
+    assert!(hydrated.get_playbook("pb-too-many-steps").is_none());
+    let valid_pb = hydrated.get_playbook("pb-valid-1").expect("valid pb kept");
+    assert_eq!(valid_pb.params[0].default_value, None);
+
+    // Enforce MAX_PLAYBOOKS (128) cap on create while allowing update at cap
+    for i in 0..(versyxdesk_core::playbooks::MAX_PLAYBOOKS - 1) {
+        hydrated
+            .create_playbook(UpsertPlaybookInput {
+                id: Some(format!("cap-pb-{i}")),
+                name: format!("Cap {i}"),
+                description: None,
+                host_id: None,
+                tags: vec![],
+                params: vec![],
+                kind: PlaybookKind::Prompt {
+                    prompt: "ok".into(),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            })
+            .expect("within cap");
+    }
+    assert!(
+        hydrated
+            .create_playbook(UpsertPlaybookInput {
+                id: Some("cap-overflow".into()),
+                name: "Overflow".into(),
+                description: None,
+                host_id: None,
+                tags: vec![],
+                params: vec![],
+                kind: PlaybookKind::Prompt {
+                    prompt: "overflow".into(),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            })
+            .is_err()
+    );
+    assert!(
+        hydrated
+            .update_playbook(
+                "pb-valid-1",
+                UpsertPlaybookInput {
+                    id: Some("pb-valid-1".into()),
+                    name: "Updated At Cap".into(),
+                    description: None,
+                    host_id: None,
+                    tags: vec![],
+                    params: vec![],
+                    kind: PlaybookKind::Prompt {
+                        prompt: "updated".into(),
+                        autonomy_mode: None,
+                        max_steps: None,
+                    },
+                },
+            )
+            .is_ok()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
+    use serde_json::{Value, json};
+    use versyxdesk_core::agent::runner::AGENT_RUNNER;
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::handle_mcp_json_rpc;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::CONFIG_STORE;
+
+    struct PlaybookCleanupGuard(Vec<String>);
+    impl Drop for PlaybookCleanupGuard {
+        fn drop(&mut self) {
+            for id in &self.0 {
+                let _ = CONFIG_STORE.delete_playbook(id);
+            }
+        }
+    }
+
+    // 1. MCP initialize advertises prompts capability
+    let init = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        None,
+        None,
+    )
+    .await
+    .expect("init response");
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+
+    // 2. MCP prompts/list exposes built-in playbooks with 2024-11-05 schema
+    let list = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {} }),
+        None,
+        None,
+    )
+    .await
+    .expect("prompts/list response");
+    let prompts = list["result"]["prompts"].as_array().expect("prompts array");
+    let launch_prompt = prompts
+        .iter()
+        .find(|p| p["name"] == "builtin-launch-app")
+        .expect("builtin-launch-app prompt present");
+    assert!(launch_prompt.get("title").is_none());
+    assert!(
+        launch_prompt["description"]
+            .as_str()
+            .unwrap()
+            .contains("Launch & inspect Windows app")
+    );
+    assert_eq!(launch_prompt["arguments"][0]["name"], "app_name");
+    assert_eq!(launch_prompt["arguments"][0]["required"], true);
+
+    // 3. MCP prompts/get renders parameterized Prompt & ActionSequence playbooks
+    let get_ok = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "prompts/get",
+            "params": {
+                "name": "builtin-launch-app",
+                "arguments": { "app_name": "taskmgr.exe" }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("prompts/get response");
+    let text = get_ok["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("prompt text");
+    assert!(text.contains("taskmgr.exe"));
+
+    let get_seq = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "prompts/get",
+            "params": {
+                "name": "builtin-open-run-dialog",
+                "arguments": { "command": "calc.exe" }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("prompts/get seq response");
+    let seq_text = get_seq["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("seq text");
+    assert!(seq_text.contains("desktop_action_sequence"));
+    assert!(seq_text.contains("\"calc.exe\""));
+    assert!(!seq_text.contains("\"tool\": null"));
+
+    // 4. Invalid args & unknown prompt return JSON-RPC -32602
+    let get_unknown = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "prompts/get",
+            "params": { "name": "no-such-playbook" }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("unknown prompt error");
+    assert_eq!(get_unknown["error"]["code"], -32602);
+
+    let get_bad_type = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "prompts/get",
+            "params": {
+                "name": "builtin-launch-app",
+                "arguments": { "app_name": 12345 }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("bad arg type error");
+    assert_eq!(get_bad_type["error"]["code"], -32602);
+
+    // 5. REST /api/playbooks CRUD + Run + Secret Redaction + Guardrail enforcement
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(None)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let custom_id = format!("test-pb-{suffix}");
+    let seq_secret_id = format!("test-seq-{suffix}");
+    let guardrail_seq_id = format!("test-grd-{suffix}");
+    let clip_secret_id = format!("test-clip-{suffix}");
+    let blocked_secret_id = format!("test-bsec-{suffix}");
+    let cross_host_id = format!("test-xhost-{suffix}");
+    let _cleanup = PlaybookCleanupGuard(vec![
+        custom_id.clone(),
+        seq_secret_id.clone(),
+        guardrail_seq_id.clone(),
+        clip_secret_id.clone(),
+        blocked_secret_id.clone(),
+        cross_host_id.clone(),
+    ]);
+
+    let create_resp = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": custom_id,
+            "name": "REST Secret Prompt",
+            "description": "Created in integration test",
+            "params": [{ "name": "secret_code", "required": true, "secret": true }],
+            "kind": { "type": "prompt", "prompt": "Unlock with {{secret_code}}" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+
+    // Duplicate explicit ID returns 409 Conflict
+    let dup_resp = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": custom_id,
+            "name": "Duplicate",
+            "kind": { "type": "prompt", "prompt": "Hi" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // PUT on non-existent ID returns 404 Not Found
+    let put_missing = client
+        .put(format!("{base}/api/playbooks/does-not-exist-pb"))
+        .json(&json!({
+            "name": "Missing",
+            "kind": { "type": "prompt", "prompt": "Hi" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Verify secret arg is marked "(secret)" in MCP prompts/list & missing arg -> -32602
+    let list2 = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "prompts/list", "params": {} }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let custom_mcp = list2["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == custom_id)
+        .expect("custom prompt listed");
+    assert!(
+        custom_mcp["arguments"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("(secret)")
+    );
+    let get_missing = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "prompts/get",
+            "params": { "name": custom_id }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_missing["error"]["code"], -32602);
+
+    // Create a live Sandbox session to test POST /api/playbooks/{id}/run
+    let sandbox_session = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .expect("sandbox session");
+    let sid = sandbox_session.id.clone();
+
+    // Explicit unknown sessionId returns 404 Not Found
+    let unknown_sess = client
+        .post(format!("{base}/api/playbooks/{custom_id}/run"))
+        .json(&json!({
+            "sessionId": "nonexistent-session",
+            "params": { "secret_code": "TOPSECRET-999" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_sess.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5a. ActionSequence playbook with secret param redacts HUD, step results, RecordedAction, and DVR
+    let create_seq = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": seq_secret_id,
+            "name": "Secret Type Sequence",
+            "params": [{ "name": "pin", "required": true, "secret": true }],
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "type_text", "args": { "text": "{{pin}}", "submit": false } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_seq.status(), reqwest::StatusCode::CREATED);
+
+    let run_seq_resp = client
+        .post(format!("{base}/api/playbooks/{seq_secret_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "pin": "ULTRA-SECRET-PIN-777" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_seq_resp.status(), reqwest::StatusCode::OK);
+    let run_seq_text = run_seq_resp.text().await.unwrap();
+    assert!(
+        !run_seq_text.contains("ULTRA-SECRET-PIN-777"),
+        "secret leaked in ActionSequence REST response: {run_seq_text}"
+    );
+    assert!(run_seq_text.contains("••••"));
+    for rec in sandbox_session.recorded_actions() {
+        let rec_json = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !rec_json.contains("ULTRA-SECRET-PIN-777"),
+            "secret leaked in RecordedAction: {rec_json}"
+        );
+    }
+    for frame in sandbox_session.timeline_frames() {
+        assert!(
+            !frame.label.contains("ULTRA-SECRET-PIN-777"),
+            "secret leaked in DVR TimelineFrame: {}",
+            frame.label
+        );
+    }
+
+    // 5b. ActionSequence playbook enforces host guardrails (`win+l` blocked by default)
+    let create_grd = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": guardrail_seq_id,
+            "name": "Blocked Hotkey Seq",
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "hotkey", "args": { "keys": ["Win", "l"] } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_grd.status(), reqwest::StatusCode::CREATED);
+
+    let run_grd_resp = client
+        .post(format!("{base}/api/playbooks/{guardrail_seq_id}/run"))
+        .json(&json!({ "sessionId": sid }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_grd_resp.status(), reqwest::StatusCode::OK);
+    let run_grd_json: Value = run_grd_resp.json().await.unwrap();
+    assert_eq!(run_grd_json["ok"], false);
+    assert_eq!(run_grd_json["steps"][0]["status"], "error");
+    assert!(
+        run_grd_json["steps"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("guardrail")
+    );
+
+    // 5b2. Secret clipboard_set & paste steps never persist plaintext in session clipboard or events
+    sandbox_session.set_clipboard("SAFE-PRIOR-CLIPBOARD");
+    let mut ev_rx = sandbox_session.subscribe_events();
+    let create_clip = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": clip_secret_id,
+            "name": "Secret Clip & Paste",
+            "params": [{ "name": "token", "required": true, "secret": true }],
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "clipboard_set", "args": { "text": "{{token}}" } },
+                    { "action": "type_text", "args": { "text": "{{token}}", "method": "paste", "submit": false, "restoreClipboard": true } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_clip.status(), reqwest::StatusCode::CREATED);
+
+    let run_clip_resp = client
+        .post(format!("{base}/api/playbooks/{clip_secret_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "token": "TOP-SECRET-CLIP\r\nTOKEN-888" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_clip_resp.status(), reqwest::StatusCode::OK);
+    let run_clip_text = run_clip_resp.text().await.unwrap();
+    assert!(
+        !run_clip_text.contains("TOP-SECRET-CLIP") && !run_clip_text.contains("TOKEN-888"),
+        "secret leaked in clip/paste response: {run_clip_text}"
+    );
+    assert_eq!(
+        sandbox_session.clipboard_text(),
+        "SAFE-PRIOR-CLIPBOARD",
+        "secret clipboard/paste step must not store plaintext in SessionState.clipboard_text"
+    );
+    let mut saw_redacted_hud = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !ev_json.contains("TOP-SECRET-CLIP") && !ev_json.contains("TOKEN-888"),
+            "secret leaked in broadcast event: {ev_json}"
+        );
+        if ev_json.contains("Clipboard synced (secret)") || ev_json.contains("Paste (secret)") {
+            saw_redacted_hud = true;
+        }
+    }
+    assert!(
+        saw_redacted_hud,
+        "expected redacted secret clipboard/paste AgentHud event"
+    );
+
+    // 5b3. Guardrail-blocked secret TypeText step redacts step label (no plaintext leak on error)
+    struct SandboxGuardrailsRestore(Vec<String>);
+    impl Drop for SandboxGuardrailsRestore {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.update_host_guardrails(
+                "sandbox-win11",
+                Some(self.0.clone()),
+                None,
+            );
+        }
+    }
+    let orig_hotkeys = CONFIG_STORE
+        .get_host("sandbox-win11")
+        .and_then(|h| h.guardrails)
+        .map(|g| g.blocked_hotkeys)
+        .unwrap_or_default();
+    let _guardrails_restore = SandboxGuardrailsRestore(orig_hotkeys.clone());
+    let mut test_hotkeys = orig_hotkeys;
+    test_hotkeys.push("enter".to_string());
+    CONFIG_STORE
+        .update_host_guardrails("sandbox-win11", Some(test_hotkeys), None)
+        .expect("update sandbox guardrails");
+
+    let create_bsec = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": blocked_secret_id,
+            "name": "Blocked Secret Type",
+            "params": [{ "name": "pw", "required": true, "secret": true }],
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "type_text", "args": { "text": "{{pw}}", "submit": true } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_bsec.status(), reqwest::StatusCode::CREATED);
+
+    let run_bsec_resp = client
+        .post(format!("{base}/api/playbooks/{blocked_secret_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "pw": "GUARDRAIL-BLOCKED-SECRET-555" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_bsec_resp.status(), reqwest::StatusCode::OK);
+    let run_bsec_text = run_bsec_resp.text().await.unwrap();
+    assert!(
+        !run_bsec_text.contains("GUARDRAIL-BLOCKED-SECRET-555"),
+        "secret leaked in guardrail-blocked error step label: {run_bsec_text}"
+    );
+    let run_bsec_json: Value = serde_json::from_str(&run_bsec_text).unwrap();
+    assert_eq!(run_bsec_json["ok"], false);
+    assert_eq!(run_bsec_json["steps"][0]["status"], "error");
+    assert!(
+        run_bsec_json["steps"][0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("••••")
+    );
+    drop(_guardrails_restore);
+
+    // 5b4. Cross-host ActionSequence returns 409 Conflict unless allowCrossHost=true
+    struct TempHostCleanupGuard(String);
+    impl Drop for TempHostCleanupGuard {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.delete_host(&self.0);
+        }
+    }
+    let other_host_resp = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "id": format!("test-xhost-target-{suffix}"),
+            "name": "Cross-Host Test Target",
+            "protocol": "native",
+            "hostname": "192.0.2.55",
+            "port": 4685
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_host_resp.status(), reqwest::StatusCode::CREATED);
+    let other_host_json: Value = other_host_resp.json().await.unwrap();
+    let other_host_id = other_host_json["host"]["id"]
+        .as_str()
+        .expect("created host id")
+        .to_string();
+    let _other_host_cleanup = TempHostCleanupGuard(other_host_id.clone());
+
+    let create_xhost = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": cross_host_id,
+            "name": "Other Host Sequence",
+            "hostId": other_host_id,
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "wait", "args": { "ms": 100 } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_xhost.status(), reqwest::StatusCode::CREATED);
+
+    let xhost_conflict = client
+        .post(format!("{base}/api/playbooks/{cross_host_id}/run"))
+        .json(&json!({ "sessionId": sid }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xhost_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let xhost_allowed = client
+        .post(format!("{base}/api/playbooks/{cross_host_id}/run"))
+        .json(&json!({ "sessionId": sid, "allowCrossHost": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xhost_allowed.status(), reqwest::StatusCode::OK);
+
+    // 5b5. 64 KiB body cap returns 413 Payload Too Large
+    let oversized_body = format!(
+        r#"{{"name":"Huge","kind":{{"type":"prompt","prompt":"{}"}}}}"#,
+        "A".repeat(70 * 1024)
+    );
+    let body_cap_resp = client
+        .post(format!("{base}/api/playbooks"))
+        .header("content-type", "application/json")
+        .body(oversized_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_cap_resp.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // 5c. Prompt playbook with secret param masks AgentRunState.goal on run response AND /api/health
+    let _ = AGENT_RUNNER.stop_run();
+    let run_prompt_resp = client
+        .post(format!("{base}/api/playbooks/{custom_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "secret_code": "MY-LIVE-SECRET-42" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_prompt_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let run_prompt_text = run_prompt_resp.text().await.unwrap();
+    assert!(
+        !run_prompt_text.contains("MY-LIVE-SECRET-42"),
+        "secret leaked in Prompt run response: {run_prompt_text}"
+    );
+    assert!(run_prompt_text.contains("Unlock with ••••"));
+
+    let health_text = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !health_text.contains("MY-LIVE-SECRET-42"),
+        "secret leaked in unauthenticated /api/health: {health_text}"
+    );
+    let _ = AGENT_RUNNER.stop_run();
+
+    // 5d. Empty POST body works cleanly for zero-param playbooks
+    let empty_run_resp = client
+        .post(format!("{base}/api/playbooks/builtin-inspect-desktop/run"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_run_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let _ = AGENT_RUNNER.stop_run();
+
+    // Built-in delete rejected with 400
+    let del_builtin = client
+        .delete(format!("{base}/api/playbooks/builtin-launch-app"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_builtin.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Update & delete custom playbook cleanly
+    let update_resp = client
+        .put(format!("{base}/api/playbooks/{custom_id}"))
+        .json(&json!({
+            "name": "REST Test Playbook Updated",
+            "params": [{ "name": "secret_code", "required": true, "secret": true }],
+            "kind": { "type": "prompt", "prompt": "Verify {{secret_code}}" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), reqwest::StatusCode::OK);
+    let updated_json: Value = update_resp.json().await.unwrap();
+    assert_eq!(updated_json["playbook"]["name"], "REST Test Playbook Updated");
+
+    let del_custom = client
+        .delete(format!("{base}/api/playbooks/{custom_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_custom.status(), reqwest::StatusCode::OK);
+    let del_json: Value = del_custom.json().await.unwrap();
+    assert_eq!(del_json["ok"], true);
+
+    SESSION_MANAGER.delete_session(&sid);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_m7_p3_multi_host_mcp_tools_and_resources_end_to_end() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::handle_mcp_json_rpc;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::CONFIG_STORE;
+
+    struct CleanupGuard {
+        hosts: Vec<String>,
+        sessions: Vec<String>,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            for sid in &self.sessions {
+                SESSION_MANAGER.delete_session(sid);
+            }
+            for hid in &self.hosts {
+                let _ = CONFIG_STORE.delete_host(hid);
+            }
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(None)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let mut cleanup = CleanupGuard {
+        hosts: Vec::new(),
+        sessions: Vec::new(),
+    };
+
+    // Create a saved host with a secret access token to verify zero secret leaks
+    let secret_token = "VXD-DEMO-TOPSECRET-TOKEN-999";
+    let secret_host_id = format!("m7-secret-host-{suffix}");
+    let create_host_resp = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "id": secret_host_id,
+            "name": format!("M7 Lab Host {suffix}"),
+            "protocol": "native",
+            "hostname": "192.0.2.77",
+            "port": 4685,
+            "password": secret_token
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_host_resp.status(), reqwest::StatusCode::CREATED);
+    cleanup.hosts.push(secret_host_id.clone());
+
+    // 1. initialize advertises resources.subscribe = true
+    let init = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(init["result"]["capabilities"]["resources"]["subscribe"], true);
+
+    // 2. desktop_list_hosts returns sanitized hosts (zero secrets!) & honors protocol filter
+    let list_hosts = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_hosts", "arguments": {} }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_hosts["result"]["isError"], false);
+    let hosts_raw = list_hosts["result"]["content"][0]["text"]
+        .as_str()
+        .expect("hosts JSON text");
+    assert!(
+        !hosts_raw.contains(secret_token),
+        "secret token leaked in desktop_list_hosts: {hosts_raw}"
+    );
+    let hosts_payload: Value = serde_json::from_str(hosts_raw).unwrap();
+    let hosts_arr = hosts_payload["hosts"].as_array().unwrap();
+    let secret_host_entry = hosts_arr
+        .iter()
+        .find(|h| h["id"] == secret_host_id)
+        .expect("saved host present");
+    assert_eq!(secret_host_entry["hasPassword"], true);
+    assert!(secret_host_entry.get("password").is_none());
+
+    let bad_proto = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_hosts", "arguments": { "protocol": "ssh" } }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_proto["result"]["isError"], true);
+
+    // 3. desktop_connect_host strictly allowlists parameters (rejecting SSRF, casing variants, typos, unknown hosts)
+    for bad_args in [
+        json!({ "hostname": "192.0.2.99", "port": 3389 }),
+        json!({ "hostId": "sandbox-win11", "Host": "192.0.2.99" }),
+        json!({ "hostId": "sandbox-win11", "password": "injected" }),
+        json!({ "hostId": "sandbox-win11", "host_id": "typo" }),
+        json!({ "hostId": "nonexistent-host-xyz" }),
+        json!({ "hostName": "No Such Saved Host" }),
+        json!({ "hostId": "sandbox-win11", "hostName": "Wrong Name Mismatch" }),
+        json!({}),
+    ] {
+        let rej = handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "desktop_connect_host", "arguments": bad_args }
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rej["result"]["isError"], true,
+            "expected desktop_connect_host to reject {bad_args}"
+        );
+    }
+
+    // 3b. Ambiguous hostName is rejected cleanly; case-insensitive unique hostName works
+    let dup_name = format!("M7 Dup Host {suffix}");
+    for idx in 1..=2 {
+        let dup_id = format!("m7-dup-{idx}-{suffix}");
+        let r = client
+            .post(format!("{base}/api/hosts"))
+            .json(&json!({
+                "id": dup_id,
+                "name": dup_name,
+                "protocol": "native",
+                "hostname": "192.0.2.78",
+                "port": 4685
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+        cleanup.hosts.push(dup_id);
+    }
+    let ambig = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "desktop_connect_host", "arguments": { "hostName": dup_name.to_lowercase() } }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ambig["result"]["isError"], true);
+    assert!(
+        ambig["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ambiguous")
+    );
+
+    // 4. Connect two concurrent Sandbox sessions, test reuseExisting, case-insensitive hostName, & activate=false
+    let sandbox_name_lower = CONFIG_STORE
+        .get_host("sandbox-win11")
+        .expect("sandbox host present")
+        .name
+        .to_lowercase();
+    let conn1 = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_connect_host",
+                "arguments": {
+                    "hostName": sandbox_name_lower,
+                    "reuseExisting": false,
+                    "activate": true,
+                    "waitMs": 2000
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn1["result"]["isError"], false, "conn1 failed: {conn1}");
+    let c1: Value = serde_json::from_str(conn1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sid1 = c1["sessionId"].as_str().unwrap().to_string();
+    cleanup.sessions.push(sid1.clone());
+    assert_eq!(c1["reused"], false);
+    assert_eq!(c1["ready"], true);
+    assert_eq!(c1["connected"], true);
+
+    // reuseExisting=true returns an existing live session for sandbox-win11
+    let conn_reuse = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_connect_host",
+                "arguments": { "hostId": "sandbox-win11", "reuseExisting": true }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let c_reuse: Value =
+        serde_json::from_str(conn_reuse["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(c_reuse["reused"], true);
+    assert_eq!(c_reuse["hostId"], "sandbox-win11");
+    assert_eq!(c_reuse["ready"], true);
+    assert!(
+        SESSION_MANAGER
+            .get_session(c_reuse["sessionId"].as_str().unwrap())
+            .is_some()
+    );
+
+    // Second concurrent session with activate=false keeps active session unchanged (isActive == false)
+    let conn2 = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_connect_host",
+                "arguments": {
+                    "hostId": "sandbox-win11",
+                    "reuseExisting": false,
+                    "activate": false,
+                    "waitMs": 2000
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let c2: Value = serde_json::from_str(conn2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sid2 = c2["sessionId"].as_str().unwrap().to_string();
+    cleanup.sessions.push(sid2.clone());
+    assert_ne!(sid1, sid2);
+    assert_eq!(c2["ready"], true);
+    assert_eq!(c2["isActive"], false);
+
+    // 4b. Failed initial connect to unreachable saved host returns isError=true, cleans up dead slot,
+    //     and preserves active_session_id.
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let dead_host_id = format!("m7-dead-host-{suffix}");
+    let r_dead = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "id": dead_host_id,
+            "name": format!("M7 Unreachable {suffix}"),
+            "protocol": "native",
+            "hostname": "127.0.0.1",
+            "port": closed_port,
+            "password": "VXD-DEMO-UNREACHABLE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_dead.status(), reqwest::StatusCode::CREATED);
+    cleanup.hosts.push(dead_host_id.clone());
+
+    SESSION_MANAGER.set_active_session(&sid1);
+    let dead_conn = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_connect_host",
+                "arguments": {
+                    "hostId": dead_host_id,
+                    "reuseExisting": false,
+                    "activate": true,
+                    "waitMs": 3000
+                }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dead_conn["result"]["isError"], true,
+        "unreachable saved host must return isError=true: {dead_conn}"
+    );
+    assert!(
+        SESSION_MANAGER
+            .list_sessions()
+            .into_iter()
+            .all(|s| s.host_id != dead_host_id),
+        "failed initial desktop_connect_host must remove dead session slot"
+    );
+    assert_ne!(
+        SESSION_MANAGER.get_active_session().map(|s| s.host.id.clone()),
+        Some(dead_host_id),
+        "failed initial desktop_connect_host must not hijack active_session_id"
+    );
+
+    // desktop_list_sessions sees both concurrent sessions
+    let list_sess = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "desktop_list_sessions", "arguments": { "hostId": "sandbox-win11" } }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let sess_payload: Value =
+        serde_json::from_str(list_sess["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sess_arr = sess_payload["sessions"].as_array().unwrap();
+    assert!(sess_arr.iter().any(|s| s["id"] == sid1));
+    assert!(sess_arr.iter().any(|s| s["id"] == sid2));
+
+    // Target explicit sessionId independently across both concurrent sessions
+    for (sid, clip) in [(&sid1, "MULTI-HOST-CLIP-ONE"), (&sid2, "MULTI-HOST-CLIP-TWO")] {
+        let clip_call = handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_clipboard",
+                    "arguments": { "sessionId": sid, "text": clip }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(clip_call["result"]["isError"], false);
+    }
+
+    // 5. MCP resources/list, resources/templates/list, and resources/read for all 6 URI patterns
+    let res_list = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "resources/list" }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let resources = res_list["result"]["resources"].as_array().unwrap();
+    for expected_uri in [
+        "versyxdesk://hosts".to_string(),
+        "versyxdesk://sessions".to_string(),
+        format!("versyxdesk://sessions/{sid1}/info"),
+        format!("versyxdesk://sessions/{sid1}/actions"),
+        format!("versyxdesk://sessions/{sid1}/screenshot"),
+        format!("versyxdesk://sessions/{sid1}/clipboard"),
+        format!("versyxdesk://sessions/{sid2}/clipboard"),
+    ] {
+        assert!(
+            resources.iter().any(|r| r["uri"] == expected_uri),
+            "resources/list missing {expected_uri}"
+        );
+    }
+
+    let tpl_list = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 11, "method": "resources/templates/list" }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let templates = tpl_list["result"]["resourceTemplates"].as_array().unwrap();
+    assert_eq!(templates.len(), 4);
+
+    // Read all 6 resource types
+    let read_hosts = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": { "uri": "versyxdesk://hosts" } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let hosts_res_text = read_hosts["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(!hosts_res_text.contains(secret_token));
+    assert!(hosts_res_text.contains(&secret_host_id));
+
+    let read_sessions = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": { "uri": "versyxdesk://sessions" } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let sess_res_text = read_sessions["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(sess_res_text.contains(&sid1) && sess_res_text.contains(&sid2));
+
+    let read_info = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": { "uri": format!("versyxdesk://sessions/{sid1}/info") } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let info_json: Value =
+        serde_json::from_str(read_info["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info_json["session"]["id"], sid1);
+    assert!(info_json["guardrails"].is_object());
+
+    let read_actions = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 15, "method": "resources/read", "params": { "uri": format!("versyxdesk://sessions/{sid1}/actions") } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let actions_json: Value =
+        serde_json::from_str(read_actions["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(actions_json["sessionId"], sid1);
+    assert!(!actions_json["recordedActions"].as_array().unwrap().is_empty());
+
+    let read_shot = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 16, "method": "resources/read", "params": { "uri": format!("versyxdesk://sessions/{sid1}/screenshot") } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_shot["result"]["contents"][0]["mimeType"], "image/png");
+    let png_b64 = read_shot["result"]["contents"][0]["blob"].as_str().unwrap();
+    let png_bytes = STANDARD.decode(png_b64).expect("valid base64 PNG blob");
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    let read_clip1 = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 17, "method": "resources/read", "params": { "uri": format!("versyxdesk://sessions/{sid1}/clipboard") } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_clip1["result"]["contents"][0]["text"], "MULTI-HOST-CLIP-ONE");
+
+    let read_clip2 = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 18, "method": "resources/read", "params": { "uri": format!("versyxdesk://sessions/{sid2}/clipboard") } }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_clip2["result"]["contents"][0]["text"], "MULTI-HOST-CLIP-TWO");
+
+    // 6. Invalid URI schemes, traversal, and unknown sessions return JSON-RPC -32002
+    for bad_uri in [
+        "file:///C:/Windows/win.ini",
+        "versyxdesk://sessions/../hosts",
+        "versyxdesk://sessions/no-such-session/info",
+        "versyxdesk://unknown",
+    ] {
+        let err = handle_mcp_json_rpc(
+            &json!({ "jsonrpc": "2.0", "id": 19, "method": "resources/read", "params": { "uri": bad_uri } }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            err["error"]["code"], -32002,
+            "expected -32002 for invalid/missing URI {bad_uri}: {err}"
+        );
+    }
+
+    drop(cleanup);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
+    use futures_util::StreamExt;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::sse::MCP_SSE_REGISTRY;
+    use versyxdesk_core::server::build_router;
+
+    struct SseTestCleanup {
+        desktop_sid: Option<String>,
+        mcp_sid: Option<String>,
+    }
+    impl Drop for SseTestCleanup {
+        fn drop(&mut self) {
+            if let Some(ref msid) = self.mcp_sid {
+                MCP_SSE_REGISTRY.remove_session(msid);
+            }
+            if let Some(ref dsid) = self.desktop_sid {
+                SESSION_MANAGER.delete_session(dsid);
+            }
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(None)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let sandbox = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .expect("sandbox session");
+    let sid = sandbox.id.clone();
+    let mut cleanup = SseTestCleanup {
+        desktop_sid: Some(sid.clone()),
+        mcp_sid: None,
+    };
+
+    // 1. Plain GET /mcp still returns JSON info with tools=20 and resources.subscribe=true
+    let info: Value = client
+        .get(format!("{base}/mcp"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["tools"], 20);
+    assert_eq!(info["resources"]["subscribe"], true);
+
+    // 2. GET /mcp SSE rejects missing Mcp-Session-Id (400), unknown ID (404), and cross-site Origin (403)
+    let missing_hdr = client
+        .get(format!("{base}/mcp"))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_hdr.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let unknown_hdr = client
+        .get(format!("{base}/mcp"))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", "mcp-does-not-exist")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_hdr.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let cross_origin_sse = client
+        .get(format!("{base}/mcp"))
+        .header("accept", "text/event-stream")
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_sse.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. POST /mcp initialize issues Mcp-Session-Id header AND CORS exposes mcp-session-id;
+    //    oversized batch (>32) with initialize is rejected with -32600 before allocating an SSE session.
+    let oversized_batch: Vec<Value> = (0..33)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "initialize" }))
+        .collect();
+    let bad_batch = client
+        .post(format!("{base}/mcp"))
+        .json(&oversized_batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_batch.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(bad_batch.headers().get("mcp-session-id").is_none());
+    let bad_batch_json: Value = bad_batch.json().await.unwrap();
+    assert_eq!(bad_batch_json["error"]["code"], -32600);
+
+    let init_resp = client
+        .post(format!("{base}/mcp"))
+        .header("origin", "http://localhost:5173")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+    let exposed = init_resp
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        exposed.contains("mcp-session-id"),
+        "CORS must expose mcp-session-id header (got: {exposed})"
+    );
+    let mcp_sid = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("Mcp-Session-Id header returned from initialize")
+        .to_string();
+    cleanup.mcp_sid = Some(mcp_sid.clone());
+
+    // 3b. resources/subscribe error paths: missing/invalid Mcp-Session-Id -> -32602, unknown session -> -32002
+    let sub_no_hdr: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "resources/subscribe",
+            "params": { "uri": "versyxdesk://hosts" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sub_no_hdr["error"]["code"], -32602);
+
+    let sub_bad_sess: Value = client
+        .post(format!("{base}/mcp"))
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "resources/subscribe",
+            "params": { "uri": "versyxdesk://sessions/no-such-sess/clipboard" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sub_bad_sess["error"]["code"], -32002);
+
+    // 4. Open GET /mcp SSE stream (verifying whitespace header falls back to ?mcpSessionId=)
+    let sse_resp = client
+        .get(format!("{base}/mcp?mcpSessionId={mcp_sid}"))
+        .header("accept", "application/json")
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", "   ")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let ctype = sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ctype.contains("text/event-stream"), "unexpected content-type: {ctype}");
+    let mut sse_stream = sse_resp.bytes_stream();
+
+    // 5. Subscribe to clipboard + versyxdesk://hosts + versyxdesk://sessions and verify live notifications
+    let clip_uri = format!("versyxdesk://sessions/{sid}/clipboard");
+    for (req_id, uri) in [
+        (2, clip_uri.as_str()),
+        (22, "versyxdesk://hosts"),
+        (23, "versyxdesk://sessions"),
+    ] {
+        let sub_resp: Value = client
+            .post(format!("{base}/mcp"))
+            .header("mcp-session-id", &mcp_sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "resources/subscribe",
+                "params": { "uri": uri }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sub_resp["result"], json!({}));
+    }
+
+    sandbox.set_clipboard("SSE-NOTIFICATION-VERIFY");
+
+    let chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .expect("timed out waiting for SSE notification")
+        .expect("SSE stream ended prematurely")
+        .expect("SSE chunk bytes");
+    let chunk_text = String::from_utf8_lossy(&chunk);
+    assert!(
+        chunk_text.contains("notifications/resources/updated") && chunk_text.contains(&clip_uri),
+        "expected resource updated SSE event, got: {chunk_text}"
+    );
+
+    // 6. Unsubscribe clipboard stops clipboard notifications; creating/deleting a session fires
+    //    both versyxdesk://hosts and versyxdesk://sessions notifications.
+    let unsub_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .header("mcp-session-id", &mcp_sid)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/unsubscribe",
+            "params": { "uri": clip_uri }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unsub_resp["result"], json!({}));
+
+    // Drain any pre-unsubscribe buffered echo (sandbox echoes client clipboard writes back async)
+    while tokio::time::timeout(Duration::from_millis(80), sse_stream.next())
+        .await
+        .is_ok()
+    {}
+
+    sandbox.set_clipboard("SSE-AFTER-UNSUB-SILENT");
+    let after_unsub = tokio::time::timeout(Duration::from_millis(250), sse_stream.next()).await;
+    if let Ok(Some(Ok(bytes))) = after_unsub {
+        let txt = String::from_utf8_lossy(&bytes);
+        assert!(
+            !txt.contains(&clip_uri),
+            "clipboard notification leaked after unsubscribe: {txt}"
+        );
+    }
+
+    let tmp_sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(640), Some(360))
+        .expect("tmp session");
+    let tmp_sid = tmp_sess.id.clone();
+    SESSION_MANAGER.delete_session(&tmp_sid);
+
+    let mut saw_hosts = false;
+    let mut saw_sessions = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_hosts && saw_sessions) && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(bytes))) =
+            tokio::time::timeout(Duration::from_millis(500), sse_stream.next()).await
+        {
+            let txt = String::from_utf8_lossy(&bytes);
+            if txt.contains("versyxdesk://hosts") {
+                saw_hosts = true;
+            }
+            if txt.contains("versyxdesk://sessions") {
+                saw_sessions = true;
+            }
+        }
+    }
+    assert!(saw_hosts, "expected versyxdesk://hosts SSE update on session change");
+    assert!(saw_sessions, "expected versyxdesk://sessions SSE update on session change");
+
+    // 7. DELETE /mcp tears down the MCP session and closes the SSE stream cleanly
+    let del_resp = client
+        .delete(format!("{base}/mcp"))
+        .header("mcp-session-id", &mcp_sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // Stream should terminate cleanly right after DELETE /mcp
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = sse_stream.next().await {
+            if item.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "SSE stream must close promptly after DELETE /mcp");
+
+    // Reconnecting after DELETE /mcp returns 404 Not Found
+    let after_del = client
+        .get(format!("{base}/mcp"))
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &mcp_sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_del.status(), reqwest::StatusCode::NOT_FOUND);
+
+    drop(cleanup);
+    server_task.abort();
 }

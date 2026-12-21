@@ -78,15 +78,15 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 7. AI Co-Pilot Visual Trust, Workflows & Multi-Host MCP *(Planned)*
+## 7. AI Co-Pilot Visual Trust, Workflows & Multi-Host MCP *(Completed — v0.1.15)*
 
-- `[ ]` **Ghost Action Preview Before Approval (Co-Pilot & MCP Gate)**
+- `[x]` **Ghost Action Preview Before Approval (Co-Pilot & MCP Gate)** *(v0.1.15)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Render the exact pending click reticle, drag vector arrow, or text preview directly onto the live remote viewport while an agent step or MCP call is `AwaitingApproval`, making approval a half-second visual glance.
-- `[ ]` **Playbooks, Reusable Agent Workflows & Prompt Library**
+- `[x]` **Playbooks, Reusable Agent Workflows & Prompt Library** *(v0.1.15)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Save parameterized multi-step AI prompts or deterministic action sequences per host or globally, launchable in one click from the Agent tab and exposed as MCP prompts.
-- `[ ]` **Multi-Host MCP Orchestration & MCP Resources**
+- `[x]` **Multi-Host MCP Orchestration & MCP Resources** *(v0.1.15)*
   - **Target crates:** `versyxdesk-core`
   - **Scope:** Add `desktop_list_sessions`, `desktop_list_hosts`, and `desktop_connect_host` MCP tools plus MCP resource subscriptions for session metadata, action logs, and live snapshots so external orchestrators can coordinate across multiple Windows PCs.
 
@@ -109,7 +109,21 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 9. Advanced Display, Privacy & Media Codec *(Planned)*
+## 9. Windows Installer, Code Signing & Distribution *(Planned)*
+
+- `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
+  - **Scope:** Ship an Inno Setup installer (`VersyxDesk-Setup.exe`) alongside the standalone portable EXEs that installs selected components (**Client**, **Host**, optional **Headless Server**) into a unified `C:\Program Files\VersyxDesk\` directory, includes an optional *"Install Host as Windows SYSTEM Service"* setup toggle (`--install-service`), creates Start Menu/Desktop shortcuts, registers the `versyxdesk://` pairing URI protocol handler (wired into `versyxdesk-app` to open pairing directly), supports silent `/VERYSILENT` enterprise deployment, and provides clean Windows *Installed apps* / Add-Remove Programs uninstallation (stopping/removing `VersyxDeskHost`, firewall rules, shortcuts, and URI registration with an option to preserve config data).
+- `[ ]` **Installer-Aware Self-Updates (`Program Files`) & Host Version Sync**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`
+  - **Scope:** Extend `updater.rs` and the Client update modal so `VersyxDesk.exe` installations inside `C:\Program Files\VersyxDesk\` download and SHA-256-verify `VersyxDesk-Setup.exe` from GitHub Releases and perform a single-UAC `/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` in-place upgrade (preserving selected components and keeping Add/Remove Programs `DisplayVersion` in sync), while standalone portable EXEs retain zero-UAC in-place binary swaps and Host `SYSTEM` service / 1-click remote updates keep using `--update-service` (syncing the uninstall registry `DisplayVersion` when installed via Setup).
+- `[ ]` **Authenticode Code Signing & WinGet Package Publishing**
+  - **Target crates:** `.github/workflows/`
+  - **Scope:** Sign `VersyxDesk.exe`, `VersyxDesk-Host.exe`, `VersyxDesk-Server.exe`, and `VersyxDesk-Setup.exe` in `.github/workflows/release.yml` with Authenticode + RFC 3161 timestamping (building SmartScreen reputation and displaying the verified Versyx Digital publisher on UAC prompts), and automate WinGet manifest updates for `winget install` distribution.
+
+---
+
+## 10. Advanced Display, Privacy & Media Codec *(Planned)*
 
 - `[ ]` **Dynamic Display Resolution Matching & Headless Virtual Display Support**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
@@ -126,7 +140,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 10. Cross-Platform Reach *(Planned)*
+## 11. Cross-Platform Reach *(Planned)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

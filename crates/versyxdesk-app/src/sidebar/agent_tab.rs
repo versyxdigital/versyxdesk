@@ -1,40 +1,22 @@
 use crate::assets::VersyxIcon;
 use crate::markdown::{MarkdownVariant, render_copy_response_button, render_markdown};
-use crate::state::VersyxDeskWorkbench;
+use crate::state::{PlaybookEditorKind, PlaybookScopeFilter, VersyxDeskWorkbench};
 use crate::theme::{self, SidebarTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
 use versyxdesk_core::types::{
     AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode, DesktopAction,
-    McpActivityStatus, McpApprovalMode, ProviderId, SessionInfo,
+    McpActivityStatus, McpApprovalMode, Playbook, PlaybookKind, ProviderId, SessionInfo,
 };
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
-
-const QUICK_RECIPES: [(&str, &str); 4] = [
-    (
-        "Open Notepad & write note",
-        "Open Notepad via Win+R, type a quick status note with today's date, and verify it appears cleanly.",
-    ),
-    (
-        "Check system info in PowerShell",
-        "Open PowerShell, inspect the current environment and system info, and summarise what you see.",
-    ),
-    (
-        "Launch Calculator & compute",
-        "Open Windows Calculator and compute 1337 * 42, then report the exact result displayed.",
-    ),
-    (
-        "Inspect current desktop state",
-        "Take a screenshot of the current Windows desktop and describe every open window and taskbar item.",
-    ),
-];
 
 fn stable_hash_id(s: &str) -> usize {
     let mut h = DefaultHasher::new();
@@ -272,11 +254,15 @@ pub fn render_agent_tab(
                 .flex()
                 .flex_col()
                 .overflow_hidden()
+                .relative()
                 .child(
                     div()
                         .id("agent-feed-scroll")
                         .size_full()
-                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&wb.agent_feed_scroll)
                         .child(
                             div()
                                 .w_full()
@@ -603,141 +589,21 @@ pub fn render_agent_tab(
                                             ),
                                     )
                                 })
-                                // Empty State: Agent Ready + 4 Quick Windows Recipes
-                                .when(all_runs.is_empty(), |col| {
-                                    col.child(
-                                        div()
-                                            .rounded(px(theme::RADIUS_MD))
-                                            .bg(theme::bg_card())
-                                            .border_1()
-                                            .border_color(theme::border_hairline())
-                                            .p(px(12.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(10.))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .size(px(28.))
-                                                            .rounded(px(theme::RADIUS_SM))
-                                                            .bg(theme::bg_pill())
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(
-                                                                Icon::new(IconName::Bot)
-                                                                    .size(px(14.))
-                                                                    .text_color(theme::text_primary()),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(theme::TEXT_BASE))
-                                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                                    .text_color(theme::text_white())
-                                                                    .child("Agent Ready"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(theme::TEXT_XS))
-                                                                    .text_color(theme::text_muted())
-                                                                    .child(if has_session {
-                                                                        "Select a recipe or describe a task below."
-                                                                    } else if wb.is_sandbox_enabled() {
-                                                                        "Connect to Sandbox or a Windows target first."
-                                                                    } else {
-                                                                        "Connect to a Windows target first."
-                                                                    }),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(6.))
-                                                    .children(
-                                                        QUICK_RECIPES.into_iter().enumerate().map(
-                                                            |(ix, (title, prompt))| {
-                                                                div()
-                                                                    .id(("ag-recipe", ix))
-                                                                    .px(px(10.))
-                                                                    .py(px(7.))
-                                                                    .rounded(px(theme::RADIUS_SM))
-                                                                    .bg(theme::bg_input())
-                                                                    .cursor_pointer()
-                                                                    .hover(|s| {
-                                                                        s.bg(theme::bg_card_hover())
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            if this.active_session.is_some() {
-                                                                                this.start_agent_run_with_goal(
-                                                                                    prompt.to_string(),
-                                                                                    this.agent_autonomy_mode,
-                                                                                    None,
-                                                                                    cx,
-                                                                                );
-                                                                            } else {
-                                                                                this.agent_goal_input.update(
-                                                                                    cx,
-                                                                                    |st, cx| {
-                                                                                        st.set_value(
-                                                                                            prompt.to_string(),
-                                                                                            window,
-                                                                                            cx,
-                                                                                        )
-                                                                                    },
-                                                                                );
-                                                                                this.show_toast(
-                                                                                    if this.is_sandbox_enabled() {
-                                                                                        "Launch Sandbox or connect a PC first"
-                                                                                    } else {
-                                                                                        "Connect to a Windows target first"
-                                                                                    },
-                                                                                    "warning",
-                                                                                    cx,
-                                                                                );
-                                                                            }
-                                                                        },
-                                                                    ))
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(px(theme::TEXT_SM))
-                                                                            .font_weight(
-                                                                                gpui::FontWeight::MEDIUM,
-                                                                            )
-                                                                            .text_color(
-                                                                                theme::text_primary(),
-                                                                            )
-                                                                            .child(title),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(px(theme::TEXT_XS))
-                                                                            .text_color(theme::text_dim())
-                                                                            .child(prompt),
-                                                                    )
-                                                            },
-                                                        ),
-                                                    ),
-                                            ),
-                                    )
-                                })
+                                // Playbooks, Reusable Workflows & Prompt Library (always reachable; expanded when empty)
+                                .child(render_playbooks_section(
+                                    wb,
+                                    active_info,
+                                    all_runs.is_empty(),
+                                    window,
+                                    cx,
+                                ))
                                 // Run History Cards (keyed by stable run_id hash, not shifting list index!)
                                 .children(all_runs.into_iter().map(|run| {
                                     render_run_card(wb, run, cx)
                                 })),
                         ),
-                ),
+                )
+                .vertical_scrollbar(&wb.agent_feed_scroll),
         )
         // ---------------- BOTTOM FIXED COMPOSER ----------------
         .child(
@@ -940,76 +806,123 @@ pub fn render_agent_tab(
                                     "No active session"
                                 }),
                         )
-                        .child(if is_running {
+                        .child(
                             div()
-                                .id("ag-stop-btn")
                                 .flex_none()
-                                .h(px(30.))
-                                .px(px(12.))
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(theme::rose_bg())
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::rose_200())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgba(0xef444438)).text_color(theme::text_white()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    AGENT_RUNNER.stop_run();
-                                    this.refresh_all_snapshots(cx);
-                                }))
-                                .child("■  Stop Agent")
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id("ag-run-btn")
-                                .flex_none()
-                                .h(px(30.))
-                                .px(px(12.))
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(if has_session {
-                                    theme::btn_primary_bg()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("ag-save-playbook-btn")
+                                        .flex_none()
+                                        .h(px(30.))
+                                        .px(px(8.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::bg_pill())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.))
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_secondary())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Save current prompt as reusable Playbook")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let draft =
+                                                this.agent_goal_input.read(cx).value().to_string();
+                                            this.open_new_playbook_editor(
+                                                (!draft.trim().is_empty()).then_some(draft),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(11.)))
+                                        .child("Playbook"),
+                                )
+                                .child(if is_running {
+                                    div()
+                                        .id("ag-stop-btn")
+                                        .flex_none()
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::rose_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::rose_200())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xef444438)).text_color(theme::text_white())
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            AGENT_RUNNER.stop_run();
+                                            this.refresh_all_snapshots(cx);
+                                        }))
+                                        .child("■  Stop Agent")
+                                        .into_any_element()
                                 } else {
-                                    theme::bg_pill()
-                                })
-                                .border_1()
-                                .border_color(if has_session {
-                                    theme::btn_primary_border()
-                                } else {
-                                    theme::border_subtle()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(theme::TEXT_XS))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(if has_session {
-                                    theme::text_white()
-                                } else {
-                                    theme::text_dim()
-                                })
-                                .when(has_session, |b| {
-                                    b.cursor_pointer().hover(|s| {
-                                        s.bg(theme::btn_primary_hover())
-                                            .border_color(theme::btn_primary_border_hover())
-                                    })
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.active_session.is_none() {
-                                        this.show_toast(
-                                            "Connect to a Windows target first",
-                                            "warning",
-                                            cx,
-                                        );
-                                        return;
-                                    }
-                                    this.start_agent_run(window, cx);
-                                }))
-                                .child("▶  Run Agent")
-                                .into_any_element()
-                        }),
+                                    div()
+                                        .id("ag-run-btn")
+                                        .flex_none()
+                                        .h(px(30.))
+                                        .px(px(12.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if has_session {
+                                            theme::btn_primary_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .border_1()
+                                        .border_color(if has_session {
+                                            theme::btn_primary_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if has_session {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .when(has_session, |b| {
+                                            b.cursor_pointer().hover(|s| {
+                                                s.bg(theme::btn_primary_hover())
+                                                    .border_color(theme::btn_primary_border_hover())
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.active_session.is_none() {
+                                                this.show_toast(
+                                                    "Connect to a Windows target first",
+                                                    "warning",
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            this.start_agent_run(window, cx);
+                                        }))
+                                        .child("▶  Run Agent")
+                                        .into_any_element()
+                                }),
+                        ),
                 ),
         )
 }
@@ -1233,15 +1146,62 @@ fn render_run_card(
                         .child(
                             div()
                                 .flex_none()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(theme::RADIUS_XS))
-                                .bg(status_bg)
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(theme::TEXT_2XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(status_col)
-                                .child(status_txt),
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child({
+                                    let run_goal_save = run.goal.clone();
+                                    div()
+                                        .id(("run-save-pb", run_key))
+                                        .size(px(20.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(theme::bg_pill())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme::text_dim())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Save prompt as Playbook")
+                                                .build(window, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let title: String = run_goal_save
+                                                .chars()
+                                                .take(40)
+                                                .collect::<String>()
+                                                .trim()
+                                                .to_string();
+                                            this.open_new_playbook_editor(
+                                                Some(run_goal_save.clone()),
+                                                (!title.is_empty()).then_some(title),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(10.)))
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(status_bg)
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(status_col)
+                                        .child(status_txt),
+                                ),
                         ),
                 )
                 .child(
@@ -1820,6 +1780,1088 @@ fn is_inspect_ui_step(step: &AgentStepRecord) -> bool {
     matches!(step.action, Some(DesktopAction::InspectUi { .. }))
 }
 
+fn filter_visible_playbooks<'a>(
+    playbooks: &'a [Playbook],
+    scope: PlaybookScopeFilter,
+    active_host_id: Option<&str>,
+) -> Vec<&'a Playbook> {
+    playbooks
+        .iter()
+        .filter(|pb| match scope {
+            PlaybookScopeFilter::All => true,
+            PlaybookScopeFilter::ThisHost => match (active_host_id, pb.host_id.as_deref()) {
+                (Some(hid), Some(pb_hid)) => pb_hid == hid,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            },
+        })
+        .collect()
+}
+
+fn render_playbooks_section(
+    wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
+    runs_empty: bool,
+    window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let active_host_id = active_info.map(|i| i.host_id.as_str());
+    let saved_active_host_id = wb.active_saved_host_id();
+    let visible = filter_visible_playbooks(&wb.playbooks, wb.playbooks_scope, active_host_id);
+    let visible_count = visible.len();
+
+    let force_open = wb.playbook_editor_open || wb.playbook_runner.is_some();
+    let collapsed = if force_open {
+        false
+    } else {
+        wb.playbooks_collapsed.unwrap_or(!runs_empty)
+    };
+    let next_collapsed = !collapsed;
+    let has_session = active_info.is_some();
+
+    let scope_pill = |id: &'static str,
+                      label: &'static str,
+                      target: PlaybookScopeFilter,
+                      current: PlaybookScopeFilter,
+                      cx: &mut Context<VersyxDeskWorkbench>| {
+        let active = current == target;
+        div()
+            .id(id)
+            .px(px(6.))
+            .py(px(1.5))
+            .rounded(px(theme::RADIUS_XS))
+            .bg(if active {
+                theme::bg_selected()
+            } else {
+                rgba(0x00000000).into()
+            })
+            .text_size(px(10.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(if active {
+                theme::text_white()
+            } else {
+                theme::text_dim()
+            })
+            .cursor_pointer()
+            .hover(|s| {
+                if active {
+                    s
+                } else {
+                    s.bg(theme::bg_hover()).text_color(theme::text_primary())
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.playbooks_scope = target;
+                if let Some(runner) = this.playbook_runner.as_ref() {
+                    let cur_host_id = this.active_session.as_ref().map(|s| s.host.id.as_str());
+                    let runner_visible = this
+                        .playbooks
+                        .iter()
+                        .find(|p| p.id == runner.playbook_id)
+                        .is_some_and(|pb| match target {
+                            PlaybookScopeFilter::All => true,
+                            PlaybookScopeFilter::ThisHost => {
+                                match (pb.host_id.as_deref(), cur_host_id) {
+                                    (None, _) => true,
+                                    (Some(hid), Some(cur)) => hid == cur,
+                                    (Some(_), None) => false,
+                                }
+                            }
+                        });
+                    if !runner_visible {
+                        this.playbook_runner = None;
+                    }
+                }
+                cx.notify();
+            }))
+            .child(label)
+    };
+
+    div()
+        .rounded(px(theme::RADIUS_MD))
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_hairline())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        // Header bar
+        .child(
+            div()
+                .id("pb-section-hdr")
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .when(!force_open, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_white_03()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.playbooks_collapsed = Some(next_collapsed);
+                            cx.notify();
+                        }))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(px(12.))
+                            .text_color(theme::text_dim())
+                            .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .child("PLAYBOOKS"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(0.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_pill())
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child(format!("{visible_count}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(scope_pill(
+                            "pb-scope-host",
+                            "Host",
+                            PlaybookScopeFilter::ThisHost,
+                            wb.playbooks_scope,
+                            cx,
+                        ))
+                        .child(scope_pill(
+                            "pb-scope-all",
+                            "All",
+                            PlaybookScopeFilter::All,
+                            wb.playbooks_scope,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("pb-new-btn")
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_pill())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_new_playbook_editor(None, None, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Plus).size(px(10.)))
+                                .child("New"),
+                        ),
+                ),
+        )
+        .when(!collapsed, |panel| {
+            panel.child(
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    // Contextual empty-state hint when no runs have been started yet
+                    .when(runs_empty && !wb.playbook_editor_open, |col| {
+                        col.child(
+                            div()
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_muted())
+                                .child(if has_session {
+                                    "Launch a playbook below, save your own workflows, or describe a task in the composer."
+                                } else if wb.is_sandbox_enabled() {
+                                    "Connect to Sandbox or a Windows target to run playbooks."
+                                } else {
+                                    "Connect to a Windows target to run playbooks."
+                                }),
+                        )
+                    })
+                    // Inline Playbook Editor
+                    .when(wb.playbook_editor_open, |col| {
+                        col.child(render_playbook_editor_card(
+                            wb,
+                            saved_active_host_id.clone(),
+                            window,
+                            cx,
+                        ))
+                    })
+                    // Playbook rows
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .children(visible.into_iter().map(|pb| {
+                                render_playbook_row(wb, pb, has_session, cx)
+                            })),
+                    ),
+            )
+        })
+}
+
+fn render_playbook_editor_card(
+    wb: &VersyxDeskWorkbench,
+    saved_active_host_id: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let is_editing = wb.playbook_editor_id.is_some();
+    let is_seq = wb.playbook_editor_kind == PlaybookEditorKind::ActionSequence;
+    let is_global = wb.playbook_editor_host_id.is_none();
+    let is_active_host = saved_active_host_id
+        .as_deref()
+        .is_some_and(|hid| wb.playbook_editor_host_id.as_deref() == Some(hid));
+    let other_host_label: Option<String> = wb
+        .playbook_editor_host_id
+        .as_deref()
+        .filter(|hid| saved_active_host_id.as_deref() != Some(*hid))
+        .map(|hid| {
+            wb.hosts
+                .iter()
+                .find(|h| h.id == hid)
+                .map(|h| h.name.clone())
+                .unwrap_or_else(|| hid.to_string())
+        });
+    let has_saved_active_host = saved_active_host_id.is_some();
+    let pause_before_submit = wb.playbook_editor_pause_before_submit;
+
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_strong())
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_white())
+                        .child(if is_editing {
+                            "EDIT PLAYBOOK"
+                        } else {
+                            "NEW PLAYBOOK"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("pb-ed-close")
+                        .size(px(20.))
+                        .rounded(px(theme::RADIUS_XS))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_playbook_editor(cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.))),
+                ),
+        )
+        // Kind + Scope toggles
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .id("pb-ed-kind-prompt")
+                                .px(px(7.))
+                                .py(px(2.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if !is_seq {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if !is_seq {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_playbook_editor_kind(
+                                        PlaybookEditorKind::Prompt,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("AI Prompt"),
+                        )
+                        .child(
+                            div()
+                                .id("pb-ed-kind-seq")
+                                .px(px(7.))
+                                .py(px(2.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if is_seq {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .text_size(px(theme::TEXT_2XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_seq {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_playbook_editor_kind(
+                                        PlaybookEditorKind::ActionSequence,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("Action Sequence"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .id("pb-ed-scope-global")
+                                .px(px(6.))
+                                .py(px(2.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if is_global {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .text_size(px(10.))
+                                .text_color(if is_global {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.playbook_editor_host_id = None;
+                                    cx.notify();
+                                }))
+                                .child("Global"),
+                        )
+                        .child({
+                            let target_hid = saved_active_host_id.clone();
+                            div()
+                                .id("pb-ed-scope-host")
+                                .px(px(6.))
+                                .py(px(2.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if is_active_host {
+                                    theme::bg_selected()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .text_size(px(10.))
+                                .text_color(if !has_saved_active_host {
+                                    theme::text_dim()
+                                } else if is_active_host {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .when(has_saved_active_host, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        this.playbook_editor_host_id = target_hid.clone();
+                                        cx.notify();
+                                    }))
+                                })
+                                .child("This Host")
+                        })
+                        .when_some(other_host_label, |row, lbl| {
+                            row.child(
+                                div()
+                                    .max_w(px(130.))
+                                    .truncate()
+                                    .px(px(6.))
+                                    .py(px(2.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_selected())
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_white())
+                                    .child(format!("Host: {lbl}")),
+                            )
+                        }),
+                ),
+        )
+        .child(theme::styled_input(&wb.playbook_editor_inputs.name))
+        .child(theme::styled_input(&wb.playbook_editor_inputs.description))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.))
+                        .text_color(theme::text_dim())
+                        .child(if is_seq {
+                            "STEPS JSON ARRAY (supports {{param}})"
+                        } else {
+                            "PROMPT TEMPLATE (use {{param}} for variables)"
+                        }),
+                )
+                .when(is_seq, |row| {
+                    row.child(
+                        div()
+                            .id("pb-ed-pause-submit")
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(if pause_before_submit {
+                                theme::amber_bg()
+                            } else {
+                                theme::bg_input()
+                            })
+                            .text_size(px(10.))
+                            .text_color(if pause_before_submit {
+                                theme::amber_200()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.playbook_editor_pause_before_submit =
+                                    !this.playbook_editor_pause_before_submit;
+                                cx.notify();
+                            }))
+                            .child(if pause_before_submit {
+                                "Pause before Enter: On"
+                            } else {
+                                "Pause before Enter: Off"
+                            }),
+                    )
+                }),
+        )
+        .child(theme::styled_textarea(
+            &wb.playbook_editor_inputs.body,
+            92.,
+            window,
+            cx,
+        ))
+        // Auto-detected {{param}} rows
+        .when(!wb.playbook_editor_params.is_empty(), |col| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(10.))
+                            .text_color(theme::text_dim())
+                            .child("DETECTED PARAMETERS"),
+                    )
+                    .children(wb.playbook_editor_params.iter().enumerate().map(|(ix, p)| {
+                        let req = p.required;
+                        let sec = p.secret;
+                        div()
+                            .w_full()
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .p(px(6.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_primary())
+                                            .child(format!("{{{{{}}}}}", p.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(("pb-p-req", ix))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if req {
+                                                        theme::bg_selected()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .text_color(if req {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(d) =
+                                                            this.playbook_editor_params.get_mut(ix)
+                                                        {
+                                                            d.required = !d.required;
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(if req { "Required" } else { "Optional" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("pb-p-sec", ix))
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(if sec {
+                                                        theme::amber_bg()
+                                                    } else {
+                                                        theme::bg_input()
+                                                    })
+                                                    .text_size(px(10.))
+                                                    .text_color(if sec {
+                                                        theme::amber_200()
+                                                    } else {
+                                                        theme::text_dim()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if let Some(d) =
+                                                            this.playbook_editor_params.get_mut(ix)
+                                                        {
+                                                            d.secret = !d.secret;
+                                                            if d.secret {
+                                                                d.default_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            String::new(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(if sec { "Secret" } else { "Plain" }),
+                                            ),
+                                    ),
+                            )
+                            .when(!sec, |pcard| {
+                                pcard.child(theme::styled_compact_input(&p.default_input))
+                            })
+                    })),
+            )
+        })
+        // Footer buttons
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("pb-ed-cancel")
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::bg_pill())
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_playbook_editor(cx);
+                        }))
+                        .child("Cancel"),
+                )
+                .child(
+                    div()
+                        .id("pb-ed-save")
+                        .px(px(12.))
+                        .py(px(4.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::btn_primary_bg())
+                        .border_1()
+                        .border_color(theme::btn_primary_border())
+                        .text_size(px(theme::TEXT_XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text_white())
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(theme::btn_primary_hover())
+                                .border_color(theme::btn_primary_border_hover())
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_playbook_editor(window, cx);
+                        }))
+                        .child(if is_editing {
+                            "Save Changes"
+                        } else {
+                            "Save Playbook"
+                        }),
+                ),
+        )
+}
+
+fn render_playbook_row(
+    wb: &VersyxDeskWorkbench,
+    pb: &Playbook,
+    has_session: bool,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let pb_key = stable_hash_id(&pb.id);
+    let pb_for_run = pb.clone();
+    let pb_for_dup = pb.clone();
+    let pb_for_edit = pb.clone();
+    let pb_id_del = pb.id.clone();
+
+    let (kind_label, kind_is_seq) = match &pb.kind {
+        PlaybookKind::Prompt { .. } => ("PROMPT".to_string(), false),
+        PlaybookKind::ActionSequence { steps, .. } => (format!("SEQ · {}", steps.len()), true),
+    };
+    let scope_label = if pb.builtin {
+        "STARTER"
+    } else if pb.host_id.is_some() {
+        "HOST"
+    } else {
+        "GLOBAL"
+    };
+    let subtitle = pb.description.clone().unwrap_or_else(|| match &pb.kind {
+        PlaybookKind::Prompt { prompt, .. } => prompt.clone(),
+        PlaybookKind::ActionSequence { steps, .. } => {
+            format!("{} deterministic desktop action step(s)", steps.len())
+        }
+    });
+    let confirm_delete = wb
+        .pending_delete_playbook
+        .as_ref()
+        .is_some_and(|(id, _)| id == &pb.id);
+    let runner_active = wb
+        .playbook_runner
+        .as_ref()
+        .filter(|r| r.playbook_id == pb.id);
+
+    let has_params = !pb.params.is_empty();
+    let run_label = if kind_is_seq && wb.playbook_sequence_running {
+        "Running…"
+    } else if has_params {
+        "Fill & Run"
+    } else {
+        "Run"
+    };
+
+    div()
+        .w_full()
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::bg_input())
+        .border_1()
+        .border_color(if runner_active.is_some() {
+            theme::border_strong()
+        } else {
+            theme::border_subtle()
+        })
+        .p(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_SM))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child(pb.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(4.))
+                                        .py(px(0.5))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(if kind_is_seq {
+                                            theme::amber_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .text_color(if kind_is_seq {
+                                            theme::amber_200()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(kind_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .text_color(theme::text_dim())
+                                        .child(scope_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(theme::TEXT_XS))
+                                .text_color(theme::text_dim())
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .id(("pb-run", pb_key))
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if has_session {
+                                    theme::btn_primary_bg()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if has_session {
+                                    theme::btn_primary_border()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if has_session {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::btn_primary_hover())
+                                        .text_color(theme::text_white())
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.trigger_playbook(&pb_for_run, window, cx);
+                                }))
+                                .child(run_label),
+                        )
+                        .child(
+                            div()
+                                .id(("pb-dup", pb_key))
+                                .size(px(22.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::text_dim())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                })
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Duplicate & customize playbook").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_edit_playbook_editor(&pb_for_dup, true, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Copy).size(px(11.))),
+                        )
+                        .when(!pb.builtin, |actions| {
+                            actions
+                                .child(
+                                    div()
+                                        .id(("pb-edit", pb_key))
+                                        .size(px(22.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme::text_dim())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::bg_pill_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Edit playbook").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_edit_playbook_editor(
+                                                &pb_for_edit,
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Settings2).size(px(11.))),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pb-del", pb_key))
+                                        .px(px(if confirm_delete { 5. } else { 4. }))
+                                        .h(px(22.))
+                                        .rounded(px(theme::RADIUS_XS))
+                                        .bg(if confirm_delete {
+                                            theme::rose_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.))
+                                        .text_color(if confirm_delete {
+                                            theme::rose_200()
+                                        } else {
+                                            theme::text_dim()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::rose_bg()).text_color(theme::rose_200())
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.request_or_confirm_delete_playbook(
+                                                pb_id_del.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if confirm_delete {
+                                            "Delete?".into_any_element()
+                                        } else {
+                                            Icon::new(IconName::Close)
+                                                .size(px(10.5))
+                                                .into_any_element()
+                                        }),
+                                )
+                        }),
+                ),
+        )
+        // Parameter pill summary
+        .when(has_params && runner_active.is_none(), |card| {
+            card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(pb.params.iter().map(|p| {
+                        let suffix = if p.secret {
+                            " •"
+                        } else if p.required {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(10.))
+                            .text_color(theme::text_muted())
+                            .child(format!("{{{{{}}}}}{suffix}", p.name))
+                    })),
+            )
+        })
+        // Inline Parameter Runner Form
+        .when_some(runner_active, |card, runner| {
+            card.child(
+                div()
+                    .w_full()
+                    .mt(px(2.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(runner.fields.iter().map(|(param, input_ent)| {
+                        let lbl = param.label.as_deref().unwrap_or(&param.name);
+                        let req_star = if param.required { " *" } else { "" };
+                        let input_el = if param.secret {
+                            theme::styled_secret_input(input_ent)
+                        } else {
+                            theme::styled_input(input_ent)
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("{lbl}{req_star}")),
+                            )
+                            .child(input_el)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id(("pb-run-cancel", pb_key))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover()).text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.playbook_runner = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id(("pb-run-submit", pb_key))
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::signal_live_bg())
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::signal_live_text())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0x22c55e33)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_playbook_runner(cx);
+                                    }))
+                                    .child("▶ Run Playbook"),
+                            ),
+                    ),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1907,5 +2949,51 @@ mod tests {
             ocr_fallback: None,
         });
         assert!(is_inspect_ui_step(&step));
+    }
+
+    #[test]
+    fn filters_playbooks_by_host_and_all_scopes() {
+        let mk_pb = |id: &str, host_id: Option<&str>| Playbook {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            host_id: host_id.map(str::to_string),
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "hi".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+            builtin: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let list = vec![
+            mk_pb("pb-host-a", Some("host-a")),
+            mk_pb("pb-host-b", Some("host-b")),
+            mk_pb("pb-global", None),
+        ];
+
+        let host_a: Vec<&str> =
+            filter_visible_playbooks(&list, PlaybookScopeFilter::ThisHost, Some("host-a"))
+                .into_iter()
+                .map(|p| p.id.as_str())
+                .collect();
+        assert_eq!(host_a, vec!["pb-host-a", "pb-global"]);
+
+        let disconnected: Vec<&str> =
+            filter_visible_playbooks(&list, PlaybookScopeFilter::ThisHost, None)
+                .into_iter()
+                .map(|p| p.id.as_str())
+                .collect();
+        assert_eq!(disconnected, vec!["pb-global"]);
+
+        let all: Vec<&str> =
+            filter_visible_playbooks(&list, PlaybookScopeFilter::All, Some("host-a"))
+                .into_iter()
+                .map(|p| p.id.as_str())
+                .collect();
+        assert_eq!(all, vec!["pb-host-a", "pb-host-b", "pb-global"]);
     }
 }

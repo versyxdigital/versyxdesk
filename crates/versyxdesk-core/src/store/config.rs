@@ -1,9 +1,13 @@
 use crate::desktop::guardrails::{default_host_guardrails, normalize_hotkey_signature};
+use crate::playbooks::{
+    MAX_PLAYBOOKS, UpsertPlaybookInput, builtin_playbooks, is_builtin_playbook_id,
+    is_valid_playbook_id, sanitize_and_validate_loaded_playbook, validate_and_normalize_playbook,
+};
 use crate::types::{
     AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, HarnessMode,
     HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
     LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
-    OpenAISubMode, OpenAISubProviderConfig, ProviderId, ProvidersConfig, RdpSecurity,
+    OpenAISubMode, OpenAISubProviderConfig, Playbook, ProviderId, ProvidersConfig, RdpSecurity,
     ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
     SanitizedProvidersConfig, SavedRegion, UiPreferences, UpdatePreferences,
 };
@@ -608,6 +612,7 @@ fn default_config() -> AppConfig {
         },
         updates: UpdatePreferences::default(),
         ui: UiPreferences::default(),
+        playbooks: Vec::new(),
     }
 }
 
@@ -778,10 +783,52 @@ pub struct UpsertHostInput {
     pub tags: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybookStoreError {
+    Conflict(String),
+    NotFound(String),
+    Invalid(String),
+}
+
+fn sanitize_loaded_playbooks(raw: Vec<Playbook>, hosts: &[HostConfig]) -> Vec<Playbook> {
+    let valid_host_ids: std::collections::HashSet<&str> =
+        hosts.iter().map(|h| h.id.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for pb in raw {
+        let pb_id = pb.id.clone();
+        if !seen.insert(pb_id.clone()) {
+            continue;
+        }
+        let validated = match sanitize_and_validate_loaded_playbook(pb) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!("Skipping invalid playbook \"{pb_id}\" loaded from config.json: {err}");
+                continue;
+            }
+        };
+        if let Some(ref hid) = validated.host_id
+            && !valid_host_ids.contains(hid.as_str())
+        {
+            tracing::warn!(
+                "Skipping orphaned playbook \"{}\" scoped to unknown host \"{hid}\" in config.json",
+                validated.id
+            );
+            continue;
+        }
+        out.push(validated);
+        if out.len() >= MAX_PLAYBOOKS {
+            break;
+        }
+    }
+    out
+}
+
 pub struct ConfigStore {
     data_dir: PathBuf,
     config_file: PathBuf,
     inner: RwLock<AppConfig>,
+    hosts_revision: tokio::sync::watch::Sender<u64>,
 }
 
 /// Validates that a host identifier is strictly safe for storage and filesystem transfer subdirs
@@ -803,11 +850,23 @@ impl ConfigStore {
     pub fn new_at(data_dir: PathBuf) -> Self {
         let config_file = data_dir.join("config.json");
         let cfg = Self::load_from(&data_dir, &config_file);
+        let (hosts_revision, _) = tokio::sync::watch::channel(0u64);
         Self {
             data_dir,
             config_file,
             inner: RwLock::new(cfg),
+            hosts_revision,
         }
+    }
+
+    /// Subscribes to monotonic revision bumps emitted whenever saved hosts, regions, guardrails,
+    /// or sandbox visibility change. Used by MCP resource subscriptions (`versyxdesk://hosts`).
+    pub fn subscribe_hosts_revision(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.hosts_revision.subscribe()
+    }
+
+    fn bump_hosts_revision(&self) {
+        self.hosts_revision.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     fn ensure_dir(dir: &Path) {
@@ -866,6 +925,7 @@ impl ConfigStore {
         }
         parsed.providers.ollama.base_url =
             normalize_ollama_base_url(Some(&parsed.providers.ollama.base_url));
+        parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
         parsed
     }
 
@@ -920,6 +980,15 @@ impl ConfigStore {
             ui_prefs.audio_volume_percent = ui_prefs.audio_volume_percent.min(100);
             defaults.ui = ui_prefs;
         }
+        if let Some(pbs_v) = val.get("playbooks").and_then(|v| v.as_array()) {
+            let mut hydrated = Vec::new();
+            for pv in pbs_v {
+                if let Ok(pb) = serde_json::from_value::<Playbook>(pv.clone()) {
+                    hydrated.push(pb);
+                }
+            }
+            defaults.playbooks = sanitize_loaded_playbooks(hydrated, &defaults.hosts);
+        }
         defaults
     }
 
@@ -937,6 +1006,7 @@ impl ConfigStore {
         if let Ok(mut guard) = self.inner.write() {
             *guard = next;
         }
+        self.bump_hosts_revision();
     }
 
     pub fn get_config(&self) -> AppConfig {
@@ -1082,6 +1152,8 @@ impl ConfigStore {
             };
             cfg.hosts[idx] = updated.clone();
             self.save_locked(&cfg);
+            drop(cfg);
+            self.bump_hosts_revision();
             return updated;
         }
 
@@ -1149,15 +1221,24 @@ impl ConfigStore {
         };
         cfg.hosts.push(created.clone());
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         created
     }
 
     pub fn set_host_monitor_preset(&self, host_id: &str, preset: MonitorPreset) {
-        let mut cfg = self.inner.write().expect("config rwlock");
-        if let Some(h) = cfg.hosts.iter_mut().find(|h| h.id == host_id) {
-            h.monitor_preset = Some(preset);
-            h.updated_at = Utc::now().to_rfc3339();
-            self.save_locked(&cfg);
+        let mut changed = false;
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            if let Some(h) = cfg.hosts.iter_mut().find(|h| h.id == host_id) {
+                h.monitor_preset = Some(preset);
+                h.updated_at = Utc::now().to_rfc3339();
+                self.save_locked(&cfg);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_hosts_revision();
         }
     }
 
@@ -1200,6 +1281,8 @@ impl ConfigStore {
         let out = list.clone();
         host.updated_at = Utc::now().to_rfc3339();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         Ok(out)
     }
 
@@ -1220,6 +1303,8 @@ impl ConfigStore {
         let out = list.clone();
         host.updated_at = Utc::now().to_rfc3339();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         Ok(out)
     }
 
@@ -1274,18 +1359,251 @@ impl ConfigStore {
         host.guardrails = Some(current.clone());
         host.updated_at = Utc::now().to_rfc3339();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         Ok(current)
     }
 
     pub fn delete_host(&self, id: &str) -> bool {
+        let deleted = {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            let before = cfg.hosts.len();
+            cfg.hosts.retain(|h| h.id != id);
+            if cfg.hosts.len() != before {
+                // Prune playbooks scoped exclusively to the deleted host so no dangling host_ids remain.
+                cfg.playbooks.retain(|p| p.host_id.as_deref() != Some(id));
+                self.save_locked(&cfg);
+                true
+            } else {
+                false
+            }
+        };
+        if deleted {
+            self.bump_hosts_revision();
+        }
+        deleted
+    }
+
+    // ==================== Playbooks & Prompt Library ====================
+
+    /// Lists user-saved playbooks plus built-in starter playbooks.
+    /// When `host_id` is `Some(hid)`, returns host-scoped playbooks for `hid` first, followed by
+    /// global user playbooks and built-ins. When `None`, returns all playbooks.
+    pub fn list_playbooks(&self, host_id: Option<&str>) -> Vec<Playbook> {
+        let cfg = self.inner.read().expect("config rwlock");
+        let mut host_scoped = Vec::new();
+        let mut global_user = Vec::new();
+        for pb in &cfg.playbooks {
+            match (host_id, pb.host_id.as_deref()) {
+                (Some(hid), Some(pb_hid)) if pb_hid == hid => host_scoped.push(pb.clone()),
+                (Some(_), Some(_)) => {}
+                (Some(_), None) => global_user.push(pb.clone()),
+                (None, Some(_)) => host_scoped.push(pb.clone()),
+                (None, None) => global_user.push(pb.clone()),
+            }
+        }
+        let mut out = Vec::with_capacity(host_scoped.len() + global_user.len() + 5);
+        out.extend(host_scoped);
+        out.extend(global_user);
+        out.extend(builtin_playbooks());
+        out
+    }
+
+    pub fn get_playbook(&self, id: &str) -> Option<Playbook> {
+        if is_builtin_playbook_id(id) {
+            return builtin_playbooks().into_iter().find(|p| p.id == id);
+        }
+        self.inner
+            .read()
+            .expect("config rwlock")
+            .playbooks
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }
+
+    /// Atomically creates a new playbook under the config write lock, rejecting duplicate explicit
+    /// IDs with `PlaybookStoreError::Conflict` (eliminates REST POST TOCTOU races).
+    pub fn create_playbook(
+        &self,
+        input: UpsertPlaybookInput,
+    ) -> Result<Playbook, PlaybookStoreError> {
         let mut cfg = self.inner.write().expect("config rwlock");
-        let before = cfg.hosts.len();
-        cfg.hosts.retain(|h| h.id != id);
-        if cfg.hosts.len() != before {
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(ref hid) = input.host_id {
+            let trimmed = hid.trim();
+            if !trimmed.is_empty() && !cfg.hosts.iter().any(|h| h.id == trimmed) {
+                return Err(PlaybookStoreError::Invalid(format!(
+                    "Target host not found: {trimmed}"
+                )));
+            }
+        }
+
+        if cfg.playbooks.len() >= MAX_PLAYBOOKS {
+            return Err(PlaybookStoreError::Invalid(format!(
+                "Maximum number of saved playbooks ({MAX_PLAYBOOKS}) reached."
+            )));
+        }
+
+        let explicit_id_trimmed = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let resolved_id = match explicit_id_trimmed {
+            Some(explicit) => {
+                if !is_valid_playbook_id(&explicit) || is_builtin_playbook_id(&explicit) {
+                    return Err(PlaybookStoreError::Invalid(
+                        "Invalid playbook id: must be 1-64 ASCII alphanumeric, '-' or '_' characters and not start with 'builtin-'."
+                            .into(),
+                    ));
+                }
+                if cfg.playbooks.iter().any(|p| p.id == explicit) {
+                    return Err(PlaybookStoreError::Conflict(format!(
+                        "Playbook already exists with id: {explicit}"
+                    )));
+                }
+                explicit
+            }
+            None => loop {
+                let candidate = format!("pb-{}", random_hex4());
+                if !cfg.playbooks.iter().any(|p| p.id == candidate) {
+                    break candidate;
+                }
+            },
+        };
+
+        let created = validate_and_normalize_playbook(input, resolved_id, now.clone(), now)
+            .map_err(PlaybookStoreError::Invalid)?;
+        cfg.playbooks.push(created.clone());
+        self.save_locked(&cfg);
+        Ok(created)
+    }
+
+    /// Atomically updates an existing user playbook under the config write lock, returning
+    /// `PlaybookStoreError::NotFound` if it does not exist (never resurrects a deleted playbook).
+    pub fn update_playbook(
+        &self,
+        id: &str,
+        input: UpsertPlaybookInput,
+    ) -> Result<Playbook, PlaybookStoreError> {
+        let trimmed = id.trim();
+        if is_builtin_playbook_id(trimmed) {
+            return Err(PlaybookStoreError::Invalid(
+                "Built-in playbooks are read-only; create a new custom playbook instead.".into(),
+            ));
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let Some(idx) = cfg.playbooks.iter().position(|p| p.id == trimmed) else {
+            return Err(PlaybookStoreError::NotFound(format!(
+                "Playbook not found: {trimmed}"
+            )));
+        };
+        if let Some(ref hid) = input.host_id {
+            let hid_t = hid.trim();
+            if !hid_t.is_empty() && !cfg.hosts.iter().any(|h| h.id == hid_t) {
+                return Err(PlaybookStoreError::Invalid(format!(
+                    "Target host not found: {hid_t}"
+                )));
+            }
+        }
+        let existing_created = cfg.playbooks[idx].created_at.clone();
+        let now = Utc::now().to_rfc3339();
+        let updated = validate_and_normalize_playbook(
+            input,
+            trimmed.to_string(),
+            existing_created,
+            now,
+        )
+        .map_err(PlaybookStoreError::Invalid)?;
+        cfg.playbooks[idx] = updated.clone();
+        self.save_locked(&cfg);
+        Ok(updated)
+    }
+
+    pub fn upsert_playbook(&self, input: UpsertPlaybookInput) -> Result<Playbook, String> {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(ref hid) = input.host_id {
+            let trimmed = hid.trim();
+            if !trimmed.is_empty() && !cfg.hosts.iter().any(|h| h.id == trimmed) {
+                return Err(format!("Target host not found: {trimmed}"));
+            }
+        }
+
+        let explicit_id_trimmed = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref trimmed) = explicit_id_trimmed {
+            if is_builtin_playbook_id(trimmed) {
+                return Err(
+                    "Built-in playbooks are read-only; duplicate as a custom playbook instead."
+                        .into(),
+                );
+            }
+            if let Some(idx) = cfg.playbooks.iter().position(|p| p.id == *trimmed) {
+                let existing_created = cfg.playbooks[idx].created_at.clone();
+                let updated = validate_and_normalize_playbook(
+                    input,
+                    trimmed.clone(),
+                    existing_created,
+                    now,
+                )?;
+                cfg.playbooks[idx] = updated.clone();
+                self.save_locked(&cfg);
+                return Ok(updated);
+            }
+        }
+
+        if cfg.playbooks.len() >= MAX_PLAYBOOKS {
+            return Err(format!(
+                "Maximum number of saved playbooks ({MAX_PLAYBOOKS}) reached."
+            ));
+        }
+
+        let resolved_id = match explicit_id_trimmed {
+            Some(explicit) => {
+                if !is_valid_playbook_id(&explicit) || is_builtin_playbook_id(&explicit) {
+                    return Err(
+                        "Invalid playbook id: must be 1-64 ASCII alphanumeric, '-' or '_' characters and not start with 'builtin-'."
+                            .into(),
+                    );
+                }
+                explicit
+            }
+            None => loop {
+                let candidate = format!("pb-{}", random_hex4());
+                if !cfg.playbooks.iter().any(|p| p.id == candidate) {
+                    break candidate;
+                }
+            },
+        };
+
+        let created = validate_and_normalize_playbook(input, resolved_id, now.clone(), now)?;
+        cfg.playbooks.push(created.clone());
+        self.save_locked(&cfg);
+        Ok(created)
+    }
+
+    pub fn delete_playbook(&self, id: &str) -> Result<bool, String> {
+        if is_builtin_playbook_id(id) {
+            return Err("Built-in playbooks cannot be deleted.".into());
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let before = cfg.playbooks.len();
+        cfg.playbooks.retain(|p| p.id != id);
+        if cfg.playbooks.len() != before {
             self.save_locked(&cfg);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -1506,6 +1824,8 @@ impl ConfigStore {
         }
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         out
     }
 

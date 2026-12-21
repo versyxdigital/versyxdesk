@@ -3,7 +3,7 @@
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
 By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
-- **Streamable HTTP MCP server:** `POST http://127.0.0.1:4680/mcp` (JSON-RPC 2.0, server name `versyxdesk`, 17 tools)
+- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **20 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
 
@@ -48,7 +48,7 @@ If omitted, VersyxDesk targets the most recently active session automatically.
 
 `security_guard_middleware` (`crates/versyxdesk-core/src/server/mod.rs`) protects all `/api/*`, `/mcp`, and `/ws/*` routes:
 - **DNS rebinding protection:** Only `localhost`, `127.0.0.1`, `[::1]`, or hosts listed in `VERSYXDESK_ALLOWED_HOSTS` are accepted in the `Host` header.
-- **Cross-site protection:** Mutating HTTP requests (`POST`/`PUT`/`DELETE`/`PATCH`) and WebSocket upgrades reject non-loopback `Origin` headers.
+- **Cross-site protection:** Mutating HTTP requests (`POST`/`PUT`/`DELETE`/`PATCH`), WebSocket upgrades, and `GET /mcp` SSE streams (`Accept: text/event-stream`) reject non-loopback `Origin` headers.
 - **Optional bearer auth:** If `VERSYXDESK_API_TOKEN` is set in the environment, every request (except `/api/health`) must supply `Authorization: Bearer <token>` (verified in constant time).
 
 ---
@@ -57,20 +57,31 @@ If omitted, VersyxDesk targets the most recently active session automatically.
 
 Follow this loop for fast, reliable, low-token remote desktop operation:
 
-1. **Orient first:** Call `desktop_info` to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`observe`), MCP approval mode, UI Automation availability (`uiAutomationSupported` / `uiAutomationAllowed`), and saved named regions.
-2. **Inspect semantic UI controls first (`desktop_inspect_ui`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Password field values are always redacted.
-3. **Capture with grid when needed:** Call `desktop_screenshot` with `withGrid: true` (default) to visually verify layout or inspect non-UIA graphics at native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
-4. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
-5. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
-6. **Batch deterministic UI steps:** Use `desktop_action_sequence` (1–8 steps in a single round-trip) with `pauseBeforeSubmit: true` (default) to click, paste, and get a checkpoint screenshot before submitting a form or command.
-7. **Wait on visuals, not arbitrary sleeps:** Use `desktop_wait_for_change` (`mode: "change"` or `"change_then_settle"`, `ignoreCaret: true` by default) to detect when an app finishes loading or stops streaming output.
-8. **Respect human control & guardrails:** If a tool returns a guardrail block (e.g., `win+l` or a protected click zone) or an MCP Co-Pilot denial, stop and report clearly rather than retrying around it.
+1. **Cold-start multi-host orchestration:** With zero open sessions, call `desktop_list_hosts` to discover sanitized saved Windows hosts (and existing session bindings), `desktop_connect_host` (`hostId` or unique `hostName`) to connect or reuse a live session, and `desktop_list_sessions` to coordinate explicit `sessionId` targets across multiple PCs.
+2. **Orient first:** Call `desktop_info` (or read `versyxdesk://sessions/{sessionId}/info`) to check session dimensions, control mode (`human`/`copilot`/`autonomous`/`watch`), MCP approval mode, UI Automation availability (`uiAutomationSupported` / `uiAutomationAllowed`), and saved named regions.
+3. **Inspect semantic UI controls first (`desktop_inspect_ui`):** Call `desktop_inspect_ui` to retrieve the live Windows UI Automation tree (buttons, inputs, labels, menus, focus/checked/expanded states, and exact click centers `cx, cy`) — with automatic local offline Windows OCR fallback (`Windows.Media.Ocr`) for RDP, VNC, legacy hosts, and DirectX/WebGL/canvas apps. Password field values are always redacted.
+4. **Capture with grid when needed:** Call `desktop_screenshot` with `withGrid: true` (default) to visually verify layout or inspect non-UIA graphics at native desktop pixel coordinates (`gridStep: 100`). Never guess click coordinates blindly.
+5. **Zoom in 1:1 on dense UI:** Pass `region: { x, y, width, height }` (or a saved `regionName`) without `maxWidth` to inspect crisp native-resolution text, tables, or small buttons. Save recurring UI areas with `desktop_regions` (`action: "save"`).
+6. **Prefer `desktop_paste` over typing for multi-line text:** `desktop_paste` writes directly via clipboard + `Ctrl+V` (with optional `restoreClipboard: true`) and preserves Unicode cleanly. When using `desktop_type`, note that `newlineMode` defaults to `"shift_enter"` so chat apps don't submit prematurely.
+7. **Batch deterministic UI steps:** Use `desktop_action_sequence` (1–8 steps in a single round-trip) with `pauseBeforeSubmit: true` (default) to click, paste, and get a checkpoint screenshot before submitting a form or command.
+8. **Wait on visuals, not arbitrary sleeps:** Use `desktop_wait_for_change` (`mode: "change"` or `"change_then_settle"`, `ignoreCaret: true` by default) to detect when an app finishes loading or stops streaming output.
+9. **Respect human control & guardrails:** If a tool returns a guardrail block (e.g., `win+l` or a protected click zone) or an MCP Co-Pilot denial, stop and report clearly rather than retrying around it.
 
 ---
 
-## 3. Complete MCP Tool Reference (17 Tools)
+## 3. Complete MCP Tool Reference (20 Tools)
 
-Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
+Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & Resource Subscriptions in `crates/versyxdesk-core/src/mcp/sse.rs`). All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
+
+### Multi-Host Orchestration Tools (Work From Cold Start — Zero Open Sessions Required)
+
+| Tool | Required Args | Optional Args & Notes |
+| :--- | :--- | :--- |
+| `desktop_list_hosts` | *(none)* | `protocol` (`"native"` \| `"rdp"` \| `"vnc"` \| `"sandbox"`). Returns sanitized `HostPublicConfig` list (zero passwords, access tokens, or credentials), `activeSessionIds` / `connectedSessionCount` per host, `sandboxEnabled`, `activeSessionId`, and `maxConcurrentSessions`. |
+| `desktop_list_sessions` | *(none)* | `hostId`. Lists all live remote desktop sessions across connected hosts with `isActive`, connection state, dimensions, monitors, `controlMode`, `mcpApprovalMode`, and `activeSessionId`. |
+| `desktop_connect_host` | `hostId` or `hostName` | `reuseExisting` (default `true`), `activate` (default `true`), `waitMs` (`0..=15000`, default `5000`), `width` (`640..=4096`), `height` (`480..=2160`). **Strict SSRF boundary (`additionalProperties: false`):** connects only to already-saved hosts in `ConfigStore` (never accepts arbitrary hostnames, IPs, ports, or credentials), respects `ui.show_sandbox`, enforces `MAX_CONCURRENT_SESSIONS` (16), defers activation until liveness is verified, and cleans up failed initial sessions automatically. |
+
+### Session Control & Inspection Tools (Target Active Session or Explicit `sessionId`)
 
 | Tool | Required Args | Optional Args & Notes |
 | :--- | :--- | :--- |
@@ -92,22 +103,51 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **nat
 | `desktop_hotkey` | `keys` (`string[]`) | `sessionId`. E.g. `["win", "r"]`, `["ctrl", "c"]`, `["alt", "f4"]`. Enforces host blocked-hotkey guardrails (`win+l` blocked by default). |
 | `desktop_clipboard` | *(none)* | `sessionId`, `text`. Omit `text` to read the synced remote clipboard; pass `text` to write it. |
 
+### MCP Prompts (`prompts/list`, `prompts/get`)
+
+Every global, host-scoped, and built-in **Playbook** saved in VersyxDesk is automatically exposed via MCP `2024-11-05` Prompts (advertised under `capabilities.prompts` in `initialize` and counted under `"prompts"` in `GET /mcp`):
+- **`prompts/list`**: Returns `{ "prompts": [{ "name", "description", "arguments": [{ "name", "description", "required" }] }] }`. Host-scoped playbooks carry `[Host: <name> (<id>)]` in their description; `secret: true` parameters are marked `(secret)` and never store persisted default values.
+- **`prompts/get`**: Accepts `{ "name": "<playbook-id>", "arguments": { "<param>": "<value>" } }`. Performs strict single-pass `{{param}}` interpolation (never re-scanning substituted values) and returns `{ "description", "messages": [{ "role": "user", "content": { "type": "text", "text" } }] }`. For `ActionSequence` playbooks, the returned message includes the ready-to-execute `desktop_action_sequence` JSON payload. Unknown prompts, invalid argument types, or missing required arguments return JSON-RPC `-32602`.
+
+### MCP Resources & Streamable HTTP SSE Subscriptions
+
+VersyxDesk advertises `"resources": { "subscribe": true, "listChanged": false }` in `initialize` and supports strict closed-scheme `versyxdesk://` URIs (never accessing the local filesystem; foreign schemes, traversal tokens, or unknown session IDs return JSON-RPC `-32002`):
+
+| Resource URI / Template | MIME Type | Contents |
+| :--- | :--- | :--- |
+| `versyxdesk://hosts` | `application/json` | Sanitized saved hosts list (zero secrets), `activeSessionIds`, `sandboxEnabled`, and `activeSessionId` |
+| `versyxdesk://sessions` | `application/json` | Live remote desktop sessions across all hosts with `isActive` flags |
+| `versyxdesk://sessions/{sessionId}/info` | `application/json` | Session metadata, `isActive`, sanitized `host`, `savedRegions`, and `guardrails` |
+| `versyxdesk://sessions/{sessionId}/actions` | `application/json` | Bounded tail of recent `recordedActions` (up to 100) and `mcpActivities` (up to 50) |
+| `versyxdesk://sessions/{sessionId}/screenshot` | `image/png` | Headless-compatible live PNG snapshot returned as base64 `blob` (max 1280 px wide) |
+| `versyxdesk://sessions/{sessionId}/clipboard` | `text/plain` | Current synced plain-text remote clipboard (redacted secret playbook writes are suppressed) |
+
+- **Discovery:** `resources/list` returns both static global URIs plus all 4 per-session URIs for every currently open session; `resources/templates/list` exposes the 4 RFC 6570 `resourceTemplates` even before any session is connected.
+- **Streamable HTTP SSE Lifecycle (`GET /mcp` + `Mcp-Session-Id` + `DELETE /mcp`):**
+  1. `POST /mcp` with `"method": "initialize"` allocates a random 128-bit `Mcp-Session-Id` response header (exposed via CORS `Access-Control-Expose-Headers: mcp-session-id`).
+  2. `GET /mcp` with `Accept: text/event-stream` and `Mcp-Session-Id: <id>` (or `?mcpSessionId=<id>`) upgrades to an SSE stream (`event: message`, 15 s keep-alive, capped at `16` concurrent live SSE streams with `429 Too Many Requests` above cap). Plain `GET /mcp` without `Accept: text/event-stream` continues returning the JSON server info summary.
+  3. `POST /mcp` with `resources/subscribe` / `resources/unsubscribe` (supplying `Mcp-Session-Id` and a valid `versyxdesk://` URI; capped at `64` subscriptions per MCP session) pushes JSON-RPC `notifications/resources/updated` events over the SSE stream. High-frequency `screenshot` updates are coalesced with a trailing-edge 500 ms throttle, and session watchers auto-prune without holding strong session references when a session ends.
+  4. `DELETE /mcp` with `Mcp-Session-Id` aborts all watchers, closes the SSE stream, and returns `204 No Content`.
+
 ---
 
-## 4. Human Safety & Co-Pilot Approval Gates
+## 4. Human Safety, Co-Pilot Approval Gates & Ghost Action Preview
 
-Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes through three layers:
+Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes through three layers plus live visual trust:
 
 1. **Session Control Mode (`ControlMode`):**
    - `human` — Human-first control; autonomous agent runs stop on `Esc`.
    - `copilot` — Agent pauses for user approval before executing sensitive steps.
    - `autonomous` — Agent runs continuously up to `maxSteps` until completion or `Esc`.
-   - `observe` — Read-only watch mode.
+   - `watch` — Read-only watch mode.
 2. **MCP Approval Gate (`McpApprovalMode`):**
    - `auto` — External MCP calls execute immediately (still subject to guardrails).
    - `confirm_submit` — External MCP calls that submit forms/commands (`Enter`, `submit: true`, destructive chords) pause and appear in the UI's Live MCP Stream with **Approve / Deny** buttons.
    - `confirm_all` — Every mutating external MCP tool call waits for explicit user approval.
-3. **Host Guardrails (`crates/versyxdesk-core/src/desktop/guardrails.rs`):**
+3. **Ghost Action Preview (Visual Approval Overlay):**
+   - Whenever a Co-Pilot step or external MCP tool call enters `AwaitingApproval`, `versyxdesk-core` populates sanitized `action` + `actionMeta` preview metadata (clamped to live desktop bounds, with directional drag vectors, bidi/control sanitization, and guardrail violation hints) and broadcasts an `AgentCursor` preview cue.
+   - `versyxdesk-app` renders the exact pending click reticle, double/right-click ring, scroll direction arrows, or drag vector arrow directly on the live remote viewport (including Side-by-Side primary tiles) — and renders a sleek non-spatial preview card for text, paste, hotkey, key press, and clipboard actions right above the bottom-right **Approve / Deny** banner.
+4. **Host Guardrails (`crates/versyxdesk-core/src/desktop/guardrails.rs`):**
    - **Blocked hotkeys:** Order- and alias-independent matching (`win+l`, `l+super`, `meta+l` all match `win+l`). `win+l` is blocked by default on every host (including legacy/hydrated configs).
    - **Protected click zones:** Named rectangular `{ x, y, width, height }` regions where non-human clicks and drags are rejected. Human clicks are never blocked.
 
@@ -123,7 +163,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `POST` | `/api/agent/run` | Get active run + history, or start an agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
 | `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
-| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery (`GET`), Streamable HTTP JSON-RPC 2.0 (`POST`), session close (`DELETE`) |
+| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 20 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
 | `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 
@@ -152,7 +192,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |
 | `POST` | `/api/sessions/{id}/action` | Execute a single `DesktopAction` |
 | `POST` | `/api/sessions/{id}/action-sequence` | Execute a bounded 1–8 step sequence |
-| `POST` | `/api/sessions/{id}/control-mode` | Switch `human` / `copilot` / `autonomous` / `observe` |
+| `POST` | `/api/sessions/{id}/control-mode` | Switch `human` / `copilot` / `autonomous` / `watch` |
 | `POST` | `/api/sessions/{id}/mcp-approval-mode` | Switch `auto` / `confirm_submit` / `confirm_all` |
 | `GET` | `/api/sessions/{id}/mcp-activities` | List recent and pending MCP gate requests |
 | `POST` | `/api/sessions/{id}/mcp-activities/{activityId}/approve` | Approve or deny a pending MCP call |
@@ -167,6 +207,14 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` | `/api/sessions/{id}/files` | List staged/transferred files |
 | `POST` | `/api/sessions/{id}/files/upload` | Multipart upload (max `25 MiB` file, `36 MiB` request body limit) |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a staged file |
+
+### Playbooks & Reusable Workflows
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` / `POST` | `/api/playbooks` | List built-in + saved playbooks (`?hostId=...` filters to global + matching host) / create a user playbook (max `64 KiB` body, `128` saved playbooks, `16 KiB` prompt or `32 KiB` / `8`-step action sequence; `secret: true` defaults are stripped; returns `409` on duplicate explicit `id`) |
+| `GET` / `PUT` / `DELETE` | `/api/playbooks/{id}` | Inspect, update, or delete a user playbook (`400` on read-only `builtin-*` IDs, `404` if missing) |
+| `POST` | `/api/playbooks/{id}/run` | Execute a playbook with optional JSON body `{ sessionId?, params?, autonomyMode?, maxSteps?, allowCrossHost? }` (empty body accepted for zero-param playbooks). `Prompt` playbooks launch `AGENT_RUNNER` with secret parameters masked as `••••` in `AgentRunState.goal` and `/api/health`; `ActionSequence` playbooks serialize per session, enforce host guardrails, and redact secret `TypeText`/`ClipboardSet` telemetry in HUD, `RecordedAction`, step results, and DVR frames. Returns `409` on cross-host mismatch unless `allowCrossHost: true`. |
 
 ### AI Providers
 

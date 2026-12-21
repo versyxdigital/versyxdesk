@@ -1,22 +1,27 @@
 pub mod hosts;
+pub mod playbooks;
 pub mod providers;
 pub mod sessions;
 
 use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
-use crate::mcp::handle_mcp_json_rpc;
+use crate::mcp::handle_mcp_json_rpc_with_context;
+use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
 use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Query;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use tokio::sync::oneshot;
@@ -27,6 +32,7 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
         .merge(hosts::router())
+        .merge(playbooks::router())
         .merge(providers::router())
         .merge(sessions::router())
         .route("/api/agent/run", get(get_agent_run).post(start_agent_run))
@@ -34,7 +40,7 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
         .route("/api/agent/approve", post(approve_agent_step))
         .route(
             "/mcp",
-            get(mcp_info_handler)
+            get(mcp_get_handler)
                 .post(mcp_post_handler)
                 .delete(mcp_delete_handler),
         )
@@ -61,6 +67,7 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
             header::CONTENT_DISPOSITION,
             header::HeaderName::from_static("x-dvr-frame-count"),
             header::HeaderName::from_static("x-dvr-dimensions"),
+            header::HeaderName::from_static("mcp-session-id"),
         ]);
 
     app.layer(axum::middleware::from_fn(security_guard_middleware))
@@ -138,8 +145,9 @@ async fn security_guard_middleware(
         }
     }
 
-    // 2. Cross-site Origin check for state-changing HTTP methods & WebSocket upgrades.
+    // 2. Cross-site Origin check for state-changing HTTP methods, WebSocket upgrades & MCP SSE streams.
     let is_ws = req.uri().path().starts_with("/ws/");
+    let is_mcp_sse = req.uri().path() == "/mcp" && accepts_sse(req.headers());
     let is_mutating = matches!(
         *req.method(),
         axum::http::Method::POST
@@ -147,7 +155,7 @@ async fn security_guard_middleware(
             | axum::http::Method::DELETE
             | axum::http::Method::PATCH
     );
-    if (is_ws || is_mutating)
+    if (is_ws || is_mutating || is_mcp_sse)
         && let Some(origin) = req.headers().get(header::ORIGIN)
         && !is_allowed_browser_origin(origin)
     {
@@ -270,6 +278,7 @@ async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
     match AGENT_RUNNER.start_run(StartAgentRunInput {
         session_id,
         goal: body.goal,
+        display_goal: None,
         provider: body.provider,
         autonomy_mode: body.autonomy_mode,
         max_steps: body.max_steps,
@@ -307,22 +316,123 @@ async fn approve_agent_step(Json(body): Json<ApproveStepBody>) -> impl IntoRespo
 #[serde(rename_all = "camelCase")]
 struct McpQuery {
     session_id: Option<String>,
+    mcp_session_id: Option<String>,
 }
 
-async fn mcp_info_handler() -> impl IntoResponse {
+fn accepts_sse(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT).iter().any(|val| {
+        val.to_str().is_ok_and(|accept| {
+            accept.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            })
+        })
+    })
+}
+
+fn extract_mcp_session_id<'a>(headers: &'a HeaderMap, q: &'a McpQuery) -> Option<&'a str> {
+    headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            q.mcp_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+async fn mcp_get_handler(
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+) -> impl IntoResponse {
+    if accepts_sse(&headers) {
+        let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Missing Mcp-Session-Id header (or mcpSessionId query parameter) for MCP SSE stream."
+                })),
+            )
+                .into_response();
+        };
+
+        let (rx, guard) = match MCP_SSE_REGISTRY.attach_sse(mcp_sid) {
+            Ok(pair) => pair,
+            Err(SseAttachError::NotFound) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": "Unknown or expired Mcp-Session-Id."
+                    })),
+                )
+                    .into_response();
+            }
+            Err(SseAttachError::CapacityReached) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!("Maximum concurrent MCP SSE sessions ({MAX_MCP_SSE_SESSIONS}) reached.")
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+            let msg = rx.recv().await?;
+            let ev = Event::default().event("message").data(msg);
+            Some((Ok::<Event, Infallible>(ev), (rx, guard)))
+        });
+
+        let mut resp = Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(mcp_sid) {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static("mcp-session-id"), hv);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        );
+        return resp;
+    }
+
     let tool_count = crate::mcp::mcp_tool_definitions()
         .as_array()
         .map_or(0, Vec::len);
+    let prompt_count = crate::store::config::CONFIG_STORE
+        .list_playbooks(None)
+        .len();
     Json(json!({
         "name": "versyxdesk",
         "version": crate::core_version(),
         "transport": "streamable-http",
         "protocolVersion": "2024-11-05",
         "tools": tool_count,
+        "prompts": prompt_count,
+        "resources": {
+            "subscribe": true,
+            "static": 2,
+            "templates": 4,
+        },
+        "activeSseSessions": MCP_SSE_REGISTRY.active_sse_count(),
     }))
+    .into_response()
 }
 
-async fn mcp_delete_handler() -> StatusCode {
+async fn mcp_delete_handler(headers: HeaderMap, Query(q): Query<McpQuery>) -> StatusCode {
+    if let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) {
+        let _ = MCP_SSE_REGISTRY.remove_session(mcp_sid);
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -331,42 +441,90 @@ async fn mcp_post_handler(
     Query(q): Query<McpQuery>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    const MAX_MCP_BATCH_LEN: usize = 32;
+    if let Some(arr) = body.as_array()
+        && arr.len() > MAX_MCP_BATCH_LEN
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": format!("JSON-RPC batch exceeds maximum of {MAX_MCP_BATCH_LEN} requests.")
+                }
+            })),
+        )
+            .into_response();
+    }
+
     let header_session = headers
         .get("x-versyxdesk-session")
         .and_then(|v| v.to_str().ok());
     let query_session = q.session_id.as_deref();
+    let incoming_mcp_sid = extract_mcp_session_id(&headers, &q);
+
+    let is_init_req = |val: &Value| {
+        val.get("id").is_some()
+            && val.get("method").and_then(|v| v.as_str()) == Some("initialize")
+    };
+    let has_initialize = if let Some(arr) = body.as_array() {
+        arr.iter().any(is_init_req)
+    } else {
+        is_init_req(&body)
+    };
+
+    let allocated_mcp_sid = if has_initialize {
+        MCP_SSE_REGISTRY.ensure_or_create_session(incoming_mcp_sid)
+    } else {
+        if let Some(sid) = incoming_mcp_sid {
+            let _ = MCP_SSE_REGISTRY.touch_session(sid);
+        }
+        None
+    };
+    let effective_mcp_sid = allocated_mcp_sid.as_deref().or(incoming_mcp_sid);
+
+    let attach_session_header = |mut resp: axum::response::Response| -> axum::response::Response {
+        if let Some(ref sid) = allocated_mcp_sid
+            && let Ok(hv) = HeaderValue::from_str(sid)
+        {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static("mcp-session-id"), hv);
+        }
+        resp
+    };
 
     if let Some(arr) = body.as_array() {
-        const MAX_MCP_BATCH_LEN: usize = 32;
-        if arr.len() > MAX_MCP_BATCH_LEN {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32600,
-                        "message": format!("JSON-RPC batch exceeds maximum of {MAX_MCP_BATCH_LEN} requests.")
-                    }
-                })),
-            )
-                .into_response();
-        }
         let mut responses = Vec::new();
         for item in arr {
-            if let Some(resp) = handle_mcp_json_rpc(item, header_session, query_session).await {
+            if let Some(resp) = handle_mcp_json_rpc_with_context(
+                item,
+                header_session,
+                query_session,
+                effective_mcp_sid,
+            )
+            .await
+            {
                 responses.push(resp);
             }
         }
         if responses.is_empty() {
-            return StatusCode::NO_CONTENT.into_response();
+            return attach_session_header(StatusCode::NO_CONTENT.into_response());
         }
-        return (StatusCode::OK, Json(Value::Array(responses))).into_response();
+        return attach_session_header((StatusCode::OK, Json(Value::Array(responses))).into_response());
     }
 
-    match handle_mcp_json_rpc(&body, header_session, query_session).await {
-        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
+    match handle_mcp_json_rpc_with_context(
+        &body,
+        header_session,
+        query_session,
+        effective_mcp_sid,
+    )
+    .await
+    {
+        Some(resp) => attach_session_header((StatusCode::OK, Json(resp)).into_response()),
+        None => attach_session_header(StatusCode::NO_CONTENT.into_response()),
     }
 }
 

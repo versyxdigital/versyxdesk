@@ -20,7 +20,12 @@ use tokio::sync::{oneshot, watch};
 #[derive(Debug, Clone)]
 pub struct StartAgentRunInput {
     pub session_id: String,
+    /// Full prompt passed to the AI provider/harness at runtime.
     pub goal: String,
+    /// Optional redacted/display-safe goal stored on `AgentRunState.goal` (exposed in `/api/health`,
+    /// `/api/agent/run`, WS updates, and UI Run Cards) so `secret: true` playbook parameters never
+    /// leak in plaintext. Defaults to `goal` when omitted.
+    pub display_goal: Option<String>,
     pub provider: Option<ProviderId>,
     pub autonomy_mode: Option<AutonomyMode>,
     pub max_steps: Option<u32>,
@@ -95,10 +100,17 @@ impl AgentRunner {
     }
 
     pub fn start_run(&self, input: StartAgentRunInput) -> Result<AgentRunState, String> {
-        let goal = input.goal.trim().to_string();
-        if goal.is_empty() {
+        let execution_goal = input.goal.trim().to_string();
+        if execution_goal.is_empty() {
             return Err("Goal prompt cannot be empty.".into());
         }
+        let visible_goal = input
+            .display_goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&execution_goal)
+            .to_string();
 
         let session = SESSION_MANAGER
             .get_session(&input.session_id)
@@ -126,7 +138,7 @@ impl AgentRunner {
         let run_state = AgentRunState {
             run_id: format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]),
             session_id: session.id.clone(),
-            goal,
+            goal: visible_goal,
             provider,
             model,
             autonomy_mode,
@@ -169,6 +181,7 @@ impl AgentRunner {
                 .execute_run_loop(
                     session,
                     spawned,
+                    execution_goal,
                     grid_overlay,
                     cfg.agent.ui_automation_for_agent,
                     cfg.agent.step_delay_ms,
@@ -231,6 +244,7 @@ impl AgentRunner {
         &self,
         session: Arc<DesktopSession>,
         mut run: AgentRunState,
+        execution_goal: String,
         grid_overlay: bool,
         ui_automation_for_agent: bool,
         step_delay_ms: u64,
@@ -312,7 +326,7 @@ impl AgentRunner {
                 &session.host.name,
                 dw,
                 dh,
-                &run.goal,
+                &execution_goal,
                 port,
                 run.autonomy_mode == AutonomyMode::Ask,
                 ui_automation_for_agent,
@@ -463,7 +477,7 @@ impl AgentRunner {
 
             let (dw, dh) = session.dimensions();
             let turn_ctx = StepTurnContext {
-                goal: run.goal.clone(),
+                goal: execution_goal.clone(),
                 desktop_width: dw,
                 desktop_height: dh,
                 grid_overlay_enabled: grid_overlay,
@@ -678,6 +692,22 @@ impl AgentRunner {
                             label: Some(format!("Approve: {action_label}")),
                             from_x: None,
                             from_y: None,
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
+                    }
+                    DesktopAction::Drag {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                    } => {
+                        session.broadcast_event(SessionStreamEvent::AgentCursor {
+                            x: *to_x,
+                            y: *to_y,
+                            action: "preview".into(),
+                            label: Some(format!("Approve: {action_label}")),
+                            from_x: Some(*from_x),
+                            from_y: Some(*from_y),
                             timestamp: Utc::now().timestamp_millis(),
                         });
                     }

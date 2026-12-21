@@ -1,18 +1,68 @@
-use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER, format_action_label};
+pub mod sse;
+
+use crate::desktop::session_manager::{
+    DesktopSession, MAX_CONCURRENT_SESSIONS, SESSION_MANAGER, format_action_label,
+};
 use crate::desktop::ui_tree::{MAX_UI_DEPTH, MAX_UI_NODES};
+use crate::mcp::sse::{MCP_SSE_REGISTRY, VersyxResourceUri, parse_versyx_resource_uri};
 use crate::store::config::{CONFIG_STORE, ConfigStore};
 use crate::types::{
-    ActionSequenceStepInput, ActionSource, CapturedScreenshot, DesktopAction, MouseButton,
-    NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion, ScreenshotScope, TypeMethod,
-    UiInspectOptions, UiInspectScope, VisualWaitMode, VisualWaitOptions,
+    ActionSequenceStepInput, ActionSource, CapturedScreenshot, DesktopAction, HostProtocol,
+    MouseButton, NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion, ScreenshotScope,
+    TypeMethod, UiInspectOptions, UiInspectScope, VisualWaitMode, VisualWaitOptions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
+        {
+            "name": "desktop_list_hosts",
+            "description": "List all saved Windows hosts configured in VersyxDesk (sanitized — never exposes passwords, access tokens, or credentials) along with active session IDs bound to each host and sandbox availability. Works from a cold start with zero open sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "protocol": {
+                        "type": "string",
+                        "enum": ["native", "rdp", "vnc", "sandbox"],
+                        "description": "Optional protocol filter"
+                    }
+                }
+            }
+        },
+        {
+            "name": "desktop_list_sessions",
+            "description": "List all live VersyxDesk remote desktop sessions across connected Windows hosts, including sessionId, hostId, hostName, protocol, connection status, dimensions, monitors, controlMode, mcpApprovalMode, and isActive. Works with zero or many open sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hostId": {
+                        "type": "string",
+                        "description": "Optional saved host ID filter"
+                    }
+                }
+            }
+        },
+        {
+            "name": "desktop_connect_host",
+            "description": "Connect to an already-saved Windows host in VersyxDesk by hostId or unique hostName (never accepts unsaved hostnames, IPs, ports, or credentials). Reuses an existing live session by default and waits briefly for initial connection and first-frame readiness.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "hostId": { "type": "string", "description": "Saved host ID from desktop_list_hosts (preferred)" },
+                    "hostName": { "type": "string", "description": "Exact saved host name (case-insensitive; fails if ambiguous)" },
+                    "reuseExisting": { "type": "boolean", "description": "Reuse an existing live session for this host if already open (default true)" },
+                    "activate": { "type": "boolean", "description": "Set this session as VersyxDesk's default active session for subsequent calls omitting sessionId (default true)" },
+                    "waitMs": { "type": "number", "description": "Milliseconds to wait for connection and first frame (0..15000, default 5000)" },
+                    "width": { "type": "number", "description": "Optional requested desktop width (640..4096)" },
+                    "height": { "type": "number", "description": "Optional requested desktop height (480..2160)" }
+                }
+            }
+        },
         {
             "name": "desktop_info",
             "description": "Inspect the active VersyxDesk remote Windows desktop session, dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions.",
@@ -410,6 +460,15 @@ pub async fn execute_mcp_tool(
     header_session: Option<&str>,
     query_session: Option<&str>,
 ) -> Value {
+    // Multi-host orchestration tools run BEFORE `resolve_session` so cold-start orchestrators
+    // can discover saved hosts, list sessions, and launch targets with zero open sessions.
+    match name {
+        "desktop_list_hosts" => return execute_desktop_list_hosts(args),
+        "desktop_list_sessions" => return execute_desktop_list_sessions(args),
+        "desktop_connect_host" => return execute_desktop_connect_host(args).await,
+        _ => {}
+    }
+
     let session = match resolve_session(args, header_session, query_session) {
         Ok(s) => s,
         Err(e) => return mcp_err(e),
@@ -1032,6 +1091,12 @@ fn map_mutating_mcp_action(
             if keys.is_empty() {
                 return Err("desktop_hotkey requires non-empty \"keys\"".into());
             }
+            if keys.len() > crate::types::MAX_ACTION_PREVIEW_HOTKEY_KEYS {
+                return Err(format!(
+                    "desktop_hotkey supports at most {} keys per chord.",
+                    crate::types::MAX_ACTION_PREVIEW_HOTKEY_KEYS
+                ));
+            }
             Ok(DesktopAction::Hotkey { keys })
         }
         _ => Err(format!("Unknown MCP tool: {name}")),
@@ -1042,6 +1107,15 @@ pub async fn handle_mcp_json_rpc(
     req: &Value,
     header_session: Option<&str>,
     query_session: Option<&str>,
+) -> Option<Value> {
+    handle_mcp_json_rpc_with_context(req, header_session, query_session, None).await
+}
+
+pub async fn handle_mcp_json_rpc_with_context(
+    req: &Value,
+    header_session: Option<&str>,
+    query_session: Option<&str>,
+    mcp_session_id: Option<&str>,
 ) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -1066,7 +1140,12 @@ pub async fn handle_mcp_json_rpc(
                         "version": crate::core_version(),
                     },
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": false },
+                        "prompts": { "listChanged": false },
+                        "resources": {
+                            "subscribe": true,
+                            "listChanged": false
+                        }
                     }
                 }
             })
@@ -1098,6 +1177,40 @@ pub async fn handle_mcp_json_rpc(
                 "result": tool_result,
             })
         }
+        "prompts/list" => {
+            let prompts = build_mcp_prompts_list();
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "prompts": prompts,
+                }
+            })
+        }
+        "prompts/get" => handle_mcp_prompts_get(&req_id, &params),
+        "resources/list" => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": build_mcp_resources_list(),
+                }
+            })
+        }
+        "resources/templates/list" => {
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resourceTemplates": build_mcp_resource_templates_list(),
+                }
+            })
+        }
+        "resources/read" => handle_mcp_resources_read(&req_id, &params).await,
+        "resources/subscribe" => handle_mcp_resources_subscribe(&req_id, &params, mcp_session_id),
+        "resources/unsubscribe" => {
+            handle_mcp_resources_unsubscribe(&req_id, &params, mcp_session_id)
+        }
         other => {
             json!({
                 "jsonrpc": "2.0",
@@ -1111,4 +1224,984 @@ pub async fn handle_mcp_json_rpc(
     };
 
     Some(result)
+}
+
+fn format_mcp_playbook_description(
+    pb: &crate::types::Playbook,
+    hosts_by_id: &std::collections::HashMap<String, String>,
+) -> String {
+    let base = match pb.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => format!("{} — {d}", pb.name),
+        None => pb.name.clone(),
+    };
+    if let Some(ref hid) = pb.host_id {
+        let host_label = hosts_by_id
+            .get(hid)
+            .map(|n| format!("{n} ({hid})"))
+            .unwrap_or_else(|| hid.clone());
+        format!("[Host: {host_label}] {base}")
+    } else {
+        base
+    }
+}
+
+fn build_mcp_prompts_list() -> Vec<Value> {
+    let hosts_by_id: std::collections::HashMap<String, String> = crate::store::config::CONFIG_STORE
+        .list_public_hosts()
+        .into_iter()
+        .map(|h| (h.id, h.name))
+        .collect();
+
+    crate::store::config::CONFIG_STORE
+        .list_playbooks(None)
+        .into_iter()
+        .map(|pb| {
+            let desc = format_mcp_playbook_description(&pb, &hosts_by_id);
+            let arguments: Vec<Value> = pb
+                .params
+                .into_iter()
+                .map(|p| {
+                    let mut arg_desc = p
+                        .description
+                        .or(p.label)
+                        .unwrap_or_else(|| p.name.clone());
+                    if p.secret {
+                        arg_desc = format!("{arg_desc} (secret)");
+                    }
+                    json!({
+                        "name": p.name,
+                        "description": arg_desc,
+                        "required": p.required,
+                    })
+                })
+                .collect();
+            json!({
+                "name": pb.id,
+                "description": desc,
+                "arguments": arguments,
+            })
+        })
+        .collect()
+}
+
+fn handle_mcp_prompts_get(req_id: &Value, params: &Value) -> Value {
+    let Some(name) = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "prompts/get requires non-empty string \"name\".",
+            }
+        });
+    };
+
+    let Some(playbook) = crate::store::config::CONFIG_STORE.get_playbook(name) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": format!("Unknown prompt/playbook: {name}"),
+            }
+        });
+    };
+
+    let mut supplied = std::collections::HashMap::new();
+    if let Some(args_val) = params.get("arguments")
+        && !args_val.is_null()
+    {
+        let Some(obj) = args_val.as_object() else {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": "prompts/get \"arguments\" must be an object mapping parameter names to strings.",
+                }
+            });
+        };
+        for (k, v) in obj {
+            let Some(s) = v.as_str() else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": format!("prompts/get argument \"{k}\" must be a string."),
+                    }
+                });
+            };
+            supplied.insert(k.clone(), s.to_string());
+        }
+    }
+
+    let hosts_by_id: std::collections::HashMap<String, String> = crate::store::config::CONFIG_STORE
+        .list_public_hosts()
+        .into_iter()
+        .map(|h| (h.id, h.name))
+        .collect();
+    let full_desc = format_mcp_playbook_description(&playbook, &hosts_by_id);
+
+    match crate::playbooks::render_playbook_as_mcp_prompt(&playbook, &supplied) {
+        Ok(text) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "description": full_desc,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": text,
+                        }
+                    }
+                ]
+            }
+        }),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": err,
+            }
+        }),
+    }
+}
+
+// ==================== Multi-Host MCP Tools & Resources ====================
+
+fn build_sanitized_hosts_payload(protocol_filter: Option<HostProtocol>) -> Value {
+    let ui_prefs = CONFIG_STORE.get_ui_preferences();
+    let sandbox_enabled = ui_prefs.show_sandbox;
+    let sessions = SESSION_MANAGER.list_sessions();
+    let active_sid = SESSION_MANAGER.active_session_id();
+
+    let mut sessions_by_host: HashMap<String, Vec<String>> = HashMap::new();
+    let mut connected_by_host: HashMap<String, usize> = HashMap::new();
+    for s in &sessions {
+        sessions_by_host
+            .entry(s.host_id.clone())
+            .or_default()
+            .push(s.id.clone());
+        if s.connected {
+            *connected_by_host.entry(s.host_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let hosts: Vec<Value> = CONFIG_STORE
+        .list_public_hosts()
+        .into_iter()
+        .filter(|h| sandbox_enabled || h.protocol != HostProtocol::Sandbox)
+        .filter(|h| protocol_filter.is_none_or(|pf| h.protocol == pf))
+        .map(|h| {
+            let active_session_ids = sessions_by_host.remove(&h.id).unwrap_or_default();
+            let connected_count = connected_by_host.get(&h.id).copied().unwrap_or(0);
+            let mut val = serde_json::to_value(&h).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("activeSessionIds".into(), json!(active_session_ids));
+                obj.insert("connectedSessionCount".into(), json!(connected_count));
+            }
+            val
+        })
+        .collect();
+
+    json!({
+        "hosts": hosts,
+        "count": hosts.len(),
+        "sandboxEnabled": sandbox_enabled,
+        "activeSessionId": active_sid,
+        "maxConcurrentSessions": MAX_CONCURRENT_SESSIONS,
+    })
+}
+
+fn build_sessions_payload(host_id_filter: Option<&str>) -> Value {
+    let active_sid = SESSION_MANAGER.active_session_id();
+    let sessions: Vec<Value> = SESSION_MANAGER
+        .list_sessions()
+        .into_iter()
+        .filter(|s| host_id_filter.is_none_or(|hid| s.host_id == hid))
+        .map(|s| {
+            let is_active = active_sid.as_deref() == Some(s.id.as_str());
+            let mut val = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("isActive".into(), json!(is_active));
+            }
+            val
+        })
+        .collect();
+
+    json!({
+        "sessions": sessions,
+        "count": sessions.len(),
+        "activeSessionId": active_sid,
+        "maxConcurrentSessions": MAX_CONCURRENT_SESSIONS,
+    })
+}
+
+fn build_session_info_payload(session: &DesktopSession) -> Value {
+    let info = session.get_info();
+    let raw_host = CONFIG_STORE.get_host(&session.host.id);
+    let host = raw_host.as_ref().map(ConfigStore::to_public_host);
+    let host_regions = raw_host
+        .and_then(|h| h.saved_regions)
+        .unwrap_or_default();
+    let active_sid = SESSION_MANAGER.active_session_id();
+    json!({
+        "session": info,
+        "isActive": active_sid.as_deref() == Some(session.id.as_str()),
+        "host": host,
+        "savedRegions": host_regions,
+        "guardrails": host.as_ref().map(|h| &h.guardrails),
+    })
+}
+
+fn build_session_actions_payload(session: &DesktopSession) -> Value {
+    const MAX_RESOURCE_ACTIONS: usize = 100;
+    const MAX_RESOURCE_MCP_ACTIVITIES: usize = 50;
+
+    let all_recorded = session.recorded_actions();
+    let rec_start = all_recorded.len().saturating_sub(MAX_RESOURCE_ACTIONS);
+    let recorded = &all_recorded[rec_start..];
+
+    let all_mcp = session.mcp_activities();
+    let mcp_start = all_mcp.len().saturating_sub(MAX_RESOURCE_MCP_ACTIVITIES);
+    let mcp_activities = &all_mcp[mcp_start..];
+
+    json!({
+        "sessionId": session.id,
+        "hostId": session.host.id,
+        "totalRecordedActions": all_recorded.len(),
+        "recordedActions": recorded,
+        "totalMcpActivities": all_mcp.len(),
+        "mcpActivities": mcp_activities,
+    })
+}
+
+fn execute_desktop_list_hosts(args: &Value) -> Value {
+    let protocol_filter = match args.get("protocol") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str().map(str::trim) {
+            Some("native") => Some(HostProtocol::Native),
+            Some("rdp") => Some(HostProtocol::Rdp),
+            Some("vnc") => Some(HostProtocol::Vnc),
+            Some("sandbox") => Some(HostProtocol::Sandbox),
+            _ => {
+                return mcp_err(
+                    "Invalid protocol filter. Expected one of: native, rdp, vnc, sandbox.",
+                );
+            }
+        },
+    };
+    mcp_ok(vec![mcp_text(build_sanitized_hosts_payload(
+        protocol_filter,
+    ))])
+}
+
+fn execute_desktop_list_sessions(args: &Value) -> Value {
+    let host_filter = match args.get("hostId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => return mcp_err("\"hostId\" must be a string."),
+    };
+    mcp_ok(vec![mcp_text(build_sessions_payload(host_filter))])
+}
+
+async fn execute_desktop_connect_host(args: &Value) -> Value {
+    // Strictly allowlist parameters so arbitrary targets, credentials, or typos are always rejected.
+    const ALLOWED_CONNECT_FIELDS: &[&str] = &[
+        "hostId",
+        "hostName",
+        "reuseExisting",
+        "activate",
+        "waitMs",
+        "width",
+        "height",
+    ];
+    if let Some(obj) = args.as_object() {
+        for key in obj.keys() {
+            if !ALLOWED_CONNECT_FIELDS.contains(&key.as_str()) {
+                return mcp_err(format!(
+                    "desktop_connect_host only connects to already-saved VersyxDesk hosts using allowed parameters ({}); unexpected parameter \"{key}\" is not permitted.",
+                    ALLOWED_CONNECT_FIELDS.join(", ")
+                ));
+            }
+        }
+    }
+
+    let host_id = match args.get("hostId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        Some(_) => return mcp_err("\"hostId\" must be a string."),
+    };
+    let host_name = match args.get("hostName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        Some(_) => return mcp_err("\"hostName\" must be a string."),
+    };
+
+    if host_id.is_none() && host_name.is_none() {
+        return mcp_err(
+            "desktop_connect_host requires \"hostId\" (preferred) or \"hostName\" matching a saved host from desktop_list_hosts.",
+        );
+    }
+
+    let show_sandbox = CONFIG_STORE.get_ui_preferences().show_sandbox;
+    let all_hosts = CONFIG_STORE.list_hosts();
+    let target_host = match resolve_connect_host_from_list(
+        &all_hosts,
+        show_sandbox,
+        host_id.as_deref(),
+        host_name.as_deref(),
+    ) {
+        Ok(h) => h,
+        Err(msg) => return mcp_err(msg),
+    };
+
+    let reuse_existing = match args.get("reuseExisting") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return mcp_err("\"reuseExisting\" must be a boolean."),
+    };
+    let activate = match args.get("activate") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return mcp_err("\"activate\" must be a boolean."),
+    };
+    let wait_ms = match args.get("waitMs") {
+        None | Some(Value::Null) => 5_000u64,
+        Some(v) => match json_finite_u64(Some(v)) {
+            Some(ms) => ms.min(15_000),
+            None => return mcp_err("\"waitMs\" must be a non-negative finite number (0..=15000)."),
+        },
+    };
+    let width = match args.get("width") {
+        None | Some(Value::Null) => None,
+        Some(v) => match json_finite_u32(Some(v)) {
+            Some(w) => Some(w.clamp(640, 4096)),
+            None => return mcp_err("\"width\" must be a finite number (640..=4096)."),
+        },
+    };
+    let height = match args.get("height") {
+        None | Some(Value::Null) => None,
+        Some(v) => match json_finite_u32(Some(v)) {
+            Some(h) => Some(h.clamp(480, 2160)),
+            None => return mcp_err("\"height\" must be a finite number (480..=2160)."),
+        },
+    };
+
+    // Do not switch `active_session_id` until after readiness / liveness verification so a
+    // failed initial connection never hijacks an active desktop session or leaks a dead slot.
+    let (session, reused) = if reuse_existing
+        && let Some(existing) = SESSION_MANAGER.find_session_by_host_id(&target_host.id)
+        && !existing.is_disposed()
+        && SESSION_MANAGER.get_session(&existing.id).is_some()
+    {
+        (existing, true)
+    } else {
+        match SESSION_MANAGER.create_session_with_options(&target_host.id, width, height, false) {
+            Ok(s) => (s, false),
+            Err(e) => return mcp_err(e),
+        }
+    };
+
+    let (mut info, mut connecting, mut last_error) = session.info_with_connection_status();
+    if wait_ms > 0 && !(info.connected && info.headless_ready) {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut frame_rx = session.subscribe_frames();
+        let mut ev_rx = session.subscribe_events();
+        loop {
+            let (cur_info, is_conn, _) = session.info_with_connection_status();
+            if (cur_info.connected && cur_info.headless_ready)
+                || (!cur_info.connected && !is_conn && cur_info.reconnect.is_none())
+                || session.is_disposed()
+            {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remain = (deadline - now).min(Duration::from_millis(100));
+            tokio::select! {
+                _ = frame_rx.changed() => {}
+                _ = ev_rx.recv() => {}
+                _ = tokio::time::sleep(remain) => {}
+            }
+        }
+        let (final_info, is_conn, err) = session.info_with_connection_status();
+        info = final_info;
+        connecting = is_conn;
+        last_error = err;
+    }
+
+    // Clean up newly spawned sessions that failed immediately (no active reconnect) so retries
+    // never leak permanent dead slots toward MAX_CONCURRENT_SESSIONS or clobber active_session_id.
+    if !reused && !info.connected && !connecting && info.reconnect.is_none() {
+        SESSION_MANAGER.delete_session(&session.id);
+        let reason =
+            last_error.unwrap_or_else(|| "Session closed before establishing connection.".into());
+        return mcp_err(format!(
+            "Failed to connect to saved host \"{}\" ({}): {reason}",
+            target_host.name, target_host.id
+        ));
+    }
+
+    if session.is_disposed() || SESSION_MANAGER.get_session(&session.id).is_none() {
+        return mcp_err(format!(
+            "Session for saved host \"{}\" ({}) closed before becoming ready.",
+            target_host.name, target_host.id
+        ));
+    }
+
+    if activate && !SESSION_MANAGER.set_active_session(&session.id) {
+        return mcp_err(format!(
+            "Session for saved host \"{}\" ({}) closed before activation.",
+            target_host.name, target_host.id
+        ));
+    }
+
+    let is_active = SESSION_MANAGER.active_session_id().as_deref() == Some(session.id.as_str());
+    mcp_ok(vec![mcp_text(json!({
+        "sessionId": session.id,
+        "hostId": session.host.id,
+        "hostName": session.host.name,
+        "protocol": session.host.protocol,
+        "reused": reused,
+        "isActive": is_active,
+        "ready": info.connected && info.headless_ready,
+        "connected": info.connected,
+        "connecting": connecting,
+        "headlessReady": info.headless_ready,
+        "width": info.width,
+        "height": info.height,
+        "lastError": last_error,
+        "session": info,
+    }))])
+}
+
+fn build_mcp_resources_list() -> Vec<Value> {
+    let mut resources = vec![
+        json!({
+            "uri": "versyxdesk://hosts",
+            "name": "Saved Windows Hosts",
+            "description": "Sanitized list of saved VersyxDesk hosts (zero secrets) and active session bindings.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "versyxdesk://sessions",
+            "name": "Active Desktop Sessions",
+            "description": "Live VersyxDesk remote desktop sessions across all connected hosts.",
+            "mimeType": "application/json",
+        }),
+    ];
+
+    for sess in SESSION_MANAGER.list_sessions() {
+        let sid = &sess.id;
+        let label = &sess.host_name;
+        resources.push(json!({
+            "uri": format!("versyxdesk://sessions/{sid}/info"),
+            "name": format!("{label} ({sid}) — Session Info"),
+            "description": "Session metadata, monitor geometry, saved regions, and host guardrails.",
+            "mimeType": "application/json",
+        }));
+        resources.push(json!({
+            "uri": format!("versyxdesk://sessions/{sid}/actions"),
+            "name": format!("{label} ({sid}) — Action & MCP Log"),
+            "description": "Recent recorded desktop actions and MCP tool activity log for this session.",
+            "mimeType": "application/json",
+        }));
+        resources.push(json!({
+            "uri": format!("versyxdesk://sessions/{sid}/screenshot"),
+            "name": format!("{label} ({sid}) — Live Screenshot"),
+            "description": "Live headless-compatible PNG snapshot of the remote Windows desktop.",
+            "mimeType": "image/png",
+        }));
+        resources.push(json!({
+            "uri": format!("versyxdesk://sessions/{sid}/clipboard"),
+            "name": format!("{label} ({sid}) — Remote Clipboard"),
+            "description": "Current remote Windows plain-text clipboard synced through VersyxDesk.",
+            "mimeType": "text/plain",
+        }));
+    }
+
+    resources
+}
+
+fn build_mcp_resource_templates_list() -> Vec<Value> {
+    vec![
+        json!({
+            "uriTemplate": "versyxdesk://sessions/{sessionId}/info",
+            "name": "Session Info",
+            "description": "Metadata, monitors, saved regions, and guardrails for a live VersyxDesk session.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uriTemplate": "versyxdesk://sessions/{sessionId}/actions",
+            "name": "Session Action & MCP Log",
+            "description": "Recent recorded desktop actions and MCP tool call activity for a live session.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uriTemplate": "versyxdesk://sessions/{sessionId}/screenshot",
+            "name": "Session Live Screenshot",
+            "description": "Live PNG screenshot snapshot of a remote Windows desktop session.",
+            "mimeType": "image/png",
+        }),
+        json!({
+            "uriTemplate": "versyxdesk://sessions/{sessionId}/clipboard",
+            "name": "Session Clipboard",
+            "description": "Current plain-text remote clipboard synced for a live session.",
+            "mimeType": "text/plain",
+        }),
+    ]
+}
+
+fn mcp_resource_not_found(req_id: &Value, uri: &str, message: impl Into<String>) -> Value {
+    let safe_uri: String = uri.chars().take(256).collect();
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": -32002,
+            "message": message.into(),
+            "data": { "uri": safe_uri }
+        }
+    })
+}
+
+async fn handle_mcp_resources_read(req_id: &Value, params: &Value) -> Value {
+    let Some(uri_raw) = params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "resources/read requires non-empty string \"uri\".",
+            }
+        });
+    };
+
+    let parsed = match parse_versyx_resource_uri(uri_raw) {
+        Ok(p) => p,
+        Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
+    };
+    let canonical = parsed.canonical_uri();
+
+    match parsed {
+        VersyxResourceUri::Hosts => {
+            let payload = build_sanitized_hosts_payload(None);
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{
+                        "uri": canonical,
+                        "mimeType": "application/json",
+                        "text": text,
+                    }]
+                }
+            })
+        }
+        VersyxResourceUri::Sessions => {
+            let payload = build_sessions_payload(None);
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{
+                        "uri": canonical,
+                        "mimeType": "application/json",
+                        "text": text,
+                    }]
+                }
+            })
+        }
+        VersyxResourceUri::SessionInfo(sid) => {
+            let Some(session) = SESSION_MANAGER.get_session(&sid) else {
+                return mcp_resource_not_found(
+                    req_id,
+                    &canonical,
+                    format!("VersyxDesk session not found: {sid}"),
+                );
+            };
+            let payload = build_session_info_payload(&session);
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{
+                        "uri": canonical,
+                        "mimeType": "application/json",
+                        "text": text,
+                    }]
+                }
+            })
+        }
+        VersyxResourceUri::SessionActions(sid) => {
+            let Some(session) = SESSION_MANAGER.get_session(&sid) else {
+                return mcp_resource_not_found(
+                    req_id,
+                    &canonical,
+                    format!("VersyxDesk session not found: {sid}"),
+                );
+            };
+            let payload = build_session_actions_payload(&session);
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{
+                        "uri": canonical,
+                        "mimeType": "application/json",
+                        "text": text,
+                    }]
+                }
+            })
+        }
+        VersyxResourceUri::SessionScreenshot(sid) => {
+            let Some(session) = SESSION_MANAGER.get_session(&sid) else {
+                return mcp_resource_not_found(
+                    req_id,
+                    &canonical,
+                    format!("VersyxDesk session not found: {sid}"),
+                );
+            };
+            match session
+                .capture_screenshot(false, Some(1280), None, None, None)
+                .await
+            {
+                Ok(shot) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [{
+                            "uri": canonical,
+                            "mimeType": "image/png",
+                            "blob": STANDARD.encode(&shot.buffer),
+                        }]
+                    }
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32603,
+                        "message": err,
+                        "data": { "uri": canonical }
+                    }
+                }),
+            }
+        }
+        VersyxResourceUri::SessionClipboard(sid) => {
+            let Some(session) = SESSION_MANAGER.get_session(&sid) else {
+                return mcp_resource_not_found(
+                    req_id,
+                    &canonical,
+                    format!("VersyxDesk session not found: {sid}"),
+                );
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [{
+                        "uri": canonical,
+                        "mimeType": "text/plain",
+                        "text": session.clipboard_text(),
+                    }]
+                }
+            })
+        }
+    }
+}
+
+fn handle_mcp_resources_subscribe(
+    req_id: &Value,
+    params: &Value,
+    mcp_session_id: Option<&str>,
+) -> Value {
+    let Some(mcp_sid) = mcp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "resources/subscribe requires a valid Mcp-Session-Id header obtained from initialize.",
+            }
+        });
+    };
+    let Some(uri_raw) = params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "resources/subscribe requires non-empty string \"uri\".",
+            }
+        });
+    };
+    let parsed = match parse_versyx_resource_uri(uri_raw) {
+        Ok(p) => p,
+        Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
+    };
+    let canonical = parsed.canonical_uri();
+    match MCP_SSE_REGISTRY.subscribe(mcp_sid, parsed) {
+        Ok(()) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }),
+        Err((-32002, msg)) => mcp_resource_not_found(req_id, &canonical, msg),
+        Err((code, msg)) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": code,
+                "message": msg,
+            }
+        }),
+    }
+}
+
+fn handle_mcp_resources_unsubscribe(
+    req_id: &Value,
+    params: &Value,
+    mcp_session_id: Option<&str>,
+) -> Value {
+    let Some(mcp_sid) = mcp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "resources/unsubscribe requires a valid Mcp-Session-Id header obtained from initialize.",
+            }
+        });
+    };
+    let Some(uri_raw) = params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "resources/unsubscribe requires non-empty string \"uri\".",
+            }
+        });
+    };
+    let parsed = match parse_versyx_resource_uri(uri_raw) {
+        Ok(p) => p,
+        Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
+    };
+    let canonical = parsed.canonical_uri();
+    match MCP_SSE_REGISTRY.unsubscribe(mcp_sid, &canonical) {
+        Ok(()) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }),
+        Err((code, msg)) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": code,
+                "message": msg,
+            }
+        }),
+    }
+}
+
+fn resolve_connect_host_from_list(
+    hosts: &[crate::types::HostConfig],
+    show_sandbox: bool,
+    host_id: Option<&str>,
+    host_name: Option<&str>,
+) -> Result<crate::types::HostConfig, String> {
+    let target_host = if let Some(hid) = host_id {
+        let host = hosts
+            .iter()
+            .find(|h| h.id == hid)
+            .cloned()
+            .ok_or_else(|| format!("Saved host not found: {hid}"))?;
+        if let Some(hname) = host_name
+            && host.name.trim().to_lowercase() != hname.to_lowercase()
+        {
+            return Err(format!(
+                "Host mismatch: hostId \"{hid}\" belongs to \"{}\", not \"{hname}\".",
+                host.name
+            ));
+        }
+        host
+    } else {
+        let raw_name = host_name.unwrap_or("");
+        let needle = raw_name.to_lowercase();
+        let mut matches: Vec<_> = hosts
+            .iter()
+            .filter(|h| h.name.trim().to_lowercase() == needle)
+            .cloned()
+            .collect();
+        // When Sandbox is hidden in settings and a visible non-Sandbox host matches by name,
+        // don't let the hidden Sandbox entry trigger a false ambiguity error.
+        if !show_sandbox && matches.iter().any(|h| h.protocol != HostProtocol::Sandbox) {
+            matches.retain(|h| h.protocol != HostProtocol::Sandbox);
+        }
+        match matches.len() {
+            0 => {
+                return Err(format!(
+                    "No saved host found matching hostName \"{raw_name}\". Call desktop_list_hosts to inspect saved hosts."
+                ));
+            }
+            1 => matches.into_iter().next().unwrap(),
+            _ => {
+                let ids: Vec<String> = matches.iter().map(|h| h.id.clone()).collect();
+                return Err(format!(
+                    "Ambiguous hostName \"{raw_name}\" matches multiple saved hosts ({}). Pass explicit hostId instead.",
+                    ids.join(", ")
+                ));
+            }
+        }
+    };
+
+    if target_host.protocol == HostProtocol::Sandbox && !show_sandbox {
+        return Err(
+            "Windows Sandbox is disabled in VersyxDesk settings. Enable it in Settings or choose another saved host."
+                .to_string(),
+        );
+    }
+    Ok(target_host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::HostConfig;
+
+    fn make_host(id: &str, name: &str, protocol: HostProtocol) -> HostConfig {
+        HostConfig {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            protocol,
+            hostname: "192.0.2.10".into(),
+            port: 4685,
+            username: None,
+            password: None,
+            domain: None,
+            security: None,
+            ignore_cert: None,
+            pinned_cert_sha256: None,
+            width: None,
+            height: None,
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: None,
+            color_depth: None,
+            saved_regions: None,
+            guardrails: None,
+            tags: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_connect_host_respects_show_sandbox_and_avoids_hidden_ambiguity() {
+        let sandbox = make_host("sandbox-win11", "Windows 11 Sandbox", HostProtocol::Sandbox);
+        let real_same_name =
+            make_host("host-real", "Windows 11 Sandbox", HostProtocol::Native);
+        let real_dup_a = make_host("host-a", "Workstation", HostProtocol::Native);
+        let real_dup_b = make_host("host-b", "Workstation", HostProtocol::Rdp);
+
+        // 1. Hidden sandbox is rejected when targeted directly by hostId or hostName
+        let only_sandbox = [sandbox.clone()];
+        assert!(
+            resolve_connect_host_from_list(&only_sandbox, false, Some("sandbox-win11"), None)
+                .unwrap_err()
+                .contains("disabled")
+        );
+        assert!(
+            resolve_connect_host_from_list(
+                &only_sandbox,
+                false,
+                None,
+                Some("windows 11 sandbox")
+            )
+            .unwrap_err()
+            .contains("disabled")
+        );
+
+        // 2. Hidden sandbox does NOT trigger false ambiguity with a visible host of the same name
+        let mixed = [sandbox.clone(), real_same_name.clone()];
+        let picked = resolve_connect_host_from_list(
+            &mixed,
+            false,
+            None,
+            Some("windows 11 sandbox"),
+        )
+        .expect("visible real host should win over hidden sandbox");
+        assert_eq!(picked.id, "host-real");
+
+        // 3. When sandbox IS enabled, same-name collision IS ambiguous
+        assert!(
+            resolve_connect_host_from_list(&mixed, true, None, Some("Windows 11 Sandbox"))
+                .unwrap_err()
+                .contains("Ambiguous")
+        );
+
+        // 4. Duplicate real hosts are ambiguous; mismatched hostId+hostName fails cleanly
+        let dups = [real_dup_a, real_dup_b];
+        assert!(
+            resolve_connect_host_from_list(&dups, true, None, Some("workstation"))
+                .unwrap_err()
+                .contains("Ambiguous")
+        );
+        assert!(
+            resolve_connect_host_from_list(&dups, true, Some("host-a"), Some("Other Name"))
+                .unwrap_err()
+                .contains("Host mismatch")
+        );
+    }
 }

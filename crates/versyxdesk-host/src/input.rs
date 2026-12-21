@@ -76,13 +76,12 @@ impl InputThreadHandle {
             .spawn(move || {
                 let mut injector = InputInjector::new();
                 let mut tracker = InputDesktopTracker::new();
-                let _ = tracker.sync_to_input_desktop();
-                let mut last_sync = Instant::now();
+                let mut last_sync: Option<Instant> = None;
 
                 while let Ok(cmd) = rx.recv() {
-                    if last_sync.elapsed() >= Duration::from_millis(80) {
+                    if last_sync.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) {
                         let _ = tracker.sync_to_input_desktop();
-                        last_sync = Instant::now();
+                        last_sync = Some(Instant::now());
                     }
                     match cmd {
                         InputCommand::Mouse {

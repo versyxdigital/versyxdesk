@@ -27,14 +27,16 @@ enum LastClipboardContent {
     ImageHash([u8; 32]),
 }
 
+/// Process-wide Win32 clipboard lock: `OpenClipboard(NULL)` / `CloseClipboard()` is per-process
+/// on Windows, so concurrent `arboard::Clipboard` calls on different threads in the same process
+/// can close another thread's active clipboard handle mid-read.
+static PROCESS_CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(Clone)]
 pub struct HostClipboardSync {
     /// Strictly O(1) metadata state — never held across Win32 `arboard` calls, SHA-256 over
     /// multi-MB RGBA buffers, or PNG encoding/decoding. Safe to acquire from UI or Tokio threads.
     state: Arc<Mutex<ClipboardState>>,
-    /// Serializes Win32 clipboard I/O across background worker threads only; never acquired by
-    /// `discard_pending_local_change()`.
-    io_lock: Arc<Mutex<()>>,
 }
 
 struct ClipboardState {
@@ -132,24 +134,38 @@ impl ClipboardState {
 impl HostClipboardSync {
     pub fn new() -> Self {
         let seq = current_clipboard_seq();
-        let initial_content = arboard::Clipboard::new()
-            .ok()
-            .and_then(|mut cb| cb.get_text().ok())
-            .filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES)
-            .map(LastClipboardContent::Text)
-            .unwrap_or(LastClipboardContent::None);
+        let initial_content = {
+            let _proc_lock = PROCESS_CLIPBOARD_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut cb| cb.get_text().ok())
+                .filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES)
+                .map(LastClipboardContent::Text)
+                .unwrap_or(LastClipboardContent::None)
+        };
         Self {
             state: Arc::new(Mutex::new(ClipboardState {
                 last_seq: seq,
                 last_content: initial_content,
             })),
-            io_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_tests() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ClipboardState {
+                last_seq: 0,
+                last_content: LastClipboardContent::None,
+            })),
         }
     }
 
     /// Advances the tracked Windows clipboard sequence number and clears cached deduplication
-    /// state without opening the clipboard or contending on `io_lock`. Safe to call from the
-    /// Host Card GPUI UI thread and Tokio async workers.
+    /// state without opening the clipboard or contending on `PROCESS_CLIPBOARD_LOCK`. Safe to call
+    /// from the Host Card GPUI UI thread and Tokio async workers.
     pub fn discard_pending_local_change(&self) {
         let seq = current_clipboard_seq();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -163,7 +179,9 @@ impl HostClipboardSync {
             return;
         }
         let bounded = clamp_clipboard_text(text).to_string();
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _io = PROCESS_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !can_write() {
             return;
         }
@@ -197,7 +215,9 @@ impl HostClipboardSync {
         let (w, h, rgba) = decode_clipboard_png_to_rgba(img)?;
         let hash = clipboard_image_sha256(w, h, &rgba);
 
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _io = PROCESS_CLIPBOARD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !can_write() {
             return Ok(());
         }
@@ -232,7 +252,7 @@ impl HostClipboardSync {
 
     /// Polls the local Windows clipboard for new text or image content.
     ///
-    /// - Fast-paths in O(1) via `GetClipboardSequenceNumber()` without taking `io_lock`.
+    /// - Fast-paths in O(1) via `GetClipboardSequenceNumber()` without taking `PROCESS_CLIPBOARD_LOCK`.
     /// - Never holds `self.state` across `arboard` I/O, SHA-256 hashing, or PNG encoding.
     /// - Preserves `last_seq` on transient `ClipboardOccupied` so the next poll retries cleanly.
     /// - Skips image extraction and PNG encoding completely when `include_images == false`.
@@ -247,7 +267,9 @@ impl HostClipboardSync {
         }
 
         let (seq, raw) = {
-            let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _io = PROCESS_CLIPBOARD_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let seq = current_clipboard_seq();
             #[cfg(target_os = "windows")]
             {
@@ -283,8 +305,8 @@ impl HostClipboardSync {
                 }
             };
 
-            // Text and empty transitions are O(1) — record under `io_lock` immediately so rapid
-            // remote writes cannot race ahead of the local text sequence number.
+            // Text and empty transitions are O(1) — record under `PROCESS_CLIPBOARD_LOCK` immediately
+            // so rapid remote writes cannot race ahead of the local text sequence number.
             match read {
                 RawClipboardRead::EmptyOrOther => {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

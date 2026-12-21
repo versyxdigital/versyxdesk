@@ -29,6 +29,8 @@ This specification documents the **Versyx Native v2** streaming protocol (`crate
 | Max UI tree request / response JSON | `4 KiB` / `512 KiB` (`<= 600` nodes, depth `<= 12`) | `MAX_NATIVE_UI_REQUEST_BYTES` / `MAX_NATIVE_UI_RESPONSE_BYTES` (`desktop/ui_tree.rs`) |
 | Max remote host update request / status JSON | `512 B` / `4 KiB` | `MAX_NATIVE_HOST_UPDATE_REQUEST_BYTES` / `MAX_NATIVE_HOST_UPDATE_STATUS_BYTES` |
 | Max audio frame payload | `16 KiB` (`4,000 B` for Opus) | `MAX_NATIVE_AUDIO_PACKET_BYTES` (`native_proto.rs`) / `MAX_AUDIO_OPUS_PACKET_BYTES` (`desktop/audio.rs`) |
+| Max cursor shape payload | `128 KiB` wire / `128 × 128` RGBA (`64 KiB` decoded) | `MAX_NATIVE_CURSOR_PACKET_BYTES` / `MAX_NATIVE_CURSOR_DIM` / `MAX_NATIVE_CURSOR_RGBA_BYTES` |
+| Max simultaneous subscribed monitors | `4` monitors (`256 B` JSON payload) | `MAX_SUBSCRIBED_MONITORS` / `MAX_SUBSCRIBE_MONITORS_PACKET_BYTES` |
 | Max framebuffer size | `7680 × 4320` (8K) | `MAX_NATIVE_FB_WIDTH` / `MAX_NATIVE_FB_HEIGHT` |
 | Max frame moves / tiles | `256` moves, `1024` tiles, `128 MiB` decoded bytes/frame | `MAX_NATIVE_*_PER_FRAME` |
 
@@ -55,11 +57,11 @@ sequenceDiagram
     H->>C: 0x01 ServerHello { version: 2, nonce: server_nonce[32] }
     Note over H: Pre-auth zero disclosure: hostName, hostVersion, monitors,<br/>and resolutions are left empty until auth succeeds
     C->>C: Generate random client_nonce[32]<br/>client_hmac = HMAC-SHA256(token, "VDXP-AUTH-V2" || cert_sha256 || server_nonce || client_nonce)
-    C->>H: 0x02 ClientAuth { hmacSha256: client_hmac, clientNonce, clientName, preferredQuality, audioCapable, enableAudio, clipboardImageCapable, telemetryCapable, uiAutomationCapable, remoteUpdateCapable }
+    C->>H: 0x02 ClientAuth { hmacSha256: client_hmac, clientNonce, clientName, preferredQuality, audioCapable, enableAudio, clipboardImageCapable, telemetryCapable, uiAutomationCapable, remoteUpdateCapable, cursorShapeCapable, multiMonitorCapable }
     H->>H: Constant-time verify client_hmac against host cert_sha256
     alt Auth succeeds
         H->>H: server_hmac = HMAC-SHA256(token, "VDXP-SERVER-V2" || cert_sha256 || server_nonce || client_nonce)
-        H->>C: 0x03 AuthResult { ok: true, serverHmac, hostName, hostVersion, monitors, activeMonitor, width, height, audioSupported, audioAllowed, clipboardImageSupported, telemetrySupported, uiAutomationSupported, uiAutomationAllowed, remoteUpdateSupported, remoteUpdateAllowed, hostInstallMode }
+        H->>C: 0x03 AuthResult { ok: true, serverHmac, hostName, hostVersion, monitors, activeMonitor, width, height, audioSupported, audioAllowed, clipboardImageSupported, telemetrySupported, uiAutomationSupported, uiAutomationAllowed, remoteUpdateSupported, remoteUpdateAllowed, hostInstallMode, cursorShapeSupported, multiMonitorSupported }
         C->>C: Constant-time verify server_hmac against peer cert_sha256
         Note over C,H: Authenticated! Host wakes DXGI capture loop and streams frames.
     else Auth fails
@@ -85,9 +87,9 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | Tag | Name | Direction | Encoding / Summary |
 | :--- | :--- | :--- | :--- |
 | `0x01` | `ServerHello` | Host → Client | JSON (`version`, `nonce[32]`; post-auth fields empty) |
-| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`, optional `audioCapable`, `enableAudio`, `clipboardImageCapable`, `telemetryCapable`, `uiAutomationCapable`, `remoteUpdateCapable`) |
-| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `hostVersion`, `monitors`, `activeMonitor`, `width`, `height`, optional `audioSupported`, `audioAllowed`, `audioSampleRate`, `audioChannels`, `clipboardImageSupported`, `telemetrySupported`, `uiAutomationSupported`, `uiAutomationAllowed`, `remoteUpdateSupported`, `remoteUpdateAllowed`, `hostInstallMode`) |
-| `0x10` | `FrameUpdate` | Host → Client | Binary (`seq`, `width`, `height`, `monitor_index`, `MoveRect[]`, `DirtyTile[]`) |
+| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`, optional `audioCapable`, `enableAudio`, `clipboardImageCapable`, `telemetryCapable`, `uiAutomationCapable`, `remoteUpdateCapable`, `cursorShapeCapable`, `multiMonitorCapable`) |
+| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `hostVersion`, `monitors`, `activeMonitor`, `width`, `height`, optional `audioSupported`, `audioAllowed`, `audioSampleRate`, `audioChannels`, `clipboardImageSupported`, `telemetrySupported`, `uiAutomationSupported`, `uiAutomationAllowed`, `remoteUpdateSupported`, `remoteUpdateAllowed`, `hostInstallMode`, `cursorShapeSupported`, `multiMonitorSupported`) |
+| `0x10` | `FrameUpdate` | Host → Client | Binary (`seq`, `width`, `height`, `monitor_index`, `MoveRect[]`, `DirtyTile[]`) — multiplexed across both primary and subscribed secondary monitors over the single TLS 1.3 connection |
 | `0x11` | `MonitorsChanged` | Host → Client | JSON (`monitors`, `activeMonitor`, `width`, `height`) |
 | `0x12` | `ClipboardUpdate` | Host → Client | UTF-8 string (up to `1 MiB`) |
 | `0x13` | `FileTransferAck` | Host → Client | JSON (`filename`, `ok`, `savedPath`, `error`) |
@@ -99,6 +101,7 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | `0x19` | `DisconnectNotice` | Host → Client | JSON (`reason`, `allowReconnect`; ≤ `1 KiB`) — sent only to `v0.1.8+` clients so host-owner kicks (`allowReconnect: false`) halt client auto-reconnect while host restarts (`allowReconnect: true`) reconnect automatically |
 | `0x1A` | `UiTreeResponse` | Host → Client | JSON (`requestId`, `ok`, `error`, `desktopName`, `monitorIndex`, `windowTitle`, `processName` [basename only], `processId`, `focusedNodeId`, `truncated`, `elapsedMs`, `nodes[]`; ≤ `512 KiB`) — sent only when client negotiated `uiAutomationCapable: true`; password values and `Winlogon` `edit`/`document`/`custom`/`combobox` values are unconditionally redacted (`value: None`) |
 | `0x1B` | `HostUpdateStatus` | Host → Client | JSON (`phase`: `idle` \| `checking` \| `downloading` \| `verifying` \| `installing` \| `restarting` \| `up_to_date` \| `failed`, optional `targetVersion`, `downloadedBytes`, `totalBytes`, `message`, `error`; ≤ `4 KiB`) — sent only when client negotiated `remoteUpdateCapable: true` |
+| `0x1C` | `CursorShapeUpdate` | Host → Client | Binary (`shape_id: u64 BE`, `flags: u8` [`0` = hidden, `1` = visible], `standard: u8`, `width: u16 BE`, `height: u16 BE`, `hotspot_x: u16 BE`, `hotspot_y: u16 BE`, `encoding: u8` [`0 = None`, `1 = Lz4Rgba`], optional LZ4-compressed RGBA ≤ `128×128`; total ≤ `128 KiB`) — sent only when client negotiated `cursorShapeCapable: true`; standard OS cursors (`Arrow`, `IBeam`, `PointingHand`, `Crosshair`, `ResizeWe`, `ResizeNs`, `NotAllowed`) transmit as zero-bitmap 19-byte updates |
 | `0x20` | `MouseEvent` | Client → Host | Binary (`x: i32`, `y: i32`, `button_mask: u8`, `wheel_delta_y: i16`, `wheel_delta_x: i16`) |
 | `0x21` | `KeyEvent` | Client → Host | Binary (`keysym: u32`, `pressed: u8`) |
 | `0x22` | `ClipboardSet` | Client → Host | UTF-8 string (up to `1 MiB`) |
@@ -110,6 +113,8 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | `0x28` | `ClipboardImageSet` | Client → Host | Binary (`width: u32 BE`, `height: u32 BE`, validated PNG bytes ≤ `16 MiB`, decoded RGBA ≤ `64 MiB`) — sent only when host negotiated `clipboardImageSupported: true` |
 | `0x29` | `UiTreeRequest` | Client → Host | JSON (`requestId`, `scope`: `foreground` \| `desktop` \| `point`, `maxDepth` `1..12`, `maxNodes` `1..600`, `includeOffscreen`, optional `pointX`/`pointY`/`region`; ≤ `4 KiB`) — sent only when host negotiated `uiAutomationSupported: true`; strictly serialized (1 in-flight query per client) |
 | `0x2A` | `HostUpdateRequest` | Client → Host | JSON (optional `targetVersion`: stable `MAJOR.MINOR.PATCH` SemVer, no prereleases or `+build`; ≤ `512 B`) — sent only when host negotiated `remoteUpdateSupported: true` and `remoteUpdateAllowed: true`; never carries download URLs or hashes (host strictly queries pinned official GitHub Releases HTTPS + `SHA256SUMS.txt` and enforces single-flight locking + anti-downgrade) |
+| `0x2B` | `SubscribeMonitors` | Client → Host | JSON (`monitors: u32[]`, deduplicated, `<= 4` entries, ≤ `256 B`) — sent only when host negotiated `multiMonitorSupported: true`; spawns per-monitor secondary capture loops on the host (0% idle CPU when empty or unsubscribed) and auto-resubscribes on reconnect |
+| `0x2C` | `MonitorMouseEvent` | Client → Host | Binary (`monitor_index: u32 BE`, `x: i32 BE`, `y: i32 BE`, `button_mask: u8`, `wheel_delta_y: i16 BE`, `wheel_delta_x: i16 BE`; exact 17 bytes) — sent only when host negotiated `multiMonitorSupported: true`; routes pointer & scroll coordinates directly to the specified remote monitor's virtual-desktop rect without switching the primary monitor |
 
 ---
 

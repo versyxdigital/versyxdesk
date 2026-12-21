@@ -1541,6 +1541,41 @@ impl ConfigStore {
         out
     }
 
+    pub fn set_remote_cursor_sync(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.remote_cursor_sync = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_keyboard_grab_escape_chord(
+        &self,
+        chord: crate::types::KeyboardGrabEscapeChord,
+    ) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.keyboard_grab_escape_chord = chord;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_auto_grab_in_fullscreen(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.auto_grab_in_fullscreen = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
+    pub fn set_fullscreen_pill_pinned(&self, pinned: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.fullscreen_pill_pinned = pinned;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
     pub fn get_sanitized_config(&self) -> SanitizedConfig {
         let c = self.get_config();
         let mask = |s: &str| -> String {

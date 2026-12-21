@@ -5,9 +5,11 @@ mod audio;
 mod clipboard;
 mod color_picker;
 mod host_modal;
+mod keyboard_grab;
 mod launcher;
 mod markdown;
 mod mermaid;
+mod monitor_window;
 mod sidebar;
 mod state;
 mod theme;
@@ -18,7 +20,7 @@ mod viewport;
 use versyxdesk_core::server::start_server;
 use gpui::{
     App, AppContext as _, Application, Bounds, Context, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     Render, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
     prelude::FluentBuilder as _, px, rgba, size,
 };
@@ -32,9 +34,12 @@ actions!(versyxdesk_viewport, [ViewportTab, ViewportShiftTab]);
 impl Render for VersyxDeskWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_gpu_images(window, cx);
+        self.sync_render_window_state(window, cx);
 
         // Compute session snapshot ONCE per render (avoids 5 redundant Mutex locks across TopBar + Viewport)
         let active_info = self.active_session.as_ref().map(|s| s.get_info());
+        let hide_topbar = window.is_fullscreen() && active_info.is_some();
+        let show_tabbar = !hide_topbar && !self.sessions.is_empty();
         let is_connecting = self
             .active_session
             .as_ref()
@@ -80,6 +85,11 @@ impl Render for VersyxDeskWorkbench {
                     && this.handle_global_escape(window, cx)
                 {
                     cx.stop_propagation();
+                }
+            }))
+            .on_key_up(cx.listener(|this, evt: &KeyUpEvent, _, _| {
+                if evt.keystroke.key.eq_ignore_ascii_case("f11") {
+                    this.f11_key_held = false;
                 }
             }))
             // Smoothly continue & finalize viewport rubber-band drags even when the pointer crosses
@@ -138,13 +148,23 @@ impl Render for VersyxDeskWorkbench {
                     this.finish_viewport_draw_drag(end, rw, rh, window, cx);
                 }),
             )
-            .child(topbar::render_topbar(
-                self,
-                active_info.as_ref(),
-                is_connecting,
-                window,
-                cx,
-            ))
+            .when(!hide_topbar, |root| {
+                root.child(topbar::render_topbar(
+                    self,
+                    active_info.as_ref(),
+                    is_connecting,
+                    window,
+                    cx,
+                ))
+            })
+            .when(show_tabbar, |root| {
+                root.child(topbar::render_session_tabbar(
+                    self,
+                    active_info.as_ref(),
+                    window,
+                    cx,
+                ))
+            })
             // CRITICAL: `.flex().flex_col().overflow_hidden()` prevents Display::Block from
             // running PerformLayout on h_resizable with height=None during Taffy ComputeSize,
             // permanently fixing the FILL-mode sidebar vertical squish bug!
@@ -197,10 +217,21 @@ impl Render for VersyxDeskWorkbench {
                         theme::text_primary(),
                     ),
                 };
+                let toast_top = if hide_topbar {
+                    if self.is_fullscreen_pill_shown() {
+                        50.
+                    } else {
+                        14.
+                    }
+                } else if show_tabbar {
+                    topbar::TOPBAR_HEIGHT + topbar::TABBAR_HEIGHT + 10.
+                } else {
+                    topbar::TOPBAR_HEIGHT + 10.
+                };
                 root.child(
                     div()
                         .absolute()
-                        .top(px(topbar::TOPBAR_HEIGHT + 10.))
+                        .top(px(toast_top))
                         .left_0()
                         .right_0()
                         .px_4()
@@ -323,6 +354,14 @@ fn main() -> anyhow::Result<()> {
                     window.set_window_title("VersyxDesk — Versyx Digital");
                     let wb =
                         cx.new(|cx| VersyxDeskWorkbench::new(rt_clone, bound_port, window, cx));
+                    let wb_close = wb.downgrade();
+                    window.on_window_should_close(cx, move |_window, cx| {
+                        let _ = wb_close.update(cx, |this, cx| {
+                            this.disable_keyboard_grab(cx);
+                            this.close_all_popout_windows(cx);
+                        });
+                        true
+                    });
                     cx.new(|cx| Root::new(wb, window, cx))
                 },
             )

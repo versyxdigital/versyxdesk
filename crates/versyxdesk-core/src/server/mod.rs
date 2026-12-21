@@ -442,7 +442,7 @@ async fn handle_events_ws(
     // Send initial state snapshot
     let initial = [
         SessionStreamEvent::SessionUpdate {
-            session: session.get_info(),
+            session: Box::new(session.get_info()),
         },
     ];
     for evt in initial {

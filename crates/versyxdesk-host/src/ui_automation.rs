@@ -289,20 +289,6 @@ fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiQueryJob>) {
     };
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let need_uninit = com_hr == S_OK || com_hr == S_FALSE;
-    if !need_uninit && com_hr != RPC_E_CHANGED_MODE {
-        tracing::error!("CoInitializeEx failed on versyxdesk-host-uia thread: {com_hr:?}");
-        while let Ok(job) = rx.recv() {
-            let _ = job.reply.send(error_response(
-                job.req.request_id,
-                job.monitor.index,
-                None,
-                format!("Failed initializing COM for Windows UI Automation: {com_hr:?}"),
-            ));
-        }
-        return;
-    }
     struct ComGuard(bool);
     impl Drop for ComGuard {
         fn drop(&mut self) {
@@ -311,14 +297,37 @@ fn run_uia_worker_thread(rx: std_mpsc::Receiver<UiQueryJob>) {
             }
         }
     }
-    let _com_guard = ComGuard(need_uninit);
-
+    // Lazy COM MTA initialization: only initialize COM when the first UI inspection query arrives
+    // so idle hosts and non-UIA test fixtures never churn global COM MTA refcounts.
+    // Declared BEFORE `cached_uia` so Rust drops COM proxies before calling `CoUninitialize`.
+    let mut com_guard: Option<ComGuard> = None;
+    let mut com_init_err: Option<String> = None;
     let mut tracker = InputDesktopTracker::new();
-    let _ = tracker.sync_to_input_desktop();
     let mut cached_uia: Option<IUIAutomation> = None;
 
     while let Ok(job) = rx.recv() {
         if job.reply.is_closed() {
+            continue;
+        }
+        if com_guard.is_none() && com_init_err.is_none() {
+            let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let need_uninit = com_hr == S_OK || com_hr == S_FALSE;
+            if need_uninit || com_hr == RPC_E_CHANGED_MODE {
+                com_guard = Some(ComGuard(need_uninit));
+            } else {
+                tracing::error!("CoInitializeEx failed on versyxdesk-host-uia thread: {com_hr:?}");
+                com_init_err = Some(format!(
+                    "Failed initializing COM for Windows UI Automation: {com_hr:?}"
+                ));
+            }
+        }
+        if let Some(ref err_msg) = com_init_err {
+            let _ = job.reply.send(error_response(
+                job.req.request_id,
+                job.monitor.index,
+                None,
+                err_msg.clone(),
+            ));
             continue;
         }
         let started = Instant::now();

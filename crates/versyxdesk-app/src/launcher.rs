@@ -3,9 +3,9 @@ use crate::theme::{self, SidebarTab};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
 use versyxdesk_core::types::{HostProtocol, HostPublicConfig};
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, rgba,
+    Bounds, Context, Corners, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName};
@@ -490,10 +490,11 @@ pub fn render_launcher(
                                                     .w_full()
                                                     .grid()
                                                     .grid_cols(2)
-                                                    .gap(px(10.))
+                                                    .gap(px(12.))
                                                     .children(wb.sessions.iter().enumerate().map(
                                                         |(ix, sess)| {
                                                             let sid = sess.id.clone();
+                                                            let sid_thumb = sess.id.clone();
                                                             let sid_end = sess.id.clone();
                                                             let is_headless =
                                                                 wb.active_session_id.as_deref()
@@ -503,6 +504,29 @@ pub fn render_launcher(
                                                             } else {
                                                                 "DVR frames"
                                                             };
+                                                            let thumb_img = wb
+                                                                .session_thumbnails
+                                                                .get(&sess.id)
+                                                                .map(|(_, img)| img.clone());
+                                                            let dot_col = if sess.connected {
+                                                                theme::signal_live()
+                                                            } else if sess.reconnect.is_some() {
+                                                                theme::amber_400()
+                                                            } else {
+                                                                theme::rose_400()
+                                                            };
+                                                            let status_lbl = if sess.connected {
+                                                                if is_headless { "HEADLESS" } else { "LIVE" }
+                                                            } else if sess.reconnect.is_some() {
+                                                                "RECONNECTING"
+                                                            } else {
+                                                                "DISCONNECTED"
+                                                            };
+                                                            let mon_count = wb.session_active_monitor_count(sess);
+                                                            let res_label = format!(
+                                                                "{}×{}",
+                                                                sess.width, sess.height
+                                                            );
                                                             div()
                                                                 .w_full()
                                                                 .min_w_0()
@@ -510,110 +534,246 @@ pub fn render_launcher(
                                                                 .bg(theme::bg_card())
                                                                 .border_1()
                                                                 .border_color(theme::border_hairline())
-                                                                .px(px(12.))
-                                                                .py(px(10.))
+                                                                .p(px(10.))
                                                                 .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap_2()
+                                                                .flex_col()
+                                                                .gap(px(8.))
+                                                                // Live 320×180 session thumbnail preview (direct window.paint_image, never gpui::Img)
                                                                 .child(
                                                                     div()
-                                                                        .flex_1()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .min_w_0()
-                                                                        .gap(px(2.))
-                                                                        .child(
+                                                                        .id(("attach-sess-thumb", ix))
+                                                                        .relative()
+                                                                        .w_full()
+                                                                        .h(px(148.))
+                                                                        .rounded(px(theme::RADIUS_XS))
+                                                                        .bg(rgba(0x050505ff))
+                                                                        .border_1()
+                                                                        .border_color(theme::border_subtle())
+                                                                        .overflow_hidden()
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| s.border_color(theme::border_strong()))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                if let Some(s) =
+                                                                                    SESSION_MANAGER.get_session(&sid_thumb)
+                                                                                {
+                                                                                    this.attach_session(s, window, cx);
+                                                                                }
+                                                                            },
+                                                                        ))
+                                                                        .child(if let Some(img) = thumb_img {
+                                                                            canvas(
+                                                                                |bounds, _, _| bounds,
+                                                                                move |bounds, _, window, _| {
+                                                                                    let bw: f32 = bounds.size.width.into();
+                                                                                    let bh: f32 = bounds.size.height.into();
+                                                                                    let ox: f32 = bounds.origin.x.into();
+                                                                                    let oy: f32 = bounds.origin.y.into();
+                                                                                    if bw <= 1.0 || bh <= 1.0 {
+                                                                                        return;
+                                                                                    }
+                                                                                    let sz = img.size(0);
+                                                                                    let iw = sz.width.0.max(1) as f32;
+                                                                                    let ih = sz.height.0.max(1) as f32;
+                                                                                    let scale = (bw / iw).min(bh / ih);
+                                                                                    let dw = (iw * scale).max(1.0);
+                                                                                    let dh = (ih * scale).max(1.0);
+                                                                                    let dx = ox + (bw - dw) * 0.5;
+                                                                                    let dy = oy + (bh - dh) * 0.5;
+                                                                                    let _ = window.paint_image(
+                                                                                        Bounds::new(
+                                                                                            point(px(dx), px(dy)),
+                                                                                            size(px(dw), px(dh)),
+                                                                                        ),
+                                                                                        Corners::default(),
+                                                                                        img.clone(),
+                                                                                        0,
+                                                                                        false,
+                                                                                    );
+                                                                                },
+                                                                            )
+                                                                            .size_full()
+                                                                            .into_any_element()
+                                                                        } else {
                                                                             div()
+                                                                                .size_full()
                                                                                 .flex()
+                                                                                .flex_col()
                                                                                 .items_center()
-                                                                                .gap_2()
-                                                                                .min_w_0()
+                                                                                .justify_center()
+                                                                                .gap(px(4.))
+                                                                                .child(
+                                                                                    Icon::new(IconName::Globe)
+                                                                                        .size(px(18.))
+                                                                                        .text_color(theme::text_dim()),
+                                                                                )
                                                                                 .child(
                                                                                     div()
+                                                                                        .font_family(theme::MONO_FONT)
+                                                                                        .text_size(px(theme::TEXT_2XS))
+                                                                                        .text_color(theme::text_dim())
+                                                                                        .child(if sess.connected {
+                                                                                            "Capturing live preview…"
+                                                                                        } else {
+                                                                                            "Awaiting connection…"
+                                                                                        }),
+                                                                                )
+                                                                                .into_any_element()
+                                                                        })
+                                                                        // Top-left status badge
+                                                                        .child(
+                                                                            div()
+                                                                                .absolute()
+                                                                                .top(px(6.))
+                                                                                .left(px(6.))
+                                                                                .px(px(6.))
+                                                                                .py(px(2.))
+                                                                                .rounded(px(theme::RADIUS_XS))
+                                                                                .bg(rgba(0x0a0a0ad8))
+                                                                                .border_1()
+                                                                                .border_color(theme::border_subtle())
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap(px(5.))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_none()
+                                                                                        .size(px(5.5))
+                                                                                        .rounded_full()
+                                                                                        .bg(dot_col),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .font_family(theme::MONO_FONT)
+                                                                                        .text_size(px(9.5))
+                                                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                        .text_color(theme::text_primary())
+                                                                                        .child(status_lbl),
+                                                                                ),
+                                                                        )
+                                                                        // Top-right resolution & multi-monitor badge
+                                                                        .child(
+                                                                            div()
+                                                                                .absolute()
+                                                                                .top(px(6.))
+                                                                                .right(px(6.))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap(px(4.))
+                                                                                .when(mon_count > 1, |row| {
+                                                                                    row.child(
+                                                                                        div()
+                                                                                            .px(px(5.))
+                                                                                            .py(px(2.))
+                                                                                            .rounded(px(theme::RADIUS_XS))
+                                                                                            .bg(rgba(0x0a0a0ad8))
+                                                                                            .border_1()
+                                                                                            .border_color(theme::signal_live_border())
+                                                                                            .font_family(theme::MONO_FONT)
+                                                                                            .text_size(px(9.5))
+                                                                                            .text_color(theme::signal_live_text())
+                                                                                            .child(format!("{mon_count}M")),
+                                                                                    )
+                                                                                })
+                                                                                .child(
+                                                                                    div()
+                                                                                        .px(px(5.))
+                                                                                        .py(px(2.))
+                                                                                        .rounded(px(theme::RADIUS_XS))
+                                                                                        .bg(rgba(0x0a0a0ad8))
+                                                                                        .border_1()
+                                                                                        .border_color(theme::border_subtle())
+                                                                                        .font_family(theme::MONO_FONT)
+                                                                                        .text_size(px(9.5))
+                                                                                        .text_color(theme::text_muted())
+                                                                                        .child(res_label),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                // Footer metadata & Attach / End actions
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .flex()
+                                                                                .flex_col()
+                                                                                .min_w_0()
+                                                                                .gap(px(2.))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .w_full()
                                                                                         .truncate()
                                                                                         .text_size(px(theme::TEXT_SM))
                                                                                         .font_weight(gpui::FontWeight::MEDIUM)
                                                                                         .text_color(theme::text_primary())
                                                                                         .child(sess.host_name.clone()),
                                                                                 )
-                                                                                .when(is_headless, |row| {
-                                                                                    row.child(
-                                                                                        div()
-                                                                                            .flex_none()
-                                                                                            .px(px(5.))
-                                                                                            .py(px(1.))
-                                                                                            .rounded(px(theme::RADIUS_XS))
-                                                                                            .bg(theme::signal_live_bg())
-                                                                                            .font_family(theme::MONO_FONT)
-                                                                                            .text_size(px(theme::TEXT_2XS))
-                                                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                                                            .text_color(theme::signal_live_text())
-                                                                                            .child("HEADLESS"),
-                                                                                    )
-                                                                                }),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .w_full()
-                                                                                .truncate()
-                                                                                .font_family(theme::MONO_FONT)
-                                                                                .text_size(px(theme::TEXT_XS))
-                                                                                .text_color(theme::text_dim())
-                                                                                .child(format!(
-                                                                                    "{}×{} · {} · {} {frame_word}",
-                                                                                    sess.width,
-                                                                                    sess.height,
-                                                                                    sess.id,
-                                                                                    sess.timeline_count
-                                                                                )),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_none()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap(px(6.))
-                                                                        .child(
-                                                                            div()
-                                                                                .id(("attach-sess", ix))
-                                                                                .px(px(11.))
-                                                                                .py(px(5.))
-                                                                                .rounded(px(theme::RADIUS_SM))
-                                                                                .bg(theme::btn_elevated_bg())
-                                                                                .text_size(px(theme::TEXT_XS))
-                                                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                                                .text_color(theme::text_white())
-                                                                                .cursor_pointer()
-                                                                                .hover(|s| s.bg(theme::btn_elevated_hover()))
-                                                                                .on_click(cx.listener(
-                                                                                    move |this, _, window, cx| {
-                                                                                        if let Some(s) =
-                                                                                            SESSION_MANAGER.get_session(&sid)
-                                                                                        {
-                                                                                            this.attach_session(s, window, cx);
-                                                                                        }
-                                                                                    },
-                                                                                ))
-                                                                                .child("Attach"),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id(("end-sess", ix))
-                                                                                .p(px(5.))
-                                                                                .rounded(px(theme::RADIUS_SM))
-                                                                                .cursor_pointer()
-                                                                                .hover(|s| s.bg(theme::rose_bg()))
-                                                                                .on_click(cx.listener(
-                                                                                    move |this, _, window, cx| {
-                                                                                        this.end_session(&sid_end, window, cx);
-                                                                                    },
-                                                                                ))
                                                                                 .child(
-                                                                                    Icon::new(IconName::Close)
-                                                                                        .size(px(13.))
-                                                                                        .text_color(theme::rose_300()),
+                                                                                    div()
+                                                                                        .w_full()
+                                                                                        .truncate()
+                                                                                        .font_family(theme::MONO_FONT)
+                                                                                        .text_size(px(theme::TEXT_XS))
+                                                                                        .text_color(theme::text_dim())
+                                                                                        .child(format!(
+                                                                                            "{} · {} {frame_word}",
+                                                                                            sess.id,
+                                                                                            sess.timeline_count
+                                                                                        )),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_none()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap(px(6.))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .id(("attach-sess", ix))
+                                                                                        .px(px(11.))
+                                                                                        .py(px(5.))
+                                                                                        .rounded(px(theme::RADIUS_SM))
+                                                                                        .bg(theme::btn_elevated_bg())
+                                                                                        .text_size(px(theme::TEXT_XS))
+                                                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                        .text_color(theme::text_white())
+                                                                                        .cursor_pointer()
+                                                                                        .hover(|s| s.bg(theme::btn_elevated_hover()))
+                                                                                        .on_click(cx.listener(
+                                                                                            move |this, _, window, cx| {
+                                                                                                if let Some(s) =
+                                                                                                    SESSION_MANAGER.get_session(&sid)
+                                                                                                {
+                                                                                                    this.attach_session(s, window, cx);
+                                                                                                }
+                                                                                            },
+                                                                                        ))
+                                                                                        .child("Attach"),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .id(("end-sess", ix))
+                                                                                        .p(px(5.))
+                                                                                        .rounded(px(theme::RADIUS_SM))
+                                                                                        .cursor_pointer()
+                                                                                        .hover(|s| s.bg(theme::rose_bg()))
+                                                                                        .on_click(cx.listener(
+                                                                                            move |this, _, window, cx| {
+                                                                                                this.end_session(&sid_end, window, cx);
+                                                                                            },
+                                                                                        ))
+                                                                                        .child(
+                                                                                            Icon::new(IconName::Close)
+                                                                                                .size(px(13.))
+                                                                                                .text_color(theme::rose_300()),
+                                                                                        ),
                                                                                 ),
                                                                         ),
                                                                 )

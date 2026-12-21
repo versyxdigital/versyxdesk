@@ -1,10 +1,11 @@
 use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
 use crate::desktop::direct_native::{
-    AudioSinkSlot, DirectNativeEvent, DirectNativeHandle, connect_direct_native_with_audio,
+    AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle,
+    connect_direct_native_with_sinks,
 };
 use crate::desktop::native_proto::{
     HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
-    NativeAudioFrame, NativeClipboardImage,
+    NativeAudioFrame, NativeClipboardImage, RemoteCursorShape,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
@@ -232,6 +233,34 @@ impl TransportHandle {
         }
     }
 
+    fn subscribe_monitors(&self, monitors: Vec<u32>) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.subscribe_monitors(monitors);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn send_monitor_mouse(
+        &self,
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        mask: u32,
+        delta_y: i16,
+        delta_x: i16,
+    ) -> bool {
+        match self {
+            TransportHandle::Native(h) => {
+                h.send_monitor_mouse(monitor_index, x, y, mask, delta_y, delta_x);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn send_file(&self, filename: String, data: Vec<u8>) -> bool {
         match self {
             TransportHandle::Native(h) => {
@@ -415,6 +444,9 @@ pub struct DesktopSession {
     browser_attached_count: AtomicUsize,
     event_tx: broadcast::Sender<SessionStreamEvent>,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
+    monitor_frames: Mutex<HashMap<u32, watch::Sender<Arc<RgbaFrame>>>>,
+    cursor_tx: watch::Sender<Option<Arc<RemoteCursorShape>>>,
+    cursor_sink: CursorSinkSlot,
     audio_sink: AudioSinkSlot,
     audio_streaming: AtomicBool,
     timeline_slot: Mutex<Option<PendingTimelineJob>>,
@@ -481,6 +513,9 @@ struct SessionMutableState {
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
+    pub cursor_shape_supported: bool,
+    pub multi_monitor_supported: bool,
+    pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub fps_window_start: Instant,
     pub fps_window_frames: u32,
@@ -529,6 +564,8 @@ impl DesktopSession {
             })
         };
         let (frame_tx, _) = watch::channel(initial_frame);
+        let (cursor_tx, _) = watch::channel::<Option<Arc<RemoteCursorShape>>>(None);
+        let cursor_sink = CursorSinkSlot::new(cursor_tx.clone());
 
         let dvr_cache = Arc::new(DvrSessionCache::new(id.clone()));
         let session = Arc::new(Self {
@@ -563,6 +600,9 @@ impl DesktopSession {
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                subscribed_monitors: Vec::new(),
                 remote_update: None,
                 fps_window_start: Instant::now(),
                 fps_window_frames: 0,
@@ -587,6 +627,9 @@ impl DesktopSession {
             browser_attached_count: AtomicUsize::new(0),
             event_tx,
             frame_tx,
+            monitor_frames: Mutex::new(HashMap::new()),
+            cursor_tx,
+            cursor_sink,
             audio_sink: AudioSinkSlot::new(),
             audio_streaming: AtomicBool::new(false),
             timeline_slot: Mutex::new(None),
@@ -624,6 +667,86 @@ impl DesktopSession {
 
     pub fn subscribe_frames(&self) -> watch::Receiver<Arc<RgbaFrame>> {
         self.frame_tx.subscribe()
+    }
+
+    /// Subscribes to live 60 FPS frames for a specific remote `monitor_index`.
+    /// Secondary monitor channels are created lazily and pruned immediately upon unsubscribe.
+    pub fn subscribe_monitor_frames(&self, monitor_index: u32) -> watch::Receiver<Arc<RgbaFrame>> {
+        let active_mon = self.state.lock().unwrap().active_monitor_index;
+        let mut map = self.monitor_frames.lock().unwrap();
+        if let Some(tx) = map.get(&monitor_index) {
+            return tx.subscribe();
+        }
+        let seed = if monitor_index == active_mon {
+            self.frame_tx.borrow().clone()
+        } else {
+            Arc::new(RgbaFrame {
+                width: 1,
+                height: 1,
+                data: Arc::new(vec![0, 0, 0, 255]),
+                seq: 0,
+            })
+        };
+        let (tx, rx) = watch::channel(seed);
+        map.insert(monitor_index, tx);
+        rx
+    }
+
+    /// Sets the simultaneous multi-monitor subscription list (`0x2B SubscribeMonitors`) for this
+    /// session (deduplicated and capped at `MAX_SUBSCRIBED_MONITORS = 4`). Drops unreferenced
+    /// secondary monitor watch channels immediately and resets still-watched unsubscribed senders
+    /// to a 1×1 placeholder so multi-MB RGBA buffers are freed without killing mounted UI watchers.
+    pub fn set_subscribed_monitors(&self, monitors: Vec<u32>) {
+        use crate::desktop::native_proto::SubscribeMonitorsPayload;
+        let clean = SubscribeMonitorsPayload::new(monitors).monitors;
+        let (should_send, info_opt) = {
+            let mut st = self.state.lock().unwrap();
+            let changed = st.subscribed_monitors != clean;
+            if changed {
+                st.subscribed_monitors = clean.clone();
+            }
+            let should_send = changed && st.multi_monitor_supported && st.connected;
+            let info_opt = changed.then(|| self.build_session_info_locked(&st));
+            (should_send, info_opt)
+        };
+        {
+            let mut map = self.monitor_frames.lock().unwrap();
+            map.retain(|idx, tx| {
+                if clean.contains(idx) {
+                    true
+                } else if tx.receiver_count() > 0 {
+                    // Release multi-MB RGBA buffer immediately while keeping active `watch::Receiver`s alive.
+                    tx.send_replace(Arc::new(RgbaFrame {
+                        width: 1,
+                        height: 1,
+                        data: Arc::new(vec![0, 0, 0, 255]),
+                        seq: 0,
+                    }));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if should_send {
+            let handle_opt = self.transport_handle.lock().unwrap().clone();
+            if let Some((_, handle)) = handle_opt {
+                handle.subscribe_monitors(clean);
+            }
+        }
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    pub fn subscribe_cursor(&self) -> watch::Receiver<Option<Arc<RemoteCursorShape>>> {
+        self.cursor_tx.subscribe()
+    }
+
+    pub fn latest_cursor_shape(&self) -> Option<Arc<RemoteCursorShape>> {
+        self.cursor_tx.borrow().clone()
     }
 
     /// Wait-free read of the latest rendered RGBA frame (never stalls GPUI behind `framebuffer.lock()`!).
@@ -667,6 +790,9 @@ impl DesktopSession {
             remote_update_supported: st.remote_update_supported,
             remote_update_allowed: st.remote_update_allowed,
             host_install_mode: st.host_install_mode,
+            cursor_shape_supported: st.cursor_shape_supported,
+            multi_monitor_supported: st.multi_monitor_supported,
+            subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
             created_at: self.created_at.clone(),
@@ -720,7 +846,9 @@ impl DesktopSession {
             }
         };
         if let Some(session) = changed {
-            self.broadcast_event(SessionStreamEvent::SessionUpdate { session });
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(session),
+            });
         }
     }
 
@@ -760,6 +888,7 @@ impl DesktopSession {
         let Some((cancel_conn_id, info)) = cancel_transition else {
             return;
         };
+        self.cursor_tx.send_replace(None);
         self.reconnect_notify.notify_waiters();
         let prev = {
             let mut th = self.transport_handle.lock().unwrap();
@@ -772,7 +901,7 @@ impl DesktopSession {
         if let Some((_, handle)) = prev {
             handle.close();
         }
-        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
     }
 
     /// Overrides backoff delay for deterministic integration tests (clamped `>= 10 ms`).
@@ -806,7 +935,7 @@ impl DesktopSession {
             if let Some(ref sb) = self.sandbox {
                 sb.lock().unwrap().start();
             }
-            self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+            self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
             return;
         }
         let is_auto = expected_auto_gen.is_some();
@@ -850,6 +979,9 @@ impl DesktopSession {
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
+            st.cursor_shape_supported = false;
+            st.multi_monitor_supported = false;
+            self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
                     .remote_update
@@ -866,7 +998,7 @@ impl DesktopSession {
         if !is_auto {
             self.reconnect_notify.notify_waiters();
         }
-        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
         self.start_remote_transport(conn_id);
     }
 
@@ -904,7 +1036,16 @@ impl DesktopSession {
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
+                st.cursor_shape_supported = false;
+                st.multi_monitor_supported = false;
                 st.last_frame_at = None;
+                // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
+                // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
+                self.active_conn_id.fetch_add(1, Ordering::SeqCst);
+                self.cursor_tx.send_replace(None);
+                if let Ok(mut btx) = self.browser_stream_tx.lock() {
+                    *btx = None;
+                }
 
                 let non_recoverable = st
                     .last_error
@@ -953,11 +1094,7 @@ impl DesktopSession {
             return;
         };
 
-        if self.active_conn_id.load(Ordering::SeqCst) == conn_id {
-            *self.browser_stream_tx.lock().unwrap() = None;
-        }
-
-        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+        self.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
 
         if let Some((delay, expected_gen)) = schedule {
             let notify = self.reconnect_notify.clone();
@@ -1039,7 +1176,7 @@ impl DesktopSession {
         };
         if prev != effective {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: self.get_info(),
+                session: Box::new(self.get_info()),
             });
         }
     }
@@ -1111,7 +1248,7 @@ impl DesktopSession {
             status: pending_status,
         });
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: info.clone(),
+            session: Box::new(info.clone()),
         });
 
         if let Err(err) = handle.request_host_update(validated.target_version) {
@@ -1125,7 +1262,9 @@ impl DesktopSession {
                 }
             };
             if let Some(session) = rollback_info {
-                self.broadcast_event(SessionStreamEvent::SessionUpdate { session });
+                self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(session),
+            });
             }
             return Err(TriggerHostUpdateError::TransportFailed(err));
         }
@@ -1185,14 +1324,14 @@ impl DesktopSession {
             .store(control_mode_to_u8(mode), Ordering::Relaxed);
         self.state.lock().unwrap().control_mode = mode;
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
+            session: Box::new(self.get_info()),
         });
     }
 
     pub fn set_mcp_approval_mode(&self, mode: McpApprovalMode) {
         self.state.lock().unwrap().mcp_approval_mode = mode;
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
+            session: Box::new(self.get_info()),
         });
     }
 
@@ -1205,7 +1344,7 @@ impl DesktopSession {
             timestamp: Utc::now().timestamp_millis(),
         });
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
+            session: Box::new(self.get_info()),
         });
     }
 
@@ -1233,7 +1372,7 @@ impl DesktopSession {
                 timestamp: Utc::now().timestamp_millis(),
             });
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: self.get_info(),
+                session: Box::new(self.get_info()),
             });
         }
         sent
@@ -1264,7 +1403,7 @@ impl DesktopSession {
                 timestamp: Utc::now().timestamp_millis(),
             });
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: self.get_info(),
+                session: Box::new(self.get_info()),
             });
             return (actual_w, actual_h);
         }
@@ -1452,7 +1591,7 @@ impl DesktopSession {
                         if let Some(sess) = weak2.upgrade() {
                             sess.state.lock().unwrap().connected = false;
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                                session: sess.get_info(),
+                                session: Box::new(sess.get_info()),
                             });
                         }
                         break;
@@ -1512,8 +1651,13 @@ impl DesktopSession {
             let prev = th.take();
             let initial_audio = self.audio_streaming.load(Ordering::SeqCst);
             let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
-            let (handle, ev_rx) =
-                connect_direct_native_with_audio(latest_host, initial_audio, Some(scoped_sink));
+            let scoped_cursor = self.cursor_sink.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) = connect_direct_native_with_sinks(
+                latest_host,
+                initial_audio,
+                Some(scoped_sink),
+                Some(scoped_cursor),
+            );
             *th = Some((conn_id, TransportHandle::Native(handle)));
             (ev_rx, prev)
         };
@@ -1546,11 +1690,13 @@ impl DesktopSession {
                         remote_update_supported,
                         remote_update_allowed,
                         host_install_mode,
+                        cursor_shape_supported,
+                        multi_monitor_supported,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
                         let height = height.clamp(1, MAX_DESKTOP_HEIGHT);
-                        let Some(info) = ({
+                        let Some((info, resubscribe)) = ({
                             let mut st = sess.state.lock().unwrap();
                             if sess.disposed.load(Ordering::Acquire)
                                 || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
@@ -1583,6 +1729,18 @@ impl DesktopSession {
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
                                 st.host_install_mode = host_install_mode;
+                                st.cursor_shape_supported = cursor_shape_supported;
+                                st.multi_monitor_supported = multi_monitor_supported;
+                                if !multi_monitor_supported {
+                                    st.subscribed_monitors.clear();
+                                }
+                                let resub = if multi_monitor_supported
+                                    && !st.subscribed_monitors.is_empty()
+                                {
+                                    Some(st.subscribed_monitors.clone())
+                                } else {
+                                    None
+                                };
                                 st.remote_update = None;
                                 st.connected = true;
                                 st.connecting = false;
@@ -1592,16 +1750,30 @@ impl DesktopSession {
                                 if !audio_supported {
                                     sess.audio_streaming.store(false, Ordering::SeqCst);
                                 }
-                                Some(sess.build_session_info_locked(&st))
+                                Some((sess.build_session_info_locked(&st), resub))
                             }
                         }) else {
                             break;
                         };
+                        if let Some(subs) = resubscribe {
+                            let handle_opt = sess.transport_handle.lock().unwrap().clone();
+                            if let Some((cid, handle)) = handle_opt
+                                && cid == conn_id
+                            {
+                                handle.subscribe_monitors(subs);
+                            }
+                        }
                         sess.reconnect_notify.notify_waiters();
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                     }
                     DirectNativeEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
+                    }
+                    DirectNativeEvent::MonitorFrame {
+                        monitor_index,
+                        frame,
+                    } => {
+                        sess.ingest_monitor_frame(monitor_index, frame);
                     }
                     DirectNativeEvent::MonitorsChanged {
                         monitors,
@@ -1631,7 +1803,7 @@ impl DesktopSession {
                             timestamp: Utc::now().timestamp_millis(),
                         });
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
+                            session: Box::new(sess.get_info()),
                         });
                     }
                     DirectNativeEvent::Clipboard(text) => {
@@ -1747,7 +1919,7 @@ impl DesktopSession {
                             });
                         }
                         sess.broadcast_event(SessionStreamEvent::HostUpdateStatus { status });
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                     }
                     DirectNativeEvent::FileTransferAck {
                         filename,
@@ -1813,7 +1985,7 @@ impl DesktopSession {
                             st.audio_status_message = message;
                         }
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
+                            session: Box::new(sess.get_info()),
                         });
                     }
                     DirectNativeEvent::Error(err) => {
@@ -1841,7 +2013,7 @@ impl DesktopSession {
                             }
                         };
                         if let Some(info) = maybe_info {
-                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                         }
                     }
                     DirectNativeEvent::Closed => {
@@ -1886,10 +2058,29 @@ impl DesktopSession {
             }
         }
         let first = !self.has_frame.swap(true, Ordering::Release);
-        self.frame_tx.send_replace(frame);
+        self.frame_tx.send_replace(frame.clone());
+        // Mirror primary monitor frames to any per-monitor tile/pop-out watcher subscribed to it
+        // without nesting `monitor_frames` and `state` locks (reaping closed 0-receiver entries so
+        // single-monitor 60fps returns to the zero-`state`-lock fast path once pop-outs close).
+        let has_mon_watchers = self
+            .monitor_frames
+            .lock()
+            .map(|mut m| {
+                m.retain(|_, tx| tx.receiver_count() > 0);
+                !m.is_empty()
+            })
+            .unwrap_or(false);
+        if has_mon_watchers {
+            let active_idx = self.state.lock().unwrap().active_monitor_index;
+            if let Ok(map) = self.monitor_frames.lock()
+                && let Some(tx) = map.get(&active_idx)
+            {
+                tx.send_replace(frame);
+            }
+        }
         if first || dims_changed {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: self.get_info(),
+                session: Box::new(self.get_info()),
             });
         } else if let Some(telemetry) = telemetry_updated {
             self.broadcast_event(SessionStreamEvent::TelemetryUpdate { telemetry });
@@ -1957,7 +2148,7 @@ impl DesktopSession {
                             break;
                         };
                         sess.reconnect_notify.notify_waiters();
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                     }
                     DirectVncEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
@@ -1971,7 +2162,7 @@ impl DesktopSession {
                             st.height = height;
                         }
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
+                            session: Box::new(sess.get_info()),
                         });
                     }
                     DirectVncEvent::Clipboard(text) => {
@@ -2019,7 +2210,7 @@ impl DesktopSession {
                             }
                         };
                         if let Some(info) = maybe_info {
-                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                         }
                     }
                     DirectVncEvent::Closed => {
@@ -2095,7 +2286,7 @@ impl DesktopSession {
                             break;
                         };
                         sess.reconnect_notify.notify_waiters();
-                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                        sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                     }
                     DirectRdpEvent::Frame(frame) => {
                         sess.ingest_direct_frame(frame);
@@ -2109,7 +2300,7 @@ impl DesktopSession {
                             st.height = height;
                         }
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
-                            session: sess.get_info(),
+                            session: Box::new(sess.get_info()),
                         });
                     }
                     DirectRdpEvent::Clipboard(text) => {
@@ -2157,7 +2348,7 @@ impl DesktopSession {
                             }
                         };
                         if let Some(info) = maybe_info {
-                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
                         }
                     }
                     DirectRdpEvent::Closed => {
@@ -2201,6 +2392,14 @@ impl DesktopSession {
             ));
         } else if let Some((_, ref handle)) = *self.transport_handle.lock().unwrap() {
             handle.send_key(keysym_val, pressed);
+        }
+    }
+
+    fn ingest_monitor_frame(&self, monitor_index: u32, frame: Arc<RgbaFrame>) {
+        if let Ok(map) = self.monitor_frames.lock()
+            && let Some(tx) = map.get(&monitor_index)
+        {
+            tx.send_replace(frame);
         }
     }
 
@@ -2251,6 +2450,86 @@ impl DesktopSession {
         }
     }
 
+    /// Per-monitor mouse forwarding (`0x2C MonitorMouseEvent`) for Side-by-Side & Pop-Out views.
+    /// Falls back cleanly to primary `send_human_mouse` on legacy hosts for the active monitor.
+    pub fn send_human_mouse_on_monitor(&self, monitor_index: u32, x: i32, y: i32, mask: i32) {
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Relaxed));
+        if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
+            return;
+        }
+        let (multi_supported, active_idx, mon_dims) = {
+            let st = self.state.lock().unwrap();
+            let dims = st
+                .remote_monitors
+                .iter()
+                .find(|m| m.index == monitor_index)
+                .map(|m| (m.width, m.height));
+            (st.multi_monitor_supported, st.active_monitor_index, dims)
+        };
+        let (w, h) = mon_dims.unwrap_or_else(|| self.dimensions());
+        let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
+        let cx = x.clamp(0, max_x);
+        let cy = y.clamp(0, max_y);
+        if multi_supported {
+            let handle_opt = self.transport_handle.lock().unwrap().clone();
+            if let Some((_, handle)) = handle_opt {
+                handle.send_monitor_mouse(monitor_index, cx, cy, mask.max(0) as u32, 0, 0);
+            }
+        } else if monitor_index == active_idx {
+            self.send_mouse_to_target(cx, cy, mask);
+        }
+    }
+
+    /// Per-monitor wheel forwarding (`0x2C MonitorMouseEvent`) for Side-by-Side & Pop-Out views.
+    pub fn send_human_wheel_on_monitor(
+        &self,
+        monitor_index: u32,
+        x: i32,
+        y: i32,
+        mask: i32,
+        delta_y: i16,
+        delta_x: i16,
+    ) {
+        self.last_activity_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let mode = control_mode_from_u8(self.control_mode_atomic.load(Ordering::Relaxed));
+        if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
+            return;
+        }
+        let (multi_supported, active_idx, mon_dims) = {
+            let st = self.state.lock().unwrap();
+            let dims = st
+                .remote_monitors
+                .iter()
+                .find(|m| m.index == monitor_index)
+                .map(|m| (m.width, m.height));
+            (st.multi_monitor_supported, st.active_monitor_index, dims)
+        };
+        let (w, h) = mon_dims.unwrap_or_else(|| self.dimensions());
+        let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
+        let cx = x.clamp(0, max_x);
+        let cy = y.clamp(0, max_y);
+        if multi_supported {
+            let handle_opt = self.transport_handle.lock().unwrap().clone();
+            if let Some((_, handle)) = handle_opt {
+                handle.send_monitor_mouse(
+                    monitor_index,
+                    cx,
+                    cy,
+                    mask.max(0) as u32,
+                    delta_y,
+                    delta_x,
+                );
+            }
+        } else if monitor_index == active_idx {
+            self.send_human_wheel(cx, cy, mask, delta_y, delta_x);
+        }
+    }
+
     /// Lock-free (on `self.state`) human key forwarding for GPUI viewport (respects Watch/Autonomous lock).
     pub fn send_human_key(&self, pressed: bool, keysym_val: u32) {
         self.last_activity_ms
@@ -2277,7 +2556,7 @@ impl DesktopSession {
         if let Some(ref sb) = self.sandbox {
             self.state.lock().unwrap().connected = true;
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
-                session: self.get_info(),
+                session: Box::new(self.get_info()),
             });
             let mut sb_guard = sb.lock().unwrap();
             sb_guard.set_wire_stream_enabled(true);
@@ -2395,7 +2674,7 @@ impl DesktopSession {
         }
 
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
+            session: Box::new(self.get_info()),
         });
 
         let weak = Arc::downgrade(self);
@@ -3998,7 +4277,7 @@ impl DesktopSession {
             frame: frame.clone(),
         });
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
+            session: Box::new(self.get_info()),
         });
         Some(frame)
     }
@@ -4121,7 +4400,7 @@ impl DesktopSession {
             drop_dvr_files_off_thread(cleared_files, None);
         }
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
-            session: self.get_info(),
+            session: Box::new(self.get_info()),
         });
     }
 
@@ -4422,11 +4701,15 @@ impl DesktopSession {
         if let Ok(mut btx) = self.browser_stream_tx.lock() {
             *btx = None;
         }
+        if let Ok(mut map) = self.monitor_frames.lock() {
+            map.clear();
+        }
         self.audio_sink.detach();
         self.audio_streaming.store(false, Ordering::SeqCst);
         let mut released_dvr_files: Vec<Arc<CachedFrameFile>> = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             self.active_conn_id.fetch_add(1, Ordering::SeqCst);
+            self.cursor_tx.send_replace(None);
             st.connected = false;
             st.connecting = false;
             st.audio_supported = false;
@@ -4438,6 +4721,9 @@ impl DesktopSession {
             st.clipboard_image_meta = None;
             st.telemetry_supported = false;
             st.telemetry = None;
+            st.cursor_shape_supported = false;
+            st.multi_monitor_supported = false;
+            st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;
             st.reconnect_attempt = 0;
@@ -4617,7 +4903,7 @@ impl Drop for TunnelDropGuard {
                 sb_guard.set_wire_stream_enabled(false);
             }
             if let Ok(info) = sess.try_get_info() {
-                sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
+                sess.broadcast_event(SessionStreamEvent::SessionUpdate { session: Box::new(info) });
             }
         }
     }

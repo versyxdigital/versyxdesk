@@ -1,11 +1,13 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::native_proto::{
-    MoveRect, NativeFrameUpdate, TileEncodeScratch, encode_dirty_tile_from_bgra_with_scratch,
+    MoveRect, NativeCursorShapeUpdate, NativeFrameUpdate, StandardCursorKind, TileEncodeScratch,
+    build_standard_cursor_update, clamp_cursor_rgba_dimensions, decode_dxgi_pointer_shape_to_rgba,
+    encode_cursor_shape_rgba, encode_dirty_tile_from_bgra_with_scratch,
 };
 use versyxdesk_core::types::MonitorInfo;
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 #[cfg(target_os = "windows")]
@@ -19,21 +21,31 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+    GetObjectW, HBITMAP, HDC, HGDIOBJ, RGBQUAD, ReleaseDC, SRCCOPY, SelectObject,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, ICONINFO,
+    IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT, IMAGE_CURSOR,
+    LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SM_CXSCREEN, SM_CYSCREEN,
 };
 #[cfg(target_os = "windows")]
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
+
+#[derive(Debug, Default)]
+pub struct CaptureOutput {
+    pub frame: Option<(NativeFrameUpdate, bool)>,
+    pub cursor: Option<NativeCursorShapeUpdate>,
+}
 
 #[derive(Debug, Clone)]
 pub struct EnumeratedMonitor {
@@ -215,18 +227,551 @@ impl DesktopCapturer {
         }
     }
 
+    pub fn invalidate_cursor_cache(&mut self) {
+        match self {
+            #[cfg(target_os = "windows")]
+            DesktopCapturer::Dxgi(d) => d.cursor_tracker.invalidate(),
+            DesktopCapturer::Gdi(g) => g.cursor_tracker.invalidate(),
+        }
+    }
+
     pub fn capture_frame(
         &mut self,
         seq: u64,
         timeout_ms: u32,
         quality: u8,
         force_keyframe: bool,
-    ) -> Result<Option<(NativeFrameUpdate, bool)>, CaptureError> {
+        want_cursor: bool,
+    ) -> Result<CaptureOutput, CaptureError> {
         match self {
             #[cfg(target_os = "windows")]
-            DesktopCapturer::Dxgi(d) => d.capture_frame(seq, timeout_ms, quality, force_keyframe),
-            DesktopCapturer::Gdi(g) => g.capture_frame(seq, timeout_ms, quality, force_keyframe),
+            DesktopCapturer::Dxgi(d) => {
+                d.capture_frame(seq, timeout_ms, quality, force_keyframe, want_cursor)
+            }
+            DesktopCapturer::Gdi(g) => {
+                g.capture_frame(seq, timeout_ms, quality, force_keyframe, want_cursor)
+            }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct IconInfoGuard(ICONINFO);
+
+#[cfg(target_os = "windows")]
+impl Drop for IconInfoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.hbmMask.is_invalid() {
+                let _ = DeleteObject(self.0.hbmMask.into());
+            }
+            if !self.0.hbmColor.is_invalid() {
+                let _ = DeleteObject(self.0.hbmColor.into());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ScreenDcGuard(HDC);
+
+#[cfg(target_os = "windows")]
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct MemDcGuard(HDC);
+
+#[cfg(target_os = "windows")]
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+/// Properly aligned `BITMAPINFO` + 2-color monochrome palette for 1-bpp `GetDIBits` reads.
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct MonoBitmapInfo {
+    header: BITMAPINFOHEADER,
+    colors: [RGBQUAD; 2],
+}
+
+#[cfg(target_os = "windows")]
+fn read_1bpp_bitmap_top_down(
+    mem_dc: HDC,
+    hbm: HBITMAP,
+    expected_w: Option<u32>,
+    min_h: u32,
+    max_h: u32,
+) -> Option<(u32, u32, u32, Vec<u8>)> {
+    if hbm.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut bmp = BITMAP::default();
+        let got = GetObjectW(
+            hbm.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bmp as *mut BITMAP).cast()),
+        );
+        if got <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            return None;
+        }
+        let w = bmp.bmWidth as u32;
+        let h = bmp.bmHeight as u32;
+        if w > 512 || h < min_h || h > max_h {
+            return None;
+        }
+        if let Some(exp_w) = expected_w
+            && w != exp_w
+        {
+            return None;
+        }
+        let stride = w.div_ceil(32).checked_mul(4)?;
+        let out_h = if expected_w.is_some() { min_h } else { h };
+        // Always read all `h` scanlines from the source DDB first: Win32 `GetDIBits` measures
+        // `start = 0` from the bottom of the bitmap regardless of negative `biHeight`, so reading
+        // fewer than `h` lines on a double-height color `hbmMask` would return the bottom half
+        // instead of the top AND mask. Truncating after a top-down full read always keeps rows 0..out_h.
+        let full_len = (stride as usize).checked_mul(h as usize)?;
+        let mut bits = vec![0u8; full_len];
+        let mut mbmi = MonoBitmapInfo {
+            header: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            colors: [
+                RGBQUAD {
+                    rgbBlue: 0,
+                    rgbGreen: 0,
+                    rgbRed: 0,
+                    rgbReserved: 0,
+                },
+                RGBQUAD {
+                    rgbBlue: 255,
+                    rgbGreen: 255,
+                    rgbRed: 255,
+                    rgbReserved: 0,
+                },
+            ],
+        };
+        let lines = GetDIBits(
+            mem_dc,
+            hbm,
+            0,
+            h,
+            Some(bits.as_mut_ptr().cast()),
+            (&mut mbmi as *mut MonoBitmapInfo).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+        );
+        if lines as u32 != h {
+            return None;
+        }
+        let out_len = (stride as usize).checked_mul(out_h as usize)?;
+        bits.truncate(out_len);
+        Some((w, out_h, stride, bits))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn point_on_monitor(pt: POINT, mon: &MonitorInfo) -> bool {
+    let right = mon.x.saturating_add(mon.width as i32);
+    let bottom = mon.y.saturating_add(mon.height as i32);
+    pt.x >= mon.x && pt.x < right && pt.y >= mon.y && pt.y < bottom
+}
+
+#[cfg(target_os = "windows")]
+fn load_shared_system_cursors() -> Vec<(isize, StandardCursorKind)> {
+    let defs: [(PCWSTR, StandardCursorKind); 14] = [
+        (IDC_ARROW, StandardCursorKind::Arrow),
+        (IDC_IBEAM, StandardCursorKind::IBeam),
+        (IDC_HAND, StandardCursorKind::PointingHand),
+        (IDC_CROSS, StandardCursorKind::Crosshair),
+        (IDC_SIZEWE, StandardCursorKind::ResizeWe),
+        (IDC_SIZENS, StandardCursorKind::ResizeNs),
+        (IDC_NO, StandardCursorKind::NotAllowed),
+        (IDC_SIZENWSE, StandardCursorKind::ResizeNwse),
+        (IDC_SIZENESW, StandardCursorKind::ResizeNesw),
+        (IDC_SIZEALL, StandardCursorKind::ResizeAll),
+        (IDC_WAIT, StandardCursorKind::Wait),
+        (IDC_APPSTARTING, StandardCursorKind::AppStarting),
+        (IDC_HELP, StandardCursorKind::Help),
+        (IDC_UPARROW, StandardCursorKind::UpArrow),
+    ];
+    let mut table = Vec::with_capacity(defs.len());
+    for (id, kind) in defs {
+        if let Ok(handle) =
+            unsafe { LoadImageW(None, id, IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
+            && !handle.is_invalid()
+        {
+            table.push((handle.0 as isize, kind));
+        }
+    }
+    table
+}
+
+#[cfg(target_os = "windows")]
+fn extract_hcursor_rgba(hcursor: HCURSOR) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+    if hcursor.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(hcursor.into(), &mut info).ok()?;
+        let guard = IconInfoGuard(info);
+        let hx = guard.0.xHotspot;
+        let hy = guard.0.yHotspot;
+
+        let screen_dc = ScreenDcGuard(GetDC(None));
+        if screen_dc.0.is_invalid() {
+            return None;
+        }
+        let mem_dc = MemDcGuard(CreateCompatibleDC(Some(screen_dc.0)));
+        if mem_dc.0.is_invalid() {
+            return None;
+        }
+
+        if !guard.0.hbmColor.is_invalid() {
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                guard.0.hbmColor.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bmp as *mut BITMAP).cast()),
+            );
+            if got <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+                return None;
+            }
+            let w = bmp.bmWidth as u32;
+            let h = bmp.bmHeight as u32;
+            if w > 512 || h > 512 {
+                return None;
+            }
+            let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            let mut bgra = vec![0u8; byte_len];
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let lines = GetDIBits(
+                mem_dc.0,
+                guard.0.hbmColor,
+                0,
+                h,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines as u32 != h {
+                return None;
+            }
+            let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+            let mut rgba = vec![0u8; byte_len];
+            if has_alpha {
+                for (dst, src) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(bgra.as_chunks::<4>().0.iter())
+                {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = src[3];
+                }
+            } else {
+                // Legacy 24-bit color + AND mask cursor: require validated matching hbmMask
+                // so a 100%-transparent 32-bit cursor with no valid mask never turns into a black box!
+                let (_, _, mask_stride_u32, mask_bits) =
+                    read_1bpp_bitmap_top_down(mem_dc.0, guard.0.hbmMask, Some(w), h, 1024)?;
+                let mask_stride = mask_stride_u32 as usize;
+                let mut xor_mask = vec![false; (w as usize).checked_mul(h as usize)?];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let px_i = y * (w as usize) + x;
+                        let idx = px_i * 4;
+                        let b = bgra[idx];
+                        let g = bgra[idx + 1];
+                        let r = bgra[idx + 2];
+                        let and_bit = (mask_bits[y * mask_stride + (x / 8)] >> (7 - (x & 7))) & 1;
+                        if and_bit == 0 {
+                            rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 255]);
+                        } else if r != 0 || g != 0 || b != 0 {
+                            rgba[idx..idx + 4].copy_from_slice(&[r, g, b, 235]);
+                            xor_mask[px_i] = true;
+                        }
+                    }
+                }
+                versyxdesk_core::desktop::native_proto::apply_xor_contrast_halo(
+                    &mut rgba,
+                    &xor_mask,
+                    w as usize,
+                    h as usize,
+                );
+            }
+            clamp_cursor_rgba_dimensions(w, h, hx, hy, rgba)
+        } else if !guard.0.hbmMask.is_invalid() {
+            // Monochrome cursor: hbmMask contains AND mask (top half) + XOR mask (bottom half).
+            let (w, h, stride, mask_bits) =
+                read_1bpp_bitmap_top_down(mem_dc.0, guard.0.hbmMask, None, 2, 1024)?;
+            if !h.is_multiple_of(2) {
+                return None;
+            }
+            decode_dxgi_pointer_shape_to_rgba(
+                versyxdesk_core::desktop::native_proto::DXGI_POINTER_SHAPE_MONOCHROME,
+                w,
+                h,
+                stride,
+                &mask_bits,
+                hx,
+                hy,
+            )
+        } else {
+            None
+        }
+    }
+}
+
+struct CursorShapeTracker {
+    #[cfg(target_os = "windows")]
+    system_cursors: Vec<(isize, StandardCursorKind)>,
+    #[cfg(target_os = "windows")]
+    dxgi_buf: Vec<u8>,
+    last_sent_shape_id: Option<u64>,
+    last_hcursor: Option<(isize, bool)>,
+    /// Preserves the last DXGI `PointerPosition.Visible` state across `DXGI_ERROR_WAIT_TIMEOUT`
+    /// ticks so DXGI-hidden cursors (e.g. fullscreen media players/games) never flicker!
+    last_dxgi_pointer_visible: Option<bool>,
+}
+
+impl CursorShapeTracker {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            system_cursors: load_shared_system_cursors(),
+            #[cfg(target_os = "windows")]
+            dxgi_buf: Vec::new(),
+            last_sent_shape_id: None,
+            last_hcursor: None,
+            last_dxgi_pointer_visible: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.last_sent_shape_id = None;
+        self.last_hcursor = None;
+        self.last_dxgi_pointer_visible = None;
+    }
+
+    fn has_sent_once(&self) -> bool {
+        self.last_sent_shape_id.is_some()
+    }
+
+    fn update_dxgi_visibility(
+        &mut self,
+        dxgi_mouse_updated: bool,
+        dxgi_visible: Option<bool>,
+    ) -> Option<bool> {
+        if dxgi_mouse_updated
+            && let Some(v) = dxgi_visible
+        {
+            self.last_dxgi_pointer_visible = Some(v);
+        }
+        self.last_dxgi_pointer_visible
+    }
+
+    #[cfg(target_os = "windows")]
+    fn classify_hcursor(&self, hcursor: HCURSOR) -> StandardCursorKind {
+        let raw = hcursor.0 as isize;
+        for &(known, kind) in &self.system_cursors {
+            if known == raw {
+                return kind;
+            }
+        }
+        StandardCursorKind::Custom
+    }
+
+    fn emit_if_changed(&mut self, upd: NativeCursorShapeUpdate) -> Option<NativeCursorShapeUpdate> {
+        if self.last_sent_shape_id == Some(upd.shape_id) {
+            return None;
+        }
+        self.last_sent_shape_id = Some(upd.shape_id);
+        Some(upd)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn poll_cursor_win32(
+        &mut self,
+        monitor: &MonitorInfo,
+        dxgi_duplication: Option<(&IDXGIOutputDuplication, &DXGI_OUTDUPL_FRAME_INFO)>,
+        force: bool,
+    ) -> Option<NativeCursorShapeUpdate> {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        let ci_ok = unsafe { GetCursorInfo(&mut ci) }.is_ok();
+        let dxgi_shape_bytes = dxgi_duplication
+            .map(|(_, info)| info.PointerShapeBufferSize)
+            .unwrap_or(0);
+        let dxgi_mouse_updated = dxgi_duplication
+            .map(|(_, info)| info.LastMouseUpdateTime != 0)
+            .unwrap_or(false);
+        let remembered_dxgi_visible = self.update_dxgi_visibility(
+            dxgi_mouse_updated,
+            dxgi_duplication.map(|(_, info)| info.PointerPosition.Visible.as_bool()),
+        );
+
+        let global_visible = if ci_ok {
+            (ci.flags.0 & CURSOR_SHOWING.0) != 0
+        } else {
+            remembered_dxgi_visible.unwrap_or(true)
+        };
+
+        // Determine if cursor is hidden on THIS monitor (preserving remembered DXGI hidden state
+        // across `DXGI_ERROR_WAIT_TIMEOUT` ticks without hiding the client's cursor when the remote
+        // physical pointer merely resides on a sibling monitor!).
+        let hidden_on_this_monitor = !global_visible
+            || (remembered_dxgi_visible == Some(false)
+                && (!ci_ok || point_on_monitor(ci.ptScreenPos, monitor)));
+
+        if hidden_on_this_monitor {
+            self.last_hcursor = Some((0, false));
+            return self.emit_if_changed(build_standard_cursor_update(
+                false,
+                StandardCursorKind::Hidden,
+            ));
+        }
+
+        let hcursor = if ci_ok { ci.hCursor } else { HCURSOR::default() };
+        let hcur_key = hcursor.0 as isize;
+        let standard = if ci_ok && !hcursor.is_invalid() {
+            self.classify_hcursor(hcursor)
+        } else {
+            StandardCursorKind::Custom
+        };
+
+        // Fast zero-bitmap path for the 7 standard system cursors mapped natively by GPUI on Windows
+        // (zero lag, native client DPI, ~19-byte wire packet).
+        if standard.has_native_os_mapping() {
+            self.last_hcursor = Some((hcur_key, true));
+            return self.emit_if_changed(build_standard_cursor_update(true, standard));
+        }
+
+        // Skip re-extracting bitmap on steady-state frames when neither HCURSOR nor DXGI shape changed.
+        if !force
+            && dxgi_shape_bytes == 0
+            && !dxgi_mouse_updated
+            && self.last_hcursor == Some((hcur_key, true))
+            && self.last_sent_shape_id.is_some()
+        {
+            return None;
+        }
+
+        // 1. Prefer DXGI GetFramePointerShape when Windows delivered an updated pointer shape buffer.
+        if let Some((dup, _)) = dxgi_duplication
+            && dxgi_shape_bytes > 0
+            && dxgi_shape_bytes <= 4 * 1024 * 1024
+        {
+            let mut needed = dxgi_shape_bytes;
+            if self.dxgi_buf.len() < needed as usize {
+                self.dxgi_buf.resize(needed as usize, 0);
+            }
+            let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+            let mut res = unsafe {
+                dup.GetFramePointerShape(
+                    self.dxgi_buf.len() as u32,
+                    self.dxgi_buf.as_mut_ptr().cast(),
+                    &mut needed,
+                    &mut shape_info,
+                )
+            };
+            if let Err(ref e) = res
+                && e.code() == DXGI_ERROR_MORE_DATA
+                && needed > 0
+                && needed <= 4 * 1024 * 1024
+            {
+                self.dxgi_buf.resize(needed as usize, 0);
+                res = unsafe {
+                    dup.GetFramePointerShape(
+                        self.dxgi_buf.len() as u32,
+                        self.dxgi_buf.as_mut_ptr().cast(),
+                        &mut needed,
+                        &mut shape_info,
+                    )
+                };
+            }
+            if res.is_ok() {
+                let valid_len = (needed as usize).min(self.dxgi_buf.len());
+                if let Some((w, h, hx, hy, rgba)) = decode_dxgi_pointer_shape_to_rgba(
+                    shape_info.Type,
+                    shape_info.Width,
+                    shape_info.Height,
+                    shape_info.Pitch,
+                    &self.dxgi_buf[..valid_len],
+                    shape_info.HotSpot.x.max(0) as u32,
+                    shape_info.HotSpot.y.max(0) as u32,
+                ) && let Ok(upd) = encode_cursor_shape_rgba(standard, w, h, hx, hy, &rgba)
+                {
+                    self.last_hcursor = Some((hcur_key, true));
+                    return self.emit_if_changed(upd);
+                }
+            }
+        }
+
+        // 2. Fallback / initial-frame / GDI path: extract exact RGBA directly from the live HCURSOR.
+        if !force
+            && self.last_hcursor == Some((hcur_key, true))
+            && self.last_sent_shape_id.is_some()
+        {
+            return None;
+        }
+        self.last_hcursor = Some((hcur_key, true));
+        if let Some((w, h, hx, hy, rgba)) = extract_hcursor_rgba(hcursor)
+            && let Ok(upd) = encode_cursor_shape_rgba(standard, w, h, hx, hy, &rgba)
+        {
+            return self.emit_if_changed(upd);
+        }
+
+        // Final fallback if cursor handle cannot be rasterized (e.g. restricted desktop): send Arrow.
+        let fallback_kind = if standard == StandardCursorKind::Custom {
+            StandardCursorKind::Arrow
+        } else {
+            standard
+        };
+        self.emit_if_changed(build_standard_cursor_update(true, fallback_kind))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn poll_cursor_non_windows(&mut self) -> Option<NativeCursorShapeUpdate> {
+        self.emit_if_changed(build_standard_cursor_update(
+            true,
+            StandardCursorKind::Arrow,
+        ))
     }
 }
 
@@ -350,6 +895,8 @@ pub struct DxgiCapturer {
     move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty_buf: Vec<RECT>,
     encode_scratch: TileEncodeScratch,
+    cursor_tracker: CursorShapeTracker,
+    last_cursor_fallback_poll: Instant,
     has_captured_once: bool,
     need_keyframe: bool,
     empty_present_skips: u32,
@@ -426,6 +973,8 @@ impl DxgiCapturer {
                 move_buf: Vec::with_capacity(16),
                 dirty_buf: Vec::with_capacity(64),
                 encode_scratch: TileEncodeScratch::default(),
+                cursor_tracker: CursorShapeTracker::new(),
+                last_cursor_fallback_poll: Instant::now(),
                 has_captured_once: false,
                 need_keyframe: true,
                 empty_present_skips: 0,
@@ -439,7 +988,8 @@ impl DxgiCapturer {
         timeout_ms: u32,
         quality: u8,
         force_keyframe: bool,
-    ) -> Result<Option<(NativeFrameUpdate, bool)>, CaptureError> {
+        want_cursor: bool,
+    ) -> Result<CaptureOutput, CaptureError> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
@@ -450,6 +1000,15 @@ impl DxgiCapturer {
 
         if let Err(err) = acq {
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                let cursor = if want_cursor {
+                    self.cursor_tracker.poll_cursor_win32(
+                        &self.monitor,
+                        None,
+                        !self.cursor_tracker.has_sent_once() || force_keyframe,
+                    )
+                } else {
+                    None
+                };
                 // If we need an initial or requested keyframe on a completely static desktop, grab
                 // a one-shot GDI snapshot so the client never waits on a black screen.
                 if (force_keyframe || !self.has_captured_once)
@@ -469,23 +1028,26 @@ impl DxgiCapturer {
                         quality,
                         &mut self.encode_scratch,
                     ) else {
-                        return Ok(None);
+                        return Ok(CaptureOutput { frame: None, cursor });
                     };
                     self.has_captured_once = true;
                     self.need_keyframe = false;
-                    return Ok(Some((
-                        NativeFrameUpdate {
-                            seq,
-                            width: w,
-                            height: h,
-                            monitor_index: self.monitor.index,
-                            moves: Vec::new(),
-                            tiles: vec![tile],
-                        },
-                        true,
-                    )));
+                    return Ok(CaptureOutput {
+                        frame: Some((
+                            NativeFrameUpdate {
+                                seq,
+                                width: w,
+                                height: h,
+                                monitor_index: self.monitor.index,
+                                moves: Vec::new(),
+                                tiles: vec![tile],
+                            },
+                            true,
+                        )),
+                        cursor,
+                    });
                 }
-                return Ok(None);
+                return Ok(CaptureOutput { frame: None, cursor });
             }
             if err.code() == DXGI_ERROR_ACCESS_LOST {
                 return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
@@ -496,8 +1058,26 @@ impl DxgiCapturer {
         }
 
         let _release_guard = FrameReleaseGuard(&self.duplication);
+        let fallback_poll_due =
+            self.last_cursor_fallback_poll.elapsed() >= Duration::from_millis(80);
+        let cursor = if want_cursor
+            && (frame_info.PointerShapeBufferSize > 0
+                || frame_info.LastMouseUpdateTime != 0
+                || !self.cursor_tracker.has_sent_once()
+                || force_keyframe
+                || fallback_poll_due)
+        {
+            self.last_cursor_fallback_poll = Instant::now();
+            self.cursor_tracker.poll_cursor_win32(
+                &self.monitor,
+                Some((&self.duplication, &frame_info)),
+                !self.cursor_tracker.has_sent_once() || force_keyframe,
+            )
+        } else {
+            None
+        };
         let Some(resource) = desktop_resource else {
-            return Ok(None);
+            return Ok(CaptureOutput { frame: None, cursor });
         };
 
         let mut send_keyframe = force_keyframe || self.need_keyframe || !self.has_captured_once;
@@ -622,8 +1202,8 @@ impl DxgiCapturer {
             }
         }
 
-        // Skip pure cursor-shape/position updates or empty-rect presents when no desktop pixels changed!
-        // Also skip uninitialized initial DXGI frames where LastPresentTime == 0 so we don't transmit an all-black frame.
+        // Skip video encoding on pure cursor-shape/position updates or empty-rect presents when no
+        // desktop pixels changed, while still emitting any captured cursor shape update!
         if !send_keyframe
             && dirty_rects.is_empty()
             && move_rects.is_empty()
@@ -631,7 +1211,7 @@ impl DxgiCapturer {
                 || frame_info.AccumulatedFrames == 0
                 || frame_info.TotalMetadataBufferSize > 0)
         {
-            return Ok(None);
+            return Ok(CaptureOutput { frame: None, cursor });
         }
 
         if frame_info.LastPresentTime == 0
@@ -658,36 +1238,42 @@ impl DxgiCapturer {
             {
                 self.has_captured_once = true;
                 // Keep need_keyframe=true so the first real DXGI Present refreshes cleanly
-                return Ok(Some((
-                    NativeFrameUpdate {
-                        seq,
-                        width: w,
-                        height: h,
-                        monitor_index: self.monitor.index,
-                        moves: Vec::new(),
-                        tiles: vec![tile],
-                    },
-                    true,
-                )));
+                return Ok(CaptureOutput {
+                    frame: Some((
+                        NativeFrameUpdate {
+                            seq,
+                            width: w,
+                            height: h,
+                            monitor_index: self.monitor.index,
+                            moves: Vec::new(),
+                            tiles: vec![tile],
+                        },
+                        true,
+                    )),
+                    cursor,
+                });
             }
-            return Ok(None);
+            return Ok(CaptureOutput { frame: None, cursor });
         }
 
         // Fast-path: pure GPU move-rect frame (e.g. smooth scrolling) requires ZERO GPU->CPU readback!
         if !send_keyframe && dirty_rects.is_empty() && !move_rects.is_empty() {
             self.has_captured_once = true;
             self.need_keyframe = false;
-            return Ok(Some((
-                NativeFrameUpdate {
-                    seq,
-                    width: w,
-                    height: h,
-                    monitor_index: self.monitor.index,
-                    moves: move_rects,
-                    tiles: Vec::new(),
-                },
-                false,
-            )));
+            return Ok(CaptureOutput {
+                frame: Some((
+                    NativeFrameUpdate {
+                        seq,
+                        width: w,
+                        height: h,
+                        monitor_index: self.monitor.index,
+                        moves: move_rects,
+                        tiles: Vec::new(),
+                    },
+                    false,
+                )),
+                cursor,
+            });
         }
 
         let desktop_tex: ID3D11Texture2D = resource
@@ -808,19 +1394,22 @@ impl DxgiCapturer {
                 quality,
                 &mut self.encode_scratch,
             ) else {
-                return Ok(None);
+                return Ok(CaptureOutput { frame: None, cursor });
             };
-            return Ok(Some((
-                NativeFrameUpdate {
-                    seq,
-                    width: w,
-                    height: h,
-                    monitor_index: self.monitor.index,
-                    moves: Vec::new(),
-                    tiles: vec![tile],
-                },
-                true,
-            )));
+            return Ok(CaptureOutput {
+                frame: Some((
+                    NativeFrameUpdate {
+                        seq,
+                        width: w,
+                        height: h,
+                        monitor_index: self.monitor.index,
+                        moves: Vec::new(),
+                        tiles: vec![tile],
+                    },
+                    true,
+                )),
+                cursor,
+            });
         }
 
         let mut dirty_tiles = Vec::with_capacity(rects_to_encode.len());
@@ -845,20 +1434,23 @@ impl DxgiCapturer {
         }
 
         if move_rects.is_empty() && dirty_tiles.is_empty() {
-            return Ok(None);
+            return Ok(CaptureOutput { frame: None, cursor });
         }
 
-        Ok(Some((
-            NativeFrameUpdate {
-                seq,
-                width: w,
-                height: h,
-                monitor_index: self.monitor.index,
-                moves: move_rects,
-                tiles: dirty_tiles,
-            },
-            false,
-        )))
+        Ok(CaptureOutput {
+            frame: Some((
+                NativeFrameUpdate {
+                    seq,
+                    width: w,
+                    height: h,
+                    monitor_index: self.monitor.index,
+                    moves: move_rects,
+                    tiles: dirty_tiles,
+                },
+                false,
+            )),
+            cursor,
+        })
     }
 }
 
@@ -1000,6 +1592,7 @@ pub struct GdiCapturer {
     surface: Option<PersistentGdiSurface>,
     prev_bgra: Vec<u8>,
     encode_scratch: TileEncodeScratch,
+    cursor_tracker: CursorShapeTracker,
     last_capture: Option<Instant>,
 }
 
@@ -1011,6 +1604,7 @@ impl GdiCapturer {
             surface: None,
             prev_bgra: Vec::new(),
             encode_scratch: TileEncodeScratch::default(),
+            cursor_tracker: CursorShapeTracker::new(),
             last_capture: None,
         }
     }
@@ -1021,7 +1615,8 @@ impl GdiCapturer {
         timeout_ms: u32,
         quality: u8,
         force_keyframe: bool,
-    ) -> Result<Option<(NativeFrameUpdate, bool)>, CaptureError> {
+        want_cursor: bool,
+    ) -> Result<CaptureOutput, CaptureError> {
         let min_interval = std::time::Duration::from_millis(timeout_ms.clamp(16, 100) as u64);
         if let Some(prev) = self.last_capture {
             let elapsed = prev.elapsed();
@@ -1030,6 +1625,23 @@ impl GdiCapturer {
             }
         }
         self.last_capture = Some(Instant::now());
+
+        let cursor = if want_cursor {
+            #[cfg(target_os = "windows")]
+            {
+                self.cursor_tracker.poll_cursor_win32(
+                    &self.monitor,
+                    None,
+                    !self.cursor_tracker.has_sent_once() || force_keyframe,
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.cursor_tracker.poll_cursor_non_windows()
+            }
+        } else {
+            None
+        };
 
         let w = self.monitor.width.clamp(1, 7680);
         let h = self.monitor.height.clamp(1, 4320);
@@ -1071,21 +1683,24 @@ impl GdiCapturer {
                 quality,
                 &mut self.encode_scratch,
             ) else {
-                return Ok(None);
+                return Ok(CaptureOutput { frame: None, cursor });
             };
             self.prev_bgra.resize(bgra_guard_slice.len(), 0);
             self.prev_bgra.copy_from_slice(bgra_guard_slice);
-            return Ok(Some((
-                NativeFrameUpdate {
-                    seq,
-                    width: w,
-                    height: h,
-                    monitor_index: self.monitor.index,
-                    moves: Vec::new(),
-                    tiles: vec![tile],
-                },
-                true,
-            )));
+            return Ok(CaptureOutput {
+                frame: Some((
+                    NativeFrameUpdate {
+                        seq,
+                        width: w,
+                        height: h,
+                        monitor_index: self.monitor.index,
+                        moves: Vec::new(),
+                        tiles: vec![tile],
+                    },
+                    true,
+                )),
+                cursor,
+            });
         }
 
         // Diff in 64x64 blocks, selectively updating `prev_bgra` only for changed blocks,
@@ -1130,7 +1745,7 @@ impl GdiCapturer {
         }
 
         if dirty_rects.is_empty() {
-            return Ok(None);
+            return Ok(CaptureOutput { frame: None, cursor });
         }
 
         let coalesced = coalesce_dirty_rects(dirty_rects, 24, w, h);
@@ -1164,20 +1779,23 @@ impl GdiCapturer {
         }
 
         if dirty_tiles.is_empty() {
-            return Ok(None);
+            return Ok(CaptureOutput { frame: None, cursor });
         }
 
-        Ok(Some((
-            NativeFrameUpdate {
-                seq,
-                width: w,
-                height: h,
-                monitor_index: self.monitor.index,
-                moves: Vec::new(),
-                tiles: dirty_tiles,
-            },
-            false,
-        )))
+        Ok(CaptureOutput {
+            frame: Some((
+                NativeFrameUpdate {
+                    seq,
+                    width: w,
+                    height: h,
+                    monitor_index: self.monitor.index,
+                    moves: Vec::new(),
+                    tiles: dirty_tiles,
+                },
+                false,
+            )),
+            cursor,
+        })
     }
 }
 
@@ -1287,5 +1905,70 @@ fn capture_gdi_bgra(monitor: &MonitorInfo) -> Result<Vec<u8>, String> {
         let w = monitor.width.max(1) as usize;
         let h = monitor.height.max(1) as usize;
         Ok(vec![0u8; w * h * 4])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_tracker_dedupes_invalidates_and_preserves_dxgi_hidden_state() {
+        let mut tracker = CursorShapeTracker::new();
+        assert!(!tracker.has_sent_once());
+
+        let arrow = build_standard_cursor_update(true, StandardCursorKind::Arrow);
+        assert!(tracker.emit_if_changed(arrow.clone()).is_some());
+        assert!(tracker.has_sent_once());
+        // Identical shape is suppressed
+        assert!(tracker.emit_if_changed(arrow.clone()).is_none());
+
+        // DXGI hidden visibility persists across WAIT_TIMEOUT (dxgi_mouse_updated=false)
+        assert_eq!(tracker.update_dxgi_visibility(true, Some(false)), Some(false));
+        assert_eq!(tracker.update_dxgi_visibility(false, None), Some(false));
+        assert_eq!(tracker.update_dxgi_visibility(true, Some(true)), Some(true));
+
+        // invalidate() clears both dedupe cache and remembered DXGI visibility
+        tracker.invalidate();
+        assert!(!tracker.has_sent_once());
+        assert_eq!(tracker.update_dxgi_visibility(false, None), None);
+        assert!(tracker.emit_if_changed(arrow).is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn point_on_monitor_handles_negative_multimonitor_origin() {
+        let left_mon = MonitorInfo {
+            index: 1,
+            name: "Display 2".into(),
+            width: 1920,
+            height: 1080,
+            x: -1920,
+            y: -120,
+            primary: false,
+        };
+        assert!(point_on_monitor(POINT { x: -1920, y: -120 }, &left_mon));
+        assert!(point_on_monitor(POINT { x: -1, y: 959 }, &left_mon));
+        assert!(!point_on_monitor(POINT { x: 0, y: 0 }, &left_mon));
+        assert!(!point_on_monitor(POINT { x: -1921, y: 0 }, &left_mon));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn extract_hcursor_rgba_extracts_system_color_and_monochrome_cursors() {
+        for id in [IDC_SIZENWSE, IDC_IBEAM, IDC_ARROW] {
+            let h = unsafe { LoadImageW(None, id, IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
+                .expect("load system cursor");
+            let extracted =
+                extract_hcursor_rgba(HCURSOR(h.0)).expect("extract system cursor RGBA");
+            let (w, h_px, hx, hy, rgba) = extracted;
+            assert!(w > 0 && w <= 128 && h_px > 0 && h_px <= 128);
+            assert!(hx < w && hy < h_px);
+            assert_eq!(rgba.len(), (w as usize) * (h_px as usize) * 4);
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
+                "extracted cursor should contain visible pixels"
+            );
+        }
     }
 }

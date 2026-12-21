@@ -2,7 +2,8 @@ use crate::assets::VersyxIcon;
 use crate::color_picker::{self, GridColorDrag};
 use crate::state::{UpdateUiState, VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme::{self, ScaleMode, SidebarTab};
-use versyxdesk_core::types::{ControlMode, HostProtocol, SessionInfo};
+use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+use versyxdesk_core::types::{ControlMode, HostProtocol, KeyboardGrabEscapeChord, SessionInfo};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
@@ -13,6 +14,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 
 pub const TOPBAR_HEIGHT: f32 = 40.0;
+pub const TABBAR_HEIGHT: f32 = 30.0;
 const CTRL_HEIGHT: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +338,293 @@ fn toolbar_sep(ultra_tight: bool) -> impl IntoElement {
         .h(px(14.))
         .mx(px(if ultra_tight { 2. } else { 4. }))
         .bg(theme::toolbar_divider())
+}
+
+/// Compact `30px` browser-style Session Tab Bar rendered below the TopBar whenever at least 1
+/// persistent session is open (hidden in Fullscreen). Supports 1-click switching across live PCs,
+/// instant Mission Control Home access, multi-monitor/audio status badges, and `Ctrl+Tab` cycling.
+pub fn render_session_tabbar(
+    wb: &VersyxDeskWorkbench,
+    active_info: Option<&SessionInfo>,
+    window: &mut Window,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let vp_w = window.viewport_size().width;
+    let is_home = wb.active_session_id.is_none();
+    let active_sid = wb.active_session_id.as_deref();
+    let active_audio_live = active_info.is_some_and(|i| {
+        i.protocol == HostProtocol::Native
+            && i.connected
+            && i.audio_active
+            && i.audio_streaming
+            && !wb.is_active_audio_effectively_muted()
+    });
+    let show_shortcut_hint = wb.sessions.len() >= 2 && vp_w >= px(1200.);
+    let on_session = active_sid.is_some();
+
+    div()
+        .id("session-tabbar")
+        .flex_none()
+        .h(px(TABBAR_HEIGHT))
+        .w_full()
+        .bg(theme::bg_topbar())
+        .border_b_1()
+        .border_color(theme::border_hairline())
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .overflow_hidden()
+        // Home / Mission Control tab
+        .child(
+            div()
+                .id("tab-home")
+                .flex_none()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(if is_home {
+                    theme::bg_selected()
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .border_1()
+                .border_color(if is_home {
+                    theme::border_strong()
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(theme::TEXT_XS))
+                .font_weight(if is_home {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if is_home {
+                    theme::text_white()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| {
+                    if is_home {
+                        s
+                    } else {
+                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                    }
+                })
+                .tooltip(|window, cx| {
+                    Tooltip::new("Mission Control (detach without closing sessions)")
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.active_session.is_some() {
+                        this.detach_session(window, cx);
+                    } else {
+                        this.close_topbar_popovers();
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    Icon::new(IconName::LayoutDashboard)
+                        .size(px(11.5))
+                        .text_color(if is_home {
+                            theme::text_white()
+                        } else {
+                            theme::text_muted()
+                        }),
+                )
+                .child("Home"),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(13.))
+                .mx(px(2.))
+                .bg(theme::toolbar_divider()),
+        )
+        // Session tabs strip
+        .child(
+            div()
+                .id("session-tab-strip")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .overflow_hidden()
+                .children(wb.sessions.iter().enumerate().map(|(ix, sess)| {
+                    let is_active = active_sid == Some(sess.id.as_str());
+                    let sid_open = sess.id.clone();
+                    let sid_close = sess.id.clone();
+                    let dot_color = if sess.connected {
+                        theme::signal_live()
+                    } else if sess.reconnect.is_some() {
+                        theme::amber_400()
+                    } else {
+                        theme::rose_400()
+                    };
+                    let multi_mon_count = wb.session_active_monitor_count(sess);
+                    let show_mon_badge = multi_mon_count > 1;
+                    let show_audio = is_active && active_audio_live;
+                    let host_name = sess.host_name.clone();
+
+                    div()
+                        .id(("session-tab", ix))
+                        .h(px(22.))
+                        .min_w(px(76.))
+                        .max_w(px(210.))
+                        .flex_shrink()
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(if is_active {
+                            theme::bg_selected()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            theme::border_strong()
+                        } else {
+                            theme::border_subtle()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            if is_active {
+                                s
+                            } else {
+                                s.bg(theme::bg_hover())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active_session_id.as_deref() == Some(sid_open.as_str()) {
+                                this.focus_viewport(window, cx);
+                                return;
+                            }
+                            if let Some(s) = SESSION_MANAGER.get_session(&sid_open) {
+                                this.attach_session(s, window, cx);
+                            }
+                        }))
+                        .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(if is_active {
+                                    gpui::FontWeight::MEDIUM
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(host_name),
+                        )
+                        .when(show_audio, |tab| {
+                            tab.child(
+                                Icon::new(VersyxIcon::Volume2)
+                                    .size(px(10.5))
+                                    .flex_none()
+                                    .text_color(theme::signal_live()),
+                            )
+                        })
+                        .when(show_mon_badge, |tab| {
+                            tab.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::bg_pill())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{multi_mon_count}M")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("session-tab-close", ix))
+                                .flex_none()
+                                .size(px(16.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::text_dim())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::rose_bg()).text_color(theme::rose_300())
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.end_session(&sid_close, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Close).size(px(10.))),
+                        )
+                })),
+        )
+        // + New Session / Mission Control button kept outside overflow_hidden tab strip so it
+        // remains clickable even when 10+ sessions are open!
+        .child(
+            div()
+                .id("tab-new-session")
+                .flex_none()
+                .size(px(22.))
+                .rounded(px(theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if on_session {
+                        "Open another PC (Mission Control)"
+                    } else {
+                        "Add Windows PC"
+                    })
+                    .build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.active_session.is_some() {
+                        this.detach_session(window, cx);
+                    } else {
+                        this.open_new_host_modal(window, cx);
+                    }
+                }))
+                .child(Icon::new(IconName::Plus).size(px(12.))),
+        )
+        .when(show_shortcut_hint, |bar| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::bg_input())
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(9.5))
+                    .text_color(theme::text_dim())
+                    .child("Ctrl+Tab"),
+            )
+        })
 }
 
 pub fn render_topbar(
@@ -1295,6 +1584,86 @@ pub fn render_topbar(
                                 }))
                                 .child("PNG"),
                         )
+                        .child({
+                            let grab_on = wb.keyboard_grab_enabled;
+                            let grab_armed = wb.is_keyboard_grab_armed(window);
+                            let esc_label = wb.keyboard_grab_escape_chord.label();
+                            let tip = if grab_on {
+                                format!(
+                                    "Keyboard Grab active (Alt+Tab / Win forwarded) — click or press {esc_label} to release"
+                                )
+                            } else {
+                                format!(
+                                    "Grab All Keys — forward Alt+Tab, Win+D, Win+1..9 to remote (Escape: {esc_label})"
+                                )
+                            };
+                            div()
+                                .id("tb-grab")
+                                .flex_none()
+                                .h(px(CTRL_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(if tight_bar { 3. } else { 5. }))
+                                .px(px(if ultra_tight_bar {
+                                    4.5
+                                } else if tight_bar {
+                                    6.
+                                } else {
+                                    7.
+                                }))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if grab_armed {
+                                    theme::signal_live_bg()
+                                } else if grab_on {
+                                    theme::bg_selected()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .border_1()
+                                .border_color(if grab_armed {
+                                    theme::signal_live_border()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if grab_armed {
+                                    theme::signal_live_text()
+                                } else if grab_on {
+                                    theme::text_white()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if grab_armed {
+                                        s
+                                    } else {
+                                        s.bg(theme::bg_hover()).text_color(theme::text_white())
+                                    }
+                                })
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_keyboard_grab(window, cx);
+                                }))
+                                .child(
+                                    Icon::new(VersyxIcon::Keyboard)
+                                        .size(px(12.5))
+                                        .text_color(if grab_armed {
+                                            theme::signal_live()
+                                        } else if grab_on {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        }),
+                                )
+                                .when(!tight_bar, |btn| {
+                                    btn.child(if grab_on { "Grabbed" } else { "Grab" })
+                                })
+                        })
                         .child(
                             div()
                                 .id("tb-fullscreen")
@@ -1306,8 +1675,11 @@ pub fn render_topbar(
                                 .text_color(theme::text_secondary())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
-                                .on_click(cx.listener(|_this, _, window, _cx| {
-                                    window.toggle_fullscreen();
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Fullscreen (F11)").build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_fullscreen_mode(window, cx);
                                 }))
                                 .child(Icon::new(IconName::Maximize).size(px(12.5))),
                         )
@@ -1537,7 +1909,12 @@ fn control_mode_item(
             }
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(ref s) = this.active_session {
+            if let Some(s) = this.active_session.clone() {
+                // Disarm & release held remote keys BEFORE flipping control mode so key-up frames
+                // are still transmitted before `send_human_key` begins ignoring Watch/Auto input!
+                if !VersyxDeskWorkbench::is_human_input_mode(mode) {
+                    this.disarm_keyboard_grab_and_release(cx);
+                }
                 s.set_control_mode(mode);
                 this.refresh_all_snapshots(cx);
             }
@@ -3167,6 +3544,8 @@ pub fn render_topbar_popovers(
         let active_mon_idx = active_info
             .map(|i| i.active_monitor_index)
             .unwrap_or(0);
+        let win_h: f32 = window.viewport_size().height.into();
+        let display_max_h = (win_h - TOPBAR_HEIGHT - 24.0).max(260.0);
         layer = layer.child(
             div()
                 .id("popover-display")
@@ -3175,17 +3554,30 @@ pub fn render_topbar_popovers(
                 .right(px(16.))
                 .w(px(356.))
                 .max_w_full()
+                .max_h(px(display_max_h))
+                .min_h(px(0.))
                 .rounded(px(theme::RADIUS_MD))
                 .bg(theme::bg_topbar())
                 .border_1()
                 .border_color(theme::border_hairline())
                 .shadow_lg()
-                .p_3()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("popover-display-scroll")
+                        .size_full()
+                        .overflow_y_scrollbar()
+                        .child(
+                            div()
+                                .w_full()
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
                 .child(
                     div()
                         .flex()
@@ -3231,6 +3623,11 @@ pub fn render_topbar_popovers(
                 })
                 .when(!remote_monitors.is_empty(), |col| {
                     let count = remote_monitors.len();
+                    let mm_supported = active_info
+                        .map(|i| i.multi_monitor_supported)
+                        .unwrap_or(false);
+                    let sbs_active = active_info.is_some_and(|i| wb.is_side_by_side_active(i));
+                    let active_sid = active_info.map(|i| i.id.clone()).unwrap_or_default();
                     col.child(
                         div()
                             .flex()
@@ -3238,11 +3635,64 @@ pub fn render_topbar_popovers(
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .font_family(theme::MONO_FONT)
-                                    .text_size(px(theme::TEXT_2XS))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::text_muted())
-                                    .child(format!("CONNECTED MONITORS ({count})")),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_muted())
+                                            .child(format!("CONNECTED MONITORS ({count})")),
+                                    )
+                                    .when(count > 1 && mm_supported, |hdr| {
+                                        hdr.child(
+                                            div()
+                                                .id("disp-side-by-side")
+                                                .flex_none()
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if sbs_active {
+                                                    theme::signal_live_bg()
+                                                } else {
+                                                    theme::bg_pill()
+                                                })
+                                                .border_1()
+                                                .border_color(if sbs_active {
+                                                    theme::signal_live_border()
+                                                } else {
+                                                    theme::border_subtle()
+                                                })
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if sbs_active {
+                                                    theme::signal_live_text()
+                                                } else {
+                                                    theme::text_secondary()
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if sbs_active {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme::bg_pill_hover())
+                                                            .text_color(theme::text_white())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_side_by_side_monitors(window, cx);
+                                                }))
+                                                .child(if sbs_active {
+                                                    "Side-by-Side · On"
+                                                } else {
+                                                    "Side-by-Side"
+                                                }),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -3251,13 +3701,18 @@ pub fn render_topbar_popovers(
                                     .gap(px(4.))
                                     .children(remote_monitors.into_iter().map(|mon| {
                                         let idx = mon.index;
-                                        let is_cur = idx == active_mon_idx;
+                                        let is_cur = idx == active_mon_idx && !sbs_active;
+                                        let is_sbs_member =
+                                            sbs_active && wb.side_by_side_monitors.contains(&idx);
+                                        let is_popped = wb
+                                            .open_monitor_windows
+                                            .contains_key(&(active_sid.clone(), idx));
                                         div()
                                             .id(("disp-mon", idx as usize))
                                             .px(px(9.))
                                             .py(px(6.))
                                             .rounded(px(theme::RADIUS_SM))
-                                            .bg(if is_cur {
+                                            .bg(if is_cur || is_sbs_member {
                                                 theme::signal_live_bg()
                                             } else {
                                                 theme::bg_input()
@@ -3268,21 +3723,18 @@ pub fn render_topbar_popovers(
                                             .gap_2()
                                             .cursor_pointer()
                                             .hover(|s| {
-                                                if is_cur {
+                                                if is_cur || is_sbs_member {
                                                     s
                                                 } else {
                                                     s.bg(theme::bg_hover())
                                                 }
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ref s) = this.active_session {
-                                                    s.select_monitor(idx);
-                                                    this.display_popover_open = false;
-                                                    this.refresh_all_snapshots(cx);
-                                                }
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.focus_single_monitor(idx, window, cx);
                                             }))
                                             .child(
                                                 div()
+                                                    .flex_1()
                                                     .flex()
                                                     .items_center()
                                                     .gap_2()
@@ -3292,7 +3744,7 @@ pub fn render_topbar_popovers(
                                                             .flex_none()
                                                             .size(px(7.))
                                                             .rounded_full()
-                                                            .bg(if is_cur {
+                                                            .bg(if is_cur || is_sbs_member {
                                                                 theme::signal_live()
                                                             } else {
                                                                 theme::text_dim()
@@ -3302,12 +3754,12 @@ pub fn render_topbar_popovers(
                                                         div()
                                                             .truncate()
                                                             .text_size(px(theme::TEXT_XS))
-                                                            .font_weight(if is_cur {
+                                                            .font_weight(if is_cur || is_sbs_member {
                                                                 gpui::FontWeight::SEMIBOLD
                                                             } else {
                                                                 gpui::FontWeight::MEDIUM
                                                             })
-                                                            .text_color(if is_cur {
+                                                            .text_color(if is_cur || is_sbs_member {
                                                                 theme::signal_live_text()
                                                             } else {
                                                                 theme::text_primary()
@@ -3318,13 +3770,91 @@ pub fn render_topbar_popovers(
                                             .child(
                                                 div()
                                                     .flex_none()
-                                                    .font_family(theme::MONO_FONT)
-                                                    .text_size(px(theme::TEXT_2XS))
-                                                    .text_color(theme::text_muted())
-                                                    .child(format!("{}×{}", mon.width, mon.height)),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(theme::text_muted())
+                                                            .child(format!(
+                                                                "{}×{}",
+                                                                mon.width, mon.height
+                                                            )),
+                                                    )
+                                                    .when(mm_supported, |right| {
+                                                        right.child(
+                                                            div()
+                                                                .id((
+                                                                    "disp-mon-popout",
+                                                                    idx as usize,
+                                                                ))
+                                                                .size(px(20.))
+                                                                .rounded(px(theme::RADIUS_XS))
+                                                                .bg(if is_popped {
+                                                                    theme::bg_selected()
+                                                                } else {
+                                                                    theme::bg_pill()
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_color(if is_popped {
+                                                                    theme::signal_live()
+                                                                } else {
+                                                                    theme::text_secondary()
+                                                                })
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(
+                                                                            theme::text_white(),
+                                                                        )
+                                                                })
+                                                                .tooltip(move |window, cx| {
+                                                                    Tooltip::new(if is_popped {
+                                                                        "Focus pop-out monitor window"
+                                                                    } else {
+                                                                        "Pop out display into a separate window"
+                                                                    })
+                                                                    .build(window, cx)
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_or_focus_monitor_window(
+                                                                            idx, window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    Icon::new(
+                                                                        IconName::ExternalLink,
+                                                                    )
+                                                                    .size(px(10.5)),
+                                                                ),
+                                                        )
+                                                    }),
                                             )
                                     })),
-                            ),
+                            )
+                            .when(is_native_sess && count > 1 && !mm_supported, |mon_col| {
+                                mon_col.child(
+                                    div()
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .text_color(theme::text_dim())
+                                        .child(
+                                            "Side-by-side & pop-out windows require VersyxDesk-Host v0.1.14+",
+                                        ),
+                                )
+                            }),
                     )
                 })
                 .when(!is_native_sess, |col| {
@@ -3531,6 +4061,238 @@ pub fn render_topbar_popovers(
                                         }))
                                         .child("Move App Right →"),
                                 ),
+                        ),
+                )
+                .when(is_native_sess, |col| {
+                    let cursor_sync_on = wb.remote_cursor_sync;
+                    let cursor_supported = active_info
+                        .map(|i| i.cursor_shape_supported)
+                        .unwrap_or(false);
+                    let is_connected_now = active_info.map(|i| i.connected).unwrap_or(false);
+                    let status_text = if !cursor_sync_on {
+                        "Off"
+                    } else if is_connected_now && !cursor_supported {
+                        "Host < v0.1.14"
+                    } else {
+                        "On"
+                    };
+                    col.child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child("Remote Cursor Sync"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child(if is_connected_now && !cursor_supported {
+                                                "Requires VersyxDesk-Host v0.1.14+"
+                                            } else {
+                                                "Match remote pointer shapes locally"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("disp-cursor-sync")
+                                    .flex_none()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if cursor_sync_on && (!is_connected_now || cursor_supported) {
+                                        theme::signal_live_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(
+                                        if cursor_sync_on && (!is_connected_now || cursor_supported)
+                                        {
+                                            theme::signal_live_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        },
+                                    )
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(
+                                        if cursor_sync_on && (!is_connected_now || cursor_supported)
+                                        {
+                                            theme::signal_live_text()
+                                        } else {
+                                            theme::text_muted()
+                                        },
+                                    )
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_pill_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_remote_cursor_sync(cx);
+                                    }))
+                                    .child(status_text),
+                            ),
+                    )
+                })
+                .child({
+                    let auto_grab = wb.auto_grab_in_fullscreen;
+                    let active_chord = wb.keyboard_grab_escape_chord;
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child("Auto-Grab in Fullscreen"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_dim())
+                                                .child("Forward Alt+Tab & Win shortcuts in F11"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("disp-auto-grab")
+                                        .flex_none()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if auto_grab {
+                                            theme::signal_live_bg()
+                                        } else {
+                                            theme::bg_pill()
+                                        })
+                                        .border_1()
+                                        .border_color(if auto_grab {
+                                            theme::signal_live_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        })
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if auto_grab {
+                                            theme::signal_live_text()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_auto_grab_in_fullscreen(cx);
+                                        }))
+                                        .child(if auto_grab { "On" } else { "Off" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_muted())
+                                        .child("Grab Escape Chord"),
+                                )
+                                .child(
+                                    div()
+                                        .grid()
+                                        .grid_cols(2)
+                                        .gap(px(4.))
+                                        .children(KeyboardGrabEscapeChord::ALL.into_iter().enumerate().map(
+                                            |(idx, chord)| {
+                                                let selected = chord == active_chord;
+                                                div()
+                                                    .id(("disp-esc-chord", idx))
+                                                    .px(px(7.))
+                                                    .py(px(4.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(if selected {
+                                                        theme::bg_selected()
+                                                    } else {
+                                                        theme::bg_pill()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        theme::border_strong()
+                                                    } else {
+                                                        theme::border_subtle()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(if selected {
+                                                        theme::text_white()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        if selected {
+                                                            s
+                                                        } else {
+                                                            s.bg(theme::bg_pill_hover())
+                                                                .text_color(theme::text_white())
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_keyboard_grab_escape_chord(
+                                                            chord, cx,
+                                                        );
+                                                    }))
+                                                    .child(chord.label())
+                                            },
+                                        )),
+                                ),
+                        )
+                }),
                         ),
                 ),
         );
@@ -3923,6 +4685,9 @@ mod tests {
             remote_update_supported: false,
             remote_update_allowed: false,
             host_install_mode: None,
+            cursor_shape_supported: false,
+            multi_monitor_supported: false,
+            subscribed_monitors: vec![0],
             remote_update: None,
             reconnect: None,
         }

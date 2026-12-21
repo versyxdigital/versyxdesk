@@ -9,10 +9,13 @@ use crate::desktop::native_proto::{
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
+use crate::desktop::dvr_cache::{
+    CachedFrameFile, DVR_HIGH_RES_JPEG_QUALITY, DVR_HIGH_RES_MAX_HEIGHT, DVR_HIGH_RES_MAX_WIDTH,
+    DVR_THUMBNAIL_JPEG_QUALITY, DVR_THUMBNAIL_MAX_WIDTH, DvrSessionCache, cleanup_stale_dvr_caches,
+};
 use crate::desktop::dvr_export::DvrExportSnapshot;
 use crate::desktop::framebuffer::{
-    encode_rgba_as_jpeg, encode_rgba_as_jpeg_thumbnail, encode_rgba_as_png,
-    render_screenshot_from_rgba,
+    encode_dvr_frame_pair, encode_rgba_as_jpeg, encode_rgba_as_png, render_screenshot_from_rgba,
 };
 use crate::desktop::guardrails::check_action_guardrails;
 use crate::desktop::keysyms::{hotkey_to_key_events, keysym, resolve_keysym, text_to_key_events};
@@ -415,6 +418,8 @@ pub struct DesktopSession {
     audio_streaming: AtomicBool,
     timeline_slot: Mutex<Option<PendingTimelineJob>>,
     timeline_notify: Arc<Notify>,
+    timeline_gen: AtomicU64,
+    dvr_cache: Arc<DvrSessionCache>,
     has_frame: AtomicBool,
     width_atomic: AtomicU32,
     height_atomic: AtomicU32,
@@ -484,6 +489,7 @@ struct SessionMutableState {
     pub recorded_actions: Vec<RecordedAction>,
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
+    pub dvr_frame_files: HashMap<String, Arc<CachedFrameFile>>,
     pub remote_file_paths: HashMap<String, String>,
     pub last_mouse_x: i32,
     pub last_mouse_y: i32,
@@ -523,6 +529,7 @@ impl DesktopSession {
         };
         let (frame_tx, _) = watch::channel(initial_frame);
 
+        let dvr_cache = Arc::new(DvrSessionCache::new(id.clone()));
         let session = Arc::new(Self {
             id,
             host: host.clone(),
@@ -564,6 +571,7 @@ impl DesktopSession {
                 recorded_actions: Vec::new(),
                 mcp_activities: Vec::new(),
                 timeline_frames: Vec::new(),
+                dvr_frame_files: HashMap::new(),
                 remote_file_paths: HashMap::new(),
                 last_mouse_x: 0,
                 last_mouse_y: 0,
@@ -582,6 +590,8 @@ impl DesktopSession {
             audio_streaming: AtomicBool::new(false),
             timeline_slot: Mutex::new(None),
             timeline_notify: Arc::new(Notify::new()),
+            timeline_gen: AtomicU64::new(0),
+            dvr_cache,
             has_frame: AtomicBool::new(is_sandbox),
             width_atomic: AtomicU32::new(w),
             height_atomic: AtomicU32::new(h),
@@ -1142,6 +1152,19 @@ impl DesktopSession {
         self.state.lock().unwrap().timeline_frames.clone()
     }
 
+    /// Reads the cached high-resolution JPEG bytes for `frame_id` if still present in the
+    /// session's ephemeral disk cache. Never holds the session mutex across disk I/O.
+    pub fn read_dvr_frame_jpeg(&self, frame_id: &str) -> Option<Vec<u8>> {
+        let cached = self
+            .state
+            .lock()
+            .unwrap()
+            .dvr_frame_files
+            .get(frame_id)
+            .cloned()?;
+        cached.read_bytes().ok()
+    }
+
     pub fn dvr_export_snapshot(&self) -> DvrExportSnapshot {
         let st = self.state.lock().unwrap();
         DvrExportSnapshot {
@@ -1152,6 +1175,7 @@ impl DesktopSession {
             desktop_height: st.height.max(1),
             frames: st.timeline_frames.clone(),
             actions: st.recorded_actions.clone(),
+            high_res_frames: st.dvr_frame_files.clone(),
         }
     }
 
@@ -1334,19 +1358,48 @@ impl DesktopSession {
                 let frame_rgba = job.frame;
                 let desk_w = frame_rgba.width;
                 let desk_h = frame_rgba.height;
-                let jpeg_res = tokio::task::spawn_blocking(move || {
-                    encode_rgba_as_jpeg_thumbnail(&frame_rgba, 640, 76)
+                let expected_gen = sess.timeline_gen.load(Ordering::Acquire);
+                let frame_id = format!("dvr-{}", random_hex(6));
+                let frame_id_bg = frame_id.clone();
+                let dvr_cache = sess.dvr_cache.clone();
+                let encode_res = tokio::task::spawn_blocking(move || {
+                    let (high_jpeg, thumb_jpeg) = encode_dvr_frame_pair(
+                        &frame_rgba,
+                        DVR_HIGH_RES_MAX_WIDTH,
+                        DVR_HIGH_RES_MAX_HEIGHT,
+                        DVR_HIGH_RES_JPEG_QUALITY,
+                        DVR_THUMBNAIL_MAX_WIDTH,
+                        DVR_THUMBNAIL_JPEG_QUALITY,
+                    )?;
+                    let cached_file = match dvr_cache.write_frame(&frame_id_bg, &high_jpeg) {
+                        Ok(f) => Some(f),
+                        Err(err) => {
+                            tracing::debug!(
+                                frame_id = %frame_id_bg,
+                                error = %err,
+                                "High-res DVR cache write skipped; keeping thumbnail fallback"
+                            );
+                            None
+                        }
+                    };
+                    Ok::<_, String>((thumb_jpeg, cached_file))
                 })
                 .await;
                 if sess.disposed.load(Ordering::Acquire) {
+                    if let Ok(Ok((_, Some(f)))) = encode_res {
+                        drop_dvr_files_off_thread(vec![f], None);
+                    }
                     break;
                 }
-                if let Ok(Ok(jpeg)) = jpeg_res {
-                    sess.push_timeline_frame(
+                if let Ok(Ok((thumb_jpeg, cached_file))) = encode_res {
+                    let _ = sess.push_timeline_frame(
+                        frame_id,
+                        expected_gen,
                         job.source,
                         &job.action_type,
                         &job.label,
-                        jpeg,
+                        thumb_jpeg,
+                        cached_file,
                         desk_w,
                         desk_h,
                         job.highlight,
@@ -3887,33 +3940,58 @@ impl DesktopSession {
     #[allow(clippy::too_many_arguments)]
     fn push_timeline_frame(
         &self,
+        frame_id: String,
+        expected_gen: u64,
         source: ActionSource,
         action_type: &str,
         label: &str,
-        jpeg: Vec<u8>,
+        thumb_jpeg: Vec<u8>,
+        high_res_file: Option<Arc<CachedFrameFile>>,
         desktop_width: u32,
         desktop_height: u32,
         highlight: Option<TimelineActionHighlight>,
-    ) -> TimelineFrame {
+    ) -> Option<TimelineFrame> {
         let frame = TimelineFrame {
-            id: format!("dvr-{}", random_hex(4)),
+            id: frame_id,
             timestamp: Utc::now().to_rfc3339(),
             source,
             action_type: action_type.to_string(),
             label: label.to_string(),
-            thumbnail_data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
+            thumbnail_data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(thumb_jpeg)),
             desktop_width: (desktop_width > 0).then_some(desktop_width),
             desktop_height: (desktop_height > 0).then_some(desktop_height),
             highlight,
         };
 
+        let mut evicted_files: Vec<Arc<CachedFrameFile>> = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || self.timeline_gen.load(Ordering::Acquire) != expected_gen
+            {
+                drop(st);
+                if let Some(f) = high_res_file {
+                    drop_dvr_files_off_thread(vec![f], None);
+                }
+                return None;
+            }
+            if let Some(cached) = high_res_file {
+                st.dvr_frame_files.insert(frame.id.clone(), cached);
+            }
             st.timeline_frames.push(frame.clone());
             if st.timeline_frames.len() > MAX_TIMELINE_FRAMES {
                 let drain = st.timeline_frames.len() - MAX_TIMELINE_FRAMES;
-                st.timeline_frames.drain(0..drain);
+                let removed: Vec<TimelineFrame> = st.timeline_frames.drain(0..drain).collect();
+                for old in removed {
+                    if let Some(f) = st.dvr_frame_files.remove(&old.id) {
+                        evicted_files.push(f);
+                    }
+                }
             }
+        }
+        // Offload evicted RAII file unlinks off async Tokio / UI threads.
+        if !evicted_files.is_empty() {
+            drop_dvr_files_off_thread(evicted_files, None);
         }
         self.broadcast_event(SessionStreamEvent::TimelineFrame {
             frame: frame.clone(),
@@ -3921,7 +3999,7 @@ impl DesktopSession {
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
         });
-        frame
+        Some(frame)
     }
 
     pub async fn record_timeline_snapshot(
@@ -3977,25 +4055,68 @@ impl DesktopSession {
         let frame_rgba = self.capture_raw_rgba().await.ok()?;
         let desk_w = frame_rgba.width;
         let desk_h = frame_rgba.height;
-        let jpeg = tokio::task::spawn_blocking(move || {
-            encode_rgba_as_jpeg_thumbnail(&frame_rgba, 640, 76)
+        let expected_gen = self.timeline_gen.load(Ordering::Acquire);
+        let frame_id = format!("dvr-{}", random_hex(6));
+        let frame_id_bg = frame_id.clone();
+        let dvr_cache = self.dvr_cache.clone();
+        let (thumb_jpeg, cached_file) = tokio::task::spawn_blocking(move || {
+            let (high_jpeg, thumb_jpeg) = encode_dvr_frame_pair(
+                &frame_rgba,
+                DVR_HIGH_RES_MAX_WIDTH,
+                DVR_HIGH_RES_MAX_HEIGHT,
+                DVR_HIGH_RES_JPEG_QUALITY,
+                DVR_THUMBNAIL_MAX_WIDTH,
+                DVR_THUMBNAIL_JPEG_QUALITY,
+            )?;
+            let cached_file = match dvr_cache.write_frame(&frame_id_bg, &high_jpeg) {
+                Ok(f) => Some(f),
+                Err(err) => {
+                    tracing::debug!(
+                        frame_id = %frame_id_bg,
+                        error = %err,
+                        "High-res DVR cache write skipped; keeping thumbnail fallback"
+                    );
+                    None
+                }
+            };
+            Ok::<_, String>((thumb_jpeg, cached_file))
         })
         .await
         .ok()?
         .ok()?;
-        Some(self.push_timeline_frame(
+        if self.disposed.load(Ordering::Acquire) {
+            if let Some(f) = cached_file {
+                drop_dvr_files_off_thread(vec![f], None);
+            }
+            return None;
+        }
+        self.push_timeline_frame(
+            frame_id,
+            expected_gen,
             source,
             action_type,
             label,
-            jpeg,
+            thumb_jpeg,
+            cached_file,
             desk_w,
             desk_h,
             highlight,
-        ))
+        )
     }
 
     pub fn clear_timeline(&self) {
-        self.state.lock().unwrap().timeline_frames.clear();
+        self.timeline_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.timeline_slot.lock() {
+            *slot = None;
+        }
+        let cleared_files: Vec<Arc<CachedFrameFile>> = {
+            let mut st = self.state.lock().unwrap();
+            st.timeline_frames.clear();
+            st.dvr_frame_files.drain().map(|(_, f)| f).collect()
+        };
+        if !cleared_files.is_empty() {
+            drop_dvr_files_off_thread(cleared_files, None);
+        }
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: self.get_info(),
         });
@@ -4260,7 +4381,13 @@ impl DesktopSession {
     }
 
     pub fn dispose(&self) {
+        self.dispose_inner(false);
+    }
+
+    fn dispose_inner(&self, sync_cleanup: bool) {
         self.disposed.store(true, Ordering::SeqCst);
+        self.timeline_gen.fetch_add(1, Ordering::SeqCst);
+        self.dvr_cache.mark_closed();
         self.reconnect_cancelled.store(true, Ordering::SeqCst);
         self.reconnect_gen.fetch_add(1, Ordering::SeqCst);
         self.reconnect_notify.notify_waiters();
@@ -4294,6 +4421,7 @@ impl DesktopSession {
         }
         self.audio_sink.detach();
         self.audio_streaming.store(false, Ordering::SeqCst);
+        let mut released_dvr_files: Vec<Arc<CachedFrameFile>> = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             self.active_conn_id.fetch_add(1, Ordering::SeqCst);
             st.connected = false;
@@ -4310,7 +4438,44 @@ impl DesktopSession {
             st.last_frame_at = None;
             st.reconnect = None;
             st.reconnect_attempt = 0;
+            released_dvr_files.extend(st.dvr_frame_files.drain().map(|(_, f)| f));
         }
+        if sync_cleanup {
+            drop(released_dvr_files);
+            self.dvr_cache.close();
+        } else {
+            drop_dvr_files_off_thread(released_dvr_files, Some(self.dvr_cache.clone()));
+        }
+    }
+}
+
+/// Offloads blocking RAII file/directory unlinks onto Tokio's blocking pool so GPUI main-thread
+/// actions and async HTTP handlers never stall on Windows Defender-scanned NTFS unlinks.
+fn drop_dvr_files_off_thread(
+    files: Vec<Arc<CachedFrameFile>>,
+    cache_to_close: Option<Arc<DvrSessionCache>>,
+) {
+    if files.is_empty() && cache_to_close.is_none() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            drop(files);
+            if let Some(cache) = cache_to_close {
+                cache.close();
+            }
+        });
+    } else {
+        drop(files);
+        if let Some(cache) = cache_to_close {
+            cache.close();
+        }
+    }
+}
+
+impl Drop for DesktopSession {
+    fn drop(&mut self) {
+        self.dvr_cache.close();
     }
 }
 
@@ -4524,6 +4689,9 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn new() -> Self {
+        let _ = std::thread::Builder::new()
+            .name("versyxdesk-dvr-cache-gc".into())
+            .spawn(cleanup_stale_dvr_caches);
         Self {
             registry: RwLock::new(SessionRegistry {
                 sessions: HashMap::new(),
@@ -4622,7 +4790,7 @@ impl SessionManager {
             reg.sessions.drain().map(|(_, s)| s).collect()
         };
         for sess in all {
-            sess.dispose();
+            sess.dispose_inner(true);
         }
     }
 }

@@ -541,8 +541,91 @@ pub fn encode_rgba_as_jpeg_thumbnail(
         frame.data.as_slice(),
     )
     .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
-    let resized = image::imageops::resize(&rgba_view, target_w, target_h, FilterType::Triangle);
+    let resized = image::imageops::resize(&rgba_view, target_w, target_h, FilterType::CatmullRom);
     encode_rgba_as_jpeg(target_w, target_h, resized.as_raw(), quality)
+}
+
+/// Encodes a two-tier DVR frame pair from a single RGBA framebuffer snapshot:
+/// 1. High-resolution JPEG bounded by `(high_max_w, high_max_h)` without upscaling (stored in the
+///    ephemeral owner-restricted session disk cache for crisp 720p/1080p replay exports & zoom).
+/// 2. Compact thumbnail JPEG bounded by `thumb_max_w` (kept in RAM for filmstrip & WS/REST).
+///
+/// Uses `CatmullRom` resampling so small Windows UI fonts stay legible, and cascades the thumbnail
+/// resize from the high-res intermediate when downscaling 4K/1440p sources to halve resize work.
+pub fn encode_dvr_frame_pair(
+    frame: &RgbaFrame,
+    high_max_w: u32,
+    high_max_h: u32,
+    high_quality: u8,
+    thumb_max_w: u32,
+    thumb_quality: u8,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err("Invalid RGBA buffer dimensions".to_string());
+    }
+    let src_w = frame.width;
+    let src_h = frame.height;
+    let hi_scale = (high_max_w.max(1) as f64 / src_w as f64)
+        .min(high_max_h.max(1) as f64 / src_h as f64)
+        .min(1.0);
+    let hi_w = ((src_w as f64 * hi_scale).round() as u32).clamp(1, high_max_w.max(1));
+    let hi_h = ((src_h as f64 * hi_scale).round() as u32).clamp(1, high_max_h.max(1));
+
+    let rgba_view = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        frame.data.as_slice(),
+    )
+    .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+
+    let resized_hi = if hi_w == frame.width && hi_h == frame.height {
+        None
+    } else {
+        Some(image::imageops::resize(
+            &rgba_view,
+            hi_w,
+            hi_h,
+            FilterType::CatmullRom,
+        ))
+    };
+
+    let high_jpeg = match resized_hi.as_ref() {
+        Some(buf) => encode_rgba_as_jpeg(hi_w, hi_h, buf.as_raw(), high_quality)?,
+        None => encode_rgba_as_jpeg(frame.width, frame.height, frame.data.as_slice(), high_quality)?,
+    };
+
+    let th_w = if hi_w > thumb_max_w {
+        thumb_max_w.max(1)
+    } else {
+        hi_w
+    };
+    let th_h = ((hi_h as f64 * th_w as f64) / hi_w as f64)
+        .round()
+        .max(1.0) as u32;
+
+    let thumb_jpeg = if th_w == hi_w && th_h == hi_h {
+        if thumb_quality == high_quality {
+            high_jpeg.clone()
+        } else {
+            match resized_hi.as_ref() {
+                Some(buf) => encode_rgba_as_jpeg(hi_w, hi_h, buf.as_raw(), thumb_quality)?,
+                None => encode_rgba_as_jpeg(
+                    frame.width,
+                    frame.height,
+                    frame.data.as_slice(),
+                    thumb_quality,
+                )?,
+            }
+        }
+    } else {
+        let thumb_buf = match resized_hi.as_ref() {
+            Some(buf) => image::imageops::resize(buf, th_w, th_h, FilterType::CatmullRom),
+            None => image::imageops::resize(&rgba_view, th_w, th_h, FilterType::CatmullRom),
+        };
+        encode_rgba_as_jpeg(th_w, th_h, thumb_buf.as_raw(), thumb_quality)?
+    };
+
+    Ok((high_jpeg, thumb_jpeg))
 }
 
 pub fn render_screenshot_from_rgba(

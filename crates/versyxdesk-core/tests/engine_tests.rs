@@ -8914,7 +8914,16 @@ async fn m5_dvr_export_rest_webp_gif_markdown_and_ui_overlay_pref_roundtrip() {
     assert!(!md_text.contains("classified-secret-pass"));
     assert!(md_text.contains(r"\[redacted"));
 
-    // Bare empty-body POST without Content-Type defaults cleanly to Animated WebP
+    // Bare empty-body POST without Content-Type defaults cleanly to Animated WebP using the
+    // two-tier high-res disk cache (native 800x600 Sandbox + 24px HUD = 800x624, NOT the compact
+    // 480x360 RAM thumbnail!).
+    let frames_now = sess.timeline_frames();
+    assert!(!frames_now.is_empty());
+    let hi_bytes = sess
+        .read_dvr_frame_jpeg(&frames_now[0].id)
+        .expect("two-tier high-res cached JPEG should exist on disk");
+    assert!(hi_bytes.len() > 1000);
+
     let bare_resp = client
         .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
         .send()
@@ -8925,9 +8934,42 @@ async fn m5_dvr_export_rest_webp_gif_markdown_and_ui_overlay_pref_roundtrip() {
         bare_resp.headers().get("content-type").unwrap().to_str().unwrap(),
         "image/webp"
     );
+    assert_eq!(
+        bare_resp.headers().get("x-dvr-dimensions").unwrap().to_str().unwrap(),
+        "800x624"
+    );
     let bare_bytes = bare_resp.bytes().await.unwrap();
     assert_eq!(&bare_bytes[0..4], b"RIFF");
     assert_eq!(&bare_bytes[8..12], b"WEBP");
+
+    // Explicit desktop-coordinate crop region exports 1:1 native cropped dimensions + 24px HUD
+    let crop_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({
+            "format": "webp",
+            "maxWidth": 1920,
+            "region": { "x": 160, "y": 100, "width": 480, "height": 300 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(crop_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        crop_resp.headers().get("x-dvr-dimensions").unwrap().to_str().unwrap(),
+        "480x324"
+    );
+
+    // Unknown saved regionName must return 400 Bad Request
+    let bad_region_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({
+            "format": "webp",
+            "regionName": "does-not-exist"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_region_resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
     // Invalid format enum must return 422 (never silently fall back to defaults)
     let bad_enum_resp = client
@@ -8975,7 +9017,48 @@ async fn m5_dvr_export_rest_webp_gif_markdown_and_ui_overlay_pref_roundtrip() {
     assert_eq!(resolved_shot.region.y, 24);
     assert_eq!(resolved_shot.region.width, 120);
     assert_eq!(resolved_shot.region.height, 80);
+
+    // Valid Unicode case-folded saved regionName works on POST /timeline/export too
+    let named_crop_resp = client
+        .post(format!("{base}/api/sessions/{}/timeline/export", sess.id))
+        .json(&json!({
+            "format": "webp",
+            "maxWidth": 1920,
+            "regionName": "ÜBER"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(named_crop_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        named_crop_resp
+            .headers()
+            .get("x-dvr-dimensions")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "120x104"
+    );
     let _ = CONFIG_STORE.delete_host_region(&sess.host.id, "über");
+
+    // In-flight export snapshot stays high-res even if clear_timeline runs concurrently
+    let in_flight_snap = sess.dvr_export_snapshot();
+    assert!(!in_flight_snap.high_res_frames.is_empty());
+    sess.clear_timeline();
+    assert!(sess.timeline_frames().is_empty());
+    let post_clear_art = versyxdesk_core::desktop::dvr_export::export_dvr_replay(
+        &in_flight_snap,
+        versyxdesk_core::types::DvrExportOptions::default(),
+        None,
+    )
+    .expect("in-flight snapshot must stay readable after clear_timeline");
+    assert_eq!(post_clear_art.width, 800);
+    assert_eq!(post_clear_art.height, 624);
+    drop(in_flight_snap);
+
+    // Re-capture one frame for optional MP4 export below
+    sess.record_timeline_snapshot(ActionSource::Api, "snapshot", "MP4 Check", true)
+        .await;
 
     // Optional MP4 export test if ffmpeg is installed locally
     if is_ffmpeg_available() {

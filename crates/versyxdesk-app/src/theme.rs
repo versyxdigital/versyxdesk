@@ -540,11 +540,19 @@ pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(frames)))
 }
 
-/// Decodes an encoded PNG/JPEG data-URL into a GPUI `RenderImage` with in-place RGBA->BGRA swizzle.
-pub fn data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
-    let b64 = data_url.split_once(',')?.1;
-    let bytes = STANDARD.decode(b64).ok()?;
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
+/// Decodes raw encoded image bytes (JPEG/PNG/WebP) into a BGRA GPUI [`RenderImage`] off-thread,
+/// bounded by decoder limits to guard against malformed or oversized images.
+pub fn image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(7680);
+    limits.max_image_height = Some(4320);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
     let mut rgba_img = dyn_img.to_rgba8();
     let (w, h) = rgba_img.dimensions();
     if w == 0 || h == 0 {
@@ -556,6 +564,13 @@ pub fn data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
     let mut frames: SmallVec<[Frame; 1]> = SmallVec::new();
     frames.push(Frame::new(rgba_img));
     Some(Arc::new(RenderImage::new(frames)))
+}
+
+/// Decodes an encoded PNG/JPEG data-URL into a GPUI `RenderImage` with in-place RGBA->BGRA swizzle.
+pub fn data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
+    let b64 = data_url.split_once(',')?.1;
+    let bytes = STANDARD.decode(b64).ok()?;
+    image_bytes_to_render_image(&bytes)
 }
 
 /// Computes an aspect-preserving `Contain` destination rectangle inside `container`.

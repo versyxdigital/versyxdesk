@@ -764,6 +764,8 @@ struct ExportTimelineBody {
     include_hud: Option<bool>,
     redact_text_inputs: Option<bool>,
     max_width: Option<u32>,
+    region: Option<ScreenRegion>,
+    region_name: Option<String>,
 }
 
 async fn export_timeline(
@@ -778,6 +780,14 @@ async fn export_timeline(
             .into_response();
     };
 
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let resolved_region = match sess.resolve_region(req.region, req.region_name.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+        }
+    };
+
     let Ok(permit) = dvr_export_semaphore().clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -786,7 +796,6 @@ async fn export_timeline(
             .into_response();
     };
 
-    let req = body.map(|Json(b)| b).unwrap_or_default();
     let defaults = DvrExportOptions::default();
     let options = DvrExportOptions {
         format: req.format.unwrap_or(defaults.format),
@@ -795,6 +804,7 @@ async fn export_timeline(
         include_hud: req.include_hud.unwrap_or(defaults.include_hud),
         redact_text_inputs: req.redact_text_inputs.unwrap_or(defaults.redact_text_inputs),
         max_width: req.max_width.unwrap_or(defaults.max_width),
+        region: resolved_region,
     };
 
     let snapshot = sess.dvr_export_snapshot();

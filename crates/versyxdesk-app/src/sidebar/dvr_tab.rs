@@ -1,5 +1,5 @@
 use crate::assets::VersyxIcon;
-use crate::state::VersyxDeskWorkbench;
+use crate::state::{VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme;
 use versyxdesk_core::types::{DvrExportFormat, SessionInfo, TimelineActionHighlight};
 use gpui::{
@@ -22,6 +22,12 @@ const DVR_EXPORT_FORMATS: [(DvrExportFormat, &str); 4] = [
 ];
 
 const DVR_EXPORT_PACES: [(u32, &str); 3] = [(500, "0.5s"), (850, "0.85s"), (1200, "1.2s")];
+
+const DVR_EXPORT_RESOLUTIONS: [(u32, &str, &str); 3] = [
+    (640, "640w", "Compact (640px max width — smallest files)"),
+    (1280, "1280w", "HD (1280px max width — crisp text & compact size)"),
+    (1920, "1920w", "Full HD (1920px max width — sharpest native UI text)"),
+];
 
 /// Formats a DVR frame's recorded click/drag/scroll highlight as a compact mono coordinate badge.
 pub fn format_highlight_badge(hl: &TimelineActionHighlight) -> String {
@@ -53,6 +59,8 @@ pub fn format_export_cta_label(format: DvrExportFormat, exporting: bool) -> &'st
 pub fn format_export_summary(
     format: DvrExportFormat,
     delay_ms: u32,
+    max_width: u32,
+    crop_region_name: Option<&str>,
     include_md: bool,
     redact_text: bool,
 ) -> String {
@@ -60,6 +68,11 @@ pub fn format_export_summary(
         .trim_end_matches('0')
         .trim_end_matches('.')
         .to_string();
+    let crop = crop_region_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|name| format!(" · crop: {name}"))
+        .unwrap_or_default();
     let sidecar = if include_md && format.is_animated() {
         " · + paired -audit.md"
     } else {
@@ -72,11 +85,15 @@ pub fn format_export_summary(
     };
     match format {
         DvrExportFormat::Webp => {
-            format!("24-bit Animated WebP · {pace}s/frame · 640px{sidecar}{redact}")
+            format!("24-bit Animated WebP · {pace}s/frame · ≤{max_width}px{crop}{sidecar}{redact}")
         }
-        DvrExportFormat::Gif => format!("Animated GIF · {pace}s/frame · 640px{sidecar}{redact}"),
+        DvrExportFormat::Gif => {
+            format!("Animated GIF · {pace}s/frame · ≤{max_width}px{crop}{sidecar}{redact}")
+        }
         DvrExportFormat::Mp4 => {
-            format!("H.264 MP4 (15 fps via ffmpeg) · {pace}s/frame{sidecar}{redact}")
+            format!(
+                "H.264 MP4 (15 fps via ffmpeg) · {pace}s/frame · ≤{max_width}px{crop}{sidecar}{redact}"
+            )
         }
         DvrExportFormat::Markdown => {
             if redact_text {
@@ -350,7 +367,12 @@ pub fn render_dvr_tab(
                                 .gap(px(12.))
                                 // Collapsible Inline Export Replay Card
                                 .when(wb.dvr_export_panel_open, |col| {
-                                    col.child(render_dvr_export_card(wb, total, cx))
+                                    col.child(render_dvr_export_card(
+                                        wb,
+                                        total,
+                                        session_connected,
+                                        cx,
+                                    ))
                                 })
                                 .when(total == 0, |col| {
                                     col.child(
@@ -931,20 +953,25 @@ pub fn render_dvr_zoom_modal(
 fn render_dvr_export_card(
     wb: &VersyxDeskWorkbench,
     total_frames: usize,
+    session_connected: bool,
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement {
     let format = wb.dvr_export_format;
     let is_animated = format.is_animated();
     let mp4_blocked = format == DvrExportFormat::Mp4 && !wb.dvr_ffmpeg_available;
     let can_export = total_frames > 0 && !wb.dvr_exporting && !mp4_blocked;
+    let active_crop_name = wb.active_dvr_export_region().map(|r| r.name.clone());
     let summary = format_export_summary(
         format,
         wb.dvr_export_delay_ms,
+        wb.dvr_export_max_width,
+        active_crop_name.as_deref(),
         wb.dvr_export_include_markdown,
         wb.dvr_export_redact_text,
     );
     let cta_label = format_export_cta_label(format, wb.dvr_exporting);
     let busy = wb.dvr_exporting;
+    let saved_regions = wb.active_host_regions.clone();
 
     div()
         .w_full()
@@ -1118,9 +1145,79 @@ fn render_dvr_export_card(
                         )),
                 ),
         )
-        // Frame pace selector (only for animated formats)
+        // Resolution & Frame Pace selectors + optional Crop Region (only for animated formats)
         .when(is_animated, |card| {
             card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(theme::TEXT_2XS))
+                            .text_color(theme::text_dim())
+                            .child("RESOLUTION"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .children(DVR_EXPORT_RESOLUTIONS.into_iter().enumerate().map(
+                                |(ix, (mw, lbl, tip))| {
+                                    let selected = wb.dvr_export_max_width == mw;
+                                    div()
+                                        .id(("dvr-res", ix))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if selected {
+                                            theme::bg_selected()
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if busy && !selected {
+                                            theme::text_dim()
+                                        } else if selected {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .when(!busy, |btn| {
+                                            btn.cursor_pointer().hover(move |s| {
+                                                if selected {
+                                                    s
+                                                } else {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .text_color(theme::text_white())
+                                                }
+                                            })
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.dvr_exporting {
+                                                return;
+                                            }
+                                            this.dvr_export_max_width = mw;
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                },
+                            )),
+                    ),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -1144,6 +1241,9 @@ fn render_dvr_export_card(
                                     let selected = wb.dvr_export_delay_ms == ms;
                                     div()
                                         .id(("dvr-pace", ix))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .px(px(8.))
                                         .py(px(3.))
                                         .rounded(px(theme::RADIUS_SM))
@@ -1183,6 +1283,212 @@ fn render_dvr_export_card(
                                 },
                             )),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_dim())
+                                    .child("CROP REGION"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(saved_regions.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_muted())
+                                                .child("Full screen"),
+                                        )
+                                    })
+                                    .child({
+                                        let can_draw_region = !busy && session_connected;
+                                        let draw_tip = if !session_connected {
+                                            "Connect to a Windows target to draw a crop region"
+                                        } else {
+                                            "Draw a desktop region on the viewport to crop exported replays to 1:1 native pixels"
+                                        };
+                                        div()
+                                            .id("dvr-crop-draw")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::bg_input())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(if !can_draw_region {
+                                                theme::text_dim()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .when(can_draw_region, |btn| {
+                                                btn.cursor_pointer().hover(|s| {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .border_color(theme::border_strong())
+                                                        .text_color(theme::text_white())
+                                                })
+                                            })
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(draw_tip).build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.dvr_exporting || !can_draw_region {
+                                                    return;
+                                                }
+                                                this.start_viewport_draw(
+                                                    ViewportDrawTarget::SavedRegion {
+                                                        editing_name: None,
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("+ Draw")
+                                    }),
+                            ),
+                    )
+                    .when(!saved_regions.is_empty(), |col| {
+                        let full_selected = active_crop_name.is_none();
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("dvr-crop-full")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if full_selected {
+                                            theme::bg_selected()
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if busy && !full_selected {
+                                            theme::text_dim()
+                                        } else if full_selected {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .when(!busy, |btn| {
+                                            btn.cursor_pointer().hover(move |s| {
+                                                if full_selected {
+                                                    s
+                                                } else {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .text_color(theme::text_white())
+                                                }
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.dvr_exporting {
+                                                return;
+                                            }
+                                            this.dvr_export_region_name = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Full"),
+                                )
+                                .children(saved_regions.into_iter().enumerate().map(|(ix, reg)| {
+                                    let reg_lower = reg.name.to_lowercase();
+                                    let selected = active_crop_name
+                                        .as_deref()
+                                        .is_some_and(|sel| sel.to_lowercase() == reg_lower);
+                                    let name_for_click = reg.name.clone();
+                                    let tip = format!(
+                                        "Crop to \"{}\" ({}×{} @ {},{})",
+                                        reg.name, reg.width, reg.height, reg.x, reg.y
+                                    );
+                                    div()
+                                        .id(("dvr-crop-reg", ix))
+                                        .max_w(px(140.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(if selected {
+                                            theme::bg_selected()
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_2XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if busy && !selected {
+                                            theme::text_dim()
+                                        } else if selected {
+                                            theme::text_white()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .when(!busy, |btn| {
+                                            btn.cursor_pointer().hover(move |s| {
+                                                if selected {
+                                                    s
+                                                } else {
+                                                    s.bg(theme::bg_card_hover())
+                                                        .text_color(theme::text_white())
+                                                }
+                                            })
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.dvr_exporting {
+                                                return;
+                                            }
+                                            this.dvr_export_region_name =
+                                                Some(name_for_click.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .max_w_full()
+                                                .truncate()
+                                                .child(reg.name),
+                                        )
+                                })),
+                        )
+                    }),
             )
         })
         // Export option checkboxes: aligned 2×2 grid for animated formats (4 options) across all
@@ -1479,26 +1785,31 @@ mod tests {
             "Export Markdown Audit…"
         );
 
-        let webp_with_md = format_export_summary(DvrExportFormat::Webp, 850, true, false);
+        let webp_with_md = format_export_summary(DvrExportFormat::Webp, 850, 1280, None, true, false);
         assert!(webp_with_md.contains("0.85s/frame"));
+        assert!(webp_with_md.contains("≤1280px"));
         assert!(webp_with_md.contains("+ paired -audit.md"));
         assert!(!webp_with_md.contains("redacted"));
 
-        let gif_int_pace = format_export_summary(DvrExportFormat::Gif, 1000, false, true);
+        let gif_int_pace =
+            format_export_summary(DvrExportFormat::Gif, 1000, 640, Some("terminal"), false, true);
         assert!(gif_int_pace.contains("1s/frame"));
+        assert!(gif_int_pace.contains("≤640px"));
+        assert!(gif_int_pace.contains("crop: terminal"));
         assert!(!gif_int_pace.contains("-audit.md"));
         assert!(gif_int_pace.contains("typed text redacted"));
 
-        let mp4_summary = format_export_summary(DvrExportFormat::Mp4, 1200, true, false);
+        let mp4_summary = format_export_summary(DvrExportFormat::Mp4, 1200, 1920, None, true, false);
         assert!(mp4_summary.contains("H.264 MP4"));
         assert!(mp4_summary.contains("1.2s/frame"));
+        assert!(mp4_summary.contains("≤1920px"));
         assert!(mp4_summary.contains("+ paired -audit.md"));
 
-        let md_unredacted = format_export_summary(DvrExportFormat::Markdown, 850, true, false);
+        let md_unredacted = format_export_summary(DvrExportFormat::Markdown, 850, 1280, None, true, false);
         assert!(!md_unredacted.contains("-audit.md"));
         assert!(md_unredacted.contains("typed text included"));
 
-        let md_redacted = format_export_summary(DvrExportFormat::Markdown, 850, true, true);
+        let md_redacted = format_export_summary(DvrExportFormat::Markdown, 850, 1280, None, true, true);
         assert!(md_redacted.contains("typed text & clipboard redacted"));
     }
 }

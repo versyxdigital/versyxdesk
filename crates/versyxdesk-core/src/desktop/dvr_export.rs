@@ -1,23 +1,25 @@
 use crate::desktop::canvas::{RgbaCanvas, TextAlign};
+use crate::desktop::dvr_cache::CachedFrameFile;
 use crate::types::{
     ActionSource, DesktopAction, DvrExportFormat, DvrExportOptions, HostProtocol, RecordedAction,
-    TimelineActionHighlight, TimelineFrame,
+    ScreenRegion, TimelineActionHighlight, TimelineFrame,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use image::{ImageReader, Limits, imageops::FilterType};
 use image_webp::{ColorType as WebpColorType, EncoderParams, WebPEncoder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_DVR_EXPORT_FRAMES: usize = 120;
 pub const MIN_DVR_EXPORT_WIDTH: u32 = 160;
-pub const MAX_DVR_EXPORT_WIDTH: u32 = 960;
-pub const MAX_DVR_EXPORT_HEIGHT: u32 = 960;
+pub const MAX_DVR_EXPORT_WIDTH: u32 = 1920;
+pub const MAX_DVR_EXPORT_HEIGHT: u32 = 1920;
 pub const MIN_DVR_FRAME_DELAY_MS: u32 = 150;
 pub const MAX_DVR_FRAME_DELAY_MS: u32 = 5_000;
 const MAX_THUMBNAIL_DATA_URL_BYTES: usize = 4 * 1024 * 1024;
@@ -27,8 +29,10 @@ const MAX_DECODED_FRAME_PIXELS: u64 = 4096 * 4096;
 const MAX_DECODED_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MP4_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FFMPEG_STDERR_BYTES: usize = 16 * 1024;
-const FFMPEG_TIMEOUT: Duration = Duration::from_secs(60);
-const HUD_BAR_HEIGHT: u32 = 24;
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(90);
+const HUD_BAR_HEIGHT_SM: u32 = 24;
+const HUD_BAR_HEIGHT_LG: u32 = 38;
+const HUD_LARGE_WIDTH_THRESHOLD: u32 = 1100;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -44,6 +48,9 @@ pub struct DvrExportSnapshot {
     pub desktop_height: u32,
     pub frames: Vec<TimelineFrame>,
     pub actions: Vec<RecordedAction>,
+    /// In-process RAII handles to high-resolution cached JPEG frames keyed by `TimelineFrame.id`.
+    /// Never serialized over REST/WebSockets. Falls back to `thumbnail_data_url` when absent.
+    pub high_res_frames: HashMap<String, Arc<CachedFrameFile>>,
 }
 
 /// Output produced by [`export_dvr_replay`].
@@ -674,6 +681,31 @@ pub fn export_dvr_replay(
     let suggested_filename = build_dvr_export_filename(&snapshot.host_name, options.format);
     let frames_slice = bounded_frames_slice(&snapshot.frames);
 
+    // Validate optional crop region upfront for BOTH Markdown and animated exports against the
+    // maximum desktop bounds across the timeline (handles mid-session display resizes cleanly).
+    if let Some(reg) = options.region {
+        if reg.width == 0 || reg.height == 0 {
+            return Err(DvrExportError::InvalidOptions(
+                "Export region width and height must be greater than zero.".into(),
+            ));
+        }
+        let (max_desk_w, max_desk_h) = frames_slice.iter().fold(
+            (snapshot.desktop_width.max(1), snapshot.desktop_height.max(1)),
+            |(mw, mh), f| {
+                (
+                    mw.max(f.desktop_width.unwrap_or(0)),
+                    mh.max(f.desktop_height.unwrap_or(0)),
+                )
+            },
+        );
+        if reg.x >= max_desk_w || reg.y >= max_desk_h {
+            return Err(DvrExportError::InvalidOptions(format!(
+                "Export region ({}, {}, {}×{}) lies outside desktop bounds ({max_desk_w}×{max_desk_h}).",
+                reg.x, reg.y, reg.width, reg.height
+            )));
+        }
+    }
+
     if options.format == DvrExportFormat::Markdown {
         let md = render_dvr_markdown_audit(snapshot, &options, replay_embed_filename);
         return Ok(DvrExportArtifact {
@@ -690,27 +722,50 @@ pub fn export_dvr_replay(
         return Err(DvrExportError::EmptyTimeline);
     }
 
-    // Decode only frame 0 upfront to lock the uniform output canvas geometry (bounded width & height,
-    // even dimensions for H.264 yuv420p compatibility). Subsequent frames decode & encode one by one.
-    let first_img = decode_thumbnail_rgba(&frames_slice[0].thumbnail_data_url)?;
+    // Choose a single reference frame upfront to lock the uniform output canvas geometry without
+    // holding more than O(1) decoded frame in memory. When cropping or mixing resolutions, prefer
+    // the highest-resolution frame intersecting the crop (and prefer a high-res-cached frame) so a
+    // smaller early frame or cache-miss frame never downsizes the entire replay.
+    let ref_idx = select_reference_frame_index(snapshot, frames_slice, options.region);
+    let ref_img = decode_dvr_frame_rgba(snapshot, &frames_slice[ref_idx])?;
+    let (ref_src_w, ref_src_h) = if let Some(reg) = options.region {
+        let desk_w = frames_slice[ref_idx]
+            .desktop_width
+            .filter(|&w| w > 0)
+            .unwrap_or(snapshot.desktop_width.max(1));
+        let desk_h = frames_slice[ref_idx]
+            .desktop_height
+            .filter(|&h| h > 0)
+            .unwrap_or(snapshot.desktop_height.max(1));
+        let (_, _, sw, sh, _) =
+            resolve_frame_crop_rect(ref_img.width(), ref_img.height(), desk_w, desk_h, reg)?;
+        (sw, sh)
+    } else {
+        (ref_img.width(), ref_img.height())
+    };
     let (video_w, video_h) = compute_export_video_dimensions(
-        first_img.width(),
-        first_img.height(),
+        ref_src_w,
+        ref_src_h,
         options.max_width,
         MAX_DVR_EXPORT_HEIGHT,
     );
-    let hud_h = if options.include_hud { HUD_BAR_HEIGHT } else { 0 };
+    let (hud_h, hud_text_scale) = if options.include_hud {
+        hud_layout_for_width(video_w)
+    } else {
+        (0, 1)
+    };
     let total_h = video_h + hud_h;
 
-    let mut first_slot = Some(first_img);
+    let mut prefetched_slot = Some((ref_idx, ref_img));
     let total_frames = frames_slice.len();
     let render_next = |idx: usize| -> Result<RgbaCanvas, DvrExportError> {
-        let img = if idx == 0 {
-            first_slot
+        let img = if prefetched_slot.as_ref().is_some_and(|(ri, _)| *ri == idx) {
+            prefetched_slot
                 .take()
-                .ok_or_else(|| DvrExportError::DecodeFailed("Frame 0 already consumed.".into()))?
+                .map(|(_, im)| im)
+                .ok_or_else(|| DvrExportError::DecodeFailed("Reference frame already consumed.".into()))?
         } else {
-            decode_thumbnail_rgba(&frames_slice[idx].thumbnail_data_url)?
+            decode_dvr_frame_rgba(snapshot, &frames_slice[idx])?
         };
         Ok(compose_export_frame(
             snapshot,
@@ -721,6 +776,8 @@ pub fn export_dvr_replay(
             video_w,
             video_h,
             total_h,
+            hud_h,
+            hud_text_scale,
             &options,
         ))
     };
@@ -746,6 +803,109 @@ pub fn export_dvr_replay(
         height: total_h,
         suggested_filename,
     })
+}
+
+/// Returns `(hud_bar_height_px, bitmap_font_scale)` for the export canvas width. Both heights
+/// are even so `video_h + hud_h` stays even for H.264 `yuv420p` encoding.
+fn hud_layout_for_width(video_w: u32) -> (u32, i32) {
+    if video_w >= HUD_LARGE_WIDTH_THRESHOLD {
+        (HUD_BAR_HEIGHT_LG, 2)
+    } else {
+        (HUD_BAR_HEIGHT_SM, 1)
+    }
+}
+
+/// Picks the best single frame index to lock the export canvas geometry: prefers frames whose
+/// desktop dimensions cover `region` (maximizing overlap area), breaking ties in favor of frames
+/// backed by the high-resolution disk cache and larger desktop dimensions.
+fn select_reference_frame_index(
+    snapshot: &DvrExportSnapshot,
+    frames: &[TimelineFrame],
+    region: Option<ScreenRegion>,
+) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_key: (u8, u64, u8, u64) = (0, 0, 0, 0);
+    for (idx, frame) in frames.iter().enumerate() {
+        let dw = frame
+            .desktop_width
+            .filter(|&w| w > 0)
+            .unwrap_or(snapshot.desktop_width.max(1));
+        let dh = frame
+            .desktop_height
+            .filter(|&h| h > 0)
+            .unwrap_or(snapshot.desktop_height.max(1));
+        let has_hi = u8::from(snapshot.high_res_frames.contains_key(&frame.id));
+        let (intersects, overlap_area) = match region {
+            Some(reg) if reg.x < dw && reg.y < dh => {
+                let ow = reg.width.min(dw - reg.x);
+                let oh = reg.height.min(dh - reg.y);
+                (1u8, u64::from(ow) * u64::from(oh))
+            }
+            Some(_) => (0u8, 0u64),
+            None => (1u8, u64::from(dw) * u64::from(dh)),
+        };
+        let key = (intersects, overlap_area, has_hi, u64::from(dw) * u64::from(dh));
+        if idx == 0 || key > best_key {
+            best_key = key;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+/// Maps a desktop-coordinate `region` onto source image pixel bounds `(sx, sy, sw, sh)` along with
+/// the clamped desktop `ScreenRegion`. Returns `InvalidOptions` when `region` has zero area or
+/// does not intersect `(desk_w, desk_h)`.
+fn resolve_frame_crop_rect(
+    img_w: u32,
+    img_h: u32,
+    desk_w: u32,
+    desk_h: u32,
+    region: ScreenRegion,
+) -> Result<(u32, u32, u32, u32, ScreenRegion), DvrExportError> {
+    if region.width == 0 || region.height == 0 {
+        return Err(DvrExportError::InvalidOptions(
+            "Export region width and height must be greater than zero.".into(),
+        ));
+    }
+    let dw = desk_w.max(1);
+    let dh = desk_h.max(1);
+    if region.x >= dw || region.y >= dh {
+        return Err(DvrExportError::InvalidOptions(format!(
+            "Export region ({}, {}, {}×{}) lies outside desktop bounds ({dw}×{dh}).",
+            region.x, region.y, region.width, region.height
+        )));
+    }
+    let rx = region.x;
+    let ry = region.y;
+    let rw = region.width.min(dw - rx).max(1);
+    let rh = region.height.min(dh - ry).max(1);
+
+    let iw = img_w.max(1);
+    let ih = img_h.max(1);
+    let scale_x = iw as f64 / dw as f64;
+    let scale_y = ih as f64 / dh as f64;
+    let sx = ((rx as f64 * scale_x).round() as u32).min(iw.saturating_sub(1));
+    let sy = ((ry as f64 * scale_y).round() as u32).min(ih.saturating_sub(1));
+    let sw = ((rw as f64 * scale_x).round() as u32)
+        .max(1)
+        .min(iw.saturating_sub(sx).max(1));
+    let sh = ((rh as f64 * scale_y).round() as u32)
+        .max(1)
+        .min(ih.saturating_sub(sy).max(1));
+
+    Ok((
+        sx,
+        sy,
+        sw,
+        sh,
+        ScreenRegion {
+            x: rx,
+            y: ry,
+            width: rw,
+            height: rh,
+        },
+    ))
 }
 
 /// Computes uniform aspect-preserving even dimensions bounded by `(max_w, max_h)`.
@@ -802,6 +962,12 @@ pub fn render_dvr_markdown_audit(
     ));
     if options.redact_text_inputs {
         md.push_str("| **Text Input Redaction** | Enabled (`TypeText` & `ClipboardSet` redacted) |\n");
+    }
+    if let Some(reg) = options.region {
+        md.push_str(&format!(
+            "| **Cropped Region** | `x={}, y={}, {}×{}` |\n",
+            reg.x, reg.y, reg.width, reg.height
+        ));
     }
     md.push('\n');
 
@@ -997,25 +1163,13 @@ fn percent_encode_md_href(filename: &str) -> String {
     out
 }
 
-fn decode_thumbnail_rgba(data_url: &str) -> Result<image::RgbaImage, DvrExportError> {
-    if data_url.len() > MAX_THUMBNAIL_DATA_URL_BYTES {
-        return Err(DvrExportError::DecodeFailed(
-            "DVR frame payload exceeds 4 MiB safety cap.".into(),
-        ));
-    }
-    let (_, b64) = data_url
-        .split_once(',')
-        .ok_or_else(|| DvrExportError::DecodeFailed("Malformed DVR frame data URL.".into()))?;
-    let raw = STANDARD
-        .decode(b64.trim())
-        .map_err(|e| DvrExportError::DecodeFailed(format!("Invalid DVR frame base64: {e}")))?;
-
+fn decode_image_bytes_rgba(raw: &[u8]) -> Result<image::RgbaImage, DvrExportError> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODED_IMAGE_WIDTH);
     limits.max_image_height = Some(MAX_DECODED_IMAGE_HEIGHT);
     limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC_BYTES);
 
-    let mut dim_reader = ImageReader::new(Cursor::new(&raw))
+    let mut dim_reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| DvrExportError::DecodeFailed(format!("Unable to detect frame format: {e}")))?;
     dim_reader.limits(limits.clone());
@@ -1033,7 +1187,7 @@ fn decode_thumbnail_rgba(data_url: &str) -> Result<image::RgbaImage, DvrExportEr
         )));
     }
 
-    let mut reader = ImageReader::new(Cursor::new(&raw))
+    let mut reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| DvrExportError::DecodeFailed(e.to_string()))?;
     reader.limits(limits);
@@ -1041,6 +1195,36 @@ fn decode_thumbnail_rgba(data_url: &str) -> Result<image::RgbaImage, DvrExportEr
         .decode()
         .map_err(|e| DvrExportError::DecodeFailed(format!("Failed decoding DVR frame: {e}")))?;
     Ok(img.to_rgba8())
+}
+
+fn decode_thumbnail_rgba(data_url: &str) -> Result<image::RgbaImage, DvrExportError> {
+    if data_url.len() > MAX_THUMBNAIL_DATA_URL_BYTES {
+        return Err(DvrExportError::DecodeFailed(
+            "DVR frame payload exceeds 4 MiB safety cap.".into(),
+        ));
+    }
+    let (_, b64) = data_url
+        .split_once(',')
+        .ok_or_else(|| DvrExportError::DecodeFailed("Malformed DVR frame data URL.".into()))?;
+    let raw = STANDARD
+        .decode(b64.trim())
+        .map_err(|e| DvrExportError::DecodeFailed(format!("Invalid DVR frame base64: {e}")))?;
+    decode_image_bytes_rgba(&raw)
+}
+
+/// Decodes the highest-resolution available copy of `frame`: tries the session's ephemeral disk
+/// cache first (up to 1920px native JPEG) and gracefully falls back to the in-RAM thumbnail.
+fn decode_dvr_frame_rgba(
+    snapshot: &DvrExportSnapshot,
+    frame: &TimelineFrame,
+) -> Result<image::RgbaImage, DvrExportError> {
+    if let Some(cached) = snapshot.high_res_frames.get(&frame.id)
+        && let Ok(bytes) = cached.read_bytes()
+        && let Ok(img) = decode_image_bytes_rgba(&bytes)
+    {
+        return Ok(img);
+    }
+    decode_thumbnail_rgba(&frame.thumbnail_data_url)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1053,56 +1237,80 @@ fn compose_export_frame(
     video_w: u32,
     video_h: u32,
     total_h: u32,
+    hud_h: u32,
+    hud_text_scale: i32,
     options: &DvrExportOptions,
 ) -> RgbaCanvas {
     let mut canvas = RgbaCanvas::new_filled(video_w, total_h, [6, 6, 6, 255]);
 
-    // Fit decoded image into (video_w, video_h) preserving aspect ratio if resolution changed mid-session
-    let (blit_x, blit_y, blit_w, blit_h, resized) =
-        if img.width() == video_w && img.height() == video_h {
-            (0i32, 0i32, video_w, video_h, img)
-        } else {
-            let sx = video_w as f32 / img.width().max(1) as f32;
-            let sy = video_h as f32 / img.height().max(1) as f32;
-            let s = sx.min(sy);
-            let rw = ((img.width() as f32 * s).round() as u32).clamp(1, video_w);
-            let rh = ((img.height() as f32 * s).round() as u32).clamp(1, video_h);
-            let ox = ((video_w - rw) / 2) as i32;
-            let oy = ((video_h - rh) / 2) as i32;
-            let resized = image::imageops::resize(&img, rw, rh, FilterType::Triangle);
-            (ox, oy, rw, rh, resized)
-        };
+    let desk_w = frame_meta
+        .desktop_width
+        .filter(|&w| w > 0)
+        .unwrap_or(snapshot.desktop_width.max(1));
+    let desk_h = frame_meta
+        .desktop_height
+        .filter(|&h| h > 0)
+        .unwrap_or(snapshot.desktop_height.max(1));
 
-    canvas.draw_image_over(resized.as_raw(), blit_w, blit_h, blit_x, blit_y, true);
+    // If a mid-session display shrink makes this individual frame fall completely outside the crop
+    // region, leave the video canvas cleanly blank rather than stretching a single corner pixel.
+    let cropped_opt = if let Some(reg) = options.region {
+        match resolve_frame_crop_rect(img.width(), img.height(), desk_w, desk_h, reg) {
+            Ok((sx, sy, sw, sh, eff)) => {
+                let cropped = image::imageops::crop_imm(&img, sx, sy, sw, sh).to_image();
+                Some((cropped, Some(eff)))
+            }
+            Err(_) => None,
+        }
+    } else {
+        Some((img, None))
+    };
 
-    if options.include_highlights
-        && let Some(ref hl) = frame_meta.highlight
-    {
-        let desk_w = frame_meta
-            .desktop_width
-            .filter(|&w| w > 0)
-            .unwrap_or(snapshot.desktop_width.max(1));
-        let desk_h = frame_meta
-            .desktop_height
-            .filter(|&h| h > 0)
-            .unwrap_or(snapshot.desktop_height.max(1));
-        paint_action_highlight(
-            &mut canvas,
-            hl,
-            desk_w,
-            desk_h,
-            blit_x,
-            blit_y,
-            blit_w,
-            blit_h,
-        );
+    if let Some((source_img, effective_region)) = cropped_opt {
+        // Fit decoded (and optionally cropped) image into (video_w, video_h) preserving aspect
+        // ratio if resolution changed mid-session. Uses CatmullRom resampling for crisp UI text.
+        let (blit_x, blit_y, blit_w, blit_h, resized) =
+            if source_img.width() == video_w && source_img.height() == video_h {
+                (0i32, 0i32, video_w, video_h, source_img)
+            } else {
+                let sx = video_w as f32 / source_img.width().max(1) as f32;
+                let sy = video_h as f32 / source_img.height().max(1) as f32;
+                let s = sx.min(sy);
+                let rw = ((source_img.width() as f32 * s).round() as u32).clamp(1, video_w);
+                let rh = ((source_img.height() as f32 * s).round() as u32).clamp(1, video_h);
+                let ox = ((video_w - rw) / 2) as i32;
+                let oy = ((video_h - rh) / 2) as i32;
+                let resized = image::imageops::resize(&source_img, rw, rh, FilterType::CatmullRom);
+                (ox, oy, rw, rh, resized)
+            };
+
+        canvas.draw_image_over(resized.as_raw(), blit_w, blit_h, blit_x, blit_y, true);
+
+        if options.include_highlights
+            && let Some(ref hl) = frame_meta.highlight
+        {
+            paint_action_highlight(
+                &mut canvas,
+                hl,
+                desk_w,
+                desk_h,
+                effective_region,
+                blit_x,
+                blit_y,
+                blit_w,
+                blit_h,
+                video_w,
+            );
+        }
     }
 
-    if options.include_hud {
+    if options.include_hud && hud_h > 0 {
         paint_hud_caption_bar(
             &mut canvas,
             video_w,
             video_h,
+            hud_h,
+            hud_text_scale,
             idx,
             total_frames,
             frame_meta,
@@ -1113,26 +1321,103 @@ fn compose_export_frame(
     canvas
 }
 
+/// Liang-Barsky parametric segment clipping against axis-aligned square `[min..=max] × [min..=max]`.
+/// Prevents extreme or out-of-crop drag coordinates from overflowing `i32` or causing millions of
+/// off-canvas Bresenham steps in `RgbaCanvas::draw_line`.
+fn clip_segment_liang_barsky(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    min: f64,
+    max: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+
+    for (p, q) in [
+        (-dx, x0 - min),
+        (dx, max - x0),
+        (-dy, y0 - min),
+        (dy, max - y0),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_action_highlight(
     canvas: &mut RgbaCanvas,
     hl: &TimelineActionHighlight,
     desk_w: u32,
     desk_h: u32,
+    crop_region: Option<ScreenRegion>,
     blit_x: i32,
     blit_y: i32,
     blit_w: u32,
     blit_h: u32,
+    video_w: u32,
 ) {
-    let map_pt = |rx: i32, ry: i32| -> (i32, i32) {
-        let nx = (rx as f32 / desk_w.max(1) as f32).clamp(0.0, 1.0);
-        let ny = (ry as f32 / desk_h.max(1) as f32).clamp(0.0, 1.0);
-        let px = blit_x + (nx * blit_w.saturating_sub(1) as f32).round() as i32;
-        let py = blit_y + (ny * blit_h.saturating_sub(1) as f32).round() as i32;
+    let (origin_x, origin_y, span_w, span_h) = match crop_region {
+        Some(r) => (
+            i64::from(r.x),
+            i64::from(r.y),
+            f64::from(r.width.max(1)),
+            f64::from(r.height.max(1)),
+        ),
+        None => (0i64, 0i64, f64::from(desk_w.max(1)), f64::from(desk_h.max(1))),
+    };
+    let to_norm = |rx: i32, ry: i32| -> (f64, f64) {
+        let nx = (i64::from(rx) - origin_x) as f64 / span_w;
+        let ny = (i64::from(ry) - origin_y) as f64 / span_h;
+        if crop_region.is_some() {
+            (nx, ny)
+        } else {
+            (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0))
+        }
+    };
+    let norm_to_px = |nx: f64, ny: f64| -> (i32, i32) {
+        let px = blit_x + (nx * f64::from(blit_w.saturating_sub(1))).round() as i32;
+        let py = blit_y + (ny * f64::from(blit_h.saturating_sub(1))).round() as i32;
         (px, py)
     };
+    let in_view = |nx: f64, ny: f64| -> bool {
+        (-0.05..=1.05).contains(&nx) && (-0.05..=1.05).contains(&ny)
+    };
 
-    let (cx, cy) = map_pt(hl.x, hl.y);
+    let (enx, eny) = to_norm(hl.x, hl.y);
+    let end_visible = crop_region.is_none() || in_view(enx, eny);
+
     let is_amber = matches!(hl.kind.as_str(), "right_click" | "scroll");
     let ring_col: [u8; 4] = if is_amber {
         [245, 158, 11, 255]
@@ -1145,26 +1430,57 @@ fn paint_action_highlight(
         [34, 197, 94, 120]
     };
 
+    // Scale click markers proportionally so they remain visible on 1280w and 1920w replays.
+    let ui_scale = (video_w as f32 / 640.0).clamp(1.0, 2.25);
+    let glow_r = 22.0 * ui_scale;
+    let ring_r = (12.0 * ui_scale).round() as i32;
+    let ring_thick = (2.0 * ui_scale).round().max(2.0) as i32;
+    let dbl_r = (17.0 * ui_scale).round() as i32;
+    let dbl_thick = if ui_scale >= 1.6 { 2 } else { 1 };
+    let center_r = (3.0 * ui_scale).round().max(3.0) as i32;
+    let drag_start_r = (4.0 * ui_scale).round().max(4.0) as i32;
+    let drag_dot_r = (2.0 * ui_scale).round().max(2.0) as i32;
+    let stroke_r = if ui_scale >= 1.6 { 2i32 } else { 1i32 };
+
     if let (Some(fx), Some(fy)) = (hl.from_x, hl.from_y) {
-        let (sx, sy) = map_pt(fx, fy);
-        // Thick drag path vector (3px cross stroke)
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                if dx.abs() + dy.abs() <= 1 {
-                    canvas.draw_line(sx + dx, sy + dy, cx + dx, cy + dy, [236, 236, 236, 220]);
+        let (snx, sny) = to_norm(fx, fy);
+        if let Some((cx0, cy0, cx1, cy1)) =
+            clip_segment_liang_barsky(snx, sny, enx, eny, -0.02, 1.02)
+        {
+            let (lsx, lsy) = norm_to_px(cx0, cy0);
+            let (lex, ley) = norm_to_px(cx1, cy1);
+            for dy in -stroke_r..=stroke_r {
+                for dx in -stroke_r..=stroke_r {
+                    if dx.abs() + dy.abs() <= stroke_r {
+                        canvas.draw_line(
+                            lsx + dx,
+                            lsy + dy,
+                            lex + dx,
+                            ley + dy,
+                            [236, 236, 236, 220],
+                        );
+                    }
                 }
             }
+            if crop_region.is_none() || in_view(snx, sny) {
+                let (sx, sy) = norm_to_px(snx, sny);
+                draw_filled_circle(canvas, sx, sy, drag_start_r, ring_col);
+                draw_filled_circle(canvas, sx, sy, drag_dot_r, [255, 255, 255, 255]);
+            }
         }
-        draw_filled_circle(canvas, sx, sy, 4, ring_col);
-        draw_filled_circle(canvas, sx, sy, 2, [255, 255, 255, 255]);
     }
 
-    canvas.fill_radial_glow(cx as f32, cy as f32, 22.0, glow_col);
-    draw_circle_ring(canvas, cx, cy, 12, 2, ring_col);
-    if hl.kind == "double_click" {
-        draw_circle_ring(canvas, cx, cy, 17, 1, [242, 242, 242, 220]);
+    if !end_visible {
+        return;
     }
-    draw_filled_circle(canvas, cx, cy, 3, [255, 255, 255, 255]);
+
+    let (cx, cy) = norm_to_px(enx, eny);
+    canvas.fill_radial_glow(cx as f32, cy as f32, glow_r, glow_col);
+    draw_circle_ring(canvas, cx, cy, ring_r, ring_thick, ring_col);
+    if hl.kind == "double_click" {
+        draw_circle_ring(canvas, cx, cy, dbl_r, dbl_thick, [242, 242, 242, 220]);
+    }
+    draw_filled_circle(canvas, cx, cy, center_r, [255, 255, 255, 255]);
 }
 
 fn draw_filled_circle(canvas: &mut RgbaCanvas, cx: i32, cy: i32, radius: i32, color: [u8; 4]) {
@@ -1200,23 +1516,35 @@ fn draw_circle_ring(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_hud_caption_bar(
     canvas: &mut RgbaCanvas,
     w: u32,
     y_top: u32,
+    hud_h: u32,
+    text_scale: i32,
     idx: usize,
     total: usize,
     frame: &TimelineFrame,
     redact_text: bool,
 ) {
+    let s = text_scale.max(1);
     let y = y_top as i32;
     let wi = w as i32;
-    canvas.fill_rect(0, y, wi, HUD_BAR_HEIGHT as i32, [12, 12, 12, 255]);
+    let hi = hud_h as i32;
+    canvas.fill_rect(0, y, wi, hi, [12, 12, 12, 255]);
     canvas.fill_rect(0, y, wi, 1, [38, 38, 38, 255]);
 
+    let pad_x = 8 * s;
     let time_short = extract_hhmmss(&frame.timestamp);
-    let right_w = canvas.measure_text_width(&time_short, 1) + 12;
-    let left_clip_w = (wi - right_w - 8).max(20);
+    let right_w = canvas.measure_text_width(&time_short, s) + pad_x + 4 * s;
+    let show_time = wi >= right_w + pad_x * 2 + 24;
+    let left_clip_w = if show_time {
+        (wi - right_w - pad_x).max(1)
+    } else {
+        (wi - pad_x * 2).max(1)
+    };
+    let text_y = y + 1 + ((hi - 1) - 7 * s).max(0) / 2;
 
     let safe_label = to_ascii_hud(&sanitize_timeline_label(
         &frame.action_type,
@@ -1233,21 +1561,23 @@ fn paint_hud_caption_bar(
 
     canvas.draw_text_clipped(
         &left_text,
-        8,
-        y + 9,
-        1,
+        pad_x,
+        text_y,
+        s,
         [236, 236, 236, 255],
         TextAlign::Left,
-        (8, y + 2, left_clip_w, HUD_BAR_HEIGHT as i32 - 4),
+        (pad_x, y + 2, left_clip_w, (hi - 4).max(1)),
     );
-    canvas.draw_text(
-        &time_short,
-        wi - 8,
-        y + 9,
-        1,
-        [143, 143, 143, 255],
-        TextAlign::Right,
-    );
+    if show_time {
+        canvas.draw_text(
+            &time_short,
+            wi - pad_x,
+            text_y,
+            s,
+            [143, 143, 143, 255],
+            TextAlign::Right,
+        );
+    }
 }
 
 fn extract_hhmmss(ts: &str) -> String {
@@ -1297,7 +1627,7 @@ where
     let mut rgb_scratch = vec![0u8; (width as usize) * (height as usize) * 3];
     let mut params = EncoderParams::default();
     params.use_lossy = true;
-    params.lossy_quality = 82;
+    params.lossy_quality = 85;
 
     for idx in 0..frame_count {
         let frame = render_frame(idx)?;
@@ -1795,6 +2125,7 @@ mod tests {
                     label: "Set clipboard".into(),
                 },
             ],
+            high_res_frames: HashMap::new(),
         }
     }
 
@@ -1810,6 +2141,7 @@ mod tests {
                 include_hud: true,
                 redact_text_inputs: false,
                 max_width: 320,
+                region: None,
             },
             None,
         )
@@ -1818,14 +2150,14 @@ mod tests {
         assert_eq!(art.format, DvrExportFormat::Webp);
         assert_eq!(art.frame_count, 3);
         assert_eq!(art.width, 320);
-        assert_eq!(art.height, 180 + HUD_BAR_HEIGHT);
+        assert_eq!(art.height, 180 + HUD_BAR_HEIGHT_SM);
         assert_eq!(&art.bytes[0..4], b"RIFF");
         assert_eq!(&art.bytes[8..12], b"WEBP");
 
         let mut decoder = WebPDecoder::new(Cursor::new(&art.bytes)).expect("decode animated webp");
         assert!(decoder.is_animated());
         assert_eq!(decoder.num_frames(), 3);
-        assert_eq!(decoder.dimensions(), (320, 180 + HUD_BAR_HEIGHT));
+        assert_eq!(decoder.dimensions(), (320, 180 + HUD_BAR_HEIGHT_SM));
         assert_eq!(decoder.loop_count(), LoopCount::Forever);
 
         let buf_len = decoder.output_buffer_size().expect("buf len");
@@ -1848,6 +2180,7 @@ mod tests {
                 include_hud: true,
                 redact_text_inputs: false,
                 max_width: 320,
+                region: None,
             },
             None,
         )
@@ -1878,13 +2211,38 @@ mod tests {
             include_hud: false,
             redact_text_inputs: false,
             max_width: 320,
+            region: None,
         };
         let opts_off = DvrExportOptions {
             include_highlights: false,
             ..opts_on.clone()
         };
-        let c_on = compose_export_frame(&snap, &snap.frames[0], img.clone(), 0, 1, 320, 180, 180, &opts_on);
-        let c_off = compose_export_frame(&snap, &snap.frames[0], img, 0, 1, 320, 180, 180, &opts_off);
+        let c_on = compose_export_frame(
+            &snap,
+            &snap.frames[0],
+            img.clone(),
+            0,
+            1,
+            320,
+            180,
+            180,
+            0,
+            1,
+            &opts_on,
+        );
+        let c_off = compose_export_frame(
+            &snap,
+            &snap.frames[0],
+            img,
+            0,
+            1,
+            320,
+            180,
+            180,
+            0,
+            1,
+            &opts_off,
+        );
 
         let idx = ((90 * 320 + 160) * 4) as usize;
         assert_eq!(&c_on.data[idx..idx + 4], &[255, 255, 255, 255]);
@@ -2177,6 +2535,437 @@ mod tests {
     }
 
     #[test]
+    fn two_tier_high_res_cache_takes_precedence_and_scales_hud_at_hd_and_fhd() {
+        use crate::desktop::dvr_cache::DvrSessionCache;
+        use crate::desktop::framebuffer::encode_dvr_frame_pair;
+        use crate::types::RgbaFrame;
+
+        let root = std::env::temp_dir().join(format!(
+            "versyxdesk-dvr-two-tier-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cache = DvrSessionCache::with_base_dir(root.clone(), "sess-hires-01");
+
+        // Build a synthetic 1920x1080 RGBA frame and encode two-tier pair (1920w high-res + 480w thumb)
+        let hi_rgba = RgbaFrame {
+            width: 1920,
+            height: 1080,
+            data: Arc::new(vec![42u8; 1920 * 1080 * 4]),
+            seq: 1,
+        };
+        let (hi_jpeg, thumb_jpeg) =
+            encode_dvr_frame_pair(&hi_rgba, 1920, 1920, 84, 480, 74).expect("pair encode");
+        let cached_file = cache
+            .write_frame("dvr-hi-1", &hi_jpeg)
+            .expect("write cached high-res frame");
+
+        // Confirm thumbnail itself is compact 480x270
+        let thumb_img = decode_image_bytes_rgba(&thumb_jpeg).expect("decode thumb");
+        assert_eq!(thumb_img.dimensions(), (480, 270));
+
+        let mut snap = DvrExportSnapshot {
+            session_id: "sess-hires-01".into(),
+            host_name: "Studio PC".into(),
+            protocol: HostProtocol::Native,
+            desktop_width: 1920,
+            desktop_height: 1080,
+            frames: vec![TimelineFrame {
+                id: "dvr-hi-1".into(),
+                timestamp: "2026-12-21T00:30:00Z".into(),
+                source: ActionSource::Human,
+                action_type: "click".into(),
+                label: "Click (960, 540)".into(),
+                thumbnail_data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(&thumb_jpeg)),
+                desktop_width: Some(1920),
+                desktop_height: Some(1080),
+                highlight: Some(TimelineActionHighlight {
+                    kind: "click".into(),
+                    x: 960,
+                    y: 540,
+                    from_x: None,
+                    from_y: None,
+                }),
+            }],
+            actions: Vec::new(),
+            high_res_frames: HashMap::from([("dvr-hi-1".to_string(), cached_file)]),
+        };
+
+        // 1. Default (1280w HD) reads high-res cache -> 1280x720 + 38px large HUD
+        let hd = export_dvr_replay(&snap, DvrExportOptions::default(), None).expect("hd webp");
+        assert_eq!(hd.width, 1280);
+        assert_eq!(hd.height, 720 + HUD_BAR_HEIGHT_LG);
+        assert_eq!(hd.height % 2, 0);
+
+        // 2. Full HD (1920w) preserves native 1920x1080 + 38px large HUD
+        let fhd = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                max_width: 1920,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("fhd webp");
+        assert_eq!(fhd.width, 1920);
+        assert_eq!(fhd.height, 1080 + HUD_BAR_HEIGHT_LG);
+        assert_eq!(fhd.height % 2, 0);
+
+        // 3. When high-res cache is absent, falls back gracefully to 480x270 thumbnail + 24px HUD
+        snap.high_res_frames.clear();
+        let fallback =
+            export_dvr_replay(&snap, DvrExportOptions::default(), None).expect("fallback webp");
+        assert_eq!(fallback.width, 480);
+        assert_eq!(fallback.height, 270 + HUD_BAR_HEIGHT_SM);
+
+        cache.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn region_crop_exports_native_crop_maps_highlights_skips_off_region_and_rejects_invalid() {
+        let mut snap = sample_snapshot();
+        // Use a full 1280x720 source so a 480x320 crop produces exact 1:1 480x320 pixels
+        let frame_1280 = make_solid_frame_data_url(1280, 720, [20, 28, 36, 255]);
+        snap.frames.truncate(1);
+        snap.frames[0].thumbnail_data_url = frame_1280;
+        snap.frames[0].desktop_width = Some(1280);
+        snap.frames[0].desktop_height = Some(720);
+        snap.frames[0].highlight = Some(TimelineActionHighlight {
+            kind: "click".into(),
+            x: 640,
+            y: 360,
+            from_x: None,
+            from_y: None,
+        });
+
+        let crop = ScreenRegion {
+            x: 400,
+            y: 200,
+            width: 480,
+            height: 320,
+        };
+        let art = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                format: DvrExportFormat::Webp,
+                max_width: 1920,
+                include_highlights: true,
+                include_hud: true,
+                region: Some(crop),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("cropped webp export");
+        // Never upscales past cropped 480x320; uses small 24px HUD because 480 < 1100
+        assert_eq!(art.width, 480);
+        assert_eq!(art.height, 320 + HUD_BAR_HEIGHT_SM);
+
+        // Verify click at (640, 360) maps to center (240, 160) of the 480x320 crop
+        let decoded = decode_thumbnail_rgba(&snap.frames[0].thumbnail_data_url).unwrap();
+        let opts_in = DvrExportOptions {
+            include_highlights: true,
+            include_hud: false,
+            region: Some(crop),
+            ..Default::default()
+        };
+        let c_in = compose_export_frame(
+            &snap,
+            &snap.frames[0],
+            decoded.clone(),
+            0,
+            1,
+            480,
+            320,
+            320,
+            0,
+            1,
+            &opts_in,
+        );
+        let center_idx = ((160 * 480 + 240) * 4) as usize;
+        assert_eq!(&c_in.data[center_idx..center_idx + 4], &[255, 255, 255, 255]);
+
+        // Click completely outside the crop (50, 50) must NOT draw onto the cropped canvas
+        let mut outside_frame = snap.frames[0].clone();
+        outside_frame.highlight = Some(TimelineActionHighlight {
+            kind: "click".into(),
+            x: 50,
+            y: 50,
+            from_x: None,
+            from_y: None,
+        });
+        let c_out = compose_export_frame(
+            &snap,
+            &outside_frame,
+            decoded.clone(),
+            0,
+            1,
+            480,
+            320,
+            320,
+            0,
+            1,
+            &opts_in,
+        );
+        let c_plain = compose_export_frame(
+            &snap,
+            &outside_frame,
+            decoded,
+            0,
+            1,
+            480,
+            320,
+            320,
+            0,
+            1,
+            &DvrExportOptions {
+                include_highlights: false,
+                ..opts_in.clone()
+            },
+        );
+        assert_eq!(c_out.data, c_plain.data);
+
+        // Markdown audit documents the cropped region cleanly
+        let md = render_dvr_markdown_audit(&snap, &opts_in, None);
+        assert!(md.contains("| **Cropped Region** | `x=400, y=200, 480×320` |"));
+
+        // Zero-area and out-of-bounds crop regions are rejected cleanly
+        let zero_err = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                region: Some(ScreenRegion {
+                    x: 10,
+                    y: 10,
+                    width: 0,
+                    height: 100,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(zero_err, DvrExportError::InvalidOptions(_)));
+
+        let oob_err = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                region: Some(ScreenRegion {
+                    x: 2000,
+                    y: 100,
+                    width: 200,
+                    height: 200,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(oob_err, DvrExportError::InvalidOptions(_)));
+
+        // Standalone Markdown also rejects out-of-bounds crop region consistently
+        let md_oob_err = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                format: DvrExportFormat::Markdown,
+                region: Some(ScreenRegion {
+                    x: 2000,
+                    y: 100,
+                    width: 200,
+                    height: 200,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(md_oob_err, DvrExportError::InvalidOptions(_)));
+    }
+
+    #[test]
+    fn cropped_drag_clipping_handles_extreme_crossing_and_diagonal_outside_safely() {
+        // Pure Liang-Barsky unit checks: (-0.6, 0.4) -> (0.4, -0.6) passes through (-0.1, -0.1)
+        assert!(clip_segment_liang_barsky(-0.6, 0.4, 0.4, -0.6, -0.02, 1.02).is_none());
+        let cross = clip_segment_liang_barsky(-100.0, 0.5, 100.0, 0.5, -0.02, 1.02)
+            .expect("horizontal crossing segment must clip cleanly");
+        assert!((cross.0 - -0.02).abs() < 1e-6 && (cross.2 - 1.02).abs() < 1e-6);
+
+        let mut snap = sample_snapshot();
+        snap.frames.truncate(1);
+        let decoded = decode_thumbnail_rgba(&make_solid_frame_data_url(
+            1280,
+            720,
+            [20, 28, 36, 255],
+        ))
+        .unwrap();
+        let crop = ScreenRegion {
+            x: 400,
+            y: 200,
+            width: 480,
+            height: 320,
+        };
+        let opts = DvrExportOptions {
+            include_highlights: true,
+            include_hud: false,
+            region: Some(crop),
+            ..Default::default()
+        };
+
+        // 1. Extreme i32::MIN -> i32::MAX drag passing through crop must not overflow or hang
+        let mut extreme = snap.frames[0].clone();
+        extreme.highlight = Some(TimelineActionHighlight {
+            kind: "drag".into(),
+            x: i32::MAX,
+            y: 360,
+            from_x: Some(i32::MIN),
+            from_y: Some(360),
+        });
+        let c_ext = compose_export_frame(
+            &snap,
+            &extreme,
+            decoded.clone(),
+            0,
+            1,
+            480,
+            320,
+            320,
+            0,
+            1,
+            &opts,
+        );
+        // Horizontal line at y=160 across center x=240 must be drawn
+        let mid_idx = ((160 * 480 + 240) * 4) as usize;
+        assert!(c_ext.data[mid_idx] > 180, "clipped drag line should be painted");
+
+        // 2. Diagonal outside corner must paint ZERO pixels
+        let mut diag_out = snap.frames[0].clone();
+        diag_out.highlight = Some(TimelineActionHighlight {
+            kind: "drag".into(),
+            x: 520,
+            y: 40,
+            from_x: Some(200),
+            from_y: Some(360),
+        });
+        let c_diag = compose_export_frame(
+            &snap,
+            &diag_out,
+            decoded.clone(),
+            0,
+            1,
+            480,
+            320,
+            320,
+            0,
+            1,
+            &opts,
+        );
+        let c_plain = compose_export_frame(
+            &snap,
+            &diag_out,
+            decoded,
+            0,
+            1,
+            480,
+            320,
+            320,
+            0,
+            1,
+            &DvrExportOptions {
+                include_highlights: false,
+                ..opts
+            },
+        );
+        assert_eq!(c_diag.data, c_plain.data);
+    }
+
+    #[test]
+    fn mixed_resolution_crop_odd_dimensions_and_narrow_hud_work_cleanly() {
+        // Frame 0 is smaller 800x600; Frame 1 is 1920x1080. Cropping at x=900,y=300 must succeed
+        // using Frame 1's geometry instead of failing on Frame 0, leaving Frame 0 blank.
+        let mut snap = sample_snapshot();
+        let mut f0 = snap.frames[0].clone();
+        f0.id = "dvr-small".into();
+        f0.desktop_width = Some(800);
+        f0.desktop_height = Some(600);
+        f0.thumbnail_data_url = make_solid_frame_data_url(800, 600, [40, 40, 40, 255]);
+
+        let mut f1 = snap.frames[1].clone();
+        f1.id = "dvr-large".into();
+        f1.desktop_width = Some(1920);
+        f1.desktop_height = Some(1080);
+        f1.thumbnail_data_url = make_solid_frame_data_url(1920, 1080, [24, 36, 48, 255]);
+
+        snap.desktop_width = 1920;
+        snap.desktop_height = 1080;
+        snap.frames = vec![f0, f1];
+
+        // Odd crop 481x321 -> even 480x320 + 24px small HUD (<1100w)
+        let odd_crop = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                format: DvrExportFormat::Webp,
+                max_width: 1920,
+                include_hud: true,
+                region: Some(ScreenRegion {
+                    x: 900,
+                    y: 300,
+                    width: 481,
+                    height: 321,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("mixed-res odd crop should succeed");
+        assert_eq!(odd_crop.width, 480);
+        assert_eq!(odd_crop.width % 2, 0);
+        assert_eq!(odd_crop.height, 320 + HUD_BAR_HEIGHT_SM);
+        assert_eq!(odd_crop.height % 2, 0);
+
+        // Large crop 1101x601 -> even 1100x600 + 38px large HUD (>=1100w)
+        let large_crop = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                format: DvrExportFormat::Webp,
+                max_width: 1920,
+                include_hud: true,
+                region: Some(ScreenRegion {
+                    x: 100,
+                    y: 100,
+                    width: 1101,
+                    height: 601,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("large odd crop should use large HUD");
+        assert_eq!(large_crop.width, 1100);
+        assert_eq!(large_crop.height, 600 + HUD_BAR_HEIGHT_LG);
+        assert_eq!(large_crop.height % 2, 0);
+
+        // Narrow crop (48x200) HUD must render cleanly without panicking or timestamp overlap
+        let narrow = export_dvr_replay(
+            &snap,
+            DvrExportOptions {
+                format: DvrExportFormat::Webp,
+                max_width: 1920,
+                include_hud: true,
+                region: Some(ScreenRegion {
+                    x: 900,
+                    y: 300,
+                    width: 48,
+                    height: 200,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("narrow crop with HUD");
+        assert_eq!(narrow.width, 48);
+        assert_eq!(narrow.height, 200 + HUD_BAR_HEIGHT_SM);
+    }
+
+    #[test]
     fn optional_mp4_export_succeeds_when_ffmpeg_is_installed() {
         if !is_ffmpeg_available() {
             return;
@@ -2191,6 +2980,7 @@ mod tests {
                 include_hud: true,
                 redact_text_inputs: false,
                 max_width: 320,
+                region: None,
             },
             None,
         )

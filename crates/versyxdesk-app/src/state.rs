@@ -7,8 +7,8 @@ use crate::color_picker::{
     normalized_point_in_bounds, parse_hex_color, rgb_to_hsv,
 };
 use crate::theme::{
-    ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, keystroke_to_x11_keysym,
-    rgba_to_render_image,
+    ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
+    keystroke_to_x11_keysym, rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
 use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
@@ -729,6 +729,8 @@ pub struct VersyxDeskWorkbench {
     pub dvr_export_panel_open: bool,
     pub dvr_export_format: DvrExportFormat,
     pub dvr_export_delay_ms: u32,
+    pub dvr_export_max_width: u32,
+    pub dvr_export_region_name: Option<String>,
     pub dvr_export_highlights: bool,
     pub dvr_export_hud: bool,
     pub dvr_export_redact_text: bool,
@@ -1129,6 +1131,8 @@ impl VersyxDeskWorkbench {
             dvr_export_panel_open: false,
             dvr_export_format: DvrExportFormat::Webp,
             dvr_export_delay_ms: 850,
+            dvr_export_max_width: 1280,
+            dvr_export_region_name: None,
             dvr_export_highlights: true,
             dvr_export_hud: true,
             dvr_export_redact_text: false,
@@ -1873,11 +1877,18 @@ impl VersyxDeskWorkbench {
                 {
                     self.dvr_preview_loading_id = Some(desired_id.clone());
                     let url = tf.thumbnail_data_url.clone();
+                    let sess_opt = self.active_session.clone();
+                    let desired_id_bg = desired_id.clone();
                     let weak = cx.entity().downgrade();
                     cx.spawn(async move |_, cx| {
                         let decoded = cx
                             .background_executor()
-                            .spawn(async move { data_url_to_render_image(&url) })
+                            .spawn(async move {
+                                sess_opt
+                                    .and_then(|s| s.read_dvr_frame_jpeg(&desired_id_bg))
+                                    .and_then(|bytes| image_bytes_to_render_image(&bytes))
+                                    .or_else(|| data_url_to_render_image(&url))
+                            })
                             .await;
                         let _ = weak.update(cx, |this, cx| {
                             if this.dvr_preview_loading_id.as_deref() == Some(desired_id.as_str()) {
@@ -1945,6 +1956,16 @@ impl VersyxDeskWorkbench {
         if changed {
             self.active_host_regions = next_regions;
             self.active_host_guardrails = next_guardrails;
+            if let Some(ref sel) = self.dvr_export_region_name {
+                let sel_lower = sel.to_lowercase();
+                if !self
+                    .active_host_regions
+                    .iter()
+                    .any(|r| r.name.to_lowercase() == sel_lower)
+                {
+                    self.dvr_export_region_name = None;
+                }
+            }
         }
         changed
     }
@@ -2107,6 +2128,7 @@ impl VersyxDeskWorkbench {
         self.dvr_playing = false;
         self.dvr_zoom_open = false;
         self.dvr_export_panel_open = false;
+        self.dvr_export_region_name = None;
         self.close_topbar_popovers();
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
@@ -2393,6 +2415,7 @@ impl VersyxDeskWorkbench {
         self.dvr_playing = false;
         self.dvr_zoom_open = false;
         self.dvr_export_panel_open = false;
+        self.dvr_export_region_name = None;
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
         self.pending_dvr_preview = None;
@@ -4069,19 +4092,39 @@ impl VersyxDeskWorkbench {
     pub fn toggle_dvr_export_panel(&mut self, cx: &mut Context<Self>) {
         self.dvr_export_panel_open = !self.dvr_export_panel_open;
         if self.dvr_export_panel_open {
+            self.refresh_active_host_cache();
             self.refresh_ffmpeg_availability_async(cx);
         }
         cx.notify();
     }
 
+    pub fn active_dvr_export_region(&self) -> Option<&SavedRegion> {
+        let sel = self.dvr_export_region_name.as_deref()?;
+        let sel_lower = sel.to_lowercase();
+        self.active_host_regions
+            .iter()
+            .find(|r| r.name.to_lowercase() == sel_lower)
+    }
+
     pub fn build_dvr_export_options(&self) -> DvrExportOptions {
+        let region = if self.dvr_export_format.is_animated() {
+            self.active_dvr_export_region().map(|r| ScreenRegion {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            })
+        } else {
+            None
+        };
         DvrExportOptions {
             format: self.dvr_export_format,
             frame_delay_ms: self.dvr_export_delay_ms,
-            max_width: 640,
+            max_width: self.dvr_export_max_width,
             include_highlights: self.dvr_export_highlights,
             include_hud: self.dvr_export_hud,
             redact_text_inputs: self.dvr_export_redact_text,
+            region,
         }
     }
 
@@ -4155,6 +4198,9 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        // Refresh host regions before building options so REST/MCP region edits/deletions
+        // made while the Export card stayed open are never exported with stale coordinates.
+        self.refresh_active_host_cache();
         let snapshot = sess.dvr_export_snapshot();
         if snapshot.frames.is_empty() {
             self.show_toast("Capture at least 1 DVR frame before exporting", "warning", cx);
@@ -4204,6 +4250,9 @@ impl VersyxDeskWorkbench {
             {
                 Ok(rx) => rx,
                 Err(err) => {
+                    cx.background_executor()
+                        .spawn(async move { drop(snapshot) })
+                        .detach();
                     let _ = weak.update(cx, |this, cx| {
                         this.dvr_exporting = false;
                         this.show_toast(
@@ -4218,6 +4267,9 @@ impl VersyxDeskWorkbench {
             let picked = match prompt_rx.await {
                 Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) | Err(_) => {
+                    cx.background_executor()
+                        .spawn(async move { drop(snapshot) })
+                        .detach();
                     let _ = weak.update(cx, |this, cx| {
                         this.dvr_exporting = false;
                         cx.notify();
@@ -4225,6 +4277,9 @@ impl VersyxDeskWorkbench {
                     return;
                 }
                 Ok(Err(err)) => {
+                    cx.background_executor()
+                        .spawn(async move { drop(snapshot) })
+                        .detach();
                     let _ = weak.update(cx, |this, cx| {
                         this.dvr_exporting = false;
                         this.show_toast(
@@ -5060,8 +5115,18 @@ impl VersyxDeskWorkbench {
                 );
                 match upsert_res {
                     Ok(_) => {
-                        if let Some(old_name) = delete_old {
-                            let _ = CONFIG_STORE.delete_host_region(&host_id, &old_name);
+                        if let Some(ref old_name) = delete_old {
+                            let _ = CONFIG_STORE.delete_host_region(&host_id, old_name);
+                            let old_lower = old_name.to_lowercase();
+                            if self
+                                .dvr_export_region_name
+                                .as_deref()
+                                .is_some_and(|sel| sel.to_lowercase() == old_lower)
+                            {
+                                self.dvr_export_region_name = Some(name.clone());
+                            }
+                        } else if self.dvr_export_panel_open && editing_name.is_none() {
+                            self.dvr_export_region_name = Some(name.clone());
                         }
                         self.control_inputs
                             .region_name
@@ -5236,8 +5301,18 @@ impl VersyxDeskWorkbench {
             },
         ) {
             Ok(_) => {
-                if let Some(old_name) = delete_old {
-                    let _ = CONFIG_STORE.delete_host_region(&host_id, &old_name);
+                if let Some(ref old_name) = delete_old {
+                    let _ = CONFIG_STORE.delete_host_region(&host_id, old_name);
+                    let old_lower = old_name.to_lowercase();
+                    if self
+                        .dvr_export_region_name
+                        .as_deref()
+                        .is_some_and(|sel| sel.to_lowercase() == old_lower)
+                    {
+                        self.dvr_export_region_name = Some(name.clone());
+                    }
+                } else if self.dvr_export_panel_open && editing_name.is_none() {
+                    self.dvr_export_region_name = Some(name.clone());
                 }
                 self.control_inputs
                     .region_name

@@ -330,6 +330,7 @@ fn main() -> anyhow::Result<()> {
             cx.activate(true);
         });
 
+    versyxdesk_core::desktop::session_manager::SESSION_MANAGER.dispose_all();
     server_handle.shutdown();
     Ok(())
 }

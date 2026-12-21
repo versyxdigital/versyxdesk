@@ -598,6 +598,8 @@ pub struct DvrExportOptions {
     pub redact_text_inputs: bool,
     #[serde(default = "default_dvr_export_max_width")]
     pub max_width: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ScreenRegion>,
 }
 
 fn default_dvr_frame_delay_ms() -> u32 {
@@ -605,7 +607,7 @@ fn default_dvr_frame_delay_ms() -> u32 {
 }
 
 fn default_dvr_export_max_width() -> u32 {
-    640
+    1280
 }
 
 impl Default for DvrExportOptions {
@@ -617,6 +619,7 @@ impl Default for DvrExportOptions {
             include_hud: true,
             redact_text_inputs: false,
             max_width: default_dvr_export_max_width(),
+            region: None,
         }
     }
 }

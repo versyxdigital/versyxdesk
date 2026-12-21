@@ -38,7 +38,8 @@ use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ol
 use versyxdesk_core::types::{
     ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, ControlMode, DesktopAction,
     DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol,
-    HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, NewlineMode,
+    HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord, McpActivityStatus, MonitorInfo,
+    NewlineMode,
     OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
     SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
     TransferredFileInfo, TypeMethod,
@@ -3299,9 +3300,18 @@ impl VersyxDeskWorkbench {
                 self.sanitized_config.agent.ui_automation_for_agent = store_uia;
                 changed = true;
             }
+            let awaiting_approval = self
+                .active_run
+                .as_ref()
+                .is_some_and(|r| r.status == AgentRunStatus::AwaitingApproval)
+                || self
+                    .mcp_activities
+                    .iter()
+                    .any(|m| m.status == McpActivityStatus::AwaitingApproval);
             if self.active_session.is_some()
                 && (self.show_overlays
                     || self.viewport_draw.is_some()
+                    || awaiting_approval
                     || (self.show_sidebar
                         && self.sidebar_tab == SidebarTab::Dvr
                         && self.dvr_export_panel_open))
@@ -3355,15 +3365,20 @@ impl VersyxDeskWorkbench {
                     from_y,
                     ..
                 } => {
-                    self.agent_cursor = Some(CursorOverlay {
-                        x,
-                        y,
-                        action,
-                        label: label.unwrap_or_default(),
-                        from_x,
-                        from_y,
-                        expires_at: Instant::now() + Duration::from_millis(2400),
-                    });
+                    // The native GPUI workbench renders `GhostActionPreview` directly from
+                    // `AwaitingApproval` state; ignore transient `"preview"` cursors so Reject /
+                    // Deny never flashes a stale green approval reticle.
+                    if action != "preview" {
+                        self.agent_cursor = Some(CursorOverlay {
+                            x,
+                            y,
+                            action,
+                            label: label.unwrap_or_default(),
+                            from_x,
+                            from_y,
+                            expires_at: Instant::now() + Duration::from_millis(2400),
+                        });
+                    }
                 }
                 SessionStreamEvent::AgentHud { text, kind, .. } => {
                     let duration_ms = if text.starts_with("Delivered to remote PC:") {
@@ -3378,9 +3393,13 @@ impl VersyxDeskWorkbench {
                     });
                 }
                 SessionStreamEvent::AgentRunUpdate { run } => {
+                    let is_awaiting = run.status == AgentRunStatus::AwaitingApproval;
                     self.active_run = Some(run);
                     need_run_refresh = false;
                     need_history_refresh = true;
+                    if is_awaiting && self.refresh_active_host_cache() {
+                        changed = true;
+                    }
                 }
                 SessionStreamEvent::AgentStepUpdate { .. } => {
                     need_run_refresh = true;
@@ -3592,7 +3611,7 @@ impl VersyxDeskWorkbench {
                 self.recorded_actions = s.recorded_actions();
             }
         }
-        if need_mcp_refresh && self.refresh_active_host_cache() {
+        if (need_mcp_refresh || need_run_refresh) && self.refresh_active_host_cache() {
             changed = true;
         }
         if need_files_refresh {

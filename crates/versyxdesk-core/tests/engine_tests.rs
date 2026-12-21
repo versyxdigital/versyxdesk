@@ -11107,3 +11107,284 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(&cert_dir);
 }
+
+#[test]
+fn test_desktop_action_prepare_for_preview_and_clamp_to_desktop() {
+    use versyxdesk_core::types::{
+        DesktopAction, MAX_ACTION_PREVIEW_HOTKEY_KEYS, MAX_ACTION_PREVIEW_TEXT_CHARS, MouseButton,
+        NewlineMode, TypeMethod,
+    };
+
+    let short = DesktopAction::TypeText {
+        text: "hello world".into(),
+        submit: Some(true),
+        newline_mode: None,
+        method: Some(TypeMethod::Keys),
+        restore_clipboard: None,
+    };
+    let (short_out, short_meta) = short.prepare_for_preview();
+    assert_eq!(short_out, short);
+    assert!(short_meta.will_submit);
+    assert!(!short_meta.has_newline);
+    assert_eq!(short_meta.truncated_text_chars, None);
+
+    // Multi-byte UTF-8 > 240 chars with trailing '\n' past char 240
+    let long_utf8: String = format!(
+        "{}\n",
+        "🚀日本語"
+            .chars()
+            .cycle()
+            .take(MAX_ACTION_PREVIEW_TEXT_CHARS + 59)
+            .collect::<String>()
+    );
+    let long_type = DesktopAction::TypeText {
+        text: long_utf8.clone(),
+        submit: Some(false),
+        newline_mode: Some(NewlineMode::Enter),
+        method: Some(TypeMethod::Paste),
+        restore_clipboard: Some(true),
+    };
+    let (prep_type, prep_meta) = long_type.prepare_for_preview();
+    assert!(prep_meta.will_submit);
+    assert!(prep_meta.has_newline);
+    assert_eq!(prep_meta.truncated_text_chars, Some(60));
+    match prep_type {
+        DesktopAction::TypeText {
+            text,
+            submit,
+            method,
+            restore_clipboard,
+            ..
+        } => {
+            assert_eq!(text.chars().count(), MAX_ACTION_PREVIEW_TEXT_CHARS);
+            assert_eq!(submit, Some(false));
+            assert_eq!(method, Some(TypeMethod::Paste));
+            assert_eq!(restore_clipboard, Some(true));
+        }
+        other => panic!("expected TypeText, got {other:?}"),
+    }
+
+    let long_clip = DesktopAction::ClipboardSet { text: long_utf8 };
+    let (prep_clip, clip_meta) = long_clip.prepare_for_preview();
+    assert_eq!(clip_meta.truncated_text_chars, Some(60));
+    match prep_clip {
+        DesktopAction::ClipboardSet { text } => {
+            assert_eq!(text.chars().count(), MAX_ACTION_PREVIEW_TEXT_CHARS);
+        }
+        other => panic!("expected ClipboardSet, got {other:?}"),
+    }
+
+    // Oversized Hotkey array is bounded and counts overflow keys
+    let big_hotkey = DesktopAction::Hotkey {
+        keys: (0..(MAX_ACTION_PREVIEW_HOTKEY_KEYS + 5))
+            .map(|i| format!("k{i}"))
+            .collect(),
+    };
+    let (prep_hk, hk_meta) = big_hotkey.prepare_for_preview();
+    assert_eq!(hk_meta.truncated_hotkey_count, Some(5));
+    match prep_hk {
+        DesktopAction::Hotkey { keys } => {
+            assert_eq!(keys.len(), MAX_ACTION_PREVIEW_HOTKEY_KEYS);
+        }
+        other => panic!("expected Hotkey, got {other:?}"),
+    }
+
+    // Out-of-bounds coordinates clamp identically to execute_action()
+    let oob_drag = DesktopAction::Drag {
+        from_x: -50,
+        from_y: 2000,
+        to_x: 5000,
+        to_y: -10,
+    };
+    assert_eq!(
+        oob_drag.clamp_to_desktop(1920, 1080),
+        DesktopAction::Drag {
+            from_x: 0,
+            from_y: 1079,
+            to_x: 1919,
+            to_y: 0,
+        }
+    );
+
+    let oob_click = DesktopAction::Click {
+        x: 9999,
+        y: -5,
+        button: Some(MouseButton::Right),
+    };
+    assert_eq!(
+        oob_click.clamp_to_desktop(1280, 720),
+        DesktopAction::Click {
+            x: 1279,
+            y: 0,
+            button: Some(MouseButton::Right),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_sequence() {
+    use std::collections::HashMap;
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{
+        ActionSequenceStepInput, ActionSource, DesktopAction, HostConfig, HostProtocol,
+        MAX_ACTION_PREVIEW_TEXT_CHARS, McpActivityStatus, McpApprovalMode, SessionStreamEvent,
+    };
+
+    let host = HostConfig {
+        id: "sandbox-ghost-test".into(),
+        name: "Ghost Preview Sandbox".into(),
+        description: None,
+        protocol: HostProtocol::Sandbox,
+        hostname: "sandbox.local".into(),
+        port: 0,
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let session = std::sync::Arc::new(DesktopSession::new(host, Some(1280), Some(720)));
+    session.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let mut events_rx = session.subscribe_events();
+
+    // 1. Single MCP call (`desktop_drag`) pauses in AwaitingApproval with exact Drag action & cursor vector
+    let drag_action = DesktopAction::Drag {
+        from_x: 100,
+        from_y: 120,
+        to_x: 420,
+        to_y: 360,
+    };
+    let s1 = session.clone();
+    let drag_clone = drag_action.clone();
+    let call_task = tokio::spawn(async move {
+        s1.track_mcp_call(
+            "desktop_drag",
+            "Drag (100, 120) -> (420, 360)",
+            "{\"fromX\":100}",
+            Some(&drag_clone),
+            true,
+            || async { Ok::<_, String>("dragged".to_string()) },
+        )
+        .await
+    });
+
+    let pending_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(rec) = session
+                .mcp_activities()
+                .into_iter()
+                .find(|r| r.status == McpActivityStatus::AwaitingApproval)
+            {
+                assert_eq!(rec.action, Some(drag_action.clone()));
+                assert!(rec.action_meta.is_some());
+                return rec.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending MCP drag activity");
+
+    // Verify AgentCursor broadcast carried drag start/end coordinates
+    let mut saw_drag_cursor = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        if let SessionStreamEvent::AgentCursor {
+            x,
+            y,
+            from_x: Some(fx),
+            from_y: Some(fy),
+            action,
+            ..
+        } = evt
+            && action == "preview"
+            && (fx, fy, x, y) == (100, 120, 420, 360)
+        {
+            saw_drag_cursor = true;
+        }
+    }
+    assert!(saw_drag_cursor, "expected preview AgentCursor with drag coordinates");
+
+    assert!(session.resolve_mcp_approval(&pending_id, true));
+    let drag_res = call_task.await.unwrap().expect("approved drag completes");
+    assert_eq!(drag_res, "dragged");
+
+    // 2. Action sequence step with long TypeText surfaces truncated head + exact ActionPreviewMeta
+    let long_text: String = format!("{}\n", "A".repeat(MAX_ACTION_PREVIEW_TEXT_CHARS + 24));
+    let mut step_args = HashMap::new();
+    step_args.insert("text".to_string(), serde_json::json!(long_text));
+    step_args.insert("submit".to_string(), serde_json::json!(false));
+    step_args.insert("newlineMode".to_string(), serde_json::json!("enter"));
+    let step = ActionSequenceStepInput {
+        action: "type_text".into(),
+        tool: None,
+        args: Some(step_args),
+        arguments: None,
+        delay_after_ms: None,
+        extra: HashMap::new(),
+    };
+
+    let s2 = session.clone();
+    let seq_task = tokio::spawn(async move {
+        s2.execute_action_sequence(
+            vec![step],
+            ActionSource::Mcp,
+            false,
+            Some(10),
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+    });
+
+    let seq_pending_id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(rec) = session
+                .mcp_activities()
+                .into_iter()
+                .find(|r| r.status == McpActivityStatus::AwaitingApproval)
+            {
+                let meta = rec.action_meta.expect("action_meta present");
+                assert!(meta.will_submit);
+                assert!(meta.has_newline);
+                assert_eq!(meta.truncated_text_chars, Some(25));
+                match rec.action {
+                    Some(DesktopAction::TypeText { ref text, .. }) => {
+                        assert_eq!(text.chars().count(), MAX_ACTION_PREVIEW_TEXT_CHARS);
+                    }
+                    other => panic!("expected truncated TypeText preview, got {other:?}"),
+                }
+                return rec.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending sequence step");
+
+    assert!(session.resolve_mcp_approval(&seq_pending_id, true));
+    let seq_res = seq_task.await.unwrap().expect("approved sequence completes");
+    assert!(seq_res.ok);
+    assert_eq!(seq_res.completed_steps, 1);
+
+    session.dispose();
+}

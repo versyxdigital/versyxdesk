@@ -3572,6 +3572,7 @@ impl DesktopSession {
             let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
             if use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true) {
                 let act_started = Instant::now();
+                let (preview_action, preview_meta) = action_to_run.prepare_for_preview();
                 let mut act = McpActivityRecord {
                     id: format!("mcp-{}", random_hex(4)),
                     tool: "desktop_action_sequence".into(),
@@ -3585,6 +3586,8 @@ impl DesktopSession {
                     timestamp: Utc::now().to_rfc3339(),
                     duration_ms: None,
                     error: None,
+                    action: Some(preview_action),
+                    action_meta: Some(preview_meta),
                 };
                 let approved = self
                     .request_mcp_human_approval(&mut act, Some(&action_to_run))
@@ -3746,42 +3749,7 @@ impl DesktopSession {
 
         // Clamp action coordinates BEFORE guardrail evaluation so out-of-bounds clicks/drags
         // cannot bypass protected zones along screen edges.
-        let action = match action {
-            DesktopAction::MoveMouse { x, y } => DesktopAction::MoveMouse {
-                x: clamp_x(x),
-                y: clamp_y(y),
-            },
-            DesktopAction::Click { x, y, button } => DesktopAction::Click {
-                x: clamp_x(x),
-                y: clamp_y(y),
-                button,
-            },
-            DesktopAction::DoubleClick { x, y } => DesktopAction::DoubleClick {
-                x: clamp_x(x),
-                y: clamp_y(y),
-            },
-            DesktopAction::RightClick { x, y } => DesktopAction::RightClick {
-                x: clamp_x(x),
-                y: clamp_y(y),
-            },
-            DesktopAction::Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-            } => DesktopAction::Drag {
-                from_x: clamp_x(from_x),
-                from_y: clamp_y(from_y),
-                to_x: clamp_x(to_x),
-                to_y: clamp_y(to_y),
-            },
-            DesktopAction::Scroll { x, y, delta_y } => DesktopAction::Scroll {
-                x: clamp_x(x),
-                y: clamp_y(y),
-                delta_y,
-            },
-            other => other,
-        };
+        let action = action.clamp_to_desktop(dw, dh);
         let label = format_action_label(&action);
 
         if source != ActionSource::Human {
@@ -3905,7 +3873,7 @@ impl DesktopSession {
             DesktopAction::Scroll { x, y, delta_y } => {
                 let cx = clamp_x(*x);
                 let cy = clamp_y(*y);
-                let raw_ticks = (delta_y.abs() as f64 / 100.0).round() as u32;
+                let raw_ticks = (delta_y.unsigned_abs() as f64 / 100.0).round() as u32;
                 let ticks = if raw_ticks == 0 { 3 } else { raw_ticks }.clamp(1, 10);
                 self.broadcast_cursor(cx, cy, "scroll", &label);
                 let native_wheel_delta = if *delta_y < 0 {
@@ -4110,15 +4078,33 @@ impl DesktopSession {
         activity.status = McpActivityStatus::AwaitingApproval;
         self.upsert_mcp_activity(activity.clone());
 
-        if let Some(
-            DesktopAction::Click { x, y, .. }
-            | DesktopAction::DoubleClick { x, y }
-            | DesktopAction::RightClick { x, y }
-            | DesktopAction::MoveMouse { x, y }
-            | DesktopAction::Scroll { x, y, .. },
-        ) = action
-        {
-            self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+        match action {
+            Some(
+                DesktopAction::Click { x, y, .. }
+                | DesktopAction::DoubleClick { x, y }
+                | DesktopAction::RightClick { x, y }
+                | DesktopAction::MoveMouse { x, y }
+                | DesktopAction::Scroll { x, y, .. },
+            ) => {
+                self.broadcast_cursor(*x, *y, "preview", &format!("Approve MCP: {}", activity.label));
+            }
+            Some(DesktopAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            }) => {
+                self.broadcast_event(SessionStreamEvent::AgentCursor {
+                    x: *to_x,
+                    y: *to_y,
+                    action: "preview".into(),
+                    label: Some(format!("Approve MCP: {}", activity.label)),
+                    from_x: Some(*from_x),
+                    from_y: Some(*from_y),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
+            _ => {}
         }
 
         self.broadcast_event(SessionStreamEvent::AgentHud {
@@ -4173,6 +4159,13 @@ impl DesktopSession {
         Fut: std::future::Future<Output = Result<T, String>>,
     {
         let started = Instant::now();
+        let (preview_action, preview_meta) = match action {
+            Some(act) => {
+                let (p, m) = act.prepare_for_preview();
+                (Some(p), Some(m))
+            }
+            None => (None, None),
+        };
         let mut activity = McpActivityRecord {
             id: format!("mcp-{}", random_hex(4)),
             tool: tool.to_string(),
@@ -4182,6 +4175,8 @@ impl DesktopSession {
             timestamp: Utc::now().to_rfc3339(),
             duration_ms: None,
             error: None,
+            action: preview_action,
+            action_meta: preview_meta,
         };
 
         if self.needs_mcp_approval(action, mutating) {

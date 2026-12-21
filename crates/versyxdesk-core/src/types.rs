@@ -582,6 +582,24 @@ pub enum McpActivityStatus {
     Error,
 }
 
+/// Structured metadata derived from the full, unsanitized `DesktopAction` before text/key
+/// truncation so Ghost Action Preview preserves submit badges, newline guardrail checks, and exact
+/// omitted-character counts without risking double truncation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionPreviewMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub will_submit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_newline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hotkey_has_unrecognized_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_text_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_hotkey_count: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpActivityRecord {
@@ -595,6 +613,10 @@ pub struct McpActivityRecord {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DesktopAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_meta: Option<ActionPreviewMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -927,6 +949,153 @@ pub enum DesktopAction {
         #[serde(skip_serializing_if = "Option::is_none")]
         success: Option<bool>,
     },
+}
+
+/// Maximum number of Unicode characters retained in preview text fields (`TypeText`, `ClipboardSet`,
+/// `Finish`) carried on `McpActivityRecord` or rendered inside Ghost Action Preview overlays.
+pub const MAX_ACTION_PREVIEW_TEXT_CHARS: usize = 240;
+/// Maximum number of key tokens retained in `DesktopAction::Hotkey` preview records.
+pub const MAX_ACTION_PREVIEW_HOTKEY_KEYS: usize = 32;
+/// Maximum number of Unicode characters retained per key token in `PressKey` / `Hotkey` previews.
+pub const MAX_ACTION_PREVIEW_KEY_CHARS: usize = 32;
+
+fn split_preview_text(raw: &str, max_chars: usize) -> (String, Option<usize>) {
+    let mut iter = raw.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    let remaining = iter.count();
+    (head, (remaining > 0).then_some(remaining))
+}
+
+impl DesktopAction {
+    /// Clamps pointer and drag coordinates to `[0, width - 1] × [0, height - 1]` so Ghost Action
+    /// Preview geometry and `execute_action()` guardrail checks stay 100% consistent.
+    pub fn clamp_to_desktop(&self, width: u32, height: u32) -> Self {
+        let max_x = width.clamp(1, i32::MAX as u32) as i32 - 1;
+        let max_y = height.clamp(1, i32::MAX as u32) as i32 - 1;
+        let clamp_x = |n: i32| n.clamp(0, max_x);
+        let clamp_y = |n: i32| n.clamp(0, max_y);
+
+        match self {
+            DesktopAction::MoveMouse { x, y } => DesktopAction::MoveMouse {
+                x: clamp_x(*x),
+                y: clamp_y(*y),
+            },
+            DesktopAction::Click { x, y, button } => DesktopAction::Click {
+                x: clamp_x(*x),
+                y: clamp_y(*y),
+                button: *button,
+            },
+            DesktopAction::DoubleClick { x, y } => DesktopAction::DoubleClick {
+                x: clamp_x(*x),
+                y: clamp_y(*y),
+            },
+            DesktopAction::RightClick { x, y } => DesktopAction::RightClick {
+                x: clamp_x(*x),
+                y: clamp_y(*y),
+            },
+            DesktopAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => DesktopAction::Drag {
+                from_x: clamp_x(*from_x),
+                from_y: clamp_y(*from_y),
+                to_x: clamp_x(*to_x),
+                to_y: clamp_y(*to_y),
+            },
+            DesktopAction::Scroll { x, y, delta_y } => DesktopAction::Scroll {
+                x: clamp_x(*x),
+                y: clamp_y(*y),
+                delta_y: *delta_y,
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Produces a bounded, display-safe copy of this action plus structured `ActionPreviewMeta`
+    /// evaluated on the full unsanitized payload (preserving submit classification, newline
+    /// detection, and exact omitted character/key counts without baking suffixes into `.text`).
+    pub fn prepare_for_preview(&self) -> (Self, ActionPreviewMeta) {
+        let mut meta = ActionPreviewMeta {
+            will_submit: crate::agent::tools::classify_submit_action(self).is_some(),
+            has_newline: matches!(
+                self,
+                DesktopAction::TypeText { text, .. } if text.contains('\n') || text.contains('\r')
+            ),
+            hotkey_has_unrecognized_key: matches!(
+                self,
+                DesktopAction::Hotkey { keys }
+                    if keys.iter().any(|k| crate::desktop::keysyms::resolve_keysym(k).is_none())
+            ),
+            truncated_text_chars: None,
+            truncated_hotkey_count: None,
+        };
+
+        let sanitized = match self {
+            DesktopAction::TypeText {
+                text,
+                submit,
+                newline_mode,
+                method,
+                restore_clipboard,
+            } => {
+                let (head, omitted) = split_preview_text(text, MAX_ACTION_PREVIEW_TEXT_CHARS);
+                meta.truncated_text_chars = omitted;
+                DesktopAction::TypeText {
+                    text: head,
+                    submit: *submit,
+                    newline_mode: *newline_mode,
+                    method: *method,
+                    restore_clipboard: *restore_clipboard,
+                }
+            }
+            DesktopAction::ClipboardSet { text } => {
+                let (head, omitted) = split_preview_text(text, MAX_ACTION_PREVIEW_TEXT_CHARS);
+                meta.truncated_text_chars = omitted;
+                DesktopAction::ClipboardSet { text: head }
+            }
+            DesktopAction::Finish { summary, success } => {
+                let (head, omitted) = split_preview_text(summary, MAX_ACTION_PREVIEW_TEXT_CHARS);
+                meta.truncated_text_chars = omitted;
+                DesktopAction::Finish {
+                    summary: head,
+                    success: *success,
+                }
+            }
+            DesktopAction::PressKey { key } => {
+                let (head, omitted) = split_preview_text(key.trim(), MAX_ACTION_PREVIEW_KEY_CHARS);
+                let display_key = if omitted.is_some() {
+                    format!("{head}…")
+                } else {
+                    head
+                };
+                DesktopAction::PressKey { key: display_key }
+            }
+            DesktopAction::Hotkey { keys } => {
+                if keys.len() > MAX_ACTION_PREVIEW_HOTKEY_KEYS {
+                    meta.truncated_hotkey_count = Some(keys.len() - MAX_ACTION_PREVIEW_HOTKEY_KEYS);
+                }
+                let bounded: Vec<String> = keys
+                    .iter()
+                    .take(MAX_ACTION_PREVIEW_HOTKEY_KEYS)
+                    .map(|k| {
+                        let (head, omitted) =
+                            split_preview_text(k.trim(), MAX_ACTION_PREVIEW_KEY_CHARS);
+                        if omitted.is_some() {
+                            format!("{head}…")
+                        } else {
+                            head
+                        }
+                    })
+                    .collect();
+                DesktopAction::Hotkey { keys: bounded }
+            }
+            other => other.clone(),
+        };
+
+        (sanitized, meta)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

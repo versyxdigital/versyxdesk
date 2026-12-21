@@ -1032,6 +1032,12 @@ fn map_mutating_mcp_action(
             if keys.is_empty() {
                 return Err("desktop_hotkey requires non-empty \"keys\"".into());
             }
+            if keys.len() > crate::types::MAX_ACTION_PREVIEW_HOTKEY_KEYS {
+                return Err(format!(
+                    "desktop_hotkey supports at most {} keys per chord.",
+                    crate::types::MAX_ACTION_PREVIEW_HOTKEY_KEYS
+                ));
+            }
             Ok(DesktopAction::Hotkey { keys })
         }
         _ => Err(format!("Unknown MCP tool: {name}")),

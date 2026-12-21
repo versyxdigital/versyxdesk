@@ -681,6 +681,22 @@ impl AgentRunner {
                             timestamp: Utc::now().timestamp_millis(),
                         });
                     }
+                    DesktopAction::Drag {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                    } => {
+                        session.broadcast_event(SessionStreamEvent::AgentCursor {
+                            x: *to_x,
+                            y: *to_y,
+                            action: "preview".into(),
+                            label: Some(format!("Approve: {action_label}")),
+                            from_x: Some(*from_x),
+                            from_y: Some(*from_y),
+                            timestamp: Utc::now().timestamp_millis(),
+                        });
+                    }
                     _ => {}
                 }
                 session.broadcast_event(SessionStreamEvent::AgentHud {

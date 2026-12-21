@@ -7,9 +7,11 @@ use crate::state::{
 use crate::theme::{self, ScaleMode};
 use crate::{ViewportShiftTab, ViewportTab};
 use versyxdesk_core::agent::runner::AGENT_RUNNER;
+use versyxdesk_core::desktop::guardrails::check_action_guardrails;
 use versyxdesk_core::types::{
-    AgentRunStatus, ControlMode, HostProtocol, McpActivityStatus, MonitorInfo, ScreenRegion,
-    SessionInfo,
+    ActionPreviewMeta, AgentRunState, AgentRunStatus, AgentStepStatus, ControlMode, DesktopAction,
+    HostGuardrails, HostProtocol, McpActivityRecord, McpActivityStatus, MonitorInfo,
+    MouseButton as CoreMouseButton, ScreenRegion, SessionInfo, TypeMethod,
 };
 use gpui::{
     AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
@@ -232,6 +234,1017 @@ fn paint_diagonal_hatch(
     }
 }
 
+/// Authoritative source of a Ghost Action Preview currently pinned on the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhostActionSource {
+    CoPilot,
+    ExternalMcp,
+}
+
+impl GhostActionSource {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::CoPilot => "CO-PILOT",
+            Self::ExternalMcp => "MCP",
+        }
+    }
+}
+
+/// Resolved pending action rendered as a live Ghost Action Preview while `AwaitingApproval`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhostActionPreview {
+    pub source: GhostActionSource,
+    pub action: Option<DesktopAction>,
+    pub meta: ActionPreviewMeta,
+    pub label: String,
+    pub guardrail_violation: Option<String>,
+}
+
+/// Returns `true` when `action` has screen-space coordinates rendered directly onto the remote
+/// desktop frame (as opposed to keyboard/clipboard/tool previews docked on the outer stage).
+pub fn is_spatial_ghost_action(action: Option<&DesktopAction>) -> bool {
+    matches!(
+        action,
+        Some(
+            DesktopAction::Click { .. }
+                | DesktopAction::DoubleClick { .. }
+                | DesktopAction::RightClick { .. }
+                | DesktopAction::MoveMouse { .. }
+                | DesktopAction::Scroll { .. }
+                | DesktopAction::Drag { .. }
+        )
+    )
+}
+
+/// Evaluates `check_action_guardrails` on a prepared preview action, re-checking newline shortcuts
+/// (`enter` / `shift+enter`) if `meta.has_newline` indicates a newline existed past the 240-char cap.
+fn evaluate_preview_guardrails(
+    clamped_action: &DesktopAction,
+    meta: &ActionPreviewMeta,
+    guardrails: &HostGuardrails,
+) -> Option<String> {
+    if let Some(v) = check_action_guardrails(clamped_action, Some(guardrails)) {
+        return Some(v);
+    }
+    if meta.hotkey_has_unrecognized_key && !guardrails.blocked_hotkeys.is_empty() {
+        return Some(
+            "Blocked by host guardrail: unrecognized key token in hotkey.".to_string(),
+        );
+    }
+    if meta.has_newline
+        && let DesktopAction::TypeText {
+            submit,
+            newline_mode,
+            method,
+            restore_clipboard,
+            ..
+        } = clamped_action
+    {
+        let newline_probe = DesktopAction::TypeText {
+            text: "\n".to_string(),
+            submit: *submit,
+            newline_mode: *newline_mode,
+            method: *method,
+            restore_clipboard: *restore_clipboard,
+        };
+        return check_action_guardrails(&newline_probe, Some(guardrails));
+    }
+    None
+}
+
+/// Resolves the highest-priority pending approval action for the active session
+/// (`CO-PILOT APPROVAL REQUIRED` > `EXTERNAL MCP ACTION PENDING`, matching the bottom banner).
+/// Coordinates are clamped identically to `DesktopSession::execute_action()`, and submit /
+/// guardrail checks are evaluated on the full unsanitized action before display truncation.
+pub fn resolve_ghost_action_preview(
+    awaiting_agent: Option<&AgentRunState>,
+    pending_mcp: Option<&McpActivityRecord>,
+    guardrails: &HostGuardrails,
+    remote_w: u32,
+    remote_h: u32,
+) -> Option<GhostActionPreview> {
+    if let Some(run) = awaiting_agent {
+        let step = run
+            .pending_approval_step_id
+            .as_deref()
+            .and_then(|sid| run.steps.iter().find(|s| s.id == sid))
+            .or_else(|| {
+                run.steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.status == AgentStepStatus::AwaitingApproval)
+            });
+        let clamped_full = step
+            .and_then(|s| s.action.as_ref())
+            .map(|a| a.clamp_to_desktop(remote_w, remote_h));
+        let guardrail_violation = clamped_full
+            .as_ref()
+            .and_then(|a| check_action_guardrails(a, Some(guardrails)));
+        let (action, meta) = match clamped_full {
+            Some(full) => {
+                let (sanitized, meta) = full.prepare_for_preview();
+                (Some(sanitized), meta)
+            }
+            None => (None, ActionPreviewMeta::default()),
+        };
+        let label = step
+            .and_then(|s| s.action_summary.clone().or_else(|| s.thought.clone()))
+            .unwrap_or_else(|| "Pending desktop action".to_string());
+        return Some(GhostActionPreview {
+            source: GhostActionSource::CoPilot,
+            action,
+            meta,
+            label,
+            guardrail_violation,
+        });
+    }
+
+    if let Some(rec) = pending_mcp {
+        // `McpActivityRecord.action` is already prepared once via `prepare_for_preview()` in
+        // `session_manager.rs` (when `action_meta` is present). Never truncate it a second time!
+        let (action, meta, guardrail_violation) = match (&rec.action, &rec.action_meta) {
+            (Some(act), Some(existing_meta)) => {
+                let clamped = act.clamp_to_desktop(remote_w, remote_h);
+                let violation = evaluate_preview_guardrails(&clamped, existing_meta, guardrails);
+                (Some(clamped), existing_meta.clone(), violation)
+            }
+            (Some(act), None) => {
+                let clamped = act.clamp_to_desktop(remote_w, remote_h);
+                let violation = check_action_guardrails(&clamped, Some(guardrails));
+                let (sanitized, derived_meta) = clamped.prepare_for_preview();
+                (Some(sanitized), derived_meta, violation)
+            }
+            (None, _) => (None, rec.action_meta.clone().unwrap_or_default(), None),
+        };
+        let label = if rec.label.trim().is_empty() {
+            rec.tool.clone()
+        } else {
+            format!("{} — {}", rec.tool, rec.label)
+        };
+        return Some(GhostActionPreview {
+            source: GhostActionSource::ExternalMcp,
+            action,
+            meta,
+            label,
+            guardrail_violation,
+        });
+    }
+
+    None
+}
+
+fn is_bidi_or_unsafe_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    ) || c.is_control()
+}
+
+/// Strips Unicode bidi overrides/isolates and non-printable control characters and trims
+/// whitespace for inline Ghost Preview tokens (keycaps, fallback labels, guardrail messages).
+pub fn sanitize_ghost_inline_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !is_bidi_or_unsafe_control(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Formats preview text for single-glance visibility: surfaces line breaks as `↵` and tabs as `⇥`,
+/// strips non-printable control and Unicode bidi override characters to prevent visual spoofing,
+/// and appends the omitted-character suffix once from `ActionPreviewMeta`.
+pub fn format_ghost_preview_text(raw: &str, truncated_chars: Option<usize>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('↵');
+            }
+            '\n' => out.push('↵'),
+            '\t' => out.push('⇥'),
+            other if is_bidi_or_unsafe_control(other) => {}
+            other => out.push(other),
+        }
+    }
+    if let Some(rem) = truncated_chars
+        && rem > 0
+    {
+        out.push_str(&format!("… (+{rem} chars)"));
+    }
+    out
+}
+
+/// Formats the Ghost Preview badge label for a `Scroll` action without overflowing on `i32::MIN`.
+pub fn format_ghost_scroll_tag(delta_y: i32) -> String {
+    let mag = delta_y.unsigned_abs();
+    if delta_y < 0 {
+        format!("SCROLL ↑ ({mag})")
+    } else {
+        format!("SCROLL ↓ ({mag})")
+    }
+}
+
+fn paint_circle_stroke(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    stroke_w: f32,
+    segments: usize,
+    color: gpui::Hsla,
+) {
+    if radius < 1.0 || segments < 6 {
+        return;
+    }
+    let mut pb = PathBuilder::stroke(px(stroke_w));
+    for i in 0..=segments {
+        let ang = (i as f32 / segments as f32) * std::f32::consts::TAU;
+        let px_x = cx + radius * ang.cos();
+        let px_y = cy + radius * ang.sin();
+        if i == 0 {
+            pb.move_to(point(px(px_x), px(px_y)));
+        } else {
+            pb.line_to(point(px(px_x), px(px_y)));
+        }
+    }
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_circle_fill(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    segments: usize,
+    color: gpui::Hsla,
+) {
+    if radius < 0.5 || segments < 6 {
+        return;
+    }
+    let mut pb = PathBuilder::fill();
+    for i in 0..segments {
+        let ang = (i as f32 / segments as f32) * std::f32::consts::TAU;
+        let px_x = cx + radius * ang.cos();
+        let px_y = cy + radius * ang.sin();
+        if i == 0 {
+            pb.move_to(point(px(px_x), px(px_y)));
+        } else {
+            pb.line_to(point(px(px_x), px(px_y)));
+        }
+    }
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_ghost_crosshair(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    inner_gap: f32,
+    arm_len: f32,
+    stroke_w: f32,
+    color: gpui::Hsla,
+) {
+    let arms = [
+        (cx - inner_gap - arm_len, cy, cx - inner_gap, cy),
+        (cx + inner_gap, cy, cx + inner_gap + arm_len, cy),
+        (cx, cy - inner_gap - arm_len, cx, cy - inner_gap),
+        (cx, cy + inner_gap, cx, cy + inner_gap + arm_len),
+    ];
+    for (x0, y0, x1, y1) in arms {
+        let mut pb = PathBuilder::stroke(px(stroke_w));
+        pb.move_to(point(px(x0), px(y0)));
+        pb.line_to(point(px(x1), px(y1)));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+fn paint_dashed_vector(
+    window: &mut Window,
+    from: (f32, f32),
+    to: (f32, f32),
+    dash_len: f32,
+    gap_len: f32,
+    stroke_w: f32,
+    color: gpui::Hsla,
+) {
+    let (x0, y0) = from;
+    let (x1, y1) = to;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let total = dx.hypot(dy);
+    if total < 2.0 {
+        return;
+    }
+    let ux = dx / total;
+    let uy = dy / total;
+    // Bound dash segments so 4K full-diagonal drags remain ultra-cheap to paint.
+    let stride = (dash_len + gap_len).max(total / 160.0);
+    let eff_dash = (stride * (dash_len / (dash_len + gap_len))).max(2.0);
+    let mut dist = 0.0_f32;
+    while dist < total {
+        let end = (dist + eff_dash).min(total);
+        let mut pb = PathBuilder::stroke(px(stroke_w));
+        pb.move_to(point(px(x0 + ux * dist), px(y0 + uy * dist)));
+        pb.line_to(point(px(x0 + ux * end), px(y0 + uy * end)));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+        dist += stride;
+    }
+}
+
+fn paint_arrowhead(
+    window: &mut Window,
+    tip: (f32, f32),
+    dir: (f32, f32),
+    length: f32,
+    half_width: f32,
+    color: gpui::Hsla,
+) {
+    let (tip_x, tip_y) = tip;
+    let (ux, uy) = dir;
+    let base_x = tip_x - ux * length;
+    let base_y = tip_y - uy * length;
+    let perp_x = -uy;
+    let perp_y = ux;
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(px(tip_x), px(tip_y)));
+    pb.line_to(point(
+        px(base_x + perp_x * half_width),
+        px(base_y + perp_y * half_width),
+    ));
+    pb.line_to(point(
+        px(base_x - perp_x * half_width),
+        px(base_y - perp_y * half_width),
+    ));
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_scroll_chevrons(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    scroll_up: bool,
+    stroke_w: f32,
+    color: gpui::Hsla,
+) {
+    let dir = if scroll_up { -1.0_f32 } else { 1.0_f32 };
+    for offset in [20.0_f32, 27.0_f32] {
+        let tip_y = cy + dir * offset;
+        let base_y = tip_y - dir * 5.0;
+        let mut pb = PathBuilder::stroke(px(stroke_w));
+        pb.move_to(point(px(cx - 6.0), px(base_y)));
+        pb.line_to(point(px(cx), px(tip_y)));
+        pb.line_to(point(px(cx + 6.0), px(base_y)));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Renders spatial Ghost Action Preview overlays (clicks, moves, scroll, drag vectors) directly
+/// in remote-frame coordinates (`draw_w × draw_h`). Returns `None` for non-spatial actions, which
+/// are rendered on the outer stage above the approval banner via `render_ghost_non_spatial_card`.
+fn render_ghost_spatial_overlay(
+    preview: &GhostActionPreview,
+    remote_w: u32,
+    remote_h: u32,
+    draw_w: f32,
+    draw_h: f32,
+) -> Option<AnyElement> {
+    if !is_spatial_ghost_action(preview.action.as_ref()) {
+        return None;
+    }
+
+    let rw = remote_w.max(1) as f32;
+    let rh = remote_h.max(1) as f32;
+    let scale_x = draw_w / rw;
+    let scale_y = draw_h / rh;
+    let is_blocked = preview.guardrail_violation.is_some();
+
+    let (stroke_col, fill_halo, badge_bg, badge_border, badge_fg) = if is_blocked {
+        (
+            theme::rose_400(),
+            rgba(0xef44442b).into(),
+            rgba(0x1f0b0ef2).into(),
+            theme::rose_border(),
+            theme::rose_200(),
+        )
+    } else {
+        (
+            theme::amber_400(),
+            rgba(0xf59e0b26).into(),
+            theme::amber_bg_dark(),
+            theme::amber_border_strong(),
+            theme::amber_200(),
+        )
+    };
+
+    let source_tag = preview.source.tag();
+    let guardrail_msg = preview
+        .guardrail_violation
+        .as_deref()
+        .map(sanitize_ghost_inline_text)
+        .filter(|s| !s.is_empty());
+
+    let mut layer = div().absolute().inset_0();
+
+    match preview.action.as_ref() {
+        Some(
+            DesktopAction::Click { x, y, .. }
+            | DesktopAction::DoubleClick { x, y }
+            | DesktopAction::RightClick { x, y }
+            | DesktopAction::MoveMouse { x, y }
+            | DesktopAction::Scroll { x, y, .. },
+        ) => {
+            let rx = *x as f32;
+            let ry = *y as f32;
+            let (is_double, scroll_dir) = match preview.action.as_ref() {
+                Some(DesktopAction::DoubleClick { .. }) => (true, None),
+                Some(DesktopAction::Scroll { delta_y, .. }) => (false, Some(*delta_y < 0)),
+                _ => (false, None),
+            };
+            let action_tag = match preview.action.as_ref() {
+                Some(DesktopAction::Click {
+                    button: Some(CoreMouseButton::Right),
+                    ..
+                })
+                | Some(DesktopAction::RightClick { .. }) => "R-CLICK".to_string(),
+                Some(DesktopAction::Click {
+                    button: Some(CoreMouseButton::Middle),
+                    ..
+                }) => "M-CLICK".to_string(),
+                Some(DesktopAction::Click { .. }) => "CLICK".to_string(),
+                Some(DesktopAction::DoubleClick { .. }) => "2× CLICK".to_string(),
+                Some(DesktopAction::MoveMouse { .. }) => "MOVE".to_string(),
+                Some(DesktopAction::Scroll { delta_y, .. }) => format_ghost_scroll_tag(*delta_y),
+                _ => "ACTION".to_string(),
+            };
+            let coord_text = format!("({x}, {y})");
+
+            layer = layer.child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, _cx| {
+                        let ox: f32 = bounds.origin.x.into();
+                        let oy: f32 = bounds.origin.y.into();
+                        let bw: f32 = bounds.size.width.into();
+                        let bh: f32 = bounds.size.height.into();
+                        let actual_sx = if bw > 1.0 { bw / rw } else { scale_x };
+                        let actual_sy = if bh > 1.0 { bh / rh } else { scale_y };
+                        let cx = (ox + rx * actual_sx).clamp(ox, ox + bw);
+                        let cy = (oy + ry * actual_sy).clamp(oy, oy + bh);
+
+                        // Translucent halo + outer target ring + extended crosshair hairlines
+                        paint_circle_fill(window, cx, cy, 18.0, 28, fill_halo);
+                        paint_circle_stroke(window, cx, cy, 18.0, 2.0, 32, stroke_col);
+                        if is_double {
+                            paint_circle_stroke(window, cx, cy, 11.0, 1.5, 24, badge_fg);
+                        }
+                        paint_ghost_crosshair(window, cx, cy, 11.0, 12.0, 1.5, stroke_col);
+                        paint_circle_fill(window, cx, cy, 2.5, 12, theme::text_white());
+                        if let Some(up) = scroll_dir {
+                            paint_scroll_chevrons(window, cx, cy, up, 2.0, stroke_col);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+            let cx_px = (rx * scale_x).clamp(0.0, draw_w);
+            let cy_px = (ry * scale_y).clamp(0.0, draw_h);
+            let badge_max_w = (draw_w - 16.0).clamp(112.0, 230.0);
+            let space_right = (draw_w - cx_px).max(0.0);
+            let flip_left = space_right < (badge_max_w + 32.0) && cx_px > space_right;
+            let top_px = if cy_px > (draw_h - 92.0).max(48.0) {
+                (cy_px - 48.0).clamp(6.0, (draw_h - 36.0).max(6.0))
+            } else {
+                (cy_px - 15.0).clamp(6.0, (draw_h - 36.0).max(6.0))
+            };
+            let badge = div()
+                .max_w(px(badge_max_w))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(4.))
+                                .py(px(0.5))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if is_blocked {
+                                    theme::rose_bg()
+                                } else {
+                                    theme::amber_bg()
+                                })
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(action_tag),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_primary())
+                                .child(coord_text),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child(source_tag),
+                        ),
+                )
+                .when_some(guardrail_msg, |col, msg| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(10.))
+                            .text_color(theme::rose_300())
+                            .child(format!("⊘ {msg}")),
+                    )
+                });
+
+            let max_inset = (draw_w - badge_max_w - 8.0).max(8.0);
+            let positioned = if flip_left {
+                let right_px = (draw_w - cx_px + 24.0).clamp(8.0, max_inset);
+                div()
+                    .absolute()
+                    .right(px(right_px))
+                    .top(px(top_px))
+                    .child(badge)
+            } else {
+                let left_px = (cx_px + 24.0).clamp(8.0, max_inset);
+                div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .child(badge)
+            };
+            layer = layer.child(positioned);
+        }
+
+        Some(DesktopAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        }) => {
+            let fx = *from_x as f32;
+            let fy = *from_y as f32;
+            let tx = *to_x as f32;
+            let ty = *to_y as f32;
+            let drag_coords = format!("({from_x},{from_y}) → ({to_x},{to_y})");
+
+            layer = layer.child(
+                canvas(
+                    move |bounds, _, _| bounds,
+                    move |bounds, _, window, _cx| {
+                        let ox: f32 = bounds.origin.x.into();
+                        let oy: f32 = bounds.origin.y.into();
+                        let bw: f32 = bounds.size.width.into();
+                        let bh: f32 = bounds.size.height.into();
+                        let actual_sx = if bw > 1.0 { bw / rw } else { scale_x };
+                        let actual_sy = if bh > 1.0 { bh / rh } else { scale_y };
+
+                        let x0 = (ox + fx * actual_sx).clamp(ox, ox + bw);
+                        let y0 = (oy + fy * actual_sy).clamp(oy, oy + bh);
+                        let x1 = (ox + tx * actual_sx).clamp(ox, ox + bw);
+                        let y1 = (oy + ty * actual_sy).clamp(oy, oy + bh);
+
+                        let dx = x1 - x0;
+                        let dy = y1 - y0;
+                        let dist = dx.hypot(dy);
+
+                        // Destination target ring painted first so short/zero-length drags keep
+                        // the crisp origin dot unobstructed on top.
+                        paint_circle_fill(window, x1, y1, 14.0, 24, fill_halo);
+                        paint_circle_stroke(window, x1, y1, 14.0, 2.0, 28, stroke_col);
+
+                        // Dashed trajectory shaft + filled arrowhead
+                        if dist >= 4.0 {
+                            let ux = dx / dist;
+                            let uy = dy / dist;
+                            let tip_trim = 10.0_f32.min(dist * 0.4);
+                            paint_dashed_vector(
+                                window,
+                                (x0, y0),
+                                (x1 - ux * tip_trim, y1 - uy * tip_trim),
+                                8.0,
+                                5.0,
+                                2.25,
+                                stroke_col,
+                            );
+                            paint_arrowhead(window, (x1, y1), (ux, uy), 12.0, 6.0, stroke_col);
+                        }
+
+                        // Origin anchor dot
+                        paint_circle_fill(window, x0, y0, 7.0, 20, rgba(0x0e0e0eef).into());
+                        paint_circle_stroke(window, x0, y0, 7.0, 2.0, 20, stroke_col);
+                        paint_circle_fill(window, x0, y0, 2.5, 12, theme::text_white());
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+            let badge_max_w = (draw_w - 16.0).clamp(132.0, 260.0);
+            let max_left = (draw_w - badge_max_w - 8.0).max(8.0);
+            let mid_x = (((fx + tx) * 0.5) * scale_x - badge_max_w * 0.5).clamp(8.0, max_left);
+            let mid_y = (((fy + ty) * 0.5) * scale_y - 34.0)
+                .clamp(8.0, (draw_h - 56.0).max(8.0));
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(mid_x))
+                    .top(px(mid_y))
+                    .max_w(px(badge_max_w))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(badge_bg)
+                    .border_1()
+                    .border_color(badge_border)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .py(px(0.5))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(if is_blocked {
+                                        theme::rose_bg()
+                                    } else {
+                                        theme::amber_bg()
+                                    })
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(badge_fg)
+                                    .child("DRAG"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::text_primary())
+                                    .child(drag_coords),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child(source_tag),
+                            ),
+                    )
+                    .when_some(guardrail_msg, |col, msg| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(theme::rose_300())
+                                .child(format!("⊘ {msg}")),
+                        )
+                    }),
+            );
+        }
+
+        _ => return None,
+    }
+
+    Some(layer.into_any_element())
+}
+
+/// Renders non-spatial Ghost Action Preview cards (`TypeText`, `Paste`, `PressKey`, `Hotkey`,
+/// `ClipboardSet`, `Wait`, or tool fallbacks) on the outer stage directly above the bottom-right
+/// approval banner so they never scroll off-screen in `Native` (1:1) mode or collide with top HUD
+/// toasts / the Fullscreen floating pill.
+fn render_ghost_non_spatial_card(
+    preview: &GhostActionPreview,
+    stage_w: f32,
+) -> Option<AnyElement> {
+    if is_spatial_ghost_action(preview.action.as_ref()) {
+        return None;
+    }
+
+    const MAX_RENDERED_KEYCAPS: usize = 8;
+
+    let is_blocked = preview.guardrail_violation.is_some();
+    let (badge_bg, badge_border, badge_fg) = if is_blocked {
+        (
+            rgba(0x1f0b0ef2).into(),
+            theme::rose_border(),
+            theme::rose_200(),
+        )
+    } else {
+        (
+            theme::amber_bg_dark(),
+            theme::amber_border_strong(),
+            theme::amber_200(),
+        )
+    };
+    let source_tag = preview.source.tag();
+    let submits = preview.meta.will_submit;
+    let truncated_chars = preview.meta.truncated_text_chars;
+
+    let (kind_tag, keycaps, extra_keys, text_preview, is_empty_text) = match preview.action.as_ref()
+    {
+        Some(DesktopAction::TypeText { text, method, .. }) => {
+            let tag = if *method == Some(TypeMethod::Paste) {
+                "PASTE"
+            } else {
+                "TYPE"
+            };
+            let formatted = format_ghost_preview_text(text, truncated_chars);
+            let empty = formatted.is_empty();
+            (tag, Vec::new(), 0usize, (!empty).then_some(formatted), empty)
+        }
+        Some(DesktopAction::PressKey { key }) => {
+            let clean = sanitize_ghost_inline_text(key);
+            if clean.is_empty() {
+                (
+                    "KEY",
+                    Vec::new(),
+                    0,
+                    Some(sanitize_ghost_inline_text(&preview.label)),
+                    false,
+                )
+            } else {
+                ("KEY", vec![clean], 0, None, false)
+            }
+        }
+        Some(DesktopAction::Hotkey { keys }) => {
+            let cleaned: Vec<String> = keys
+                .iter()
+                .map(|k| sanitize_ghost_inline_text(k))
+                .filter(|k| !k.is_empty())
+                .collect();
+            let visible: Vec<String> = cleaned.iter().take(MAX_RENDERED_KEYCAPS).cloned().collect();
+            let overflow = cleaned
+                .len()
+                .saturating_sub(visible.len())
+                .saturating_add(preview.meta.truncated_hotkey_count.unwrap_or(0));
+            if visible.is_empty() {
+                (
+                    "HOTKEY",
+                    Vec::new(),
+                    0,
+                    Some(sanitize_ghost_inline_text(&preview.label)),
+                    false,
+                )
+            } else {
+                ("HOTKEY", visible, overflow, None, false)
+            }
+        }
+        Some(DesktopAction::ClipboardSet { text }) => {
+            let formatted = format_ghost_preview_text(text, truncated_chars);
+            let empty = formatted.is_empty();
+            (
+                "CLIPBOARD",
+                Vec::new(),
+                0,
+                (!empty).then_some(formatted),
+                empty,
+            )
+        }
+        Some(DesktopAction::Wait { ms }) => {
+            ("WAIT", Vec::new(), 0, Some(format!("{ms} ms")), false)
+        }
+        _ => (
+            "ACTION",
+            Vec::new(),
+            0,
+            Some(format_ghost_preview_text(&preview.label, None)),
+            false,
+        ),
+    };
+
+    let card_max_w = (stage_w - 24.0).clamp(220.0, 520.0);
+    let mut card = div()
+        .max_w(px(card_max_w))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(theme::RADIUS_MD))
+        .bg(badge_bg)
+        .border_1()
+        .border_color(badge_border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if is_blocked {
+                                    theme::rose_bg()
+                                } else {
+                                    theme::amber_bg()
+                                })
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(badge_fg)
+                                .child(kind_tag),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child(format!("GHOST PREVIEW · {source_tag}")),
+                        ),
+                )
+                .when(submits, |hdr| {
+                    hdr.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(theme::RADIUS_XS))
+                            .bg(theme::amber_bg())
+                            .border_1()
+                            .border_color(theme::amber_border())
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(10.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::amber_200())
+                            .child("⏎ SUBMIT"),
+                    )
+                }),
+        );
+
+    if !keycaps.is_empty() {
+        let mut row = div().flex().flex_wrap().items_center().gap(px(4.));
+        for (ix, key) in keycaps.iter().enumerate() {
+            if ix > 0 {
+                row = row.child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(theme::TEXT_2XS))
+                        .text_color(theme::text_muted())
+                        .child("+"),
+                );
+            }
+            row = row.child(
+                div()
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(theme::TEXT_XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::text_white())
+                    .child(key.clone()),
+            );
+        }
+        if extra_keys > 0 {
+            row = row.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(theme::bg_pill())
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(theme::TEXT_2XS))
+                    .text_color(theme::text_muted())
+                    .child(format!("+{extra_keys}")),
+            );
+        }
+        card = card.child(row);
+    }
+
+    if let Some(txt) = text_preview {
+        card = card.child(
+            div()
+                .w_full()
+                .max_h(px(72.))
+                .overflow_hidden()
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_input())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::text_primary())
+                .child(txt),
+        );
+    } else if is_empty_text {
+        card = card.child(
+            div()
+                .font_family(theme::MONO_FONT)
+                .text_size(px(theme::TEXT_2XS))
+                .text_color(theme::text_muted())
+                .child("(empty text)"),
+        );
+    }
+
+    if let Some(ref msg) = preview.guardrail_violation {
+        let safe_msg = sanitize_ghost_inline_text(msg);
+        if !safe_msg.is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .font_family(theme::MONO_FONT)
+                    .text_size(px(10.))
+                    .text_color(theme::rose_300())
+                    .child(format!("⊘ {safe_msg}")),
+            );
+        }
+    }
+
+    Some(
+        card.id("vp-ghost-card")
+            .occlude()
+            .cursor_default()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .into_any_element(),
+    )
+}
+
 /// Formats the live auto-reconnect countdown string for the Viewport HUD card.
 pub fn format_reconnect_countdown(next_retry_at_ms: i64, now_ms: i64, is_connecting: bool) -> String {
     if is_connecting {
@@ -283,6 +1296,16 @@ pub fn render_viewport(
         .mcp_activities
         .iter()
         .find(|m| m.status == McpActivityStatus::AwaitingApproval);
+    let ghost_preview = resolve_ghost_action_preview(
+        awaiting_agent,
+        pending_mcp,
+        &wb.active_host_guardrails,
+        remote_w,
+        remote_h,
+    );
+    let ghost_guardrail_blocked = ghost_preview
+        .as_ref()
+        .is_some_and(|p| p.guardrail_violation.is_some());
 
     let draw_mode = wb.viewport_draw.as_ref();
     let is_drawing = draw_mode.is_some();
@@ -293,6 +1316,8 @@ pub fn render_viewport(
         } else {
             theme::sky_400()
         }
+    } else if ghost_guardrail_blocked {
+        theme::rose_400()
     } else if awaiting_agent.is_some() || pending_mcp.is_some() {
         theme::amber_400()
     } else if running_agent.is_some() {
@@ -1087,8 +2112,20 @@ pub fn render_viewport(
         }
     }
 
-    // AI Cursor Reticle & Drag Path Overlay
-    if let Some(ref cur) = wb.agent_cursor {
+    // Authoritative spatial Ghost Action Preview overlay (Co-Pilot or MCP Gate AwaitingApproval)
+    if let Some(ref preview) = ghost_preview
+        && let Some(spatial_el) =
+            render_ghost_spatial_overlay(preview, remote_w, remote_h, tf.draw_w, tf.draw_h)
+    {
+        frame_box = frame_box.child(spatial_el);
+    }
+
+    // AI Cursor Reticle & Drag Path Overlay (suppressed while Ghost Action Preview is active and
+    // ignoring legacy `"preview"` events as defense-in-depth against Reject/Deny cursor flashes)
+    if ghost_preview.is_none()
+        && let Some(ref cur) = wb.agent_cursor
+        && cur.action != "preview"
+    {
         let cx_px = cur.x as f32 * tf.scale_x;
         let cy_px = cur.y as f32 * tf.scale_y;
         let drag_from = cur
@@ -1199,7 +2236,7 @@ pub fn render_viewport(
     // - `Fill`: direct full-size container
     // - `Fit`: centered stage
     let desktop_content = if wb.is_side_by_side_active(info) {
-        render_side_by_side_stage(wb, info, stage_w, stage_h, window, cx)
+        render_side_by_side_stage(wb, info, ghost_preview.as_ref(), stage_w, stage_h, window, cx)
     } else {
         match wb.scale_mode {
             ScaleMode::Native => {
@@ -1769,6 +2806,30 @@ pub fn render_viewport(
         .when(
             awaiting_agent.is_some() || pending_mcp.is_some() || running_agent.is_some(),
             |stage| {
+                let non_spatial_ghost = ghost_preview
+                    .as_ref()
+                    .and_then(|p| render_ghost_non_spatial_card(p, stage_w));
+                let banner_bg = if ghost_guardrail_blocked {
+                    rgba(0x1f0b0ef2).into()
+                } else {
+                    theme::amber_bg_dark()
+                };
+                let banner_border = if ghost_guardrail_blocked {
+                    theme::rose_border()
+                } else {
+                    theme::amber_border()
+                };
+                let banner_accent = if ghost_guardrail_blocked {
+                    theme::rose_300()
+                } else {
+                    theme::amber_300()
+                };
+                let banner_icon_col = if ghost_guardrail_blocked {
+                    theme::rose_400()
+                } else {
+                    theme::amber_400()
+                };
+
                 let banner = if let Some(run) = awaiting_agent {
                     let pending_step_id = run.pending_approval_step_id.clone().unwrap_or_default();
                     let pending_step_id_rej = pending_step_id.clone();
@@ -1783,9 +2844,9 @@ pub fn render_viewport(
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(theme::RADIUS_MD))
-                        .bg(theme::amber_bg_dark())
+                        .bg(banner_bg)
                         .border_1()
-                        .border_color(theme::amber_border())
+                        .border_color(banner_border)
                         .shadow_lg()
                         .flex()
                         .items_center()
@@ -1793,7 +2854,7 @@ pub fn render_viewport(
                         .child(
                             Icon::new(IconName::TriangleAlert)
                                 .size(px(15.))
-                                .text_color(theme::amber_400())
+                                .text_color(banner_icon_col)
                                 .flex_none(),
                         )
                         .child(
@@ -1804,11 +2865,32 @@ pub fn render_viewport(
                                 .flex_col()
                                 .child(
                                     div()
-                                        .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_2XS))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::amber_300())
-                                        .child("CO-PILOT APPROVAL REQUIRED"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(banner_accent)
+                                                .child("CO-PILOT APPROVAL REQUIRED"),
+                                        )
+                                        .when(ghost_guardrail_blocked, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(4.))
+                                                    .py(px(0.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::rose_bg())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::rose_200())
+                                                    .child("⊘ GUARDRAIL"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1867,9 +2949,9 @@ pub fn render_viewport(
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(theme::RADIUS_MD))
-                        .bg(theme::amber_bg_dark())
+                        .bg(banner_bg)
                         .border_1()
-                        .border_color(theme::amber_border())
+                        .border_color(banner_border)
                         .shadow_lg()
                         .flex()
                         .items_center()
@@ -1882,11 +2964,32 @@ pub fn render_viewport(
                                 .flex_col()
                                 .child(
                                     div()
-                                        .font_family(theme::MONO_FONT)
-                                        .text_size(px(theme::TEXT_2XS))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::amber_300())
-                                        .child("EXTERNAL MCP ACTION PENDING"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(banner_accent)
+                                                .child("EXTERNAL MCP ACTION PENDING"),
+                                        )
+                                        .when(ghost_guardrail_blocked, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(4.))
+                                                    .py(px(0.5))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::rose_bg())
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(10.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::rose_200())
+                                                    .child("⊘ GUARDRAIL"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1984,27 +3087,36 @@ pub fn render_viewport(
                         .into_any_element()
                 };
 
+                let banner_box = div()
+                    .id("vp-action-banner-card")
+                    .occlude()
+                    .cursor_default()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.update_remote_cursor_local_pos(None, cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(banner);
+
                 stage.child(
                     div()
                         .id("vp-action-banner")
                         .absolute()
                         .bottom(px(12.))
                         .right(px(12.))
-                        .occlude()
-                        .cursor_default()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.update_remote_cursor_local_pos(None, cx);
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .child(banner),
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(8.))
+                        .children(non_spatial_ghost)
+                        .child(banner_box),
                 )
             },
         )
@@ -2717,6 +3829,7 @@ pub fn render_viewport(
 fn render_side_by_side_stage(
     wb: &VersyxDeskWorkbench,
     info: &SessionInfo,
+    ghost_preview: Option<&GhostActionPreview>,
     stage_w: f32,
     stage_h: f32,
     _window: &mut Window,
@@ -2937,6 +4050,14 @@ fn render_side_by_side_stage(
                     )
                     .when_some(frame_entity, |box_div, fv| {
                         box_div.child(div().absolute().inset_0().child(fv))
+                    })
+                    .when(is_primary, |box_div| {
+                        box_div.when_some(
+                            ghost_preview.and_then(|preview| {
+                                render_ghost_spatial_overlay(preview, rw, rh, draw_w, draw_h)
+                            }),
+                            |b, spatial| b.child(spatial),
+                        )
                     })
                     .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
                         let Some(cb) = cb_move.get() else {
@@ -3681,5 +4802,259 @@ mod tests {
         // 200% DPI, tiny 16x16 cursor -> min_scale clamps cleanly to max_scale (0.5) without panic
         let stiny = compute_remote_cursor_scale(640.0, 360.0, 3840, 2160, 16, 16, 2.0);
         assert!((stiny - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_resolve_ghost_action_preview_priority_clamping_and_guardrails() {
+        use versyxdesk_core::types::{
+            AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus, AutonomyMode,
+            DesktopAction, HostGuardrails, MAX_ACTION_PREVIEW_TEXT_CHARS, McpActivityRecord,
+            McpActivityStatus, MouseButton as CoreMouseButton, NewlineMode, ProtectedZone,
+            ProviderId, TypeMethod,
+        };
+
+        let guardrails = HostGuardrails {
+            blocked_hotkeys: vec!["win+l".into(), "enter".into()],
+            protected_zones: vec![ProtectedZone {
+                name: "power_btn".into(),
+                x: 0,
+                y: 900,
+                width: 120,
+                height: 180,
+            }],
+        };
+
+        // 1. Out-of-bounds negative click (-20, 950) clamps to (0, 950) -> hits edge protected zone!
+        let (oob_act, oob_meta) = DesktopAction::Click {
+            x: -20,
+            y: 950,
+            button: Some(CoreMouseButton::Left),
+        }
+        .prepare_for_preview();
+        let mcp_rec = McpActivityRecord {
+            id: "mcp-1".into(),
+            tool: "desktop_click".into(),
+            label: "Click (-20, 950)".into(),
+            args_summary: "{}".into(),
+            status: McpActivityStatus::AwaitingApproval,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            duration_ms: None,
+            error: None,
+            action: Some(oob_act),
+            action_meta: Some(oob_meta),
+        };
+        let preview_mcp =
+            resolve_ghost_action_preview(None, Some(&mcp_rec), &guardrails, 1920, 1080)
+                .expect("mcp preview");
+        assert_eq!(preview_mcp.source, GhostActionSource::ExternalMcp);
+        assert_eq!(
+            preview_mcp.action,
+            Some(DesktopAction::Click {
+                x: 0,
+                y: 950,
+                button: Some(CoreMouseButton::Left),
+            })
+        );
+        assert!(preview_mcp
+            .guardrail_violation
+            .as_deref()
+            .is_some_and(|m| m.contains("power_btn")));
+
+        // 2. External MCP TypeText > 240 chars with trailing '\n' past char 240:
+        //    - NO double-truncation (omitted count stays exact: 10_000)
+        //    - `will_submit` stays true AND blocked `enter` guardrail still triggers!
+        let huge_text = format!("{}\n", "x".repeat(MAX_ACTION_PREVIEW_TEXT_CHARS + 9999));
+        let (prep_act, prep_meta) = DesktopAction::TypeText {
+            text: huge_text,
+            submit: Some(false),
+            newline_mode: Some(NewlineMode::Enter),
+            method: Some(TypeMethod::Keys),
+            restore_clipboard: None,
+        }
+        .prepare_for_preview();
+        let mcp_long = McpActivityRecord {
+            id: "mcp-long".into(),
+            tool: "desktop_type".into(),
+            label: "Type long".into(),
+            args_summary: "{}".into(),
+            status: McpActivityStatus::AwaitingApproval,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            duration_ms: None,
+            error: None,
+            action: Some(prep_act),
+            action_meta: Some(prep_meta),
+        };
+        let preview_long =
+            resolve_ghost_action_preview(None, Some(&mcp_long), &guardrails, 1920, 1080)
+                .expect("long mcp preview");
+        assert!(preview_long.meta.will_submit);
+        assert!(preview_long.meta.has_newline);
+        assert_eq!(preview_long.meta.truncated_text_chars, Some(10_000));
+        assert!(
+            preview_long
+                .guardrail_violation
+                .as_deref()
+                .is_some_and(|m| m.contains("enter")),
+            "newline past char 240 must still trigger enter guardrail"
+        );
+        if let Some(DesktopAction::TypeText { ref text, .. }) = preview_long.action {
+            let formatted =
+                format_ghost_preview_text(text, preview_long.meta.truncated_text_chars);
+            assert!(formatted.ends_with("… (+10000 chars)"));
+        } else {
+            panic!("expected TypeText");
+        }
+
+        // 3. Co-Pilot pending takes priority over MCP pending and detects Hotkey submit & guardrail
+        let make_run = |action: DesktopAction| AgentRunState {
+            run_id: "run-1".into(),
+            session_id: "sess-1".into(),
+            goal: "Run".into(),
+            provider: ProviderId::Anthropic,
+            model: "claude".into(),
+            autonomy_mode: AutonomyMode::Confirm,
+            max_steps: 5,
+            status: AgentRunStatus::AwaitingApproval,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            ended_at: None,
+            final_summary: None,
+            error: None,
+            pending_approval_step_id: Some("step-1".into()),
+            steps: vec![AgentStepRecord {
+                id: "step-1".into(),
+                step_number: 1,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                status: AgentStepStatus::AwaitingApproval,
+                thought: Some("Act".into()),
+                assistant_text: None,
+                action: Some(action),
+                action_summary: Some("Action".into()),
+                screenshot_data_url: None,
+                duration_ms: None,
+                error: None,
+            }],
+        };
+
+        let win_l_run = make_run(DesktopAction::Hotkey {
+            keys: vec!["win".into(), "l".into()],
+        });
+        let preview_agent = resolve_ghost_action_preview(
+            Some(&win_l_run),
+            Some(&mcp_rec),
+            &guardrails,
+            1920,
+            1080,
+        )
+        .expect("agent preview");
+        assert_eq!(preview_agent.source, GhostActionSource::CoPilot);
+        assert!(!preview_agent.meta.will_submit);
+        assert!(preview_agent
+            .guardrail_violation
+            .as_deref()
+            .is_some_and(|m| m.contains("win+l")));
+
+        // Ctrl+Enter submits, Shift+Enter does NOT submit, padded Return submits
+        let ctrl_enter_run = make_run(DesktopAction::Hotkey {
+            keys: vec!["Ctrl".into(), "Enter".into()],
+        });
+        assert!(
+            resolve_ghost_action_preview(Some(&ctrl_enter_run), None, &guardrails, 1920, 1080)
+                .unwrap()
+                .meta
+                .will_submit
+        );
+        let shift_enter_run = make_run(DesktopAction::Hotkey {
+            keys: vec!["Shift".into(), "Enter".into()],
+        });
+        assert!(
+            !resolve_ghost_action_preview(Some(&shift_enter_run), None, &guardrails, 1920, 1080)
+                .unwrap()
+                .meta
+                .will_submit
+        );
+        let padded_return_run = make_run(DesktopAction::PressKey {
+            key: "  Return ".into(),
+        });
+        assert!(
+            resolve_ghost_action_preview(Some(&padded_return_run), None, &guardrails, 1920, 1080)
+                .unwrap()
+                .meta
+                .will_submit
+        );
+
+        // Co-Pilot long TypeText with '\n' past char 240 preserves guardrail + will_submit
+        let long_agent_run = make_run(DesktopAction::TypeText {
+            text: format!("{}\n", "z".repeat(MAX_ACTION_PREVIEW_TEXT_CHARS + 50)),
+            submit: Some(false),
+            newline_mode: Some(NewlineMode::Enter),
+            method: Some(TypeMethod::Keys),
+            restore_clipboard: None,
+        });
+        let long_agent_preview =
+            resolve_ghost_action_preview(Some(&long_agent_run), None, &guardrails, 1920, 1080)
+                .unwrap();
+        assert!(long_agent_preview.meta.will_submit);
+        assert_eq!(long_agent_preview.meta.truncated_text_chars, Some(51));
+        assert!(long_agent_preview
+            .guardrail_violation
+            .as_deref()
+            .is_some_and(|m| m.contains("enter")));
+
+        // Action-less MCP fallback (e.g. `desktop_files` write) resolves cleanly as non-spatial
+        let mcp_file_rec = McpActivityRecord {
+            id: "mcp-file".into(),
+            tool: "desktop_files".into(),
+            label: "Write notes.txt".into(),
+            args_summary: "{}".into(),
+            status: McpActivityStatus::AwaitingApproval,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            duration_ms: None,
+            error: None,
+            action: None,
+            action_meta: None,
+        };
+        let file_preview =
+            resolve_ghost_action_preview(None, Some(&mcp_file_rec), &guardrails, 1920, 1080)
+                .expect("fallback preview");
+        assert!(!is_spatial_ghost_action(file_preview.action.as_ref()));
+        assert_eq!(file_preview.label, "desktop_files — Write notes.txt");
+
+        // Neither pending -> None
+        assert!(resolve_ghost_action_preview(None, None, &guardrails, 1920, 1080).is_none());
+    }
+
+    #[test]
+    fn test_ghost_scroll_min_bidi_sanitization_and_spatial_classification() {
+        use versyxdesk_core::types::DesktopAction;
+
+        // `i32::MIN` scroll delta must never overflow/panic
+        assert_eq!(
+            format_ghost_scroll_tag(i32::MIN),
+            "SCROLL ↑ (2147483648)"
+        );
+        assert_eq!(format_ghost_scroll_tag(120), "SCROLL ↓ (120)");
+
+        // Bidi RLO override & ASCII control chars stripped; CRLF/LF/tab surfaced cleanly
+        let spoofed = "safe\u{202E}txe\u{0007}\r\nline2\tcol";
+        assert_eq!(
+            format_ghost_preview_text(spoofed, Some(12)),
+            "safetxe↵line2⇥col… (+12 chars)"
+        );
+        assert_eq!(
+            sanitize_ghost_inline_text("  Ctrl\u{202E}\u{0007}  "),
+            "Ctrl"
+        );
+
+        // Spatial vs non-spatial split
+        assert!(is_spatial_ghost_action(Some(&DesktopAction::Drag {
+            from_x: 10,
+            from_y: 10,
+            to_x: 10,
+            to_y: 10,
+        })));
+        assert!(!is_spatial_ghost_action(Some(&DesktopAction::Hotkey {
+            keys: vec![],
+        })));
+        assert!(!is_spatial_ghost_action(None));
     }
 }

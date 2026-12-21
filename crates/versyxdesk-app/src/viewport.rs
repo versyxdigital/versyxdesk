@@ -447,8 +447,10 @@ pub fn format_ghost_scroll_tag(delta_y: i32) -> String {
     let mag = delta_y.unsigned_abs();
     if delta_y < 0 {
         format!("SCROLL ↑ ({mag})")
-    } else {
+    } else if delta_y > 0 {
         format!("SCROLL ↓ ({mag})")
+    } else {
+        "SCROLL (0)".to_string()
     }
 }
 
@@ -680,7 +682,9 @@ fn render_ghost_spatial_overlay(
             let ry = *y as f32;
             let (is_double, scroll_dir) = match preview.action.as_ref() {
                 Some(DesktopAction::DoubleClick { .. }) => (true, None),
-                Some(DesktopAction::Scroll { delta_y, .. }) => (false, Some(*delta_y < 0)),
+                Some(DesktopAction::Scroll { delta_y, .. }) if *delta_y != 0 => {
+                    (false, Some(*delta_y < 0))
+                }
                 _ => (false, None),
             };
             let action_tag = match preview.action.as_ref() {
@@ -2900,6 +2904,7 @@ pub fn render_viewport(
                                 )
                                 .child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .text_size(px(theme::TEXT_SM))
                                         .text_color(theme::text_primary())
@@ -2999,6 +3004,7 @@ pub fn render_viewport(
                                 )
                                 .child(
                                     div()
+                                        .w_full()
                                         .truncate()
                                         .text_size(px(theme::TEXT_SM))
                                         .text_color(theme::text_primary())
@@ -5039,6 +5045,7 @@ mod tests {
             "SCROLL ↑ (2147483648)"
         );
         assert_eq!(format_ghost_scroll_tag(120), "SCROLL ↓ (120)");
+        assert_eq!(format_ghost_scroll_tag(0), "SCROLL (0)");
 
         // Bidi RLO override & ASCII control chars stripped; CRLF/LF/tab surfaced cleanly
         let spoofed = "safe\u{202E}txe\u{0007}\r\nline2\tcol";

@@ -11503,7 +11503,12 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
             .is_err()
     );
 
-    // Loading a hand-edited config with bogus builtin-*, duplicate IDs, and secret defaults sanitizes cleanly
+    // Loading a hand-edited config with bogus builtin-*, duplicate IDs, secret defaults,
+    // oversized prompts, over-limit sequences, and orphaned hostIds sanitizes cleanly
+    let oversized_prompt = "P".repeat(versyxdesk_core::playbooks::MAX_PLAYBOOK_PROMPT_BYTES + 64);
+    let nine_steps: Vec<serde_json::Value> = (0..9)
+        .map(|_| serde_json::json!({ "action": "wait", "args": { "ms": 10 } }))
+        .collect();
     let raw_corrupt_pbs = serde_json::json!({
         "hosts": [{ "id": "sandbox-win11", "name": "Sandbox", "protocol": "sandbox", "hostname": "sandbox.local", "port": 3389 }],
         "playbooks": [
@@ -11524,6 +11529,25 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
                 "name": "Duplicate ID",
                 "params": [],
                 "kind": { "type": "prompt", "prompt": "dup" }
+            },
+            {
+                "id": "pb-oversized-prompt",
+                "name": "Too Large",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": oversized_prompt }
+            },
+            {
+                "id": "pb-orphan-host",
+                "name": "Orphaned Host",
+                "hostId": "deleted-host-999",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": "hello" }
+            },
+            {
+                "id": "pb-too-many-steps",
+                "name": "Too Many Steps",
+                "params": [],
+                "kind": { "type": "action_sequence", "steps": nine_steps }
             }
         ]
     });
@@ -11544,6 +11568,9 @@ fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
         1,
         "duplicate playbook IDs must be deduplicated"
     );
+    assert!(hydrated.get_playbook("pb-oversized-prompt").is_none());
+    assert!(hydrated.get_playbook("pb-orphan-host").is_none());
+    assert!(hydrated.get_playbook("pb-too-many-steps").is_none());
     let valid_pb = hydrated.get_playbook("pb-valid-1").expect("valid pb kept");
     assert_eq!(valid_pb.params[0].default_value, None);
 

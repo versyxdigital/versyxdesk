@@ -14,6 +14,8 @@ pub const MAX_PLAYBOOK_STEPS: usize = 8;
 pub const MAX_PLAYBOOK_AGENT_STEPS: u32 = 50;
 pub const MAX_PLAYBOOK_TAGS: usize = 12;
 pub const MAX_JSON_INTERPOLATION_DEPTH: usize = 16;
+pub const MAX_RENDERED_PROMPT_BYTES: usize = 64 * 1024;
+pub const MAX_RENDERED_SEQUENCE_BYTES: usize = 128 * 1024;
 
 pub const BUILTIN_PLAYBOOK_PREFIX: &str = "builtin-";
 
@@ -183,29 +185,43 @@ pub fn extract_sequence_placeholders(steps: &[ActionSequenceStepInput]) -> Vec<S
     out
 }
 
-/// Single-pass `{{param}}` substitution. Substituted values are written verbatim and NEVER
+fn push_bounded(out: &mut String, s: &str, remaining_budget: &mut usize) -> Result<(), String> {
+    if s.len() > *remaining_budget {
+        return Err("Rendered playbook output exceeds maximum allowed size.".into());
+    }
+    *remaining_budget -= s.len();
+    out.push_str(s);
+    Ok(())
+}
+
+/// Single-pass `{{param}}` substitution with a strict output byte budget to prevent
+/// template-amplification memory spikes. Substituted values are written verbatim and NEVER
 /// re-scanned for `{{...}}` placeholders, eliminating recursive expansion / template injection.
 /// Resynchronizes on stray or nested `{{` so `{{{{foo}}}}` expands the inner `{{foo}}` cleanly.
-pub fn interpolate_template(template: &str, values: &HashMap<String, String>) -> String {
-    let mut out = String::with_capacity(template.len());
+pub fn interpolate_template_bounded(
+    template: &str,
+    values: &HashMap<String, String>,
+    remaining_budget: &mut usize,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(template.len().min(*remaining_budget));
     let mut rest = template;
     while let Some(open_idx) = rest.find("{{") {
-        out.push_str(&rest[..open_idx]);
+        push_bounded(&mut out, &rest[..open_idx], remaining_budget)?;
         let after_open = &rest[open_idx + 2..];
         if after_open.starts_with('{') {
-            out.push('{');
+            push_bounded(&mut out, "{", remaining_budget)?;
             rest = &rest[open_idx + 1..];
             continue;
         }
         let Some(close_idx) = after_open.find("}}") else {
-            out.push_str("{{");
+            push_bounded(&mut out, "{{", remaining_budget)?;
             rest = after_open;
             break;
         };
         let inner = &after_open[..close_idx];
         if let Some(nested_open) = inner.find("{{") {
-            out.push_str("{{");
-            out.push_str(&inner[..nested_open]);
+            push_bounded(&mut out, "{{", remaining_budget)?;
+            push_bounded(&mut out, &inner[..nested_open], remaining_budget)?;
             rest = &after_open[nested_open..];
             continue;
         }
@@ -213,17 +229,23 @@ pub fn interpolate_template(template: &str, values: &HashMap<String, String>) ->
         if is_valid_param_name(raw_token)
             && let Some(replacement) = values.get(raw_token)
         {
-            out.push_str(replacement);
+            push_bounded(&mut out, replacement, remaining_budget)?;
         } else {
             // Leave unrecognized or undeclared `{{...}}` literally intact.
-            out.push_str("{{");
-            out.push_str(inner);
-            out.push_str("}}");
+            push_bounded(&mut out, "{{", remaining_budget)?;
+            push_bounded(&mut out, inner, remaining_budget)?;
+            push_bounded(&mut out, "}}", remaining_budget)?;
         }
         rest = &after_open[close_idx + 2..];
     }
-    out.push_str(rest);
-    out
+    push_bounded(&mut out, rest, remaining_budget)?;
+    Ok(out)
+}
+
+/// Convenience unbounded single-pass `{{param}}` interpolation wrapper.
+pub fn interpolate_template(template: &str, values: &HashMap<String, String>) -> String {
+    let mut budget = usize::MAX;
+    interpolate_template_bounded(template, values, &mut budget).unwrap_or_default()
 }
 
 fn check_json_depth(val: &Value, depth: usize) -> Result<(), String> {
@@ -250,23 +272,36 @@ fn interpolate_json_value(
     val: &Value,
     values: &HashMap<String, String>,
     depth: usize,
+    remaining_budget: &mut usize,
 ) -> Result<Value, String> {
     if depth > MAX_JSON_INTERPOLATION_DEPTH {
         return Err("Action sequence step arguments exceed maximum JSON nesting depth.".into());
     }
     match val {
-        Value::String(s) => Ok(Value::String(interpolate_template(s, values))),
+        Value::String(s) => Ok(Value::String(interpolate_template_bounded(
+            s,
+            values,
+            remaining_budget,
+        )?)),
         Value::Array(arr) => {
             let mut next = Vec::with_capacity(arr.len());
             for item in arr {
-                next.push(interpolate_json_value(item, values, depth + 1)?);
+                next.push(interpolate_json_value(
+                    item,
+                    values,
+                    depth + 1,
+                    remaining_budget,
+                )?);
             }
             Ok(Value::Array(next))
         }
         Value::Object(map) => {
             let mut next = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                next.insert(k.clone(), interpolate_json_value(v, values, depth + 1)?);
+                next.insert(
+                    k.clone(),
+                    interpolate_json_value(v, values, depth + 1, remaining_budget)?,
+                );
             }
             Ok(Value::Object(next))
         }
@@ -283,6 +318,25 @@ pub fn sanitize_playbook_for_storage(pb: &mut Playbook) {
         }
     }
     pb.builtin = false;
+}
+
+/// Validates and normalizes a playbook loaded from disk against the same structural, size, step,
+/// nesting-depth, and secret-hygiene bounds enforced at save time.
+pub fn sanitize_and_validate_loaded_playbook(mut pb: Playbook) -> Result<Playbook, String> {
+    sanitize_playbook_for_storage(&mut pb);
+    let id = pb.id;
+    let created_at = pb.created_at;
+    let updated_at = pb.updated_at;
+    let input = UpsertPlaybookInput {
+        id: Some(id.clone()),
+        name: pb.name,
+        description: pb.description,
+        host_id: pb.host_id,
+        tags: pb.tags,
+        params: pb.params,
+        kind: pb.kind,
+    };
+    validate_and_normalize_playbook(input, id, created_at, updated_at)
 }
 
 /// Validates and normalizes an incoming playbook create/update payload.
@@ -577,8 +631,12 @@ pub fn render_playbook_for_execution(
             autonomy_mode,
             max_steps,
         } => {
-            let rendered_prompt = interpolate_template(prompt, &values);
-            let safe_summary = interpolate_template(prompt, &masked_values);
+            let mut prompt_budget = MAX_RENDERED_PROMPT_BYTES;
+            let rendered_prompt =
+                interpolate_template_bounded(prompt, &values, &mut prompt_budget)?;
+            let mut summary_budget = MAX_RENDERED_PROMPT_BYTES;
+            let safe_summary =
+                interpolate_template_bounded(prompt, &masked_values, &mut summary_budget)?;
             Ok(RenderedPlaybook::Prompt {
                 prompt: rendered_prompt,
                 autonomy_mode: *autonomy_mode,
@@ -591,13 +649,17 @@ pub fn render_playbook_for_execution(
             pause_before_submit,
             settle_ms,
         } => {
+            let mut seq_budget = MAX_RENDERED_SEQUENCE_BYTES;
             let mut rendered_steps = Vec::with_capacity(steps.len());
             for step in steps {
                 let args = match &step.args {
                     Some(map) => {
                         let mut m = HashMap::with_capacity(map.len());
                         for (k, v) in map {
-                            m.insert(k.clone(), interpolate_json_value(v, &values, 0)?);
+                            m.insert(
+                                k.clone(),
+                                interpolate_json_value(v, &values, 0, &mut seq_budget)?,
+                            );
                         }
                         Some(m)
                     }
@@ -607,7 +669,10 @@ pub fn render_playbook_for_execution(
                     Some(map) => {
                         let mut m = HashMap::with_capacity(map.len());
                         for (k, v) in map {
-                            m.insert(k.clone(), interpolate_json_value(v, &values, 0)?);
+                            m.insert(
+                                k.clone(),
+                                interpolate_json_value(v, &values, 0, &mut seq_budget)?,
+                            );
                         }
                         Some(m)
                     }
@@ -615,7 +680,10 @@ pub fn render_playbook_for_execution(
                 };
                 let mut extra = HashMap::with_capacity(step.extra.len());
                 for (k, v) in &step.extra {
-                    extra.insert(k.clone(), interpolate_json_value(v, &values, 0)?);
+                    extra.insert(
+                        k.clone(),
+                        interpolate_json_value(v, &values, 0, &mut seq_budget)?,
+                    );
                 }
                 rendered_steps.push(ActionSequenceStepInput {
                     action: step.action.clone(),
@@ -1064,5 +1132,92 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn template_expansion_enforces_rendered_output_caps() {
+        let param_val = "A".repeat(MAX_PLAYBOOK_PARAM_VALUE_BYTES);
+        let mut supplied = HashMap::new();
+        supplied.insert("x".into(), param_val);
+
+        // 1. Prompt amplification (`{{x}}` repeated 20 times * 4 KiB = 80 KiB > 64 KiB cap) rejected
+        let prompt_pb = validate_and_normalize_playbook(
+            UpsertPlaybookInput {
+                id: None,
+                name: "Amplified Prompt".into(),
+                description: None,
+                host_id: None,
+                tags: vec![],
+                params: vec![PlaybookParam {
+                    name: "x".into(),
+                    label: None,
+                    description: None,
+                    default_value: None,
+                    required: true,
+                    secret: false,
+                }],
+                kind: PlaybookKind::Prompt {
+                    prompt: "{{x}}".repeat(20),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            },
+            "pb-amp-prompt".into(),
+            String::new(),
+            String::new(),
+        )
+        .expect("template itself fits within 16 KiB save cap");
+        let err = render_playbook_for_execution(&prompt_pb, &supplied)
+            .expect_err("expanded 80 KiB prompt must exceed 64 KiB cap");
+        assert!(err.contains("exceeds maximum allowed size"));
+        assert!(render_playbook_as_mcp_prompt(&prompt_pb, &supplied).is_err());
+
+        // 2. ActionSequence amplification across multiple steps (> 128 KiB cumulative cap) rejected
+        let mut step_args = HashMap::new();
+        step_args.insert("text".into(), json!("{{x}}".repeat(12))); // 48 KiB per step
+        let seq_pb = validate_and_normalize_playbook(
+            UpsertPlaybookInput {
+                id: None,
+                name: "Amplified Seq".into(),
+                description: None,
+                host_id: None,
+                tags: vec![],
+                params: vec![PlaybookParam {
+                    name: "x".into(),
+                    label: None,
+                    description: None,
+                    default_value: None,
+                    required: true,
+                    secret: false,
+                }],
+                kind: PlaybookKind::ActionSequence {
+                    steps: (0..3)
+                        .map(|_| ActionSequenceStepInput {
+                            action: "type_text".into(),
+                            tool: None,
+                            args: Some(step_args.clone()),
+                            arguments: None,
+                            delay_after_ms: None,
+                            extra: HashMap::new(),
+                        })
+                        .collect(), // 3 * 48 KiB = 144 KiB > 128 KiB cap
+                    pause_before_submit: true,
+                    settle_ms: None,
+                },
+            },
+            "pb-amp-seq".into(),
+            String::new(),
+            String::new(),
+        )
+        .expect("sequence itself fits within 32 KiB save cap");
+        let seq_err = render_playbook_for_execution(&seq_pb, &supplied)
+            .expect_err("expanded 144 KiB sequence must exceed 128 KiB cap");
+        assert!(seq_err.contains("exceeds maximum allowed size"));
+
+        // 3. Within-budget expansion succeeds cleanly
+        let mut small = HashMap::new();
+        small.insert("x".into(), "ok".into());
+        assert!(render_playbook_for_execution(&prompt_pb, &small).is_ok());
+        assert!(render_playbook_for_execution(&seq_pb, &small).is_ok());
     }
 }

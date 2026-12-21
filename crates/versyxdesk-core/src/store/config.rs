@@ -1,7 +1,7 @@
 use crate::desktop::guardrails::{default_host_guardrails, normalize_hotkey_signature};
 use crate::playbooks::{
     MAX_PLAYBOOKS, UpsertPlaybookInput, builtin_playbooks, is_builtin_playbook_id,
-    is_valid_playbook_id, sanitize_playbook_for_storage, validate_and_normalize_playbook,
+    is_valid_playbook_id, sanitize_and_validate_loaded_playbook, validate_and_normalize_playbook,
 };
 use crate::types::{
     AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, HarnessMode,
@@ -790,18 +790,33 @@ pub enum PlaybookStoreError {
     Invalid(String),
 }
 
-fn sanitize_loaded_playbooks(raw: Vec<Playbook>) -> Vec<Playbook> {
+fn sanitize_loaded_playbooks(raw: Vec<Playbook>, hosts: &[HostConfig]) -> Vec<Playbook> {
+    let valid_host_ids: std::collections::HashSet<&str> =
+        hosts.iter().map(|h| h.id.as_str()).collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for mut pb in raw {
-        if !is_valid_playbook_id(&pb.id) || is_builtin_playbook_id(&pb.id) {
+    for pb in raw {
+        let pb_id = pb.id.clone();
+        if !seen.insert(pb_id.clone()) {
             continue;
         }
-        if !seen.insert(pb.id.clone()) {
+        let validated = match sanitize_and_validate_loaded_playbook(pb) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!("Skipping invalid playbook \"{pb_id}\" loaded from config.json: {err}");
+                continue;
+            }
+        };
+        if let Some(ref hid) = validated.host_id
+            && !valid_host_ids.contains(hid.as_str())
+        {
+            tracing::warn!(
+                "Skipping orphaned playbook \"{}\" scoped to unknown host \"{hid}\" in config.json",
+                validated.id
+            );
             continue;
         }
-        sanitize_playbook_for_storage(&mut pb);
-        out.push(pb);
+        out.push(validated);
         if out.len() >= MAX_PLAYBOOKS {
             break;
         }
@@ -910,7 +925,7 @@ impl ConfigStore {
         }
         parsed.providers.ollama.base_url =
             normalize_ollama_base_url(Some(&parsed.providers.ollama.base_url));
-        parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks);
+        parsed.playbooks = sanitize_loaded_playbooks(parsed.playbooks, &parsed.hosts);
         parsed
     }
 
@@ -972,7 +987,7 @@ impl ConfigStore {
                     hydrated.push(pb);
                 }
             }
-            defaults.playbooks = sanitize_loaded_playbooks(hydrated);
+            defaults.playbooks = sanitize_loaded_playbooks(hydrated, &defaults.hosts);
         }
         defaults
     }

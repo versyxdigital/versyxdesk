@@ -6396,7 +6396,6 @@ impl VersyxDeskWorkbench {
         if let Some(ref scoped_hid) = pb.host_id
             && let Some(ref sess) = self.active_session
             && scoped_hid != &sess.host.id
-            && matches!(pb.kind, PlaybookKind::ActionSequence { .. })
         {
             let target_name = self
                 .hosts
@@ -6492,7 +6491,6 @@ impl VersyxDeskWorkbench {
 
         if let Some(ref scoped_hid) = pb.host_id
             && scoped_hid != &session.host.id
-            && matches!(pb.kind, PlaybookKind::ActionSequence { .. })
         {
             let target_name = self
                 .hosts

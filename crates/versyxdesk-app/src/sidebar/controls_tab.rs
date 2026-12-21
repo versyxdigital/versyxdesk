@@ -2562,6 +2562,7 @@ mod tests {
             remote_update_supported: false,
             remote_update_allowed: false,
             host_install_mode: None,
+            cursor_shape_supported: false,
             remote_update: None,
             reconnect: None,
         };
@@ -2876,6 +2877,7 @@ mod tests {
             remote_update_supported: true,
             remote_update_allowed: true,
             host_install_mode: Some(HostInstallMode::Service),
+            cursor_shape_supported: true,
             remote_update: None,
             reconnect: None,
         };

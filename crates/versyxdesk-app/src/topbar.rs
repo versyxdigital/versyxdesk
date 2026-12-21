@@ -3532,7 +3532,97 @@ pub fn render_topbar_popovers(
                                         .child("Move App Right →"),
                                 ),
                         ),
-                ),
+                )
+                .when(is_native_sess, |col| {
+                    let cursor_sync_on = wb.remote_cursor_sync;
+                    let cursor_supported = active_info
+                        .map(|i| i.cursor_shape_supported)
+                        .unwrap_or(false);
+                    let is_connected_now = active_info.map(|i| i.connected).unwrap_or(false);
+                    let status_text = if !cursor_sync_on {
+                        "Off"
+                    } else if is_connected_now && !cursor_supported {
+                        "Host < v0.1.14"
+                    } else {
+                        "On"
+                    };
+                    col.child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child("Remote Cursor Sync"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child(if is_connected_now && !cursor_supported {
+                                                "Requires VersyxDesk-Host v0.1.14+"
+                                            } else {
+                                                "Match remote pointer shapes locally"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("disp-cursor-sync")
+                                    .flex_none()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(if cursor_sync_on && (!is_connected_now || cursor_supported) {
+                                        theme::signal_live_bg()
+                                    } else {
+                                        theme::bg_pill()
+                                    })
+                                    .border_1()
+                                    .border_color(
+                                        if cursor_sync_on && (!is_connected_now || cursor_supported)
+                                        {
+                                            theme::signal_live_border()
+                                        } else {
+                                            theme::border_subtle()
+                                        },
+                                    )
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(
+                                        if cursor_sync_on && (!is_connected_now || cursor_supported)
+                                        {
+                                            theme::signal_live_text()
+                                        } else {
+                                            theme::text_muted()
+                                        },
+                                    )
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_pill_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_remote_cursor_sync(cx);
+                                    }))
+                                    .child(status_text),
+                            ),
+                    )
+                }),
         );
     }
 
@@ -3923,6 +4013,7 @@ mod tests {
             remote_update_supported: false,
             remote_update_allowed: false,
             host_install_mode: None,
+            cursor_shape_supported: false,
             remote_update: None,
             reconnect: None,
         }

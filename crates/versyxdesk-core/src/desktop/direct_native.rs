@@ -1,9 +1,10 @@
 use crate::desktop::native_proto::{
     ClientAuthPayload, FrameDecodeScratch, HostInstallMode, HostTelemetryPayload,
-    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES,
-    MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeClipboardImage, NativeMessage, apply_frame_update_to_rgba_with_scratch,
-    build_client_tls_config, cert_sha256_bytes, compute_client_auth_hmac,
+    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
+    MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, NATIVE_DEFAULT_PORT,
+    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeMessage,
+    RemoteCursorShape, apply_frame_update_to_rgba_with_scratch, build_client_tls_config,
+    cert_sha256_bytes, compute_client_auth_hmac, decode_cursor_shape_update,
     read_native_message_or_eof_with_size, read_native_message_with_limit, verify_server_auth_hmac,
     write_clipboard_image_set, write_native_message,
 };
@@ -91,6 +92,45 @@ impl AudioSinkSlot {
     }
 }
 
+/// Lock-minimal, connection-scoped sink delivering decoded `RemoteCursorShape` updates directly
+/// into `DesktopSession::cursor_tx` via `send_replace` (bypassing the 4-slot video event queue).
+#[derive(Clone)]
+pub struct CursorSinkSlot {
+    tx: watch::Sender<Option<Arc<RemoteCursorShape>>>,
+    conn_gate: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl CursorSinkSlot {
+    pub fn new(tx: watch::Sender<Option<Arc<RemoteCursorShape>>>) -> Self {
+        Self {
+            tx,
+            conn_gate: None,
+        }
+    }
+
+    pub fn scoped(&self, active_conn_id: Arc<AtomicU64>, expected_conn_id: u64) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            conn_gate: Some((active_conn_id, expected_conn_id)),
+        }
+    }
+
+    pub fn publish(&self, shape: Option<Arc<RemoteCursorShape>>) {
+        let gate = self.conn_gate.as_ref();
+        // Serialize the connection-ID check under `watch::Sender`'s internal lock so a closing
+        // reader task can never overwrite a fresh reconnect/dispose `send_replace(None)`!
+        self.tx.send_if_modified(|slot| {
+            if let Some((active, expected)) = gate
+                && active.load(Ordering::Acquire) != *expected
+            {
+                return false;
+            }
+            *slot = shape;
+            true
+        });
+    }
+}
+
 fn normalize_host_version(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .trim()
@@ -131,6 +171,7 @@ pub enum DirectNativeEvent {
         remote_update_supported: bool,
         remote_update_allowed: bool,
         host_install_mode: Option<HostInstallMode>,
+        cursor_shape_supported: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorsChanged {
@@ -331,13 +372,22 @@ pub fn connect_direct_native(
     host: HostConfig,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     // No audio sink is attached on this convenience entrypoint, so keep remote audio off (0% host overhead).
-    connect_direct_native_with_audio(host, false, None)
+    connect_direct_native_with_sinks(host, false, None, None)
 }
 
 pub fn connect_direct_native_with_audio(
     host: HostConfig,
     initial_audio_enabled: bool,
     audio_sink: Option<AudioSinkSlot>,
+) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
+    connect_direct_native_with_sinks(host, initial_audio_enabled, audio_sink, None)
+}
+
+pub fn connect_direct_native_with_sinks(
+    host: HostConfig,
+    initial_audio_enabled: bool,
+    audio_sink: Option<AudioSinkSlot>,
+    cursor_sink: Option<CursorSinkSlot>,
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -355,6 +405,7 @@ pub fn connect_direct_native_with_audio(
             host,
             initial_audio_enabled,
             audio_sink,
+            cursor_sink,
             ev_tx.clone(),
             out_rx,
             shutdown_rx,
@@ -394,6 +445,7 @@ async fn run_direct_native_loop(
     host: HostConfig,
     initial_audio_enabled: bool,
     audio_sink: Option<AudioSinkSlot>,
+    cursor_sink: Option<CursorSinkSlot>,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -505,6 +557,7 @@ async fn run_direct_native_loop(
             telemetry_capable: true,
             ui_automation_capable: true,
             remote_update_capable: true,
+            cursor_shape_capable: true,
         }),
     )
     .await?;
@@ -554,6 +607,7 @@ async fn run_direct_native_loop(
     let host_remote_update_supported = auth.remote_update_supported;
     let host_remote_update_allowed = auth.remote_update_supported && auth.remote_update_allowed;
     let host_install_mode = normalize_host_install_mode(auth.host_install_mode.as_deref());
+    let host_cursor_shape_supported = auth.cursor_shape_supported;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
 
@@ -616,6 +670,7 @@ async fn run_direct_native_loop(
             remote_update_supported: host_remote_update_supported,
             remote_update_allowed: host_remote_update_allowed,
             host_install_mode,
+            cursor_shape_supported: host_cursor_shape_supported,
         })
         .await;
 
@@ -883,6 +938,18 @@ async fn run_direct_native_loop(
                         let _ = reader_ev_tx
                             .send(DirectNativeEvent::HostUpdateStatus(status.sanitized()))
                             .await;
+                    }
+                }
+                NativeMessage::CursorShapeUpdate(cursor_update) => {
+                    if host_cursor_shape_supported
+                        && let Some(ref sink) = cursor_sink
+                    {
+                        match decode_cursor_shape_update(&cursor_update) {
+                            Ok(shape) => sink.publish(Some(Arc::new(shape))),
+                            Err(err) => {
+                                tracing::debug!("Ignored invalid remote cursor shape packet: {err}");
+                            }
+                        }
                     }
                 }
                 NativeMessage::Pong(echo_us) => {

@@ -1,10 +1,11 @@
 use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
 use crate::desktop::direct_native::{
-    AudioSinkSlot, DirectNativeEvent, DirectNativeHandle, connect_direct_native_with_audio,
+    AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle,
+    connect_direct_native_with_sinks,
 };
 use crate::desktop::native_proto::{
     HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
-    NativeAudioFrame, NativeClipboardImage,
+    NativeAudioFrame, NativeClipboardImage, RemoteCursorShape,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
@@ -415,6 +416,8 @@ pub struct DesktopSession {
     browser_attached_count: AtomicUsize,
     event_tx: broadcast::Sender<SessionStreamEvent>,
     frame_tx: watch::Sender<Arc<RgbaFrame>>,
+    cursor_tx: watch::Sender<Option<Arc<RemoteCursorShape>>>,
+    cursor_sink: CursorSinkSlot,
     audio_sink: AudioSinkSlot,
     audio_streaming: AtomicBool,
     timeline_slot: Mutex<Option<PendingTimelineJob>>,
@@ -481,6 +484,7 @@ struct SessionMutableState {
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
+    pub cursor_shape_supported: bool,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub fps_window_start: Instant,
     pub fps_window_frames: u32,
@@ -529,6 +533,8 @@ impl DesktopSession {
             })
         };
         let (frame_tx, _) = watch::channel(initial_frame);
+        let (cursor_tx, _) = watch::channel::<Option<Arc<RemoteCursorShape>>>(None);
+        let cursor_sink = CursorSinkSlot::new(cursor_tx.clone());
 
         let dvr_cache = Arc::new(DvrSessionCache::new(id.clone()));
         let session = Arc::new(Self {
@@ -563,6 +569,7 @@ impl DesktopSession {
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
+                cursor_shape_supported: false,
                 remote_update: None,
                 fps_window_start: Instant::now(),
                 fps_window_frames: 0,
@@ -587,6 +594,8 @@ impl DesktopSession {
             browser_attached_count: AtomicUsize::new(0),
             event_tx,
             frame_tx,
+            cursor_tx,
+            cursor_sink,
             audio_sink: AudioSinkSlot::new(),
             audio_streaming: AtomicBool::new(false),
             timeline_slot: Mutex::new(None),
@@ -624,6 +633,14 @@ impl DesktopSession {
 
     pub fn subscribe_frames(&self) -> watch::Receiver<Arc<RgbaFrame>> {
         self.frame_tx.subscribe()
+    }
+
+    pub fn subscribe_cursor(&self) -> watch::Receiver<Option<Arc<RemoteCursorShape>>> {
+        self.cursor_tx.subscribe()
+    }
+
+    pub fn latest_cursor_shape(&self) -> Option<Arc<RemoteCursorShape>> {
+        self.cursor_tx.borrow().clone()
     }
 
     /// Wait-free read of the latest rendered RGBA frame (never stalls GPUI behind `framebuffer.lock()`!).
@@ -667,6 +684,7 @@ impl DesktopSession {
             remote_update_supported: st.remote_update_supported,
             remote_update_allowed: st.remote_update_allowed,
             host_install_mode: st.host_install_mode,
+            cursor_shape_supported: st.cursor_shape_supported,
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
             created_at: self.created_at.clone(),
@@ -760,6 +778,7 @@ impl DesktopSession {
         let Some((cancel_conn_id, info)) = cancel_transition else {
             return;
         };
+        self.cursor_tx.send_replace(None);
         self.reconnect_notify.notify_waiters();
         let prev = {
             let mut th = self.transport_handle.lock().unwrap();
@@ -850,6 +869,8 @@ impl DesktopSession {
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
+            st.cursor_shape_supported = false;
+            self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
                     .remote_update
@@ -904,7 +925,15 @@ impl DesktopSession {
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
+                st.cursor_shape_supported = false;
                 st.last_frame_at = None;
+                // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
+                // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
+                self.active_conn_id.fetch_add(1, Ordering::SeqCst);
+                self.cursor_tx.send_replace(None);
+                if let Ok(mut btx) = self.browser_stream_tx.lock() {
+                    *btx = None;
+                }
 
                 let non_recoverable = st
                     .last_error
@@ -952,10 +981,6 @@ impl DesktopSession {
         }) else {
             return;
         };
-
-        if self.active_conn_id.load(Ordering::SeqCst) == conn_id {
-            *self.browser_stream_tx.lock().unwrap() = None;
-        }
 
         self.broadcast_event(SessionStreamEvent::SessionUpdate { session: info });
 
@@ -1512,8 +1537,13 @@ impl DesktopSession {
             let prev = th.take();
             let initial_audio = self.audio_streaming.load(Ordering::SeqCst);
             let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
-            let (handle, ev_rx) =
-                connect_direct_native_with_audio(latest_host, initial_audio, Some(scoped_sink));
+            let scoped_cursor = self.cursor_sink.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) = connect_direct_native_with_sinks(
+                latest_host,
+                initial_audio,
+                Some(scoped_sink),
+                Some(scoped_cursor),
+            );
             *th = Some((conn_id, TransportHandle::Native(handle)));
             (ev_rx, prev)
         };
@@ -1546,6 +1576,7 @@ impl DesktopSession {
                         remote_update_supported,
                         remote_update_allowed,
                         host_install_mode,
+                        cursor_shape_supported,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1583,6 +1614,7 @@ impl DesktopSession {
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
                                 st.host_install_mode = host_install_mode;
+                                st.cursor_shape_supported = cursor_shape_supported;
                                 st.remote_update = None;
                                 st.connected = true;
                                 st.connecting = false;
@@ -4427,6 +4459,7 @@ impl DesktopSession {
         let mut released_dvr_files: Vec<Arc<CachedFrameFile>> = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             self.active_conn_id.fetch_add(1, Ordering::SeqCst);
+            self.cursor_tx.send_replace(None);
             st.connected = false;
             st.connecting = false;
             st.audio_supported = false;
@@ -4438,6 +4471,7 @@ impl DesktopSession {
             st.clipboard_image_meta = None;
             st.telemetry_supported = false;
             st.telemetry = None;
+            st.cursor_shape_supported = false;
             st.last_frame_at = None;
             st.reconnect = None;
             st.reconnect_attempt = 0;

@@ -46,10 +46,11 @@ use versyxdesk_core::desktop::native_proto::{
     FileTransferAckPayload, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
     HostUpdateStatusPayload, MAX_PREAUTH_PACKET_BYTES, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
     NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
-    NativeMessage, ServerHelloPayload, build_server_tls_config, cert_sha256_bytes,
-    compute_server_auth_hmac, encode_dirty_tile_from_rgba, load_or_generate_host_cert,
-    read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
-    verify_client_auth_hmac, write_native_message,
+    NativeMessage, ServerHelloPayload, StandardCursorKind, build_server_tls_config,
+    build_standard_cursor_update, cert_sha256_bytes, compute_server_auth_hmac,
+    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message_or_eof,
+    read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
+    write_native_message,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -3094,6 +3095,16 @@ struct NegotiatedClientAudio {
     status_rx: Option<watch::Receiver<AudioStatusPayload>>,
 }
 
+/// Negotiates native remote cursor shape streaming (`0x1C CursorShapeUpdate`) from `ClientAuth`.
+/// Legacy clients (`v0.1.13` and older) omit `cursorShapeCapable` (defaults to `false`) so the
+/// host never emits unknown tag `0x1C` on legacy connections.
+fn negotiate_client_cursor_shape(
+    client_auth: &ClientAuthPayload,
+    host_cursor_shape_supported: bool,
+) -> bool {
+    client_auth.cursor_shape_capable && host_cursor_shape_supported
+}
+
 /// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
 /// backward compatibility with legacy `<= v0.1.6` clients (`audio_capable == false`):
 /// - Legacy clients NEVER subscribe to `audio_tx` / `audio_status_tx` and NEVER wake WASAPI.
@@ -3205,6 +3216,7 @@ async fn handle_client(
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
+                cursor_shape_supported: false,
             }),
         )
         .await;
@@ -3248,6 +3260,7 @@ async fn handle_client(
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
+                cursor_shape_supported: false,
             }),
         )
         .await;
@@ -3285,6 +3298,7 @@ async fn handle_client(
                     remote_update_supported: false,
                     remote_update_allowed: false,
                     host_install_mode: None,
+                    cursor_shape_supported: false,
                 }),
             )
             .await;
@@ -3309,6 +3323,7 @@ async fn handle_client(
     let host_telemetry_supported =
         cfg!(target_os = "windows") && shared.allow_telemetry.load(Ordering::Acquire);
     let host_ui_automation_supported = cfg!(target_os = "windows");
+    let host_cursor_shape_supported = cfg!(target_os = "windows");
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -3342,6 +3357,7 @@ async fn handle_client(
             remote_update_allowed: shared.remote_update_eligible
                 && shared.allow_remote_update.load(Ordering::Acquire),
             host_install_mode: shared.host_install_mode().map(String::from),
+            cursor_shape_supported: host_cursor_shape_supported,
         }),
     )
     .await?;
@@ -3350,6 +3366,8 @@ async fn handle_client(
         client_auth.ui_automation_capable && host_ui_automation_supported;
     let client_remote_update_capable =
         client_auth.remote_update_capable && shared.remote_update_eligible;
+    let client_cursor_shape_capable =
+        negotiate_client_cursor_shape(&client_auth, host_cursor_shape_supported);
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
 
@@ -3495,6 +3513,7 @@ async fn handle_client(
             cap_keyframe,
             target_fps,
             quality,
+            client_cursor_shape_capable,
         );
     });
 
@@ -3869,6 +3888,7 @@ fn run_capture_thread(
     keyframe_flag: Arc<AtomicBool>,
     fps: u32,
     quality: u8,
+    cursor_shape_capable: bool,
 ) {
     let target_fps = fps.clamp(5, 120);
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
@@ -3921,6 +3941,17 @@ fn run_capture_thread(
         if shared.pause_screen.load(Ordering::Relaxed) {
             if !user_paused_notice_sent {
                 user_paused_notice_sent = true;
+                if cursor_shape_capable {
+                    capturer.invalidate_cursor_cache();
+                    if ctrl_tx
+                        .blocking_send(NativeMessage::CursorShapeUpdate(
+                            build_standard_cursor_update(true, StandardCursorKind::Arrow),
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 frame_seq = frame_seq.wrapping_add(1);
                 if let Some(placeholder) = render_paused_desktop_frame(
                     frame_seq,
@@ -3998,27 +4029,47 @@ fn run_capture_thread(
         let force_kf = keyframe_flag.swap(false, Ordering::SeqCst);
         let next_seq = frame_seq.wrapping_add(1);
 
-        match capturer.capture_frame(next_seq, frame_timeout_ms, quality, force_kf) {
-            Ok(Some((payload, _is_keyframe))) => {
-                consecutive_secure_reinits = 0;
-                if paused_notice_sent {
-                    tracing::info!(
-                        "Desktop capture resumed ({} {}×{})",
-                        capturer.backend_name(),
-                        current_mon.info.width,
-                        current_mon.info.height
-                    );
-                    paused_notice_sent = false;
+        match capturer.capture_frame(
+            next_seq,
+            frame_timeout_ms,
+            quality,
+            force_kf,
+            cursor_shape_capable,
+        ) {
+            Ok(out) => {
+                if let Some(cursor_upd) = out.cursor
+                    && cursor_shape_capable
+                {
+                    match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Never stall capture on a momentarily full control queue; invalidate
+                            // cache so the next tick retries cleanly.
+                            capturer.invalidate_cursor_cache();
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
                 }
-                frame_seq = next_seq;
-                // Natural DXGI backpressure via tight capacity-2 `frame_tx`: if the network is
-                // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
-                // waits — zero dropped deltas and zero congestion keyframe storms!
-                if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
-                    break;
+                if let Some((payload, _is_keyframe)) = out.frame {
+                    consecutive_secure_reinits = 0;
+                    if paused_notice_sent {
+                        tracing::info!(
+                            "Desktop capture resumed ({} {}×{})",
+                            capturer.backend_name(),
+                            current_mon.info.width,
+                            current_mon.info.height
+                        );
+                        paused_notice_sent = false;
+                    }
+                    frame_seq = next_seq;
+                    // Natural DXGI backpressure via tight capacity-2 `frame_tx`: if the network is
+                    // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
+                    // waits — zero dropped deltas and zero congestion keyframe storms!
+                    if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
+                        break;
+                    }
                 }
             }
-            Ok(None) => {}
             Err(CaptureError::FallbackToGdi(reason)) => {
                 tracing::warn!("{reason}");
                 dxgi_disabled_for_format = true;
@@ -4064,6 +4115,17 @@ fn run_capture_thread(
                     tracing::warn!(
                         "Desktop capture paused ({reason}) — lock screen, UAC prompt, or inactive desktop. Waiting to resume..."
                     );
+                    if cursor_shape_capable {
+                        capturer.invalidate_cursor_cache();
+                        if ctrl_tx
+                            .blocking_send(NativeMessage::CursorShapeUpdate(
+                                build_standard_cursor_update(true, StandardCursorKind::Arrow),
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     frame_seq = frame_seq.wrapping_add(1);
                     if let Some(placeholder) = render_paused_desktop_frame(
                         frame_seq,
@@ -4470,6 +4532,41 @@ mod tests {
         assert!(!disabled.allow_audio);
         assert!(!disabled.allow_telemetry);
         assert!(!disabled.allow_ui_automation);
+    }
+
+    #[test]
+    fn legacy_v0113_client_never_enables_cursor_shape_sync() {
+        use super::negotiate_client_cursor_shape;
+        use versyxdesk_core::desktop::native_proto::ClientAuthPayload;
+
+        // Legacy v0.1.13 ClientAuth JSON omits cursorShapeCapable (must default to false).
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "VersyxDesk-0.1.13",
+            "preferredQuality": 82,
+            "audioCapable": true,
+            "enableAudio": false,
+            "clipboardImageCapable": true,
+            "telemetryCapable": true,
+            "uiAutomationCapable": true,
+            "remoteUpdateCapable": true
+        }))
+        .expect("legacy v0.1.13 ClientAuth deserializes");
+        assert!(!legacy_auth.cursor_shape_capable);
+        assert!(!negotiate_client_cursor_shape(&legacy_auth, true));
+
+        let modern_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "VersyxDesk-0.1.14",
+            "preferredQuality": 82,
+            "cursorShapeCapable": true
+        }))
+        .expect("modern v0.1.14 ClientAuth deserializes");
+        assert!(modern_auth.cursor_shape_capable);
+        assert!(negotiate_client_cursor_shape(&modern_auth, true));
+        assert!(!negotiate_client_cursor_shape(&modern_auth, false));
     }
 
     #[test]

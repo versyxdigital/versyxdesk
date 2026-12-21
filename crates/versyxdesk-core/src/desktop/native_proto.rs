@@ -36,6 +36,17 @@ pub const MAX_NATIVE_HOST_UPDATE_STATUS_BYTES: usize = 4 * 1024;
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
 /// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
 pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
+/// Maximum width or height (pixels) of a single `0x1C CursorShapeUpdate` RGBA bitmap.
+pub const MAX_NATIVE_CURSOR_DIM: u16 = 128;
+/// Maximum decoded RGBA8888 byte length for a cursor shape bitmap (`128 × 128 × 4 = 64 KiB`).
+pub const MAX_NATIVE_CURSOR_RGBA_BYTES: usize =
+    (MAX_NATIVE_CURSOR_DIM as usize) * (MAX_NATIVE_CURSOR_DIM as usize) * 4;
+/// Maximum wire payload bytes permitted in a single `0x1C CursorShapeUpdate` packet.
+pub const MAX_NATIVE_CURSOR_PACKET_BYTES: usize = 128 * 1024;
+/// DXGI pointer shape type constants (`DXGI_OUTDUPL_POINTER_SHAPE_TYPE`) usable on all platforms.
+pub const DXGI_POINTER_SHAPE_MONOCHROME: u32 = 1;
+pub const DXGI_POINTER_SHAPE_COLOR: u32 = 2;
+pub const DXGI_POINTER_SHAPE_MASKED_COLOR: u32 = 4;
 pub const MAX_NATIVE_FB_WIDTH: u32 = 7680;
 pub const MAX_NATIVE_FB_HEIGHT: u32 = 4320;
 pub const MAX_NATIVE_MOVES_PER_FRAME: usize = 256;
@@ -63,6 +74,7 @@ const TAG_HOST_TELEMETRY: u8 = 0x18;
 const TAG_DISCONNECT_NOTICE: u8 = 0x19;
 const TAG_UI_TREE_RESPONSE: u8 = 0x1A;
 const TAG_HOST_UPDATE_STATUS: u8 = 0x1B;
+const TAG_CURSOR_SHAPE_UPDATE: u8 = 0x1C;
 const TAG_MOUSE_EVENT: u8 = 0x20;
 const TAG_KEY_EVENT: u8 = 0x21;
 const TAG_CLIPBOARD_SET: u8 = 0x22;
@@ -106,6 +118,506 @@ impl AudioCodec {
             1 => Some(Self::Opus),
             _ => None,
         }
+    }
+}
+
+/// Well-known Windows system cursor shapes classified on the host for zero-bitmap fast-path sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum StandardCursorKind {
+    Custom = 0,
+    Arrow = 1,
+    IBeam = 2,
+    PointingHand = 3,
+    Crosshair = 4,
+    ResizeWe = 5,
+    ResizeNs = 6,
+    ResizeNwse = 7,
+    ResizeNesw = 8,
+    ResizeAll = 9,
+    NotAllowed = 10,
+    Wait = 11,
+    AppStarting = 12,
+    Help = 13,
+    UpArrow = 14,
+    Hidden = 15,
+}
+
+impl StandardCursorKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Custom),
+            1 => Some(Self::Arrow),
+            2 => Some(Self::IBeam),
+            3 => Some(Self::PointingHand),
+            4 => Some(Self::Crosshair),
+            5 => Some(Self::ResizeWe),
+            6 => Some(Self::ResizeNs),
+            7 => Some(Self::ResizeNwse),
+            8 => Some(Self::ResizeNesw),
+            9 => Some(Self::ResizeAll),
+            10 => Some(Self::NotAllowed),
+            11 => Some(Self::Wait),
+            12 => Some(Self::AppStarting),
+            13 => Some(Self::Help),
+            14 => Some(Self::UpArrow),
+            15 => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    /// True for the 7 standard cursors that GPUI natively maps to Windows OS hardware cursors
+    /// (`IDC_ARROW`, `IDC_IBEAM`, `IDC_HAND`, `IDC_CROSS`, `IDC_SIZEWE`, `IDC_SIZENS`, `IDC_NO`).
+    /// When the host classifies one of these, it skips transmitting any pixel bitmap (~19 B wire packet).
+    pub fn has_native_os_mapping(self) -> bool {
+        matches!(
+            self,
+            Self::Arrow
+                | Self::IBeam
+                | Self::PointingHand
+                | Self::Crosshair
+                | Self::ResizeWe
+                | Self::ResizeNs
+                | Self::NotAllowed
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CursorBitmapEncoding {
+    None = 0,
+    Lz4Rgba = 1,
+}
+
+impl CursorBitmapEncoding {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Lz4Rgba),
+            _ => None,
+        }
+    }
+}
+
+/// Wire payload (`0x1C`) carrying a remote cursor visibility/shape update from host to client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCursorShapeUpdate {
+    pub shape_id: u64,
+    pub visible: bool,
+    pub standard: StandardCursorKind,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub encoding: CursorBitmapEncoding,
+    pub payload: Vec<u8>,
+}
+
+/// Decoded, validated remote cursor state ready for GPUI viewport rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCursorShape {
+    pub shape_id: u64,
+    pub visible: bool,
+    pub standard: StandardCursorKind,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    /// Decoded RGBA8888 pixels (`width * height * 4`), or `None` for hidden / native OS cursors.
+    pub rgba: Option<Arc<Vec<u8>>>,
+}
+
+/// Computes a deterministic 64-bit deduplication hash for a cursor shape state.
+pub fn compute_cursor_shape_hash(
+    visible: bool,
+    standard: StandardCursorKind,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: Option<&[u8]>,
+) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"VDXP-CURSOR-V1");
+    hasher.update([u8::from(visible), standard as u8]);
+    hasher.update(width.to_be_bytes());
+    hasher.update(height.to_be_bytes());
+    hasher.update(hotspot_x.to_be_bytes());
+    hasher.update(hotspot_y.to_be_bytes());
+    if let Some(pixels) = rgba {
+        hasher.update((pixels.len() as u32).to_be_bytes());
+        hasher.update(pixels);
+    }
+    let digest = hasher.finalize();
+    u64::from_be_bytes(digest[0..8].try_into().unwrap())
+}
+
+/// Builds a compact zero-bitmap `0x1C` update for a hidden or native-OS-mapped standard cursor.
+pub fn build_standard_cursor_update(
+    visible: bool,
+    standard: StandardCursorKind,
+) -> NativeCursorShapeUpdate {
+    let effective_std = if visible {
+        standard
+    } else {
+        StandardCursorKind::Hidden
+    };
+    let shape_id = compute_cursor_shape_hash(visible, effective_std, 0, 0, 0, 0, None);
+    NativeCursorShapeUpdate {
+        shape_id,
+        visible,
+        standard: effective_std,
+        width: 0,
+        height: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        encoding: CursorBitmapEncoding::None,
+        payload: Vec::new(),
+    }
+}
+
+/// Validates and LZ4-compresses an RGBA8888 cursor bitmap (`<= 128×128`) into a `0x1C` wire packet.
+pub fn encode_cursor_shape_rgba(
+    standard: StandardCursorKind,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: &[u8],
+) -> Result<NativeCursorShapeUpdate, String> {
+    if width == 0 || height == 0 || width > MAX_NATIVE_CURSOR_DIM || height > MAX_NATIVE_CURSOR_DIM {
+        return Err(format!(
+            "Cursor dimensions {width}x{height} out of valid bounds (1..={MAX_NATIVE_CURSOR_DIM})"
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Cursor bitmap size overflow".to_string())?;
+    if rgba.len() != expected || expected > MAX_NATIVE_CURSOR_RGBA_BYTES {
+        return Err(format!(
+            "Cursor RGBA length {} does not match expected {expected}",
+            rgba.len()
+        ));
+    }
+    let hx = hotspot_x.min(width.saturating_sub(1));
+    let hy = hotspot_y.min(height.saturating_sub(1));
+    let compressed = lz4_flex::compress_prepend_size(rgba);
+    if compressed.len() > MAX_NATIVE_CURSOR_PACKET_BYTES.saturating_sub(19) {
+        return Err(format!(
+            "Compressed cursor payload ({} bytes) exceeds limit",
+            compressed.len()
+        ));
+    }
+    let shape_id = compute_cursor_shape_hash(true, standard, width, height, hx, hy, Some(rgba));
+    Ok(NativeCursorShapeUpdate {
+        shape_id,
+        visible: true,
+        standard,
+        width,
+        height,
+        hotspot_x: hx,
+        hotspot_y: hy,
+        encoding: CursorBitmapEncoding::Lz4Rgba,
+        payload: compressed,
+    })
+}
+
+/// Validates and decodes a `0x1C CursorShapeUpdate` into a client-ready `RemoteCursorShape`.
+/// Enforces exact decompressed size matching BEFORE allocating to block LZ4 zip-bomb DoS.
+pub fn decode_cursor_shape_update(
+    update: &NativeCursorShapeUpdate,
+) -> Result<RemoteCursorShape, String> {
+    if !update.visible {
+        if update.encoding != CursorBitmapEncoding::None || !update.payload.is_empty() {
+            return Err("Hidden cursor update must not carry bitmap payload".into());
+        }
+        return Ok(RemoteCursorShape {
+            shape_id: update.shape_id,
+            visible: false,
+            standard: StandardCursorKind::Hidden,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: None,
+        });
+    }
+    match update.encoding {
+        CursorBitmapEncoding::None => {
+            if !update.payload.is_empty() {
+                return Err("Cursor update with encoding=None must have empty payload".into());
+            }
+            Ok(RemoteCursorShape {
+                shape_id: update.shape_id,
+                visible: true,
+                standard: update.standard,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: None,
+            })
+        }
+        CursorBitmapEncoding::Lz4Rgba => {
+            if update.width == 0
+                || update.height == 0
+                || update.width > MAX_NATIVE_CURSOR_DIM
+                || update.height > MAX_NATIVE_CURSOR_DIM
+            {
+                return Err(format!(
+                    "Invalid cursor bitmap dimensions {}x{}",
+                    update.width, update.height
+                ));
+            }
+            if update.hotspot_x >= update.width || update.hotspot_y >= update.height {
+                return Err(format!(
+                    "Cursor hotspot ({},{}) outside {}x{}",
+                    update.hotspot_x, update.hotspot_y, update.width, update.height
+                ));
+            }
+            let expected = (update.width as usize)
+                .checked_mul(update.height as usize)
+                .and_then(|p| p.checked_mul(4))
+                .ok_or_else(|| "Cursor bitmap size overflow".to_string())?;
+            if expected > MAX_NATIVE_CURSOR_RGBA_BYTES {
+                return Err("Cursor bitmap exceeds max decoded cap".into());
+            }
+            if update.payload.len() < 4
+                || update.payload.len() > MAX_NATIVE_CURSOR_PACKET_BYTES.saturating_sub(19)
+            {
+                return Err(format!(
+                    "Invalid cursor LZ4 payload length: {}",
+                    update.payload.len()
+                ));
+            }
+            let declared = u32::from_le_bytes(update.payload[0..4].try_into().unwrap()) as usize;
+            if declared != expected {
+                return Err(format!(
+                    "Cursor LZ4 declared size {declared} != expected {expected}"
+                ));
+            }
+            let mut rgba = vec![0u8; expected];
+            let written = lz4_flex::block::decompress_into(&update.payload[4..], &mut rgba)
+                .map_err(|e| format!("Cursor LZ4 decode failed: {e}"))?;
+            if written != expected {
+                return Err(format!(
+                    "Cursor LZ4 wrote {written} bytes != expected {expected}"
+                ));
+            }
+            Ok(RemoteCursorShape {
+                shape_id: update.shape_id,
+                visible: true,
+                standard: update.standard,
+                width: update.width,
+                height: update.height,
+                hotspot_x: update.hotspot_x,
+                hotspot_y: update.hotspot_y,
+                rgba: Some(Arc::new(rgba)),
+            })
+        }
+    }
+}
+
+/// Downscales an RGBA8888 cursor bitmap proportionally if either axis exceeds `MAX_NATIVE_CURSOR_DIM`
+/// (`128px`), scaling the hotspot proportionally and clamping strictly within `(0..w, 0..h)`.
+pub fn clamp_cursor_rgba_dimensions(
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    rgba: Vec<u8>,
+) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let max_dim = u32::from(MAX_NATIVE_CURSOR_DIM);
+    if width <= max_dim && height <= max_dim {
+        let w = width as u16;
+        let h = height as u16;
+        let hx = (hotspot_x.min(width.saturating_sub(1))) as u16;
+        let hy = (hotspot_y.min(height.saturating_sub(1))) as u16;
+        return Some((w, h, hx, hy, rgba));
+    }
+    let scale = (max_dim as f64 / width.max(height) as f64).min(1.0);
+    let dst_w = ((width as f64 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((height as f64 * scale).round() as u32).clamp(1, max_dim);
+    let src_img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let resized = image::imageops::resize(
+        &src_img,
+        dst_w,
+        dst_h,
+        image::imageops::FilterType::Triangle,
+    );
+    let hx = ((hotspot_x as f64 * (dst_w as f64 / width as f64)).round() as u32)
+        .min(dst_w.saturating_sub(1)) as u16;
+    let hy = ((hotspot_y as f64 * (dst_h as f64 / height as f64)).round() as u32)
+        .min(dst_h.saturating_sub(1)) as u16;
+    Some((dst_w as u16, dst_h as u16, hx, hy, resized.into_raw()))
+}
+
+/// Adds a crisp 1px dark contrast halo `(12, 12, 12, 210)` on transparent neighbors of XOR-invert
+/// pixels so hairline monochrome / masked-color XOR cursors stay readable on both dark & white UIs.
+pub fn apply_xor_contrast_halo(rgba: &mut [u8], xor_mask: &[bool], w: usize, h: usize) {
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            if rgba[off + 3] != 0 {
+                continue;
+            }
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut touches_xor = false;
+            'nbr: for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if xor_mask[ny * w + nx] {
+                        touches_xor = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if touches_xor {
+                rgba[off..off + 4].copy_from_slice(&[12, 12, 12, 210]);
+            }
+        }
+    }
+}
+
+/// Decodes a Windows DXGI `IDXGIOutputDuplication::GetFramePointerShape` buffer
+/// (`MONOCHROME = 1`, `COLOR = 2`, `MASKED_COLOR = 4`) into a bounded (`<= 128×128`) RGBA8888 bitmap.
+pub fn decode_dxgi_pointer_shape_to_rgba(
+    shape_type: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    data: &[u8],
+    hotspot_x: u32,
+    hotspot_y: u32,
+) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+    if width == 0 || height == 0 || pitch == 0 || width > 1024 || height > 2048 {
+        return None;
+    }
+    match shape_type {
+        DXGI_POINTER_SHAPE_MONOCHROME => {
+            // DXGI Monochrome encodes AND mask in top half (height/2) and XOR mask in bottom half.
+            if height < 2 || !height.is_multiple_of(2) {
+                return None;
+            }
+            let actual_h = height / 2;
+            let min_pitch = width.div_ceil(8);
+            if pitch < min_pitch {
+                return None;
+            }
+            let total_needed = (pitch as usize).checked_mul(height as usize)?;
+            if data.len() < total_needed {
+                return None;
+            }
+            let w_usize = width as usize;
+            let h_usize = actual_h as usize;
+            let mut rgba = vec![0u8; w_usize.checked_mul(h_usize)?.checked_mul(4)?];
+            let mut xor_mask = vec![false; w_usize.checked_mul(h_usize)?];
+
+            for y in 0..h_usize {
+                let and_row = y * (pitch as usize);
+                let xor_row = (y + h_usize) * (pitch as usize);
+                for x in 0..w_usize {
+                    let byte_idx = x / 8;
+                    let shift = 7 - (x & 7);
+                    let and_bit = (data[and_row + byte_idx] >> shift) & 1;
+                    let xor_bit = (data[xor_row + byte_idx] >> shift) & 1;
+                    let off = (y * w_usize + x) * 4;
+                    match (and_bit, xor_bit) {
+                        (0, 0) => rgba[off..off + 4].copy_from_slice(&[0, 0, 0, 255]),
+                        (0, 1) => rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]),
+                        (1, 0) => {} // transparent
+                        (_, _) => {
+                            // XOR-invert pixel (e.g. hairline I-beam / crosshair): render opaque white
+                            // and flag for a subtle 1px dark contrast halo on adjacent transparent pixels.
+                            rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                            xor_mask[y * w_usize + x] = true;
+                        }
+                    }
+                }
+            }
+            apply_xor_contrast_halo(&mut rgba, &xor_mask, w_usize, h_usize);
+            clamp_cursor_rgba_dimensions(width, actual_h, hotspot_x, hotspot_y, rgba)
+        }
+        DXGI_POINTER_SHAPE_COLOR => {
+            if height > 1024 {
+                return None;
+            }
+            let min_pitch = width.checked_mul(4)?;
+            if pitch < min_pitch {
+                return None;
+            }
+            let total_needed = (pitch as usize).checked_mul(height as usize)?;
+            if data.len() < total_needed {
+                return None;
+            }
+            let w_usize = width as usize;
+            let h_usize = height as usize;
+            let mut rgba = vec![0u8; w_usize.checked_mul(h_usize)?.checked_mul(4)?];
+            for y in 0..h_usize {
+                let row_off = y * (pitch as usize);
+                for x in 0..w_usize {
+                    let src = row_off + x * 4;
+                    let dst = (y * w_usize + x) * 4;
+                    rgba[dst] = data[src + 2];
+                    rgba[dst + 1] = data[src + 1];
+                    rgba[dst + 2] = data[src];
+                    rgba[dst + 3] = data[src + 3];
+                }
+            }
+            clamp_cursor_rgba_dimensions(width, height, hotspot_x, hotspot_y, rgba)
+        }
+        DXGI_POINTER_SHAPE_MASKED_COLOR => {
+            if height > 1024 {
+                return None;
+            }
+            let min_pitch = width.checked_mul(4)?;
+            if pitch < min_pitch {
+                return None;
+            }
+            let total_needed = (pitch as usize).checked_mul(height as usize)?;
+            if data.len() < total_needed {
+                return None;
+            }
+            let w_usize = width as usize;
+            let h_usize = height as usize;
+            let mut rgba = vec![0u8; w_usize.checked_mul(h_usize)?.checked_mul(4)?];
+            let mut xor_mask = vec![false; w_usize.checked_mul(h_usize)?];
+            for y in 0..h_usize {
+                let row_off = y * (pitch as usize);
+                for x in 0..w_usize {
+                    let src = row_off + x * 4;
+                    let dst = (y * w_usize + x) * 4;
+                    let b = data[src];
+                    let g = data[src + 1];
+                    let r = data[src + 2];
+                    let mask = data[src + 3];
+                    if mask == 0 {
+                        // Opaque color pixel
+                        rgba[dst..dst + 4].copy_from_slice(&[r, g, b, 255]);
+                    } else if r == 0 && g == 0 && b == 0 {
+                        // Transparent XOR(0)
+                    } else {
+                        // Non-zero XOR color pixel: render clearly with high visibility + halo
+                        rgba[dst..dst + 4].copy_from_slice(&[r, g, b, 235]);
+                        xor_mask[y * w_usize + x] = true;
+                    }
+                }
+            }
+            apply_xor_contrast_halo(&mut rgba, &xor_mask, w_usize, h_usize);
+            clamp_cursor_rgba_dimensions(width, height, hotspot_x, hotspot_y, rgba)
+        }
+        _ => None,
     }
 }
 
@@ -408,6 +920,10 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.9` clients so hosts never emit unknown tags.
     #[serde(default)]
     pub remote_update_capable: bool,
+    /// True on clients that understand `0x1C CursorShapeUpdate` packets.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.13` clients so hosts never emit unknown tags.
+    #[serde(default)]
+    pub cursor_shape_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,6 +976,9 @@ pub struct AuthResultPayload {
     /// Optional host runtime mode (`"service"` or `"standalone"`) for UI clarity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_install_mode: Option<String>,
+    /// Post-auth remote cursor shape sync capability (`0x1C CursorShapeUpdate`, defaults to false on `<= v0.1.13` hosts).
+    #[serde(default)]
+    pub cursor_shape_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,6 +1016,7 @@ pub enum NativeMessage {
     DisconnectNotice(DisconnectNoticePayload),
     UiTreeResponse(UiTreeResponsePayload),
     HostUpdateStatus(HostUpdateStatusPayload),
+    CursorShapeUpdate(NativeCursorShapeUpdate),
     MouseEvent {
         x: i32,
         y: i32,
@@ -1034,6 +1554,53 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_HOST_UPDATE_STATUS, bytes))
         }
+        NativeMessage::CursorShapeUpdate(c) => {
+            if !c.visible && (c.encoding != CursorBitmapEncoding::None || !c.payload.is_empty()) {
+                return Err("Hidden CursorShapeUpdate must not carry bitmap payload".into());
+            }
+            match c.encoding {
+                CursorBitmapEncoding::None => {
+                    if !c.payload.is_empty() {
+                        return Err("CursorShapeUpdate with encoding=None must have empty payload".into());
+                    }
+                }
+                CursorBitmapEncoding::Lz4Rgba => {
+                    if c.width == 0
+                        || c.height == 0
+                        || c.width > MAX_NATIVE_CURSOR_DIM
+                        || c.height > MAX_NATIVE_CURSOR_DIM
+                    {
+                        return Err(format!(
+                            "CursorShapeUpdate dimensions {}x{} out of bounds",
+                            c.width, c.height
+                        ));
+                    }
+                    if c.hotspot_x >= c.width || c.hotspot_y >= c.height {
+                        return Err("CursorShapeUpdate hotspot out of bounds".into());
+                    }
+                    if c.payload.len() < 4
+                        || c.payload.len() > MAX_NATIVE_CURSOR_PACKET_BYTES.saturating_sub(19)
+                    {
+                        return Err("CursorShapeUpdate LZ4 payload size out of bounds".into());
+                    }
+                }
+            }
+            let total_len = 19usize.saturating_add(c.payload.len());
+            if total_len > MAX_NATIVE_CURSOR_PACKET_BYTES {
+                return Err("CursorShapeUpdate exceeds packet limit".into());
+            }
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(&c.shape_id.to_be_bytes());
+            out.push(u8::from(c.visible));
+            out.push(c.standard as u8);
+            out.extend_from_slice(&c.width.to_be_bytes());
+            out.extend_from_slice(&c.height.to_be_bytes());
+            out.extend_from_slice(&c.hotspot_x.to_be_bytes());
+            out.extend_from_slice(&c.hotspot_y.to_be_bytes());
+            out.push(c.encoding as u8);
+            out.extend_from_slice(&c.payload);
+            Ok((TAG_CURSOR_SHAPE_UPDATE, out))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::UiTreeRequest(p) => {
@@ -1269,6 +1836,66 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: HostUpdateStatusPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid HostUpdateStatus: {e}"))?;
             Ok(NativeMessage::HostUpdateStatus(payload.sanitized()))
+        }
+        TAG_CURSOR_SHAPE_UPDATE => {
+            if data.len() < 19 || data.len() > MAX_NATIVE_CURSOR_PACKET_BYTES {
+                return Err(format!(
+                    "Invalid CursorShapeUpdate length: {} bytes",
+                    data.len()
+                ));
+            }
+            let shape_id = u64::from_be_bytes(data[0..8].try_into().unwrap());
+            if data[8] > 1 {
+                return Err(format!("Invalid CursorShapeUpdate flags byte 0x{:02x}", data[8]));
+            }
+            let visible = data[8] != 0;
+            let standard = StandardCursorKind::from_u8(data[9])
+                .ok_or_else(|| format!("Unknown cursor standard kind {}", data[9]))?;
+            let width = u16::from_be_bytes(data[10..12].try_into().unwrap());
+            let height = u16::from_be_bytes(data[12..14].try_into().unwrap());
+            let hotspot_x = u16::from_be_bytes(data[14..16].try_into().unwrap());
+            let hotspot_y = u16::from_be_bytes(data[16..18].try_into().unwrap());
+            let encoding = CursorBitmapEncoding::from_u8(data[18])
+                .ok_or_else(|| format!("Unknown cursor bitmap encoding {}", data[18]))?;
+            let payload = &data[19..];
+            if !visible && (encoding != CursorBitmapEncoding::None || !payload.is_empty()) {
+                return Err("Hidden CursorShapeUpdate must not carry bitmap payload".into());
+            }
+            match encoding {
+                CursorBitmapEncoding::None => {
+                    if !payload.is_empty() {
+                        return Err("CursorShapeUpdate with encoding=None has trailing bytes".into());
+                    }
+                }
+                CursorBitmapEncoding::Lz4Rgba => {
+                    if width == 0
+                        || height == 0
+                        || width > MAX_NATIVE_CURSOR_DIM
+                        || height > MAX_NATIVE_CURSOR_DIM
+                    {
+                        return Err(format!(
+                            "CursorShapeUpdate dimensions {width}x{height} out of bounds"
+                        ));
+                    }
+                    if hotspot_x >= width || hotspot_y >= height {
+                        return Err("CursorShapeUpdate hotspot out of bounds".into());
+                    }
+                    if payload.len() < 4 {
+                        return Err("Truncated CursorShapeUpdate LZ4 payload".into());
+                    }
+                }
+            }
+            Ok(NativeMessage::CursorShapeUpdate(NativeCursorShapeUpdate {
+                shape_id,
+                visible,
+                standard,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                encoding,
+                payload: payload.to_vec(),
+            }))
         }
         TAG_UI_TREE_REQUEST => {
             if data.len() > MAX_NATIVE_UI_REQUEST_BYTES {

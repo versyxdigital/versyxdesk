@@ -1541,6 +1541,14 @@ impl ConfigStore {
         out
     }
 
+    pub fn set_remote_cursor_sync(&self, enabled: bool) -> UiPreferences {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.ui.remote_cursor_sync = enabled;
+        let out = cfg.ui.clone();
+        self.save_locked(&cfg);
+        out
+    }
+
     pub fn get_sanitized_config(&self) -> SanitizedConfig {
         let c = self.get_config();
         let mask = |s: &str| -> String {

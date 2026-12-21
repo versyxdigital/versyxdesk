@@ -8,7 +8,7 @@ use crate::color_picker::{
 };
 use crate::theme::{
     ProvidersSubTab, ScaleMode, SidebarTab, data_url_to_render_image, image_bytes_to_render_image,
-    keystroke_to_x11_keysym, rgba_to_render_image,
+    keystroke_to_x11_keysym, rgba_bytes_to_render_image, rgba_to_render_image,
 };
 use versyxdesk_core::agent::providers::anthropic::{self, DiscoveredModel};
 use versyxdesk_core::agent::providers::harness::{self, DiscoveredHarness};
@@ -25,7 +25,9 @@ use versyxdesk_core::desktop::dvr_export::{
 };
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
-use versyxdesk_core::desktop::native_proto::{HostUpdatePhase, HostUpdateStatusPayload};
+use versyxdesk_core::desktop::native_proto::{
+    HostUpdatePhase, HostUpdateStatusPayload, StandardCursorKind,
+};
 use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
@@ -40,10 +42,10 @@ use versyxdesk_core::updater::{
     UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
 };
 use gpui::{
-    App, AppContext as _, Bounds, Context, Corners, Entity, FocusHandle, Focusable as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
-    ParentElement as _, Pixels, Render, RenderImage, ScrollHandle, Styled as _, Task, Window,
-    canvas, div, px, rgba,
+    App, AppContext as _, Bounds, Context, Corners, CursorStyle, Entity, FocusHandle,
+    Focusable as _, IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent,
+    MouseButton, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle, Styled as _,
+    Task, Window, canvas, div, point, px, rgba, size,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::ResizableState;
@@ -173,6 +175,188 @@ impl Render for DesktopFrameView {
         } else {
             div().size_full().into_any_element()
         }
+    }
+}
+
+/// Maps the 7 Windows system cursors that GPUI natively backs with real OS hardware cursors
+/// (`IDC_ARROW`, `IDC_IBEAM`, `IDC_HAND`, `IDC_CROSS`, `IDC_SIZEWE`, `IDC_SIZENS`, `IDC_NO`).
+/// Returns `None` for extended/custom cursors (rendered via `RemoteCursorView` at zero-lag local coordinates).
+pub fn standard_cursor_to_gpui(kind: StandardCursorKind) -> Option<CursorStyle> {
+    match kind {
+        StandardCursorKind::Arrow => Some(CursorStyle::Arrow),
+        StandardCursorKind::IBeam => Some(CursorStyle::IBeam),
+        StandardCursorKind::PointingHand => Some(CursorStyle::PointingHand),
+        StandardCursorKind::Crosshair => Some(CursorStyle::Crosshair),
+        StandardCursorKind::ResizeWe => Some(CursorStyle::ResizeLeftRight),
+        StandardCursorKind::ResizeNs => Some(CursorStyle::ResizeUpDown),
+        StandardCursorKind::NotAllowed => Some(CursorStyle::OperationNotAllowed),
+        _ => None,
+    }
+}
+
+/// Computes the logical pixel scale for rendering a remote cursor bitmap of `(cursor_w, cursor_h)`
+/// physical pixels onto a GPUI canvas of logical `(canvas_w, canvas_h)` at `scale_factor` DPI.
+/// `window.paint_image` multiplies logical bounds by `scale_factor`, so capping at `1.0 / sf`
+/// maps 1 remote cursor bitmap pixel to 1 client physical pixel (exact 1:1 when host and client
+/// share DPI, avoiding 2x blow-up on HiDPI monitors) while keeping downscaled Fit/Fill cursors
+/// comfortably readable (>= 24 logical px when smaller than 1:1).
+pub fn compute_remote_cursor_scale(
+    canvas_w: f32,
+    canvas_h: f32,
+    remote_w: u32,
+    remote_h: u32,
+    cursor_w: u16,
+    cursor_h: u16,
+    scale_factor: f32,
+) -> f32 {
+    let sf = scale_factor.max(1.0);
+    let max_scale = 1.0 / sf;
+    if canvas_w > 1.0 && canvas_h > 1.0 && remote_w > 0 && remote_h > 0 {
+        let fit_scale = (canvas_w / remote_w as f32).min(canvas_h / remote_h as f32);
+        let max_dim = f32::from(cursor_w.max(cursor_h)).max(1.0);
+        let min_scale = (24.0 / max_dim).min(max_scale);
+        fit_scale.clamp(min_scale, max_scale)
+    } else {
+        max_scale
+    }
+}
+
+/// Isolated GPUI view entity for rendering extended/custom remote cursor bitmaps (diagonal resize,
+/// 4-way move, busy spinner, custom app brushes) at the client's live local pointer position.
+/// Keeps mouse tracking completely decoupled from Workbench/TopBar/Sidebar repaints and drops old
+/// GPU textures immediately via `window.drop_image(prev)`.
+pub struct RemoteCursorView {
+    pub current_image: Option<Arc<RenderImage>>,
+    pub pending_image: Option<Option<Arc<RenderImage>>>,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    local_pos: Rc<Cell<Option<Point<Pixels>>>>,
+    canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    render_ctx: Rc<Cell<(bool, u32, u32)>>,
+}
+
+impl RemoteCursorView {
+    pub fn new(
+        canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        render_ctx: Rc<Cell<(bool, u32, u32)>>,
+        local_pos: Rc<Cell<Option<Point<Pixels>>>>,
+    ) -> Self {
+        Self {
+            current_image: None,
+            pending_image: None,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            local_pos,
+            canvas_bounds,
+            render_ctx,
+        }
+    }
+
+    pub fn set_custom_shape(
+        &mut self,
+        img: Arc<RenderImage>,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_image = Some(Some(img));
+        self.width = width;
+        self.height = height;
+        self.hotspot_x = hotspot_x;
+        self.hotspot_y = hotspot_y;
+        cx.notify();
+    }
+
+    pub fn clear_custom_shape(&mut self, cx: &mut Context<Self>) {
+        if self.current_image.is_some()
+            || matches!(self.pending_image, Some(Some(_)))
+            || self.width != 0
+        {
+            self.pending_image = Some(None);
+            self.width = 0;
+            self.height = 0;
+            self.hotspot_x = 0;
+            self.hotspot_y = 0;
+            cx.notify();
+        }
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_image = None;
+        self.width = 0;
+        self.height = 0;
+        self.hotspot_x = 0;
+        self.hotspot_y = 0;
+        self.local_pos.set(None);
+        if let Some(prev) = self.current_image.take() {
+            let _ = window.drop_image(prev);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for RemoteCursorView {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(next_opt) = self.pending_image.take() {
+            let prev = match next_opt {
+                Some(img) => self.current_image.replace(img),
+                None => self.current_image.take(),
+            };
+            if let Some(old) = prev {
+                let _ = window.drop_image(old);
+            }
+        }
+
+        let (active, remote_w, remote_h) = self.render_ctx.get();
+        if !active || !window.is_window_hovered() || self.width == 0 || self.height == 0 {
+            return div().into_any_element();
+        }
+        let (Some(img), Some(pos)) = (self.current_image.clone(), self.local_pos.get()) else {
+            return div().into_any_element();
+        };
+
+        let (cw, ch) = self
+            .canvas_bounds
+            .get()
+            .map(|cb| (cb.size.width.into(), cb.size.height.into()))
+            .unwrap_or((0.0, 0.0));
+        let scale = compute_remote_cursor_scale(
+            cw,
+            ch,
+            remote_w,
+            remote_h,
+            self.width,
+            self.height,
+            window.scale_factor(),
+        );
+
+        let draw_w = f32::from(self.width) * scale;
+        let draw_h = f32::from(self.height) * scale;
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
+        let draw_x = px_x - f32::from(self.hotspot_x) * scale;
+        let draw_y = px_y - f32::from(self.hotspot_y) * scale;
+
+        canvas(
+            |bounds, _, _| bounds,
+            move |_bounds, _, window, _cx| {
+                let _ = window.paint_image(
+                    Bounds::new(point(px(draw_x), px(draw_y)), size(px(draw_w), px(draw_h))),
+                    Corners::default(),
+                    img.clone(),
+                    0,
+                    false,
+                );
+            },
+        )
+        .size_full()
+        .into_any_element()
     }
 }
 
@@ -578,10 +762,18 @@ pub struct VersyxDeskWorkbench {
     pub transferred_files: Vec<TransferredFileInfo>,
     pub recorded_actions: Vec<RecordedAction>,
 
-    // Dedicated 60fps framebuffer view entity (avoids re-rendering TopBar/Sidebar/Markdown per frame)
+    // Dedicated 60fps framebuffer & remote cursor view entities (avoids re-rendering TopBar/Sidebar/Markdown)
     pub desktop_frame_view: Entity<DesktopFrameView>,
+    pub remote_cursor_view: Entity<RemoteCursorView>,
+    pub remote_cursor_render_ctx: Rc<Cell<(bool, u32, u32)>>,
+    pub remote_cursor_local_pos: Rc<Cell<Option<Point<Pixels>>>>,
+    pub remote_cursor_sync: bool,
+    remote_cursor_sync_tx: tokio::sync::watch::Sender<bool>,
+    pub remote_cursor_style: CursorStyle,
+    pub remote_cursor_has_custom_image: bool,
     pub hover_coords_view: Entity<HoverCoordsView>,
     frame_watcher_task: Option<Task<()>>,
+    cursor_watcher_task: Option<Task<()>>,
 
     pub viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub viewport_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -966,7 +1158,17 @@ impl VersyxDeskWorkbench {
         let grid_spectrum_image = build_hsv_spectrum_image(200, 188);
 
         let viewport_focus = cx.focus_handle();
+        let viewport_canvas_bounds = Rc::new(Cell::new(None));
+        let remote_cursor_render_ctx = Rc::new(Cell::new((false, 1280, 720)));
+        let remote_cursor_local_pos = Rc::new(Cell::new(None));
         let desktop_frame_view = cx.new(|_| DesktopFrameView::new());
+        let remote_cursor_view = cx.new(|_| {
+            RemoteCursorView::new(
+                viewport_canvas_bounds.clone(),
+                remote_cursor_render_ctx.clone(),
+                remote_cursor_local_pos.clone(),
+            )
+        });
         let hover_coords_view = cx.new(|_| HoverCoordsView::new());
         let sidebar_resizable = cx.new(|_| ResizableState::default());
         let initial_capslock = window.capslock().on;
@@ -996,6 +1198,8 @@ impl VersyxDeskWorkbench {
         let audio_player = ClientAudioPlayer::new(initial_audio_muted, initial_audio_volume);
         let initial_clipboard_auto_sync = cfg.ui.clipboard_auto_sync;
         let initial_show_overlays = cfg.ui.show_overlays;
+        let initial_remote_cursor_sync = cfg.ui.remote_cursor_sync;
+        let (remote_cursor_sync_tx, _) = tokio::sync::watch::channel(initial_remote_cursor_sync);
         let clipboard_watcher = ClientClipboardWatcher::new(initial_clipboard_auto_sync);
 
         let mut wb = Self {
@@ -1015,10 +1219,18 @@ impl VersyxDeskWorkbench {
             transferred_files: Vec::new(),
             recorded_actions: Vec::new(),
             desktop_frame_view,
+            remote_cursor_view,
+            remote_cursor_render_ctx,
+            remote_cursor_local_pos,
+            remote_cursor_sync: initial_remote_cursor_sync,
+            remote_cursor_sync_tx,
+            remote_cursor_style: CursorStyle::Arrow,
+            remote_cursor_has_custom_image: false,
             hover_coords_view,
             frame_watcher_task: None,
+            cursor_watcher_task: None,
             viewport_bounds: Rc::new(Cell::new(None)),
-            viewport_canvas_bounds: Rc::new(Cell::new(None)),
+            viewport_canvas_bounds,
             viewport_focus,
             pressed_mouse_mask: 0,
             held_modifier_syms: HashSet::new(),
@@ -1428,6 +1640,268 @@ impl VersyxDeskWorkbench {
         }));
     }
 
+    /// Event-driven remote cursor watcher: subscribes to `sess.subscribe_cursor()`, converts
+    /// optional custom cursor RGBA bitmaps off-thread into GPUI `RenderImage`s, and updates the
+    /// native OS cursor style or isolated `RemoteCursorView` with zero steady-state Workbench repaints.
+    fn start_cursor_watcher(&mut self, sess: Arc<DesktopSession>, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let mut cursor_rx = sess.subscribe_cursor();
+        let mut sync_rx = self.remote_cursor_sync_tx.subscribe();
+        enum ReadyCursor {
+            Reset,
+            Hidden,
+            Os(CursorStyle),
+            Custom {
+                img: Arc<RenderImage>,
+                width: u16,
+                height: u16,
+                hotspot_x: u16,
+                hotspot_y: u16,
+            },
+        }
+        let (out_tx, mut out_rx) =
+            tokio::sync::watch::channel::<(u64, ReadyCursor)>((0, ReadyCursor::Reset));
+
+        let rt_handle = rt.spawn(async move {
+            let mut gen_id = 0u64;
+            let mut last_shape_id: Option<u64> = None;
+            loop {
+                if out_tx.is_closed() {
+                    break;
+                }
+                if !*sync_rx.borrow_and_update() {
+                    // Drain pending watch updates without running off-thread BGRA conversion
+                    // while remote cursor sync is toggled off (level-triggered via watch::Receiver,
+                    // eliminating lost wakeups on rapid OFF -> ON toggles).
+                    let _ = cursor_rx.borrow_and_update();
+                    if last_shape_id.take().is_some() {
+                        gen_id = gen_id.wrapping_add(1);
+                        out_tx.send_replace((gen_id, ReadyCursor::Reset));
+                    }
+                    tokio::select! {
+                        changed = sync_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = cursor_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        _ = out_tx.closed() => {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let next_opt = cursor_rx.borrow_and_update().clone();
+                match next_opt {
+                    None => {
+                        if last_shape_id.take().is_some() {
+                            gen_id = gen_id.wrapping_add(1);
+                            out_tx.send_replace((gen_id, ReadyCursor::Reset));
+                        }
+                    }
+                    Some(shape) => {
+                        if last_shape_id != Some(shape.shape_id) {
+                            let ready = if !shape.visible {
+                                ReadyCursor::Hidden
+                            } else if let Some(os_style) = standard_cursor_to_gpui(shape.standard) {
+                                ReadyCursor::Os(os_style)
+                            } else if let Some(ref rgba) = shape.rgba {
+                                let w = u32::from(shape.width);
+                                let h = u32::from(shape.height);
+                                let rgba_c = rgba.clone();
+                                let img_opt = tokio::task::spawn_blocking(move || {
+                                    rgba_bytes_to_render_image(w, h, &rgba_c)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                // Re-check sync toggle after off-thread decode so disabling sync
+                                // mid-conversion never publishes a stale GPU texture.
+                                if !*sync_rx.borrow() {
+                                    last_shape_id = None;
+                                    continue;
+                                }
+                                if let Some(img) = img_opt {
+                                    ReadyCursor::Custom {
+                                        img,
+                                        width: shape.width,
+                                        height: shape.height,
+                                        hotspot_x: shape.hotspot_x,
+                                        hotspot_y: shape.hotspot_y,
+                                    }
+                                } else {
+                                    ReadyCursor::Os(CursorStyle::Arrow)
+                                }
+                            } else {
+                                ReadyCursor::Os(CursorStyle::Arrow)
+                            };
+                            last_shape_id = Some(shape.shape_id);
+                            gen_id = gen_id.wrapping_add(1);
+                            out_tx.send_replace((gen_id, ready));
+                        }
+                    }
+                }
+                tokio::select! {
+                    changed = sync_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = cursor_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = out_tx.closed() => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let expected_sid = sess.id.clone();
+        let cursor_view = self.remote_cursor_view.clone();
+        self.cursor_watcher_task = Some(cx.spawn(async move |weak, cx| {
+            let mut last_gen = 0u64;
+            while out_rx.changed().await.is_ok() {
+                let (gen_id, ready) = {
+                    let guard = out_rx.borrow_and_update();
+                    if guard.0 == last_gen {
+                        continue;
+                    }
+                    let next_ready = match &guard.1 {
+                        ReadyCursor::Reset => ReadyCursor::Reset,
+                        ReadyCursor::Hidden => ReadyCursor::Hidden,
+                        ReadyCursor::Os(s) => ReadyCursor::Os(*s),
+                        ReadyCursor::Custom {
+                            img,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                        } => ReadyCursor::Custom {
+                            img: img.clone(),
+                            width: *width,
+                            height: *height,
+                            hotspot_x: *hotspot_x,
+                            hotspot_y: *hotspot_y,
+                        },
+                    };
+                    (guard.0, next_ready)
+                };
+                last_gen = gen_id;
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                            return false;
+                        }
+                        if !this.remote_cursor_sync {
+                            cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
+                            this.remote_cursor_style = CursorStyle::Arrow;
+                            this.remote_cursor_has_custom_image = false;
+                            return true;
+                        }
+                        let (next_style, next_custom) = match ready {
+                            ReadyCursor::Reset => {
+                                cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
+                                (CursorStyle::Arrow, false)
+                            }
+                            ReadyCursor::Hidden => {
+                                cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
+                                (CursorStyle::None, false)
+                            }
+                            ReadyCursor::Os(style) => {
+                                cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
+                                (style, false)
+                            }
+                            ReadyCursor::Custom {
+                                img,
+                                width,
+                                height,
+                                hotspot_x,
+                                hotspot_y,
+                            } => {
+                                cursor_view.update(cx, |cv, cx| {
+                                    cv.set_custom_shape(
+                                        img, width, height, hotspot_x, hotspot_y, cx,
+                                    );
+                                });
+                                (CursorStyle::None, true)
+                            }
+                        };
+                        if this.remote_cursor_style != next_style
+                            || this.remote_cursor_has_custom_image != next_custom
+                        {
+                            this.remote_cursor_style = next_style;
+                            this.remote_cursor_has_custom_image = next_custom;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+            drop(out_rx);
+            rt_handle.abort();
+        }));
+    }
+
+    pub fn should_apply_remote_cursor(&self, info: &SessionInfo) -> bool {
+        self.remote_cursor_sync
+            && info.connected
+            && info.headless_ready
+            && info.cursor_shape_supported
+            && self.viewport_draw.is_none()
+            && !self.has_blocking_modal_or_popover()
+            && !matches!(info.control_mode, ControlMode::Watch)
+    }
+
+    /// Always keeps `remote_cursor_local_pos` live in O(1) with zero GPUI repaints while using
+    /// standard OS cursors, so stationary switches to a custom bitmap paint immediately at the
+    /// live pointer coordinate. Only notifies `RemoteCursorView` when a custom bitmap is active
+    /// and remote cursor rendering is currently enabled.
+    pub fn update_remote_cursor_local_pos(
+        &mut self,
+        pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_cursor_local_pos.get() != pos {
+            self.remote_cursor_local_pos.set(pos);
+            if self.remote_cursor_has_custom_image && self.remote_cursor_render_ctx.get().0 {
+                self.remote_cursor_view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    pub fn toggle_remote_cursor_sync(&mut self, cx: &mut Context<Self>) {
+        let next = !self.remote_cursor_sync;
+        self.remote_cursor_sync = next;
+        self.remote_cursor_sync_tx.send_replace(next);
+        self.sanitized_config.ui = CONFIG_STORE.set_remote_cursor_sync(next);
+        if !next {
+            self.remote_cursor_style = CursorStyle::Arrow;
+            self.remote_cursor_has_custom_image = false;
+            self.remote_cursor_view
+                .update(cx, |cv, cx| cv.clear_custom_shape(cx));
+        }
+        self.show_toast(
+            if next {
+                "Remote cursor shape sync enabled"
+            } else {
+                "Remote cursor shape sync disabled"
+            },
+            "info",
+            cx,
+        );
+        cx.notify();
+    }
+
     fn background_tick(&mut self, cx: &mut Context<Self>) -> u64 {
         let mut changed = false;
         self.tick_counter = self.tick_counter.wrapping_add(1);
@@ -1472,6 +1946,7 @@ impl VersyxDeskWorkbench {
                             || a.remote_update_supported != b.remote_update_supported
                             || a.remote_update_allowed != b.remote_update_allowed
                             || a.host_install_mode != b.host_install_mode
+                            || a.cursor_shape_supported != b.cursor_shape_supported
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -1846,6 +2321,14 @@ impl VersyxDeskWorkbench {
             self.desktop_frame_view
                 .update(cx, |fv, cx| fv.clear(window, cx));
         }
+        let cv_has_img = {
+            let cv = self.remote_cursor_view.read(cx);
+            cv.current_image.is_some() || cv.pending_image.is_some()
+        };
+        if self.active_session.is_none() && cv_has_img {
+            self.remote_cursor_view
+                .update(cx, |cv, cx| cv.clear(window, cx));
+        }
 
         // Apply any finished off-thread DVR preview decode
         if let Some((id, next_img)) = self.pending_dvr_preview.take() {
@@ -2113,8 +2596,13 @@ impl VersyxDeskWorkbench {
         // Release any held keys/mouse on previous session & flush stale GPU textures cleanly
         self.release_held_modifiers(cx);
         self.frame_watcher_task = None;
+        self.cursor_watcher_task = None;
+        self.remote_cursor_style = CursorStyle::Arrow;
+        self.remote_cursor_has_custom_image = false;
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
+        self.remote_cursor_view
+            .update(cx, |cv, cx| cv.clear(window, cx));
         self.pending_dvr_preview = None;
         self.dvr_preview_id = None;
         self.dvr_preview_loading_id = None;
@@ -2157,7 +2645,8 @@ impl VersyxDeskWorkbench {
         self.clipboard_watcher
             .set_active_session(Some(sess.clone()), initial_info.connected);
         self.attach_audio_for_session(&sess);
-        self.start_frame_watcher(sess, cx);
+        self.start_frame_watcher(sess.clone(), cx);
+        self.start_cursor_watcher(sess, cx);
         self.refresh_all_snapshots(cx);
         window.focus(&self.viewport_focus);
     }
@@ -2179,8 +2668,13 @@ impl VersyxDeskWorkbench {
             }
             self.clipboard_watcher.set_connected(false);
             self.frame_watcher_task = None;
+            self.cursor_watcher_task = None;
+            self.remote_cursor_style = CursorStyle::Arrow;
+            self.remote_cursor_has_custom_image = false;
             self.desktop_frame_view
                 .update(cx, |fv, cx| fv.clear(window, cx));
+            self.remote_cursor_view
+                .update(cx, |cv, cx| cv.clear(window, cx));
             // Reconnect first so stale `connected`/`audio_supported` flags (e.g. from a legacy
             // host before upgrade) are cleared, then attach the audio sink and desired stream flag
             // for the fresh connection (also resetting the local player without waking cpal early).
@@ -2188,7 +2682,8 @@ impl VersyxDeskWorkbench {
             self.attach_audio_for_session(&s);
             self.sync_audio_player_active();
             self.event_rx = Some(s.subscribe_events());
-            self.start_frame_watcher(s, cx);
+            self.start_frame_watcher(s.clone(), cx);
+            self.start_cursor_watcher(s, cx);
             self.refresh_all_snapshots(cx);
         }
     }
@@ -2398,6 +2893,9 @@ impl VersyxDeskWorkbench {
         self.was_reconnecting = false;
         self.release_held_modifiers(cx);
         self.frame_watcher_task = None;
+        self.cursor_watcher_task = None;
+        self.remote_cursor_style = CursorStyle::Arrow;
+        self.remote_cursor_has_custom_image = false;
         self.active_session_id = None;
         self.active_session = None;
         self.active_host_regions.clear();
@@ -2422,6 +2920,8 @@ impl VersyxDeskWorkbench {
         self.dvr_export_region_name = None;
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
+        self.remote_cursor_view
+            .update(cx, |cv, cx| cv.clear(window, cx));
         self.pending_dvr_preview = None;
         self.dvr_preview_loading_id = None;
         if let Some(prev) = self.dvr_preview_image.take() {
@@ -6142,5 +6642,51 @@ impl VersyxDeskWorkbench {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::standard_cursor_to_gpui;
+    use gpui::CursorStyle;
+    use versyxdesk_core::desktop::native_proto::StandardCursorKind;
+
+    #[test]
+    fn standard_cursor_mapping_matches_native_os_capability_set() {
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::Arrow),
+            Some(CursorStyle::Arrow)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::IBeam),
+            Some(CursorStyle::IBeam)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::PointingHand),
+            Some(CursorStyle::PointingHand)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::Crosshair),
+            Some(CursorStyle::Crosshair)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::ResizeWe),
+            Some(CursorStyle::ResizeLeftRight)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::ResizeNs),
+            Some(CursorStyle::ResizeUpDown)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::NotAllowed),
+            Some(CursorStyle::OperationNotAllowed)
+        );
+        // Extended & custom shapes return None so they render via RemoteCursorView custom bitmap
+        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::ResizeNwse), None);
+        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::ResizeNesw), None);
+        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::ResizeAll), None);
+        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Wait), None);
+        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Custom), None);
+        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Hidden), None);
     }
 }

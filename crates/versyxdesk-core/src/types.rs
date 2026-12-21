@@ -390,6 +390,8 @@ pub struct UiPreferences {
     pub clipboard_auto_sync: bool,
     #[serde(default)]
     pub show_overlays: bool,
+    #[serde(default = "default_true")]
+    pub remote_cursor_sync: bool,
 }
 
 impl Default for UiPreferences {
@@ -400,6 +402,7 @@ impl Default for UiPreferences {
             audio_volume_percent: 100,
             clipboard_auto_sync: true,
             show_overlays: false,
+            remote_cursor_sync: true,
         }
     }
 }
@@ -1035,6 +1038,8 @@ pub struct SessionInfo {
     pub remote_update_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_install_mode: Option<HostInstallMode>,
+    #[serde(default)]
+    pub cursor_shape_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_update: Option<Box<HostUpdateStatusPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -520,24 +520,27 @@ pub fn styled_textarea(
 
 /// Single-pass RGBA8888 -> BGRA8888 conversion into a GPUI `RenderImage`
 /// (designed to run off the UI thread so `render()` never stalls on 1080p/4K frames).
-pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
-    let expected = (frame.width as usize)
-        .checked_mul(frame.height as usize)?
+pub fn rgba_bytes_to_render_image(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<RenderImage>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
         .checked_mul(4)?;
-    if frame.width == 0 || frame.height == 0 || frame.data.len() < expected {
+    if width == 0 || height == 0 || rgba.len() < expected {
         return None;
     }
-    let src = &frame.data[..expected];
+    let src = &rgba[..expected];
     let mut bgra = Vec::with_capacity(expected);
     // Single-pass copy + R/B channel swap without pre-zeroing 8–33 MB.
     for px4 in src.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[px4[2], px4[1], px4[0], px4[3]]);
     }
-    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(frame.width, frame.height, bgra)?;
+    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, bgra)?;
     let mut frames: SmallVec<[Frame; 1]> = SmallVec::new();
     frames.push(Frame::new(buf));
     Some(Arc::new(RenderImage::new(frames)))
+}
+
+pub fn rgba_to_render_image(frame: &RgbaFrame) -> Option<Arc<RenderImage>> {
+    rgba_bytes_to_render_image(frame.width, frame.height, &frame.data)
 }
 
 /// Decodes raw encoded image bytes (JPEG/PNG/WebP) into a BGRA GPUI [`RenderImage`] off-thread,

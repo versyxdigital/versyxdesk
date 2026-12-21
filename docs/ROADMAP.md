@@ -64,9 +64,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 6. "Feels Local" Daily Remote UX *(Next Up)*
+## 6. "Feels Local" Daily Remote UX *(In Progress)*
 
-- `[ ]` **Native Remote Cursor Shape Sync**
+- `[~]` **Native Remote Cursor Shape Sync**
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Capture DXGI pointer shape updates (`GetFramePointerShape`) on the host and apply matching cursors (I-beam, resize handles, pointer, custom shapes) in the client GPUI viewport to remove double-cursor lag.
 - `[ ]` **"Grab All Keys" Fullscreen Mode & Auto-Hiding Floating Pill**

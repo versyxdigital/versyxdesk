@@ -317,6 +317,17 @@ pub fn render_viewport(
     let cb_stage_up = canvas_bounds_cell.clone();
     let cb_stage_up_out = canvas_bounds_cell.clone();
 
+    let apply_remote_cursor = wb.should_apply_remote_cursor(info);
+    wb.remote_cursor_render_ctx
+        .set((apply_remote_cursor, remote_w, remote_h));
+    let canvas_cursor = if is_drawing {
+        gpui::CursorStyle::Crosshair
+    } else if apply_remote_cursor {
+        wb.remote_cursor_style
+    } else {
+        gpui::CursorStyle::Arrow
+    };
+
     // In FILL mode, size `frame_box` with `size_full()` instead of echoing measured `stage_w`/`stage_h`
     // back into layout — eliminates Taffy feedback loops and sidebar height desync!
     let mut frame_box = div()
@@ -325,7 +336,12 @@ pub fn render_viewport(
         .flex()
         .bg(rgba(0x000000ff))
         .overflow_hidden()
-        .when(is_drawing, |d| d.cursor_crosshair())
+        .cursor(canvas_cursor)
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !hovered {
+                this.update_remote_cursor_local_pos(None, cx);
+            }
+        }))
         .when(wb.scale_mode == ScaleMode::Fill, |d| d.size_full())
         .when(wb.scale_mode != ScaleMode::Fill, |d| {
             d.flex_none().w(px(tf.draw_w)).h(px(tf.draw_h)).rounded_lg()
@@ -372,13 +388,19 @@ pub fn render_viewport(
                 } else if let Some((rx, ry)) =
                     map_canvas_point_to_remote_clamped(evt.position, cb, remote_w, remote_h)
                 {
+                    if map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h).is_some() {
+                        this.update_remote_cursor_local_pos(Some(evt.position), cx);
+                    }
                     this.update_hover_coords_now(rx, ry, cx);
                 }
                 return;
             }
             if let Some((rx, ry)) = map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
             {
+                this.update_remote_cursor_local_pos(Some(evt.position), cx);
                 this.handle_viewport_mouse_move(rx, ry, cx);
+            } else {
+                this.update_remote_cursor_local_pos(None, cx);
             }
         }))
         .on_mouse_down(
@@ -400,6 +422,7 @@ pub fn render_viewport(
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
+                    this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     this.update_hover_coords_now(rx, ry, cx);
                     if let Some(ref s) = this.active_session {
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
@@ -421,6 +444,7 @@ pub fn render_viewport(
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
+                    this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     this.update_hover_coords_now(rx, ry, cx);
                     if let Some(ref s) = this.active_session {
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
@@ -442,6 +466,7 @@ pub fn render_viewport(
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
+                    this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     this.update_hover_coords_now(rx, ry, cx);
                     if let Some(ref s) = this.active_session {
                         s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
@@ -468,6 +493,8 @@ pub fn render_viewport(
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
+                    let s = s.clone();
+                    this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                 }
             }),
@@ -485,6 +512,8 @@ pub fn render_viewport(
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
+                    let s = s.clone();
+                    this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                 }
             }),
@@ -502,6 +531,8 @@ pub fn render_viewport(
                     && let Some((rx, ry)) =
                         map_canvas_point_to_remote(evt.position, cb, remote_w, remote_h)
                 {
+                    let s = s.clone();
+                    this.update_remote_cursor_local_pos(Some(evt.position), cx);
                     s.send_human_mouse(rx, ry, i32::from(this.pressed_mouse_mask));
                 }
             }),
@@ -567,6 +598,7 @@ pub fn render_viewport(
             else {
                 return;
             };
+            this.update_remote_cursor_local_pos(Some(evt.position), cx);
             let Some(ref s) = this.active_session else {
                 return;
             };
@@ -1149,6 +1181,15 @@ pub fn render_viewport(
         frame_box = frame_box.child(reticle_row);
     }
 
+    // Isolated RemoteCursorView entity — renders custom/extended remote cursors (diagonal resize,
+    // 4-way move, custom app shapes) at zero-lag client coordinates without repainting Workbench.
+    frame_box = frame_box.child(
+        div()
+            .absolute()
+            .inset_0()
+            .child(wb.remote_cursor_view.clone()),
+    );
+
     // Wrap frame box:
     // - `Native` (1:1): safe centering ONLY when remote fits inside stage (prevents Taffy negative scroll clipping!)
     // - `Fill`: direct full-size container
@@ -1682,6 +1723,8 @@ pub fn render_viewport(
             )
         })
         // ---------------- BOTTOM-LEFT INPUT FOCUS + LIVE COORDS ----------------
+        // Pure click-through translucent status HUD (no cursor override or occlusion so Fill-mode
+        // bottom-left remote clicks like Windows Start still pass through with a single cursor).
         .child(
             div()
                 .absolute()
@@ -1935,9 +1978,24 @@ pub fn render_viewport(
 
                 stage.child(
                     div()
+                        .id("vp-action-banner")
                         .absolute()
                         .bottom(px(12.))
                         .right(px(12.))
+                        .occlude()
+                        .cursor_default()
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.update_remote_cursor_local_pos(None, cx);
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .child(banner),
                 )
             },
@@ -1985,6 +2043,9 @@ pub fn render_viewport(
 
             let hud_card = if !is_dragging && let Some(rect) = dm.draft_rect {
                 div()
+                    .id("vp-draw-hud-draft")
+                    .occlude()
+                    .cursor_default()
                     .max_w(px((stage_w - 24.0).clamp(240.0, 660.0)))
                     .px(px(10.))
                     .py(px(7.))
@@ -2122,6 +2183,8 @@ pub fn render_viewport(
                     "Click & drag on the desktop to define a Saved Region"
                 };
                 div()
+                    .id("vp-draw-hud-prompt")
+                    .cursor_default()
                     .max_w_full()
                     .px(px(11.))
                     .py(px(6.))
@@ -2586,5 +2649,32 @@ mod tests {
             suggest_unique_overlay_name("zone", &["zone_1".into(), "zone_3".into()]),
             "zone_2"
         );
+    }
+
+    #[test]
+    fn test_compute_remote_cursor_scale_hidpi_and_fit() {
+        use crate::state::compute_remote_cursor_scale;
+
+        // 100% DPI, 1:1 canvas -> exact 1.0 logical scale (32 logical px = 32 physical px)
+        let s1 = compute_remote_cursor_scale(1920.0, 1080.0, 1920, 1080, 32, 32, 1.0);
+        assert!((s1 - 1.0).abs() < 1e-4);
+
+        // 150% DPI, 1920x1080 remote filling 1280x720 logical canvas -> 1/1.5 = 0.6667 logical
+        // (32 * 0.6667 * 1.5 = 32 physical px on screen — exact 1:1 physical bitmap pixel ratio)
+        let s150 = compute_remote_cursor_scale(1280.0, 720.0, 1920, 1080, 32, 32, 1.5);
+        assert!((s150 - (1.0 / 1.5)).abs() < 1e-4);
+
+        // 200% DPI, Native 1:1 mode (canvas 1920x1080 logical) -> capped at 1/2.0 = 0.5 logical
+        // so cursor is NOT blown up to 2x native size!
+        let s200 = compute_remote_cursor_scale(1920.0, 1080.0, 1920, 1080, 32, 32, 2.0);
+        assert!((s200 - 0.5).abs() < 1e-4);
+
+        // 100% DPI, 4K remote fitted into 960x540 -> 32px cursor floors at 24 logical px (0.75)
+        let s4k = compute_remote_cursor_scale(960.0, 540.0, 3840, 2160, 32, 32, 1.0);
+        assert!((s4k - 0.75).abs() < 1e-4);
+
+        // 200% DPI, tiny 16x16 cursor -> min_scale clamps cleanly to max_scale (0.5) without panic
+        let stiny = compute_remote_cursor_scale(640.0, 360.0, 3840, 2160, 16, 16, 2.0);
+        assert!((stiny - 0.5).abs() < 1e-4);
     }
 }

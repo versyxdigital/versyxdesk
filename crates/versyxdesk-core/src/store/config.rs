@@ -813,6 +813,7 @@ pub struct ConfigStore {
     data_dir: PathBuf,
     config_file: PathBuf,
     inner: RwLock<AppConfig>,
+    hosts_revision: tokio::sync::watch::Sender<u64>,
 }
 
 /// Validates that a host identifier is strictly safe for storage and filesystem transfer subdirs
@@ -834,11 +835,23 @@ impl ConfigStore {
     pub fn new_at(data_dir: PathBuf) -> Self {
         let config_file = data_dir.join("config.json");
         let cfg = Self::load_from(&data_dir, &config_file);
+        let (hosts_revision, _) = tokio::sync::watch::channel(0u64);
         Self {
             data_dir,
             config_file,
             inner: RwLock::new(cfg),
+            hosts_revision,
         }
+    }
+
+    /// Subscribes to monotonic revision bumps emitted whenever saved hosts, regions, guardrails,
+    /// or sandbox visibility change. Used by MCP resource subscriptions (`versyxdesk://hosts`).
+    pub fn subscribe_hosts_revision(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.hosts_revision.subscribe()
+    }
+
+    fn bump_hosts_revision(&self) {
+        self.hosts_revision.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     fn ensure_dir(dir: &Path) {
@@ -978,6 +991,7 @@ impl ConfigStore {
         if let Ok(mut guard) = self.inner.write() {
             *guard = next;
         }
+        self.bump_hosts_revision();
     }
 
     pub fn get_config(&self) -> AppConfig {
@@ -1123,6 +1137,8 @@ impl ConfigStore {
             };
             cfg.hosts[idx] = updated.clone();
             self.save_locked(&cfg);
+            drop(cfg);
+            self.bump_hosts_revision();
             return updated;
         }
 
@@ -1190,15 +1206,24 @@ impl ConfigStore {
         };
         cfg.hosts.push(created.clone());
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         created
     }
 
     pub fn set_host_monitor_preset(&self, host_id: &str, preset: MonitorPreset) {
-        let mut cfg = self.inner.write().expect("config rwlock");
-        if let Some(h) = cfg.hosts.iter_mut().find(|h| h.id == host_id) {
-            h.monitor_preset = Some(preset);
-            h.updated_at = Utc::now().to_rfc3339();
-            self.save_locked(&cfg);
+        let mut changed = false;
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            if let Some(h) = cfg.hosts.iter_mut().find(|h| h.id == host_id) {
+                h.monitor_preset = Some(preset);
+                h.updated_at = Utc::now().to_rfc3339();
+                self.save_locked(&cfg);
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_hosts_revision();
         }
     }
 
@@ -1241,6 +1266,8 @@ impl ConfigStore {
         let out = list.clone();
         host.updated_at = Utc::now().to_rfc3339();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         Ok(out)
     }
 
@@ -1261,6 +1288,8 @@ impl ConfigStore {
         let out = list.clone();
         host.updated_at = Utc::now().to_rfc3339();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         Ok(out)
     }
 
@@ -1315,21 +1344,29 @@ impl ConfigStore {
         host.guardrails = Some(current.clone());
         host.updated_at = Utc::now().to_rfc3339();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         Ok(current)
     }
 
     pub fn delete_host(&self, id: &str) -> bool {
-        let mut cfg = self.inner.write().expect("config rwlock");
-        let before = cfg.hosts.len();
-        cfg.hosts.retain(|h| h.id != id);
-        if cfg.hosts.len() != before {
-            // Prune playbooks scoped exclusively to the deleted host so no dangling host_ids remain.
-            cfg.playbooks.retain(|p| p.host_id.as_deref() != Some(id));
-            self.save_locked(&cfg);
-            true
-        } else {
-            false
+        let deleted = {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            let before = cfg.hosts.len();
+            cfg.hosts.retain(|h| h.id != id);
+            if cfg.hosts.len() != before {
+                // Prune playbooks scoped exclusively to the deleted host so no dangling host_ids remain.
+                cfg.playbooks.retain(|p| p.host_id.as_deref() != Some(id));
+                self.save_locked(&cfg);
+                true
+            } else {
+                false
+            }
+        };
+        if deleted {
+            self.bump_hosts_revision();
         }
+        deleted
     }
 
     // ==================== Playbooks & Prompt Library ====================
@@ -1772,6 +1809,8 @@ impl ConfigStore {
         }
         let out = cfg.ui.clone();
         self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
         out
     }
 

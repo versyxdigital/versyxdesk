@@ -56,7 +56,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 const MAX_TIMELINE_FRAMES: usize = 120;
 const MAX_TRANSFER_BYTES: usize = 25 * 1024 * 1024;
-const MAX_CONCURRENT_SESSIONS: usize = 16;
+pub const MAX_CONCURRENT_SESSIONS: usize = 16;
 const MAX_SESSION_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const MAX_DESKTOP_WIDTH: u32 = 7680;
 const MAX_DESKTOP_HEIGHT: u32 = 4320;
@@ -675,6 +675,27 @@ impl DesktopSession {
 
     pub fn subscribe_frames(&self) -> watch::Receiver<Arc<RgbaFrame>> {
         self.frame_tx.subscribe()
+    }
+
+    pub fn is_disposed(&self) -> bool {
+        self.disposed.load(Ordering::Acquire)
+    }
+
+    /// Returns `(connected, connecting, last_error)` atomically from session state.
+    pub fn connection_status(&self) -> (bool, bool, Option<String>) {
+        let st = self.state.lock().unwrap();
+        (st.connected, st.connecting, st.last_error.clone())
+    }
+
+    /// Returns `(SessionInfo, connecting, last_error)` under a single `state` lock to prevent
+    /// torn snapshots during initial connection transitions.
+    pub fn info_with_connection_status(&self) -> (SessionInfo, bool, Option<String>) {
+        let st = self.state.lock().unwrap();
+        (
+            self.build_session_info_locked(&st),
+            st.connecting,
+            st.last_error.clone(),
+        )
     }
 
     /// Subscribes to live 60 FPS frames for a specific remote `monitor_index`.
@@ -5151,6 +5172,7 @@ struct SessionRegistry {
 
 pub struct SessionManager {
     registry: RwLock<SessionRegistry>,
+    sessions_revision: watch::Sender<u64>,
 }
 
 impl Default for SessionManager {
@@ -5164,12 +5186,25 @@ impl SessionManager {
         let _ = std::thread::Builder::new()
             .name("versyxdesk-dvr-cache-gc".into())
             .spawn(cleanup_stale_dvr_caches);
+        let (sessions_revision, _) = watch::channel(0u64);
         Self {
             registry: RwLock::new(SessionRegistry {
                 sessions: HashMap::new(),
                 latest_session_id: None,
             }),
+            sessions_revision,
         }
+    }
+
+    /// Subscribes to monotonic revision bumps emitted whenever sessions are created, deleted,
+    /// disposed, or switched as active. Used by MCP resource subscriptions (`versyxdesk://sessions`).
+    pub fn subscribe_sessions_revision(&self) -> watch::Receiver<u64> {
+        self.sessions_revision.subscribe()
+    }
+
+    fn bump_sessions_revision(&self) {
+        self.sessions_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub fn create_session(
@@ -5177,6 +5212,16 @@ impl SessionManager {
         host_id: &str,
         width: Option<u32>,
         height: Option<u32>,
+    ) -> Result<Arc<DesktopSession>, String> {
+        self.create_session_with_options(host_id, width, height, true)
+    }
+
+    pub fn create_session_with_options(
+        &self,
+        host_id: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        activate: bool,
     ) -> Result<Arc<DesktopSession>, String> {
         {
             let reg = self.registry.read().unwrap();
@@ -5201,8 +5246,11 @@ impl SessionManager {
                 ));
             }
             reg.sessions.insert(id.clone(), session.clone());
-            reg.latest_session_id = Some(id);
+            if activate || reg.latest_session_id.is_none() {
+                reg.latest_session_id = Some(id);
+            }
         }
+        self.bump_sessions_revision();
         Ok(session)
     }
 
@@ -5212,6 +5260,68 @@ impl SessionManager {
 
     pub fn get_session(&self, id: &str) -> Option<Arc<DesktopSession>> {
         self.registry.read().unwrap().sessions.get(id).cloned()
+    }
+
+    pub fn active_session_id(&self) -> Option<String> {
+        let reg = self.registry.read().unwrap();
+        if let Some(ref latest) = reg.latest_session_id
+            && reg.sessions.contains_key(latest)
+        {
+            return Some(latest.clone());
+        }
+        reg.sessions.keys().next().cloned()
+    }
+
+    pub fn set_active_session(&self, id: &str) -> bool {
+        let changed = {
+            let mut reg = self.registry.write().unwrap();
+            if !reg.sessions.contains_key(id) {
+                return false;
+            }
+            let prev = reg.latest_session_id.as_deref() == Some(id);
+            reg.latest_session_id = Some(id.to_string());
+            !prev
+        };
+        if changed {
+            self.bump_sessions_revision();
+        }
+        true
+    }
+
+    /// Finds an existing live (connected or connecting, non-disposed) session bound to `host_id`,
+    /// preferring the currently active session, connected sessions over connecting ones, and
+    /// breaking ties deterministically by `(created_at, id)`.
+    pub fn find_session_by_host_id(&self, host_id: &str) -> Option<Arc<DesktopSession>> {
+        let (active_id, mut candidates): (Option<String>, Vec<Arc<DesktopSession>>) = {
+            let reg = self.registry.read().unwrap();
+            let list = reg
+                .sessions
+                .values()
+                .filter(|s| s.host.id == host_id && !s.is_disposed())
+                .cloned()
+                .collect();
+            (reg.latest_session_id.clone(), list)
+        };
+        candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+
+        let mut best: Option<(u8, Arc<DesktopSession>)> = None;
+        for sess in candidates {
+            let (connected, connecting, _) = sess.connection_status();
+            if !connected && !connecting {
+                continue;
+            }
+            let mut score = 0u8;
+            if connected {
+                score += 2;
+            }
+            if active_id.as_deref() == Some(sess.id.as_str()) {
+                score += 1;
+            }
+            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+                best = Some((score, sess));
+            }
+        }
+        best.map(|(_, s)| s)
     }
 
     pub fn get_active_session(&self) -> Option<Arc<DesktopSession>> {
@@ -5249,6 +5359,7 @@ impl SessionManager {
         };
         if let Some(sess) = removed {
             sess.dispose();
+            self.bump_sessions_revision();
             true
         } else {
             false
@@ -5261,8 +5372,12 @@ impl SessionManager {
             reg.latest_session_id = None;
             reg.sessions.drain().map(|(_, s)| s).collect()
         };
+        let had_any = !all.is_empty();
         for sess in all {
             sess.dispose_inner(true);
+        }
+        if had_any {
+            self.bump_sessions_revision();
         }
     }
 }

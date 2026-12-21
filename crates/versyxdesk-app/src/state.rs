@@ -3341,6 +3341,7 @@ impl VersyxDeskWorkbench {
         let mut need_recorded_refresh = false;
         let mut need_run_refresh = false;
         let mut need_history_refresh = false;
+        let mut saw_session_update = false;
 
         for evt in collected {
             changed = true;
@@ -3397,6 +3398,7 @@ impl VersyxDeskWorkbench {
                     need_files_refresh = true;
                 }
                 SessionStreamEvent::SessionUpdate { session } => {
+                    saw_session_update = true;
                     if session.timeline_count != self.timeline_frames.len() {
                         need_timeline_refresh = true;
                     }
@@ -3541,6 +3543,28 @@ impl VersyxDeskWorkbench {
                     expires_at: Instant::now() + Duration::from_millis(4500),
                 });
                 changed = true;
+            }
+        }
+        // Reconcile open pop-out window subscriptions when session topology/state updates so
+        // hot-unplugged displays drop cleanly and automatically resume streaming on hot-replug
+        // (without per-render allocations in `sync_gpu_images`).
+        if !self.open_monitor_windows.is_empty()
+            && (sessions_polled_changed || saw_session_update)
+        {
+            let popout_sids: HashSet<String> = self
+                .open_monitor_windows
+                .keys()
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in popout_sids {
+                if let Some(sess) = SESSION_MANAGER.get_session(&sid) {
+                    let info = sess.get_info();
+                    let transient_reconnect =
+                        !info.connected && (info.reconnect.is_some() || sess.is_connecting());
+                    if !transient_reconnect {
+                        self.sync_multi_monitor_subscriptions_for_session(&sess);
+                    }
+                }
             }
         }
         if need_run_refresh {
@@ -3811,26 +3835,6 @@ impl VersyxDeskWorkbench {
                 }
             } else {
                 self.exit_side_by_side_monitors(window, cx);
-            }
-        }
-
-        // Reconcile open pop-out window subscriptions against live remote monitor topology so
-        // hot-unplugged monitors drop cleanly and automatically resume streaming on hot-replug.
-        if !self.open_monitor_windows.is_empty() {
-            let popout_sids: HashSet<String> = self
-                .open_monitor_windows
-                .keys()
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            for sid in popout_sids {
-                if let Some(sess) = SESSION_MANAGER.get_session(&sid) {
-                    let info = sess.get_info();
-                    let transient_reconnect =
-                        !info.connected && (info.reconnect.is_some() || sess.is_connecting());
-                    if !transient_reconnect {
-                        self.sync_multi_monitor_subscriptions_for_session(&sess);
-                    }
-                }
             }
         }
 

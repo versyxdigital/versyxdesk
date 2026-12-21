@@ -3473,6 +3473,7 @@ async fn handle_client(
         Arc::new(Mutex::new(HashMap::new()));
     let desired_subscriptions: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
     let reconcile_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let last_reconciled_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
 
     // Task A: Outbound TLS writer (preemptive disconnect notice > control > audio > clipboard image > video)
@@ -3602,6 +3603,7 @@ async fn handle_client(
         let mut topo_primary_rx = primary_mon_rx.clone();
         let mut topo_shutdown_rx = shutdown_rx.clone();
         let topo_reconcile_lock = reconcile_lock.clone();
+        let topo_last_reconciled_gen = last_reconciled_gen.clone();
         let topo_secondary = secondary_captures.clone();
         let topo_desired = desired_subscriptions.clone();
         let topo_known = known_monitors.clone();
@@ -3622,7 +3624,10 @@ async fn handle_client(
                             break;
                         }
                         let _guard = topo_reconcile_lock.lock().await;
-                        let effective_primary = topo_primary_rx.borrow_and_update().1;
+                        let (gen_now, effective_primary) = *topo_primary_rx.borrow_and_update();
+                        if gen_now == topo_last_reconciled_gen.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         let desired = topo_desired.lock().unwrap().clone();
                         let has_secondary = !topo_secondary.lock().unwrap().is_empty();
                         if !desired.is_empty() || has_secondary {
@@ -3647,6 +3652,7 @@ async fn handle_client(
                                 let _ = t.await;
                             }
                         }
+                        topo_last_reconciled_gen.store(gen_now, Ordering::SeqCst);
                     }
                 }
             }
@@ -3663,6 +3669,7 @@ async fn handle_client(
     let reader_secondary_captures = secondary_captures.clone();
     let reader_desired_subs = desired_subscriptions.clone();
     let reader_reconcile_lock = reconcile_lock.clone();
+    let reader_last_reconciled_gen = last_reconciled_gen.clone();
     let reader_frame_tx = frame_tx.clone();
     let reader_keyframe = keyframe_flag.clone();
     let reader_ctrl_tx = ctrl_tx.clone();
@@ -3806,7 +3813,7 @@ async fn handle_client(
                         } else {
                             true
                         };
-                        let effective_primary = primary_mon_rx.borrow().1;
+                        let (gen_after, effective_primary) = *primary_mon_rx.borrow();
                         let desired = reader_desired_subs.lock().unwrap().clone();
                         if switch_confirmed && !desired.is_empty() {
                             let available = tokio::task::spawn_blocking(enumerate_monitors)
@@ -3829,6 +3836,9 @@ async fn handle_client(
                             for t in stopped {
                                 let _ = t.await;
                             }
+                        }
+                        if switch_confirmed {
+                            reader_last_reconciled_gen.store(gen_after, Ordering::SeqCst);
                         }
                     }
                 }
@@ -3983,6 +3993,7 @@ async fn handle_client(
     shared.input.release_all();
     if let Some(t) = topology_reconcile_task {
         t.abort();
+        let _ = t.await;
     }
     let _ = capture_task.await;
     let remaining_secondary: Vec<tokio::task::JoinHandle<()>> = {
@@ -4429,11 +4440,34 @@ fn monitors_topology_changed(prev: &[MonitorInfo], next: &[MonitorInfo]) -> bool
 fn signal_stop_colliding_secondary(
     secondary_captures: &Arc<Mutex<HashMap<u32, SecondaryCaptureSlot>>>,
     monitor_index: u32,
+    shutdown_rx: &watch::Receiver<bool>,
 ) {
-    if let Ok(map) = secondary_captures.lock()
+    let had_slot = if let Ok(map) = secondary_captures.lock()
         && let Some(slot) = map.get(&monitor_index)
     {
         let _ = slot.stop_tx.send(true);
+        true
+    } else {
+        false
+    };
+    if !had_slot {
+        return;
+    }
+    // Wait briefly (up to ~100ms) for the secondary thread to exit AcquireNextFrame and release
+    // its DXGI IDXGIOutputDuplication so primary capture acquires DXGI immediately on first try.
+    for _ in 0..10 {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let finished = secondary_captures
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&monitor_index).map(|s| s.task.is_finished()))
+            .unwrap_or(true);
+        if finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -4501,6 +4535,7 @@ fn run_capture_thread(
                 current_idx = current_mon.info.index;
                 *active_monitor_info.lock().unwrap() = current_mon.info.clone();
                 if current_idx != prev_idx {
+                    signal_stop_colliding_secondary(&secondary_captures, current_idx, &shutdown_rx);
                     active_monitor_idx.store(current_idx, Ordering::SeqCst);
                     primary_switch_gen = primary_switch_gen.wrapping_add(1);
                     let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
@@ -4685,6 +4720,11 @@ fn run_capture_thread(
                         current_idx = current_mon.info.index;
                         *active_monitor_info.lock().unwrap() = current_mon.info.clone();
                         if current_idx != prev_idx {
+                            signal_stop_colliding_secondary(
+                                &secondary_captures,
+                                current_idx,
+                                &shutdown_rx,
+                            );
                             active_monitor_idx.store(current_idx, Ordering::SeqCst);
                             primary_switch_gen = primary_switch_gen.wrapping_add(1);
                             let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
@@ -4761,8 +4801,8 @@ fn run_capture_thread(
                 *active_monitor_info.lock().unwrap() = current_mon.info.clone();
                 if current_idx != prev_idx {
                     // Signal any secondary capture slot holding the fallback primary output to stop
-                    // before opening primary DXGI capture on `current_idx`.
-                    signal_stop_colliding_secondary(&secondary_captures, current_idx);
+                    // and release DXGI before opening primary capture on `current_idx`.
+                    signal_stop_colliding_secondary(&secondary_captures, current_idx, &shutdown_rx);
                     active_monitor_idx.store(current_idx, Ordering::SeqCst);
                 }
                 if current_idx != prev_idx || topology_changed {
@@ -5318,8 +5358,13 @@ mod tests {
             assert!(!super::monitors_topology_changed(&info_2, &info_2));
             assert!(super::monitors_topology_changed(&info_2, &info_1));
             assert!(super::monitors_topology_changed(&info_1, &info_2));
-            super::signal_stop_colliding_secondary(&slots, 1);
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            let (_sd_tx, sd_rx) = watch::channel(false);
+            let slots_for_stop = slots.clone();
+            tokio::task::spawn_blocking(move || {
+                super::signal_stop_colliding_secondary(&slots_for_stop, 1, &sd_rx);
+            })
+            .await
+            .unwrap();
             assert!(slots.lock().unwrap().get(&1).unwrap().task.is_finished());
 
             // Cleanup

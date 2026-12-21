@@ -1072,7 +1072,8 @@ pub async fn handle_mcp_json_rpc(
                         "version": crate::core_version(),
                     },
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": false },
+                        "prompts": { "listChanged": false }
                     }
                 }
             })
@@ -1104,6 +1105,17 @@ pub async fn handle_mcp_json_rpc(
                 "result": tool_result,
             })
         }
+        "prompts/list" => {
+            let prompts = build_mcp_prompts_list();
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "prompts": prompts,
+                }
+            })
+        }
+        "prompts/get" => handle_mcp_prompts_get(&req_id, &params),
         other => {
             json!({
                 "jsonrpc": "2.0",
@@ -1117,4 +1129,154 @@ pub async fn handle_mcp_json_rpc(
     };
 
     Some(result)
+}
+
+fn format_mcp_playbook_description(
+    pb: &crate::types::Playbook,
+    hosts_by_id: &std::collections::HashMap<String, String>,
+) -> String {
+    let base = match pb.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => format!("{} — {d}", pb.name),
+        None => pb.name.clone(),
+    };
+    if let Some(ref hid) = pb.host_id {
+        let host_label = hosts_by_id
+            .get(hid)
+            .map(|n| format!("{n} ({hid})"))
+            .unwrap_or_else(|| hid.clone());
+        format!("[Host: {host_label}] {base}")
+    } else {
+        base
+    }
+}
+
+fn build_mcp_prompts_list() -> Vec<Value> {
+    let hosts_by_id: std::collections::HashMap<String, String> = crate::store::config::CONFIG_STORE
+        .list_public_hosts()
+        .into_iter()
+        .map(|h| (h.id, h.name))
+        .collect();
+
+    crate::store::config::CONFIG_STORE
+        .list_playbooks(None)
+        .into_iter()
+        .map(|pb| {
+            let desc = format_mcp_playbook_description(&pb, &hosts_by_id);
+            let arguments: Vec<Value> = pb
+                .params
+                .into_iter()
+                .map(|p| {
+                    let mut arg_desc = p
+                        .description
+                        .or(p.label)
+                        .unwrap_or_else(|| p.name.clone());
+                    if p.secret {
+                        arg_desc = format!("{arg_desc} (secret)");
+                    }
+                    json!({
+                        "name": p.name,
+                        "description": arg_desc,
+                        "required": p.required,
+                    })
+                })
+                .collect();
+            json!({
+                "name": pb.id,
+                "description": desc,
+                "arguments": arguments,
+            })
+        })
+        .collect()
+}
+
+fn handle_mcp_prompts_get(req_id: &Value, params: &Value) -> Value {
+    let Some(name) = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "prompts/get requires non-empty string \"name\".",
+            }
+        });
+    };
+
+    let Some(playbook) = crate::store::config::CONFIG_STORE.get_playbook(name) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": format!("Unknown prompt/playbook: {name}"),
+            }
+        });
+    };
+
+    let mut supplied = std::collections::HashMap::new();
+    if let Some(args_val) = params.get("arguments")
+        && !args_val.is_null()
+    {
+        let Some(obj) = args_val.as_object() else {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": "prompts/get \"arguments\" must be an object mapping parameter names to strings.",
+                }
+            });
+        };
+        for (k, v) in obj {
+            let Some(s) = v.as_str() else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": format!("prompts/get argument \"{k}\" must be a string."),
+                    }
+                });
+            };
+            supplied.insert(k.clone(), s.to_string());
+        }
+    }
+
+    let hosts_by_id: std::collections::HashMap<String, String> = crate::store::config::CONFIG_STORE
+        .list_public_hosts()
+        .into_iter()
+        .map(|h| (h.id, h.name))
+        .collect();
+    let full_desc = format_mcp_playbook_description(&playbook, &hosts_by_id);
+
+    match crate::playbooks::render_playbook_as_mcp_prompt(&playbook, &supplied) {
+        Ok(text) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "description": full_desc,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "text": text,
+                        }
+                    }
+                ]
+            }
+        }),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": err,
+            }
+        }),
+    }
 }

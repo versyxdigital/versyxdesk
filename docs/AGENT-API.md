@@ -3,7 +3,7 @@
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
 By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
-- **Streamable HTTP MCP server:** `POST http://127.0.0.1:4680/mcp` (JSON-RPC 2.0, server name `versyxdesk`, 17 tools)
+- **Streamable HTTP MCP server:** `POST http://127.0.0.1:4680/mcp` (JSON-RPC 2.0, server name `versyxdesk`, 17 tools + MCP Prompts backed by Playbooks)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
 
@@ -92,6 +92,12 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs`. All coordinates are in **nat
 | `desktop_hotkey` | `keys` (`string[]`) | `sessionId`. E.g. `["win", "r"]`, `["ctrl", "c"]`, `["alt", "f4"]`. Enforces host blocked-hotkey guardrails (`win+l` blocked by default). |
 | `desktop_clipboard` | *(none)* | `sessionId`, `text`. Omit `text` to read the synced remote clipboard; pass `text` to write it. |
 
+### MCP Prompts (`prompts/list`, `prompts/get`)
+
+Every global, host-scoped, and built-in **Playbook** saved in VersyxDesk is automatically exposed via MCP `2024-11-05` Prompts (advertised under `capabilities.prompts` in `initialize` and counted under `"prompts"` in `GET /mcp`):
+- **`prompts/list`**: Returns `{ "prompts": [{ "name", "description", "arguments": [{ "name", "description", "required" }] }] }`. Host-scoped playbooks carry `[Host: <name> (<id>)]` in their description; `secret: true` parameters are marked `(secret)` and never store persisted default values.
+- **`prompts/get`**: Accepts `{ "name": "<playbook-id>", "arguments": { "<param>": "<value>" } }`. Performs strict single-pass `{{param}}` interpolation (never re-scanning substituted values) and returns `{ "description", "messages": [{ "role": "user", "content": { "type": "text", "text" } }] }`. For `ActionSequence` playbooks, the returned message includes the ready-to-execute `desktop_action_sequence` JSON payload. Unknown prompts, invalid argument types, or missing required arguments return JSON-RPC `-32602`.
+
 ---
 
 ## 4. Human Safety & Co-Pilot Approval Gates
@@ -167,6 +173,14 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` | `/api/sessions/{id}/files` | List staged/transferred files |
 | `POST` | `/api/sessions/{id}/files/upload` | Multipart upload (max `25 MiB` file, `36 MiB` request body limit) |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a staged file |
+
+### Playbooks & Reusable Workflows
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` / `POST` | `/api/playbooks` | List built-in + saved playbooks (`?hostId=...` filters to global + matching host) / create a user playbook (max `64 KiB` body, `128` saved playbooks, `16 KiB` prompt or `32 KiB` / `8`-step action sequence; `secret: true` defaults are stripped; returns `409` on duplicate explicit `id`) |
+| `GET` / `PUT` / `DELETE` | `/api/playbooks/{id}` | Inspect, update, or delete a user playbook (`400` on read-only `builtin-*` IDs, `404` if missing) |
+| `POST` | `/api/playbooks/{id}/run` | Execute a playbook with optional JSON body `{ sessionId?, params?, autonomyMode?, maxSteps?, allowCrossHost? }` (empty body accepted for zero-param playbooks). `Prompt` playbooks launch `AGENT_RUNNER` with secret parameters masked as `••••` in `AgentRunState.goal` and `/api/health`; `ActionSequence` playbooks serialize per session, enforce host guardrails, and redact secret `TypeText`/`ClipboardSet` telemetry in HUD, `RecordedAction`, step results, and DVR frames. Returns `409` on cross-host mismatch unless `allowCrossHost: true`. |
 
 ### AI Providers
 

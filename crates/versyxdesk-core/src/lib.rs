@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod desktop;
 pub mod mcp;
+pub mod playbooks;
 pub mod server;
 pub mod store;
 pub mod types;

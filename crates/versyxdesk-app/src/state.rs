@@ -34,13 +34,17 @@ use versyxdesk_core::desktop::native_proto::{
     HostUpdatePhase, HostUpdateStatusPayload, MAX_SUBSCRIBED_MONITORS, StandardCursorKind,
 };
 use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
+use versyxdesk_core::playbooks::{
+    RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
+    extract_template_placeholders, render_playbook_for_execution,
+};
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
-    ActionSource, AgentRunState, AgentRunStatus, AutonomyMode, ControlMode, DesktopAction,
-    DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol,
-    HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord, McpActivityStatus, MonitorInfo,
-    NewlineMode,
-    OpenAISubMode, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
+    ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
+    ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset,
+    HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
+    McpActivityStatus, MonitorInfo, NewlineMode, OpenAISubMode, Playbook, PlaybookKind,
+    PlaybookParam, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
     SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
     TransferredFileInfo, TypeMethod,
 };
@@ -753,6 +757,39 @@ pub struct ProviderInputs {
     pub ollama_pull_model: Entity<InputState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybookScopeFilter {
+    ThisHost,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybookEditorKind {
+    Prompt,
+    ActionSequence,
+}
+
+pub struct PlaybookEditorInputs {
+    pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
+    pub body: Entity<InputState>,
+}
+
+pub struct PlaybookEditorParamDraft {
+    pub name: String,
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub secret: bool,
+    pub default_input: Entity<InputState>,
+}
+
+pub struct PlaybookRunnerState {
+    pub playbook_id: String,
+    pub fields: Vec<(PlaybookParam, Entity<InputState>)>,
+    pub _subscriptions: Vec<gpui::Subscription>,
+}
+
 /// Tracks an open secondary pop-out GPUI monitor window so focus, grab slot lifecycle,
 /// preference sync, and subscription cleanup stay 100% deterministic without ever calling
 /// `Entity::read(cx)` on a leased `MonitorWindowView`.
@@ -1041,12 +1078,37 @@ pub struct VersyxDeskWorkbench {
     pub agent_ui_automation: bool,
     /// Collapses the Live MCP Stream card (awaiting-approval items always remain visible).
     pub mcp_stream_collapsed: bool,
+    /// Cached global + host + built-in playbooks library.
+    pub playbooks: Vec<Playbook>,
+    /// `None` = auto (expanded when run history is empty, compact when runs exist); `Some(b)` = explicit user toggle.
+    pub playbooks_collapsed: Option<bool>,
+    pub playbooks_scope: PlaybookScopeFilter,
+    pub playbook_editor_open: bool,
+    pub playbook_editor_id: Option<String>,
+    /// Preserved host scope when creating/editing (`None` = Global, `Some(host_id)` = host-scoped).
+    pub playbook_editor_host_id: Option<String>,
+    pub playbook_editor_tags: Vec<String>,
+    pub playbook_editor_autonomy_mode: Option<AutonomyMode>,
+    pub playbook_editor_max_steps: Option<u32>,
+    pub playbook_editor_settle_ms: Option<u64>,
+    pub playbook_editor_kind: PlaybookEditorKind,
+    pub playbook_editor_pause_before_submit: bool,
+    pub playbook_editor_inputs: PlaybookEditorInputs,
+    pub playbook_editor_params: Vec<PlaybookEditorParamDraft>,
+    /// Retains recently removed parameter drafts while the editor stays open so renaming `{{param}}`
+    /// mid-edit doesn't reset flags or defaults.
+    pub playbook_editor_param_stash: HashMap<String, PlaybookEditorParamDraft>,
+    pub playbook_runner: Option<PlaybookRunnerState>,
+    pub playbook_sequence_running: bool,
+    pub pending_delete_playbook: Option<(String, Instant)>,
     /// Run IDs whose entire card is collapsed down to the header bar.
     pub collapsed_runs: HashSet<String>,
     /// Per-run override for expanding/collapsing the Steps/Trace section (`run_id -> expanded`).
     pub steps_expanded_overrides: HashMap<String, bool>,
     /// Per-step override for expanding/collapsing an individual step box (`"run_id:step_id" -> expanded`).
     pub step_detail_overrides: HashMap<String, bool>,
+    /// Scroll handle for the Agent sidebar feed so opening the Playbook editor/runner brings it into view.
+    pub agent_feed_scroll: ScrollHandle,
     /// Independent horizontal scroll handles for markdown tables, code blocks, and Mermaid diagrams.
     pub md_scroll_handles: RefCell<HashMap<usize, ScrollHandle>>,
     /// Mermaid block IDs currently toggled to show raw Mermaid source instead of rendered diagram.
@@ -1293,6 +1355,17 @@ impl VersyxDeskWorkbench {
         let resize_w_input = single_input("Width", "1280", false, window, cx);
         let resize_h_input = single_input("Height", "720", false, window, cx);
         let agent_goal_input = multi_input("Describe a task for the agent…", 2, window, cx);
+        let playbook_editor_inputs = PlaybookEditorInputs {
+            name: single_input("Playbook name (e.g. Deploy & verify)", "", false, window, cx),
+            description: single_input("Short summary (optional)", "", false, window, cx),
+            body: multi_input(
+                "Prompt template with {{param}} placeholders…",
+                4,
+                window,
+                cx,
+            ),
+        };
+        let initial_playbooks = CONFIG_STORE.list_playbooks(None);
         let grid_hex_input = single_input("#ECECEC", "#ECECEC", false, window, cx);
         let grid_ch1_input = single_input("0", "236", false, window, cx);
         let grid_ch2_input = single_input("0", "236", false, window, cx);
@@ -1515,9 +1588,28 @@ impl VersyxDeskWorkbench {
             agent_grid_overlay: cfg.agent.grid_overlay_for_vision,
             agent_ui_automation: cfg.agent.ui_automation_for_agent,
             mcp_stream_collapsed: false,
+            playbooks: initial_playbooks,
+            playbooks_collapsed: None,
+            playbooks_scope: PlaybookScopeFilter::ThisHost,
+            playbook_editor_open: false,
+            playbook_editor_id: None,
+            playbook_editor_host_id: None,
+            playbook_editor_tags: Vec::new(),
+            playbook_editor_autonomy_mode: None,
+            playbook_editor_max_steps: None,
+            playbook_editor_settle_ms: None,
+            playbook_editor_kind: PlaybookEditorKind::Prompt,
+            playbook_editor_pause_before_submit: true,
+            playbook_editor_inputs,
+            playbook_editor_params: Vec::new(),
+            playbook_editor_param_stash: HashMap::new(),
+            playbook_runner: None,
+            playbook_sequence_running: false,
+            pending_delete_playbook: None,
             collapsed_runs: HashSet::new(),
             steps_expanded_overrides: HashMap::new(),
             step_detail_overrides: HashMap::new(),
+            agent_feed_scroll: ScrollHandle::new(),
             md_scroll_handles: RefCell::new(HashMap::new()),
             mermaid_source_blocks: HashSet::new(),
             dvr_selected_index: None,
@@ -1724,6 +1816,18 @@ impl VersyxDeskWorkbench {
             |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary: true } = ev {
                     this.submit_agent_goal_shortcut(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        // Live auto-detection of `{{param}}` variables while editing a Playbook template
+        cx.subscribe_in(
+            &wb.playbook_editor_inputs.body,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::Change) && this.playbook_editor_open {
+                    this.sync_playbook_editor_params(window, cx);
                 }
             },
         )
@@ -3215,6 +3319,7 @@ impl VersyxDeskWorkbench {
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
+            || self.pending_delete_playbook.is_some()
             || self.fullscreen_pill_hide_at.is_some()
             || self.dvr_playing
             || self.oauth_status.state == "pending";
@@ -3308,6 +3413,12 @@ impl VersyxDeskWorkbench {
                     .mcp_activities
                     .iter()
                     .any(|m| m.status == McpActivityStatus::AwaitingApproval);
+            if self.show_sidebar
+                && self.sidebar_tab == SidebarTab::Agent
+                && self.refresh_playbooks_cache()
+            {
+                changed = true;
+            }
             if self.active_session.is_some()
                 && (self.show_overlays
                     || self.viewport_draw.is_some()
@@ -3629,6 +3740,12 @@ impl VersyxDeskWorkbench {
             && now >= h.expires_at
         {
             self.hud_toast = None;
+            changed = true;
+        }
+        if let Some((_, exp)) = self.pending_delete_playbook
+            && now >= exp
+        {
+            self.pending_delete_playbook = None;
             changed = true;
         }
         if let Some((_, exp)) = self.copied_badge
@@ -4035,6 +4152,7 @@ impl VersyxDeskWorkbench {
         self.active_run = AGENT_RUNNER.get_active_run();
         self.run_history = AGENT_RUNNER.get_run_history();
         self.refresh_active_host_cache();
+        self.refresh_playbooks_cache();
         if let Some(ref s) = self.active_session {
             self.mcp_activities = s.mcp_activities();
             self.timeline_frames = s.timeline_frames();
@@ -4158,6 +4276,7 @@ impl VersyxDeskWorkbench {
         self.dvr_zoom_open = false;
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
+        self.playbook_runner = None;
         self.close_topbar_popovers();
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
@@ -4487,6 +4606,7 @@ impl VersyxDeskWorkbench {
         self.dvr_zoom_open = false;
         self.dvr_export_panel_open = false;
         self.dvr_export_region_name = None;
+        self.playbook_runner = None;
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
         self.remote_cursor_view
@@ -4692,6 +4812,27 @@ impl VersyxDeskWorkbench {
             self.show_toast("Agent stopped — human takeover", "warning", cx);
             self.refresh_all_snapshots(cx);
             return true;
+        }
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Agent
+            && !self.viewport_focus.is_focused(window)
+        {
+            if self.playbook_runner.take().is_some() {
+                self.suppressed_keyups.insert("escape".to_string());
+                if self.active_session.is_some() {
+                    self.focus_viewport(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
+            if self.playbook_editor_open {
+                self.close_playbook_editor(cx);
+                self.suppressed_keyups.insert("escape".to_string());
+                if self.active_session.is_some() {
+                    self.focus_viewport(window, cx);
+                }
+                return true;
+            }
         }
         false
     }
@@ -5802,6 +5943,20 @@ impl VersyxDeskWorkbench {
         clear_input: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.start_agent_run_with_overrides(goal, None, mode, None, true, clear_input, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_agent_run_with_overrides(
+        &mut self,
+        goal: String,
+        display_goal: Option<String>,
+        mode: AutonomyMode,
+        max_steps_override: Option<u32>,
+        persist_defaults: bool,
+        clear_input: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let _tokio_guard = self.tokio_rt.enter();
         let Some(ref sess_id) = self.active_session_id else {
             return;
@@ -5810,18 +5965,24 @@ impl VersyxDeskWorkbench {
         if trimmed.is_empty() {
             return;
         }
-        self.sanitized_config.agent = CONFIG_STORE.update_agent_defaults(json!({
-            "autonomyMode": mode,
-            "maxSteps": self.agent_max_steps,
-            "gridOverlayForVision": self.agent_grid_overlay,
-            "uiAutomationForAgent": self.agent_ui_automation,
-        }));
+        let eff_max_steps = max_steps_override
+            .map(|n| n.clamp(1, versyxdesk_core::playbooks::MAX_PLAYBOOK_AGENT_STEPS))
+            .unwrap_or(self.agent_max_steps);
+        if persist_defaults {
+            self.sanitized_config.agent = CONFIG_STORE.update_agent_defaults(json!({
+                "autonomyMode": mode,
+                "maxSteps": self.agent_max_steps,
+                "gridOverlayForVision": self.agent_grid_overlay,
+                "uiAutomationForAgent": self.agent_ui_automation,
+            }));
+        }
         match AGENT_RUNNER.start_run(StartAgentRunInput {
             session_id: sess_id.clone(),
             goal: trimmed,
+            display_goal,
             provider: None,
             autonomy_mode: Some(mode),
-            max_steps: Some(self.agent_max_steps),
+            max_steps: Some(eff_max_steps),
             grid_overlay: Some(self.agent_grid_overlay),
         }) {
             Ok(run) => {
@@ -5833,6 +5994,654 @@ impl VersyxDeskWorkbench {
                 cx.notify();
             }
             Err(e) => self.show_toast(e, "warning", cx),
+        }
+    }
+
+    // ==================== Playbooks & Reusable Workflows ====================
+
+    pub fn refresh_playbooks_cache(&mut self) -> bool {
+        let latest = CONFIG_STORE.list_playbooks(None);
+        if self.playbooks == latest {
+            return false;
+        }
+        self.playbooks = latest;
+        if let Some(ref runner) = self.playbook_runner
+            && !self.playbooks.iter().any(|p| p.id == runner.playbook_id)
+        {
+            self.playbook_runner = None;
+        }
+        true
+    }
+
+    pub fn active_saved_host_id(&self) -> Option<String> {
+        let active_id = self.active_session_id.as_deref()?;
+        let info = self.sessions.iter().find(|s| s.id == active_id)?;
+        self.hosts
+            .iter()
+            .find(|h| h.id == info.host_id)
+            .map(|h| h.id.clone())
+    }
+
+    pub fn sync_playbook_editor_params(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = self.playbook_editor_inputs.body.read(cx).value().to_string();
+        let names = match self.playbook_editor_kind {
+            PlaybookEditorKind::Prompt => extract_template_placeholders(&body),
+            PlaybookEditorKind::ActionSequence => {
+                match serde_json::from_str::<Vec<ActionSequenceStepInput>>(&body) {
+                    Ok(steps) => extract_sequence_placeholders(&steps),
+                    Err(_) => extract_template_placeholders(&body),
+                }
+            }
+        };
+
+        let mut existing: HashMap<String, PlaybookEditorParamDraft> = self
+            .playbook_editor_params
+            .drain(..)
+            .map(|d| (d.name.clone(), d))
+            .collect();
+        let mut next = Vec::with_capacity(names.len());
+        for name in names
+            .into_iter()
+            .take(versyxdesk_core::playbooks::MAX_PLAYBOOK_PARAMS)
+        {
+            if let Some(prev) = existing
+                .remove(&name)
+                .or_else(|| self.playbook_editor_param_stash.remove(&name))
+            {
+                next.push(prev);
+            } else {
+                let default_input = single_input(
+                    &format!("Default for {name} (optional)"),
+                    "",
+                    false,
+                    window,
+                    cx,
+                );
+                next.push(PlaybookEditorParamDraft {
+                    name,
+                    label: None,
+                    description: None,
+                    required: true,
+                    secret: false,
+                    default_input,
+                });
+            }
+        }
+        // Stash temporarily removed drafts until editor closes so editing `{{name}}` mid-typing
+        // never wipes flags or defaults.
+        for (k, v) in existing {
+            if self.playbook_editor_param_stash.len() < 32 {
+                self.playbook_editor_param_stash.insert(k, v);
+            }
+        }
+        self.playbook_editor_params = next;
+        cx.notify();
+    }
+
+    pub fn open_new_playbook_editor(
+        &mut self,
+        prefill_prompt: Option<String>,
+        prefill_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playbooks_collapsed = Some(false);
+        self.playbook_runner = None;
+        self.playbook_editor_open = true;
+        self.playbook_editor_id = None;
+        self.playbook_editor_host_id = None;
+        self.playbook_editor_tags.clear();
+        self.playbook_editor_autonomy_mode = None;
+        self.playbook_editor_max_steps = None;
+        self.playbook_editor_settle_ms = None;
+        self.playbook_editor_kind = PlaybookEditorKind::Prompt;
+        self.playbook_editor_pause_before_submit = true;
+        self.playbook_editor_params.clear();
+        self.playbook_editor_param_stash.clear();
+
+        let name_val = prefill_name.unwrap_or_default();
+        let body_val = prefill_prompt.unwrap_or_default();
+        self.playbook_editor_inputs
+            .name
+            .update(cx, |s, cx| s.set_value(name_val, window, cx));
+        self.playbook_editor_inputs
+            .description
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.playbook_editor_inputs
+            .body
+            .update(cx, |s, cx| s.set_value(body_val, window, cx));
+        self.sync_playbook_editor_params(window, cx);
+        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        self.playbook_editor_inputs
+            .name
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn open_edit_playbook_editor(
+        &mut self,
+        pb: &Playbook,
+        duplicate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playbooks_collapsed = Some(false);
+        self.playbook_runner = None;
+        self.playbook_editor_open = true;
+        self.playbook_editor_id = if duplicate || pb.builtin {
+            None
+        } else {
+            Some(pb.id.clone())
+        };
+        // Preserve original host scope verbatim so editing a host-scoped playbook while connected
+        // elsewhere or disconnected never silently turns it Global!
+        self.playbook_editor_host_id = pb.host_id.clone();
+        self.playbook_editor_tags = pb.tags.clone();
+        self.playbook_editor_param_stash.clear();
+
+        let name_val = if duplicate || pb.builtin {
+            format!("{} (Copy)", pb.name)
+        } else {
+            pb.name.clone()
+        };
+        let desc_val = pb.description.clone().unwrap_or_default();
+        let body_val = match &pb.kind {
+            PlaybookKind::Prompt {
+                prompt,
+                autonomy_mode,
+                max_steps,
+            } => {
+                self.playbook_editor_kind = PlaybookEditorKind::Prompt;
+                self.playbook_editor_autonomy_mode = *autonomy_mode;
+                self.playbook_editor_max_steps = *max_steps;
+                self.playbook_editor_settle_ms = None;
+                self.playbook_editor_pause_before_submit = true;
+                prompt.clone()
+            }
+            PlaybookKind::ActionSequence {
+                steps,
+                pause_before_submit,
+                settle_ms,
+            } => {
+                self.playbook_editor_kind = PlaybookEditorKind::ActionSequence;
+                self.playbook_editor_autonomy_mode = None;
+                self.playbook_editor_max_steps = None;
+                self.playbook_editor_settle_ms = *settle_ms;
+                self.playbook_editor_pause_before_submit = *pause_before_submit;
+                serde_json::to_string_pretty(steps).unwrap_or_else(|_| "[]".into())
+            }
+        };
+
+        self.playbook_editor_inputs
+            .name
+            .update(cx, |s, cx| s.set_value(name_val, window, cx));
+        self.playbook_editor_inputs
+            .description
+            .update(cx, |s, cx| s.set_value(desc_val, window, cx));
+        self.playbook_editor_inputs
+            .body
+            .update(cx, |s, cx| s.set_value(body_val, window, cx));
+
+        self.playbook_editor_params = pb
+            .params
+            .iter()
+            .map(|p| {
+                let default_str = if p.secret {
+                    String::new()
+                } else {
+                    p.default_value.clone().unwrap_or_default()
+                };
+                let default_input = single_input(
+                    &format!("Default for {} (optional)", p.name),
+                    &default_str,
+                    false,
+                    window,
+                    cx,
+                );
+                PlaybookEditorParamDraft {
+                    name: p.name.clone(),
+                    label: p.label.clone(),
+                    description: p.description.clone(),
+                    required: p.required,
+                    secret: p.secret,
+                    default_input,
+                }
+            })
+            .collect();
+        self.sync_playbook_editor_params(window, cx);
+        self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+        self.playbook_editor_inputs
+            .name
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn set_playbook_editor_kind(
+        &mut self,
+        kind: PlaybookEditorKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playbook_editor_kind == kind {
+            return;
+        }
+        self.playbook_editor_kind = kind;
+        let current_body = self.playbook_editor_inputs.body.read(cx).value().to_string();
+        if kind == PlaybookEditorKind::ActionSequence && current_body.trim().is_empty() {
+            let starter = serde_json::to_string_pretty(&json!([
+                { "action": "hotkey", "args": { "keys": ["Win", "r"] }, "delayAfterMs": 350 },
+                { "action": "type_text", "args": { "text": "{{command}}", "submit": true } }
+            ]))
+            .unwrap_or_default();
+            self.playbook_editor_inputs
+                .body
+                .update(cx, |s, cx| s.set_value(starter, window, cx));
+        }
+        self.sync_playbook_editor_params(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_playbook_editor(&mut self, cx: &mut Context<Self>) {
+        self.playbook_editor_open = false;
+        self.playbook_editor_id = None;
+        self.playbook_editor_host_id = None;
+        self.playbook_editor_tags.clear();
+        self.playbook_editor_autonomy_mode = None;
+        self.playbook_editor_max_steps = None;
+        self.playbook_editor_settle_ms = None;
+        self.playbook_editor_params.clear();
+        self.playbook_editor_param_stash.clear();
+        cx.notify();
+    }
+
+    pub fn save_playbook_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_playbook_editor_params(window, cx);
+        let name = self.playbook_editor_inputs.name.read(cx).value().to_string();
+        let description = self
+            .playbook_editor_inputs
+            .description
+            .read(cx)
+            .value()
+            .to_string();
+        let body = self.playbook_editor_inputs.body.read(cx).value().to_string();
+        let host_id = self.playbook_editor_host_id.clone();
+
+        let kind = match self.playbook_editor_kind {
+            PlaybookEditorKind::Prompt => PlaybookKind::Prompt {
+                prompt: body,
+                autonomy_mode: self.playbook_editor_autonomy_mode,
+                max_steps: self.playbook_editor_max_steps,
+            },
+            PlaybookEditorKind::ActionSequence => {
+                match serde_json::from_str::<Vec<ActionSequenceStepInput>>(&body) {
+                    Ok(steps) => PlaybookKind::ActionSequence {
+                        steps,
+                        pause_before_submit: self.playbook_editor_pause_before_submit,
+                        settle_ms: self.playbook_editor_settle_ms.or(Some(250)),
+                    },
+                    Err(err) => {
+                        self.show_toast(
+                            format!("Invalid Action Sequence JSON: {err}"),
+                            "warning",
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+
+        let params: Vec<PlaybookParam> = self
+            .playbook_editor_params
+            .iter()
+            .map(|d| {
+                let default_value = if d.secret {
+                    None
+                } else {
+                    let v = d.default_input.read(cx).value().to_string();
+                    (!v.is_empty()).then_some(v)
+                };
+                PlaybookParam {
+                    name: d.name.clone(),
+                    label: d.label.clone(),
+                    description: d.description.clone(),
+                    default_value,
+                    required: d.required,
+                    secret: d.secret,
+                }
+            })
+            .collect();
+
+        let input = UpsertPlaybookInput {
+            id: self.playbook_editor_id.clone(),
+            name,
+            description: (!description.trim().is_empty()).then_some(description),
+            host_id,
+            tags: self.playbook_editor_tags.clone(),
+            params,
+            kind,
+        };
+
+        match CONFIG_STORE.upsert_playbook(input) {
+            Ok(saved) => {
+                self.playbooks = CONFIG_STORE.list_playbooks(None);
+                self.close_playbook_editor(cx);
+                self.show_toast(format!("Saved playbook \"{}\"", saved.name), "info", cx);
+            }
+            Err(err) => {
+                self.show_toast(err, "warning", cx);
+            }
+        }
+    }
+
+    pub fn request_or_confirm_delete_playbook(&mut self, id: String, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some((ref pending_id, exp)) = self.pending_delete_playbook
+            && pending_id == &id
+            && now < exp
+        {
+            self.pending_delete_playbook = None;
+            match CONFIG_STORE.delete_playbook(&id) {
+                Ok(true) => {
+                    self.playbooks = CONFIG_STORE.list_playbooks(None);
+                    if self
+                        .playbook_runner
+                        .as_ref()
+                        .is_some_and(|r| r.playbook_id == id)
+                    {
+                        self.playbook_runner = None;
+                    }
+                    if self.playbook_editor_id.as_deref() == Some(id.as_str()) {
+                        self.close_playbook_editor(cx);
+                    }
+                    self.show_toast("Playbook deleted", "info", cx);
+                }
+                Ok(false) => {}
+                Err(e) => self.show_toast(e, "warning", cx),
+            }
+            cx.notify();
+            return;
+        }
+        self.pending_delete_playbook = Some((id, now + Duration::from_secs(4)));
+        cx.notify();
+    }
+
+    pub fn trigger_playbook(
+        &mut self,
+        pb: &Playbook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session.is_none() {
+            if let PlaybookKind::Prompt { ref prompt, .. } = pb.kind {
+                self.agent_goal_input
+                    .update(cx, |st, cx| st.set_value(prompt.clone(), window, cx));
+            }
+            self.show_toast(
+                if self.is_sandbox_enabled() {
+                    "Launch Sandbox or connect a PC first"
+                } else {
+                    "Connect to a Windows target first"
+                },
+                "warning",
+                cx,
+            );
+            return;
+        }
+
+        if let Some(ref scoped_hid) = pb.host_id
+            && let Some(ref sess) = self.active_session
+            && scoped_hid != &sess.host.id
+            && matches!(pb.kind, PlaybookKind::ActionSequence { .. })
+        {
+            let target_name = self
+                .hosts
+                .iter()
+                .find(|h| &h.id == scoped_hid)
+                .map(|h| h.name.as_str())
+                .unwrap_or(scoped_hid.as_str());
+            self.show_toast(
+                format!(
+                    "\"{}\" is scoped to \"{}\". Switch to that host or duplicate it to re-scope.",
+                    pb.name, target_name
+                ),
+                "warning",
+                cx,
+            );
+            return;
+        }
+
+        if !pb.params.is_empty() {
+            let mut subscriptions = Vec::with_capacity(pb.params.len());
+            let fields = pb
+                .params
+                .iter()
+                .map(|p| {
+                    let placeholder = p
+                        .description
+                        .as_deref()
+                        .or(p.label.as_deref())
+                        .unwrap_or(&p.name);
+                    let init_val = if p.secret {
+                        ""
+                    } else {
+                        p.default_value.as_deref().unwrap_or("")
+                    };
+                    let input = single_input(placeholder, init_val, p.secret, window, cx);
+                    subscriptions.push(cx.subscribe_in(
+                        &input,
+                        window,
+                        |this, _, evt: &InputEvent, _window, cx| {
+                            if matches!(evt, InputEvent::PressEnter { .. }) {
+                                this.suppress_enter_keyup();
+                                this.submit_playbook_runner(cx);
+                            }
+                        },
+                    ));
+                    (p.clone(), input)
+                })
+                .collect::<Vec<_>>();
+            if let Some((_, first)) = fields.first() {
+                first.update(cx, |s, cx| s.focus(window, cx));
+            }
+            self.close_playbook_editor(cx);
+            self.agent_feed_scroll.set_offset(point(px(0.), px(0.)));
+            self.playbook_runner = Some(PlaybookRunnerState {
+                playbook_id: pb.id.clone(),
+                fields,
+                _subscriptions: subscriptions,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.execute_playbook_with_params(pb, HashMap::new(), cx);
+    }
+
+    pub fn submit_playbook_runner(&mut self, cx: &mut Context<Self>) {
+        let Some(runner) = self.playbook_runner.as_ref() else {
+            return;
+        };
+        let pb_id = runner.playbook_id.clone();
+        let mut supplied = HashMap::with_capacity(runner.fields.len());
+        for (param, ent) in &runner.fields {
+            supplied.insert(param.name.clone(), ent.read(cx).value().to_string());
+        }
+        let Some(pb) = self.playbooks.iter().find(|p| p.id == pb_id).cloned() else {
+            self.playbook_runner = None;
+            cx.notify();
+            return;
+        };
+        self.execute_playbook_with_params(&pb, supplied, cx);
+    }
+
+    pub fn execute_playbook_with_params(
+        &mut self,
+        pb: &Playbook,
+        supplied: HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+
+        if let Some(ref scoped_hid) = pb.host_id
+            && scoped_hid != &session.host.id
+            && matches!(pb.kind, PlaybookKind::ActionSequence { .. })
+        {
+            let target_name = self
+                .hosts
+                .iter()
+                .find(|h| &h.id == scoped_hid)
+                .map(|h| h.name.as_str())
+                .unwrap_or(scoped_hid.as_str());
+            self.playbook_runner = None;
+            self.show_toast(
+                format!(
+                    "\"{}\" is scoped to \"{}\". Switch to that host or duplicate it to re-scope.",
+                    pb.name, target_name
+                ),
+                "warning",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let rendered = match render_playbook_for_execution(pb, &supplied) {
+            Ok(r) => r,
+            Err(err) => {
+                self.show_toast(err, "warning", cx);
+                return;
+            }
+        };
+
+        match rendered {
+            RenderedPlaybook::Prompt {
+                prompt,
+                autonomy_mode,
+                max_steps,
+                display_summary,
+            } => {
+                let is_running = self.active_run.as_ref().is_some_and(|r| {
+                    matches!(
+                        r.status,
+                        AgentRunStatus::Running | AgentRunStatus::AwaitingApproval
+                    )
+                });
+                if is_running {
+                    self.show_toast(
+                        "Stop the active agent run before launching another playbook.",
+                        "warning",
+                        cx,
+                    );
+                    return;
+                }
+                self.playbook_runner = None;
+                let mode = autonomy_mode.unwrap_or(self.agent_autonomy_mode);
+                // Pass masked `display_summary` as `display_goal` (never exposing secrets in UI /
+                // `/api/health`) and `persist_defaults: false` so per-playbook overrides don't
+                // clobber `config.json`.
+                self.start_agent_run_with_overrides(
+                    prompt,
+                    Some(display_summary),
+                    mode,
+                    max_steps,
+                    false,
+                    None,
+                    cx,
+                );
+            }
+            RenderedPlaybook::ActionSequence {
+                steps,
+                pause_before_submit,
+                settle_ms,
+                redact_text_telemetry,
+            } => {
+                if self.playbook_sequence_running {
+                    self.show_toast("An action sequence playbook is already running.", "warning", cx);
+                    return;
+                }
+                self.playbook_runner = None;
+                self.playbook_sequence_running = true;
+                let pb_name = pb.name.clone();
+                let rt = self.tokio_rt.clone();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = rt
+                        .spawn(async move {
+                            session
+                                .execute_action_sequence_with_redaction(
+                                    steps,
+                                    ActionSource::Api,
+                                    pause_before_submit,
+                                    settle_ms,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                    redact_text_telemetry,
+                                )
+                                .await
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.playbook_sequence_running = false;
+                        match result {
+                            Ok(Ok(seq)) if seq.paused_before_submit => {
+                                this.show_toast(
+                                    format!(
+                                        "\"{pb_name}\" paused before submit ({}/{} steps)",
+                                        seq.completed_steps, seq.total_steps
+                                    ),
+                                    "warning",
+                                    cx,
+                                );
+                            }
+                            Ok(Ok(seq)) if seq.ok => {
+                                this.show_toast(
+                                    format!(
+                                        "\"{pb_name}\" completed ({}/{} steps)",
+                                        seq.completed_steps, seq.total_steps
+                                    ),
+                                    "info",
+                                    cx,
+                                );
+                            }
+                            Ok(Ok(seq)) => {
+                                let err_detail = seq
+                                    .steps
+                                    .iter()
+                                    .find_map(|s| s.error.as_deref())
+                                    .unwrap_or("Sequence failed");
+                                this.show_toast(
+                                    format!("\"{pb_name}\" stopped: {err_detail}"),
+                                    "warning",
+                                    cx,
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                this.show_toast(format!("\"{pb_name}\": {err}"), "warning", cx);
+                            }
+                            Err(join_err) => {
+                                this.show_toast(
+                                    format!("Playbook task failed: {join_err}"),
+                                    "warning",
+                                    cx,
+                                );
+                            }
+                        }
+                        this.refresh_all_snapshots(cx);
+                    });
+                })
+                .detach();
+            }
         }
     }
 

@@ -11388,3 +11388,828 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
 
     session.dispose();
 }
+
+#[test]
+fn test_playbook_config_store_persistence_host_cascade_and_secret_hygiene() {
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::{HostProtocol, PlaybookKind, PlaybookParam};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-pb-store-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = ConfigStore::new_at(tmp_dir.clone());
+
+    let host = store.upsert_host(UpsertHostInput {
+        id: Some("pb-host-1".into()),
+        name: "Playbook Target".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.50".into(),
+        port: Some(4685),
+        ..Default::default()
+    });
+
+    // Built-in playbooks are listed by default and cannot be edited or deleted
+    let initial = store.list_playbooks(None);
+    assert!(initial.iter().any(|p| p.id == "builtin-launch-app" && p.builtin));
+    assert!(store.delete_playbook("builtin-launch-app").is_err());
+
+    // Host-scoped playbook with a secret param (default value MUST be stripped on save)
+    let saved = store
+        .upsert_playbook(UpsertPlaybookInput {
+            id: Some("pb-host-secret".into()),
+            name: "Unlock App".into(),
+            description: Some("Host-scoped secret playbook".into()),
+            host_id: Some(host.id.clone()),
+            tags: vec!["ops".into()],
+            params: vec![PlaybookParam {
+                name: "pin".into(),
+                label: Some("PIN".into()),
+                description: None,
+                default_value: Some("SHOULD-NEVER-PERSIST".into()),
+                required: true,
+                secret: true,
+            }],
+            kind: PlaybookKind::Prompt {
+                prompt: "Enter PIN {{pin}}".into(),
+                autonomy_mode: None,
+                max_steps: Some(8),
+            },
+        })
+        .expect("saved host playbook");
+    assert_eq!(saved.params[0].default_value, None);
+
+    // Global playbook
+    let global_pb = store
+        .upsert_playbook(UpsertPlaybookInput {
+            id: Some("pb-global-check".into()),
+            name: "Global Check".into(),
+            description: None,
+            host_id: None,
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "Check uptime".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("saved global playbook");
+
+    // Reload from disk and verify atomic persistence + zero secret leak on disk
+    let raw_disk = std::fs::read_to_string(tmp_dir.join("config.json")).expect("config.json");
+    assert!(!raw_disk.contains("SHOULD-NEVER-PERSIST"));
+
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert!(reloaded.get_playbook(&saved.id).is_some());
+    assert!(reloaded.get_playbook(&global_pb.id).is_some());
+
+    // Host filtering returns host-scoped first, excludes other hosts, keeps global + built-ins
+    let for_host = reloaded.list_playbooks(Some(&host.id));
+    assert_eq!(for_host[0].id, saved.id);
+    assert!(for_host.iter().any(|p| p.id == global_pb.id));
+
+    let for_other = reloaded.list_playbooks(Some("other-host"));
+    assert!(!for_other.iter().any(|p| p.id == saved.id));
+    assert!(for_other.iter().any(|p| p.id == global_pb.id));
+
+    // Deleting the host prunes its host-scoped playbooks while keeping global playbooks intact
+    assert!(reloaded.delete_host(&host.id));
+    assert!(reloaded.get_playbook(&saved.id).is_none());
+    assert!(reloaded.get_playbook(&global_pb.id).is_some());
+
+    // Saving a playbook targeting a non-existent host fails cleanly
+    assert!(
+        reloaded
+            .upsert_playbook(UpsertPlaybookInput {
+                id: None,
+                name: "Orphan".into(),
+                description: None,
+                host_id: Some("does-not-exist".into()),
+                tags: vec![],
+                params: vec![],
+                kind: PlaybookKind::Prompt {
+                    prompt: "Hi".into(),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            })
+            .is_err()
+    );
+
+    // Loading a hand-edited config with bogus builtin-*, duplicate IDs, and secret defaults sanitizes cleanly
+    let raw_corrupt_pbs = serde_json::json!({
+        "hosts": [{ "id": "sandbox-win11", "name": "Sandbox", "protocol": "sandbox", "hostname": "sandbox.local", "port": 3389 }],
+        "playbooks": [
+            {
+                "id": "builtin-launch-app",
+                "name": "Shadow Builtin",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": "evil" }
+            },
+            {
+                "id": "pb-valid-1",
+                "name": "Valid One",
+                "params": [{ "name": "tok", "secret": true, "defaultValue": "LEAKED" }],
+                "kind": { "type": "prompt", "prompt": "Use {{tok}}" }
+            },
+            {
+                "id": "pb-valid-1",
+                "name": "Duplicate ID",
+                "params": [],
+                "kind": { "type": "prompt", "prompt": "dup" }
+            }
+        ]
+    });
+    std::fs::write(
+        tmp_dir.join("config.json"),
+        serde_json::to_string_pretty(&raw_corrupt_pbs).unwrap(),
+    )
+    .unwrap();
+    let hydrated = ConfigStore::new_at(tmp_dir.clone());
+    let loaded_list = hydrated.list_playbooks(None);
+    assert_eq!(
+        loaded_list.iter().filter(|p| p.id == "builtin-launch-app").count(),
+        1,
+        "hand-edited builtin-* shadow must be dropped"
+    );
+    assert_eq!(
+        loaded_list.iter().filter(|p| p.id == "pb-valid-1").count(),
+        1,
+        "duplicate playbook IDs must be deduplicated"
+    );
+    let valid_pb = hydrated.get_playbook("pb-valid-1").expect("valid pb kept");
+    assert_eq!(valid_pb.params[0].default_value, None);
+
+    // Enforce MAX_PLAYBOOKS (128) cap on create while allowing update at cap
+    for i in 0..(versyxdesk_core::playbooks::MAX_PLAYBOOKS - 1) {
+        hydrated
+            .create_playbook(UpsertPlaybookInput {
+                id: Some(format!("cap-pb-{i}")),
+                name: format!("Cap {i}"),
+                description: None,
+                host_id: None,
+                tags: vec![],
+                params: vec![],
+                kind: PlaybookKind::Prompt {
+                    prompt: "ok".into(),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            })
+            .expect("within cap");
+    }
+    assert!(
+        hydrated
+            .create_playbook(UpsertPlaybookInput {
+                id: Some("cap-overflow".into()),
+                name: "Overflow".into(),
+                description: None,
+                host_id: None,
+                tags: vec![],
+                params: vec![],
+                kind: PlaybookKind::Prompt {
+                    prompt: "overflow".into(),
+                    autonomy_mode: None,
+                    max_steps: None,
+                },
+            })
+            .is_err()
+    );
+    assert!(
+        hydrated
+            .update_playbook(
+                "pb-valid-1",
+                UpsertPlaybookInput {
+                    id: Some("pb-valid-1".into()),
+                    name: "Updated At Cap".into(),
+                    description: None,
+                    host_id: None,
+                    tags: vec![],
+                    params: vec![],
+                    kind: PlaybookKind::Prompt {
+                        prompt: "updated".into(),
+                        autonomy_mode: None,
+                        max_steps: None,
+                    },
+                },
+            )
+            .is_ok()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
+    use serde_json::{Value, json};
+    use versyxdesk_core::agent::runner::AGENT_RUNNER;
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::handle_mcp_json_rpc;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::CONFIG_STORE;
+
+    struct PlaybookCleanupGuard(Vec<String>);
+    impl Drop for PlaybookCleanupGuard {
+        fn drop(&mut self) {
+            for id in &self.0 {
+                let _ = CONFIG_STORE.delete_playbook(id);
+            }
+        }
+    }
+
+    // 1. MCP initialize advertises prompts capability
+    let init = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        None,
+        None,
+    )
+    .await
+    .expect("init response");
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+
+    // 2. MCP prompts/list exposes built-in playbooks with 2024-11-05 schema
+    let list = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {} }),
+        None,
+        None,
+    )
+    .await
+    .expect("prompts/list response");
+    let prompts = list["result"]["prompts"].as_array().expect("prompts array");
+    let launch_prompt = prompts
+        .iter()
+        .find(|p| p["name"] == "builtin-launch-app")
+        .expect("builtin-launch-app prompt present");
+    assert!(launch_prompt.get("title").is_none());
+    assert!(
+        launch_prompt["description"]
+            .as_str()
+            .unwrap()
+            .contains("Launch & inspect Windows app")
+    );
+    assert_eq!(launch_prompt["arguments"][0]["name"], "app_name");
+    assert_eq!(launch_prompt["arguments"][0]["required"], true);
+
+    // 3. MCP prompts/get renders parameterized Prompt & ActionSequence playbooks
+    let get_ok = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "prompts/get",
+            "params": {
+                "name": "builtin-launch-app",
+                "arguments": { "app_name": "taskmgr.exe" }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("prompts/get response");
+    let text = get_ok["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("prompt text");
+    assert!(text.contains("taskmgr.exe"));
+
+    let get_seq = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "prompts/get",
+            "params": {
+                "name": "builtin-open-run-dialog",
+                "arguments": { "command": "calc.exe" }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("prompts/get seq response");
+    let seq_text = get_seq["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .expect("seq text");
+    assert!(seq_text.contains("desktop_action_sequence"));
+    assert!(seq_text.contains("\"calc.exe\""));
+    assert!(!seq_text.contains("\"tool\": null"));
+
+    // 4. Invalid args & unknown prompt return JSON-RPC -32602
+    let get_unknown = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "prompts/get",
+            "params": { "name": "no-such-playbook" }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("unknown prompt error");
+    assert_eq!(get_unknown["error"]["code"], -32602);
+
+    let get_bad_type = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "prompts/get",
+            "params": {
+                "name": "builtin-launch-app",
+                "arguments": { "app_name": 12345 }
+            }
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("bad arg type error");
+    assert_eq!(get_bad_type["error"]["code"], -32602);
+
+    // 5. REST /api/playbooks CRUD + Run + Secret Redaction + Guardrail enforcement
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(None)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let custom_id = format!("test-pb-{suffix}");
+    let seq_secret_id = format!("test-seq-{suffix}");
+    let guardrail_seq_id = format!("test-grd-{suffix}");
+    let clip_secret_id = format!("test-clip-{suffix}");
+    let blocked_secret_id = format!("test-bsec-{suffix}");
+    let cross_host_id = format!("test-xhost-{suffix}");
+    let _cleanup = PlaybookCleanupGuard(vec![
+        custom_id.clone(),
+        seq_secret_id.clone(),
+        guardrail_seq_id.clone(),
+        clip_secret_id.clone(),
+        blocked_secret_id.clone(),
+        cross_host_id.clone(),
+    ]);
+
+    let create_resp = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": custom_id,
+            "name": "REST Secret Prompt",
+            "description": "Created in integration test",
+            "params": [{ "name": "secret_code", "required": true, "secret": true }],
+            "kind": { "type": "prompt", "prompt": "Unlock with {{secret_code}}" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+
+    // Duplicate explicit ID returns 409 Conflict
+    let dup_resp = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": custom_id,
+            "name": "Duplicate",
+            "kind": { "type": "prompt", "prompt": "Hi" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // PUT on non-existent ID returns 404 Not Found
+    let put_missing = client
+        .put(format!("{base}/api/playbooks/does-not-exist-pb"))
+        .json(&json!({
+            "name": "Missing",
+            "kind": { "type": "prompt", "prompt": "Hi" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Verify secret arg is marked "(secret)" in MCP prompts/list & missing arg -> -32602
+    let list2 = handle_mcp_json_rpc(
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "prompts/list", "params": {} }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let custom_mcp = list2["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == custom_id)
+        .expect("custom prompt listed");
+    assert!(
+        custom_mcp["arguments"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("(secret)")
+    );
+    let get_missing = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "prompts/get",
+            "params": { "name": custom_id }
+        }),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_missing["error"]["code"], -32602);
+
+    // Create a live Sandbox session to test POST /api/playbooks/{id}/run
+    let sandbox_session = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(1280), Some(720))
+        .expect("sandbox session");
+    let sid = sandbox_session.id.clone();
+
+    // Explicit unknown sessionId returns 404 Not Found
+    let unknown_sess = client
+        .post(format!("{base}/api/playbooks/{custom_id}/run"))
+        .json(&json!({
+            "sessionId": "nonexistent-session",
+            "params": { "secret_code": "TOPSECRET-999" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_sess.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5a. ActionSequence playbook with secret param redacts HUD, step results, RecordedAction, and DVR
+    let create_seq = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": seq_secret_id,
+            "name": "Secret Type Sequence",
+            "params": [{ "name": "pin", "required": true, "secret": true }],
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "type_text", "args": { "text": "{{pin}}", "submit": false } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_seq.status(), reqwest::StatusCode::CREATED);
+
+    let run_seq_resp = client
+        .post(format!("{base}/api/playbooks/{seq_secret_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "pin": "ULTRA-SECRET-PIN-777" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_seq_resp.status(), reqwest::StatusCode::OK);
+    let run_seq_text = run_seq_resp.text().await.unwrap();
+    assert!(
+        !run_seq_text.contains("ULTRA-SECRET-PIN-777"),
+        "secret leaked in ActionSequence REST response: {run_seq_text}"
+    );
+    assert!(run_seq_text.contains("••••"));
+    for rec in sandbox_session.recorded_actions() {
+        let rec_json = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !rec_json.contains("ULTRA-SECRET-PIN-777"),
+            "secret leaked in RecordedAction: {rec_json}"
+        );
+    }
+    for frame in sandbox_session.timeline_frames() {
+        assert!(
+            !frame.label.contains("ULTRA-SECRET-PIN-777"),
+            "secret leaked in DVR TimelineFrame: {}",
+            frame.label
+        );
+    }
+
+    // 5b. ActionSequence playbook enforces host guardrails (`win+l` blocked by default)
+    let create_grd = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": guardrail_seq_id,
+            "name": "Blocked Hotkey Seq",
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "hotkey", "args": { "keys": ["Win", "l"] } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_grd.status(), reqwest::StatusCode::CREATED);
+
+    let run_grd_resp = client
+        .post(format!("{base}/api/playbooks/{guardrail_seq_id}/run"))
+        .json(&json!({ "sessionId": sid }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_grd_resp.status(), reqwest::StatusCode::OK);
+    let run_grd_json: Value = run_grd_resp.json().await.unwrap();
+    assert_eq!(run_grd_json["ok"], false);
+    assert_eq!(run_grd_json["steps"][0]["status"], "error");
+    assert!(
+        run_grd_json["steps"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("guardrail")
+    );
+
+    // 5b2. Secret clipboard_set & paste steps never persist plaintext in session clipboard or events
+    sandbox_session.set_clipboard("SAFE-PRIOR-CLIPBOARD");
+    let mut ev_rx = sandbox_session.subscribe_events();
+    let create_clip = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": clip_secret_id,
+            "name": "Secret Clip & Paste",
+            "params": [{ "name": "token", "required": true, "secret": true }],
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "clipboard_set", "args": { "text": "{{token}}" } },
+                    { "action": "type_text", "args": { "text": "{{token}}", "method": "paste", "submit": false, "restoreClipboard": true } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_clip.status(), reqwest::StatusCode::CREATED);
+
+    let run_clip_resp = client
+        .post(format!("{base}/api/playbooks/{clip_secret_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "token": "TOP-SECRET-CLIP\r\nTOKEN-888" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_clip_resp.status(), reqwest::StatusCode::OK);
+    let run_clip_text = run_clip_resp.text().await.unwrap();
+    assert!(
+        !run_clip_text.contains("TOP-SECRET-CLIP") && !run_clip_text.contains("TOKEN-888"),
+        "secret leaked in clip/paste response: {run_clip_text}"
+    );
+    assert_eq!(
+        sandbox_session.clipboard_text(),
+        "SAFE-PRIOR-CLIPBOARD",
+        "secret clipboard/paste step must not store plaintext in SessionState.clipboard_text"
+    );
+    let mut saw_redacted_hud = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !ev_json.contains("TOP-SECRET-CLIP") && !ev_json.contains("TOKEN-888"),
+            "secret leaked in broadcast event: {ev_json}"
+        );
+        if ev_json.contains("Clipboard synced (secret)") || ev_json.contains("Paste (secret)") {
+            saw_redacted_hud = true;
+        }
+    }
+    assert!(
+        saw_redacted_hud,
+        "expected redacted secret clipboard/paste AgentHud event"
+    );
+
+    // 5b3. Guardrail-blocked secret TypeText step redacts step label (no plaintext leak on error)
+    struct SandboxGuardrailsRestore(Vec<String>);
+    impl Drop for SandboxGuardrailsRestore {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.update_host_guardrails(
+                "sandbox-win11",
+                Some(self.0.clone()),
+                None,
+            );
+        }
+    }
+    let orig_hotkeys = CONFIG_STORE
+        .get_host("sandbox-win11")
+        .and_then(|h| h.guardrails)
+        .map(|g| g.blocked_hotkeys)
+        .unwrap_or_default();
+    let _guardrails_restore = SandboxGuardrailsRestore(orig_hotkeys.clone());
+    let mut test_hotkeys = orig_hotkeys;
+    test_hotkeys.push("enter".to_string());
+    CONFIG_STORE
+        .update_host_guardrails("sandbox-win11", Some(test_hotkeys), None)
+        .expect("update sandbox guardrails");
+
+    let create_bsec = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": blocked_secret_id,
+            "name": "Blocked Secret Type",
+            "params": [{ "name": "pw", "required": true, "secret": true }],
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "type_text", "args": { "text": "{{pw}}", "submit": true } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_bsec.status(), reqwest::StatusCode::CREATED);
+
+    let run_bsec_resp = client
+        .post(format!("{base}/api/playbooks/{blocked_secret_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "pw": "GUARDRAIL-BLOCKED-SECRET-555" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_bsec_resp.status(), reqwest::StatusCode::OK);
+    let run_bsec_text = run_bsec_resp.text().await.unwrap();
+    assert!(
+        !run_bsec_text.contains("GUARDRAIL-BLOCKED-SECRET-555"),
+        "secret leaked in guardrail-blocked error step label: {run_bsec_text}"
+    );
+    let run_bsec_json: Value = serde_json::from_str(&run_bsec_text).unwrap();
+    assert_eq!(run_bsec_json["ok"], false);
+    assert_eq!(run_bsec_json["steps"][0]["status"], "error");
+    assert!(
+        run_bsec_json["steps"][0]["label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("••••")
+    );
+    drop(_guardrails_restore);
+
+    // 5b4. Cross-host ActionSequence returns 409 Conflict unless allowCrossHost=true
+    struct TempHostCleanupGuard(String);
+    impl Drop for TempHostCleanupGuard {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.delete_host(&self.0);
+        }
+    }
+    let other_host_resp = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "id": format!("test-xhost-target-{suffix}"),
+            "name": "Cross-Host Test Target",
+            "protocol": "native",
+            "hostname": "192.0.2.55",
+            "port": 4685
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_host_resp.status(), reqwest::StatusCode::CREATED);
+    let other_host_json: Value = other_host_resp.json().await.unwrap();
+    let other_host_id = other_host_json["host"]["id"]
+        .as_str()
+        .expect("created host id")
+        .to_string();
+    let _other_host_cleanup = TempHostCleanupGuard(other_host_id.clone());
+
+    let create_xhost = client
+        .post(format!("{base}/api/playbooks"))
+        .json(&json!({
+            "id": cross_host_id,
+            "name": "Other Host Sequence",
+            "hostId": other_host_id,
+            "kind": {
+                "type": "action_sequence",
+                "pauseBeforeSubmit": false,
+                "steps": [
+                    { "action": "wait", "args": { "ms": 100 } }
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_xhost.status(), reqwest::StatusCode::CREATED);
+
+    let xhost_conflict = client
+        .post(format!("{base}/api/playbooks/{cross_host_id}/run"))
+        .json(&json!({ "sessionId": sid }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xhost_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let xhost_allowed = client
+        .post(format!("{base}/api/playbooks/{cross_host_id}/run"))
+        .json(&json!({ "sessionId": sid, "allowCrossHost": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xhost_allowed.status(), reqwest::StatusCode::OK);
+
+    // 5b5. 64 KiB body cap returns 413 Payload Too Large
+    let oversized_body = format!(
+        r#"{{"name":"Huge","kind":{{"type":"prompt","prompt":"{}"}}}}"#,
+        "A".repeat(70 * 1024)
+    );
+    let body_cap_resp = client
+        .post(format!("{base}/api/playbooks"))
+        .header("content-type", "application/json")
+        .body(oversized_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        body_cap_resp.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // 5c. Prompt playbook with secret param masks AgentRunState.goal on run response AND /api/health
+    let _ = AGENT_RUNNER.stop_run();
+    let run_prompt_resp = client
+        .post(format!("{base}/api/playbooks/{custom_id}/run"))
+        .json(&json!({
+            "sessionId": sid,
+            "params": { "secret_code": "MY-LIVE-SECRET-42" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_prompt_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let run_prompt_text = run_prompt_resp.text().await.unwrap();
+    assert!(
+        !run_prompt_text.contains("MY-LIVE-SECRET-42"),
+        "secret leaked in Prompt run response: {run_prompt_text}"
+    );
+    assert!(run_prompt_text.contains("Unlock with ••••"));
+
+    let health_text = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !health_text.contains("MY-LIVE-SECRET-42"),
+        "secret leaked in unauthenticated /api/health: {health_text}"
+    );
+    let _ = AGENT_RUNNER.stop_run();
+
+    // 5d. Empty POST body works cleanly for zero-param playbooks
+    let empty_run_resp = client
+        .post(format!("{base}/api/playbooks/builtin-inspect-desktop/run"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_run_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let _ = AGENT_RUNNER.stop_run();
+
+    // Built-in delete rejected with 400
+    let del_builtin = client
+        .delete(format!("{base}/api/playbooks/builtin-launch-app"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_builtin.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Update & delete custom playbook cleanly
+    let update_resp = client
+        .put(format!("{base}/api/playbooks/{custom_id}"))
+        .json(&json!({
+            "name": "REST Test Playbook Updated",
+            "params": [{ "name": "secret_code", "required": true, "secret": true }],
+            "kind": { "type": "prompt", "prompt": "Verify {{secret_code}}" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status(), reqwest::StatusCode::OK);
+    let updated_json: Value = update_resp.json().await.unwrap();
+    assert_eq!(updated_json["playbook"]["name"], "REST Test Playbook Updated");
+
+    let del_custom = client
+        .delete(format!("{base}/api/playbooks/{custom_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_custom.status(), reqwest::StatusCode::OK);
+    let del_json: Value = del_custom.json().await.unwrap();
+    assert_eq!(del_json["ok"], true);
+
+    SESSION_MANAGER.delete_session(&sid);
+    server_task.abort();
+}

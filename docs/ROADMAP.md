@@ -83,7 +83,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Ghost Action Preview Before Approval (Co-Pilot & MCP Gate)**
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
   - **Scope:** Render the exact pending click reticle, drag vector arrow, or text preview directly onto the live remote viewport while an agent step or MCP call is `AwaitingApproval`, making approval a half-second visual glance.
-- `[ ]` **Playbooks, Reusable Agent Workflows & Prompt Library**
+- `[~]` **Playbooks, Reusable Agent Workflows & Prompt Library**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Save parameterized multi-step AI prompts or deterministic action sequences per host or globally, launchable in one click from the Agent tab and exposed as MCP prompts.
 - `[ ]` **Multi-Host MCP Orchestration & MCP Resources**

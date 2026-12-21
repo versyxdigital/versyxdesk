@@ -1,4 +1,5 @@
 pub mod hosts;
+pub mod playbooks;
 pub mod providers;
 pub mod sessions;
 
@@ -27,6 +28,7 @@ pub fn build_router(web_dist: Option<&Path>) -> Router {
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
         .merge(hosts::router())
+        .merge(playbooks::router())
         .merge(providers::router())
         .merge(sessions::router())
         .route("/api/agent/run", get(get_agent_run).post(start_agent_run))
@@ -270,6 +272,7 @@ async fn start_agent_run(Json(body): Json<StartRunBody>) -> impl IntoResponse {
     match AGENT_RUNNER.start_run(StartAgentRunInput {
         session_id,
         goal: body.goal,
+        display_goal: None,
         provider: body.provider,
         autonomy_mode: body.autonomy_mode,
         max_steps: body.max_steps,
@@ -313,12 +316,16 @@ async fn mcp_info_handler() -> impl IntoResponse {
     let tool_count = crate::mcp::mcp_tool_definitions()
         .as_array()
         .map_or(0, Vec::len);
+    let prompt_count = crate::store::config::CONFIG_STORE
+        .list_playbooks(None)
+        .len();
     Json(json!({
         "name": "versyxdesk",
         "version": crate::core_version(),
         "transport": "streamable-http",
         "protocolVersion": "2024-11-05",
         "tools": tool_count,
+        "prompts": prompt_count,
     }))
 }
 

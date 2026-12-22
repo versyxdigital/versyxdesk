@@ -7889,6 +7889,7 @@ fn run_capture_thread(
     let mut last_dxgi_retry = Instant::now();
     let mut dxgi_disabled_for_format = false;
     let mut frame_seq: u64 = 0;
+    let mut has_emitted_full_frame = false;
     let mut paused_notice_sent = false;
     let mut user_paused_notice_sent = false;
     let mut consecutive_secure_reinits: u32 = 0;
@@ -7901,6 +7902,7 @@ fn run_capture_thread(
             && let Some(new_cfg) = *video_config_rx.borrow_and_update()
             && video_session.reconfigure(new_cfg)
         {
+            has_emitted_full_frame = false;
             keyframe_flag.store(true, Ordering::SeqCst);
         }
         if video_session.client_supports_video()
@@ -7916,6 +7918,7 @@ fn run_capture_thread(
         if cur_display_gen != seen_display_gen {
             seen_display_gen = cur_display_gen;
             video_session.reset_encoder();
+            has_emitted_full_frame = false;
             drop(capturer);
             monitors = enumerate_monitors();
             let mons_info: Vec<MonitorInfo> = monitors.iter().map(|m| m.info.clone()).collect();
@@ -7954,6 +7957,7 @@ fn run_capture_thread(
                 tracing::info!("Capture thread switched to Windows input desktop '{dname}'");
                 // Drop previous DXGI duplication BEFORE opening on the new desktop.
                 video_session.reset_encoder();
+                has_emitted_full_frame = false;
                 drop(capturer);
                 monitors = enumerate_monitors();
                 *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
@@ -7979,6 +7983,7 @@ fn run_capture_thread(
             // Explicitly drop the previous DXGI OutputDuplication BEFORE opening the new monitor
             // and BEFORE waking `reader_task` to spawn a companion thread on the old primary!
             video_session.reset_encoder();
+            has_emitted_full_frame = false;
             drop(capturer);
             monitors = enumerate_monitors();
             *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
@@ -8037,6 +8042,7 @@ fn run_capture_thread(
         } else if user_paused_notice_sent {
             user_paused_notice_sent = false;
             video_session.reset_encoder();
+            has_emitted_full_frame = false;
             keyframe_flag.store(true, Ordering::SeqCst);
         }
 
@@ -8084,10 +8090,15 @@ fn run_capture_thread(
             let mut degraded_tile_frame: Option<NativeFrameUpdate> = None;
             let mon_index = current_mon.info.index;
 
+            let lossless_dirty_seq = (video_session.lossless_text_refinement_enabled()
+                && has_emitted_full_frame
+                && !force_kf)
+                .then_some(next_seq);
             match capturer.capture_for_video(
                 frame_timeout_ms,
                 force_kf,
                 cursor_shape_capable,
+                lossless_dirty_seq,
                 |bgra, row_pitch, w, h, is_kf| {
                     if let Some((codec, units)) =
                         video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
@@ -8118,7 +8129,7 @@ fn run_capture_thread(
                     }
                 },
             ) {
-                Ok(cursor_opt) => {
+                Ok((cursor_opt, small_lossless_dirty)) => {
                     if let Some(cursor_upd) = cursor_opt
                         && cursor_shape_capable
                     {
@@ -8149,6 +8160,7 @@ fn run_capture_thread(
                             paused_notice_sent = false;
                         }
                         let mut channel_closed = false;
+                        let mut sent_video_unit = false;
                         for unit in units {
                             frame_seq = frame_seq.wrapping_add(1);
                             let vf = NativeVideoFrame {
@@ -8166,6 +8178,7 @@ fn run_capture_thread(
                                 channel_closed = true;
                                 break;
                             }
+                            sent_video_unit = true;
                             let wait_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                             let flush_ms = writer_flush_ms.load(Ordering::Relaxed);
                             let latency_ms = wait_ms.max(flush_ms);
@@ -8173,6 +8186,19 @@ fn run_capture_thread(
                             video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
                         }
                         if channel_closed {
+                            break;
+                        }
+                        if sent_video_unit {
+                            has_emitted_full_frame = true;
+                        }
+                    } else if let Some(tile_payload) = small_lossless_dirty {
+                        consecutive_secure_reinits = 0;
+                        paused_notice_sent = false;
+                        frame_seq = next_seq;
+                        if frame_tx
+                            .blocking_send(NativeMessage::FrameUpdate(tile_payload))
+                            .is_err()
+                        {
                             break;
                         }
                     } else if let Some(tile_payload) = degraded_tile_frame {
@@ -8185,6 +8211,7 @@ fn run_capture_thread(
                         {
                             break;
                         }
+                        has_emitted_full_frame = true;
                     } else if video_session.lossless_tracker.should_emit_polish(
                         Instant::now(),
                         video_session.lossless_text_refinement_enabled(),
@@ -8198,6 +8225,7 @@ fn run_capture_thread(
                             {
                                 break;
                             }
+                            has_emitted_full_frame = true;
                         }
                     }
                     None
@@ -8253,6 +8281,7 @@ fn run_capture_thread(
 
         if let Some(err) = capture_step_err {
             video_session.reset_encoder();
+            has_emitted_full_frame = false;
             match err {
                 CaptureError::FallbackToGdi(reason) => {
                     tracing::warn!("{reason}");

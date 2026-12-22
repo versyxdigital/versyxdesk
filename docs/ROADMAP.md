@@ -109,7 +109,24 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 9. Windows Installer, Code Signing & Distribution *(Planned)*
+## 9. Advanced Display, Privacy & Media Codec *(In Progress)*
+
+- `[~]` **Dynamic Display Resolution Matching & Headless Virtual Display Support**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Support matching host resolution and DPI to the client viewport on demand (with `CDS_TEST` dry-run validation, 15-second Keep/Revert confirmation, and automatic restore on disconnect), plus clean detection and Host Card quick-setup guidance for already-installed Windows Virtual Display Drivers (VDD/IDD) on monitorless hosts.
+- `[~]` **Privacy Curtain Mode & Attended "Knock to Connect"**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Add an opt-in Privacy Curtain toggle (`WDA_EXCLUDEFROMCAPTURE` blackout overlay with optional local physical mouse/keyboard suppression and unconditional `Ctrl+Alt+Del` / escape teardown), plus an opt-in post-HMAC Host Card "Require Approval to Connect" prompt for attended support (strictly excluded from MCP bypass).
+- `[~]` **Adaptive Hardware Video Codec Mode (H.264 / Optional HW HEVC) + Lossless Text Fallback**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Add a Windows Media Foundation video stream mode supporting H.264 (NVENC / QuickSync / AMF + built-in software fallback) and lazily probed hardware HEVC with adaptive bitrate for 4K60 over WAN/Tailscale, automatically refining static code & text with lossless LZ4 tiles.
+- `[~]` **Direct RDP Audio Playback (`RDPSND`)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Wire `ironrdp-rdpsnd` playback into the shared client audio engine so `HostConfig.enable_audio` and TopBar mute/volume controls work across both Versyx Native and Direct RDP sessions.
+
+---
+
+## 10. Windows Installer, Code Signing & Distribution *(Planned)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
@@ -120,23 +137,6 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[ ]` **Authenticode Code Signing & WinGet Package Publishing**
   - **Target crates:** `.github/workflows/`
   - **Scope:** Sign `VersyxDesk.exe`, `VersyxDesk-Host.exe`, `VersyxDesk-Server.exe`, and `VersyxDesk-Setup.exe` in `.github/workflows/release.yml` with Authenticode + RFC 3161 timestamping (building SmartScreen reputation and displaying the verified Versyx Digital publisher on UAC prompts), and automate WinGet manifest updates for `winget install` distribution.
-
----
-
-## 10. Advanced Display, Privacy & Media Codec *(Planned)*
-
-- `[ ]` **Dynamic Display Resolution Matching & Headless Virtual Display Support**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Support matching host resolution/DPI to the client viewport on demand, plus optional Virtual Display Driver integration for headless Windows hosts without a physical monitor or HDMI dummy plug.
-- `[ ]` **Privacy Curtain Mode & Attended "Knock to Connect"**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Add a Privacy Curtain toggle to blank/dim the remote physical display (with local `Ctrl+Alt+Del` safety escape), plus an optional Host Card "Require Approval to Connect" prompt for attended support without sharing a permanent unattended token.
-- `[ ]` **Adaptive Hardware Video Codec Mode (H.264 / HEVC) + Lossless Text Fallback**
-  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
-  - **Scope:** Add an optional hardware-accelerated video stream mode (Windows Media Foundation / NVENC / QuickSync / AMF) with adaptive bitrate for full-screen motion and 4K60 over WAN/Tailscale, automatically refining static text/IDE regions with lossless LZ4 tiles.
-- `[ ]` **Direct RDP Audio Playback (`RDPSND`)**
-  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Wire `ironrdp-rdpsnd` playback into the shared client audio engine so `HostConfig.enable_audio` works across both Versyx Native and Direct RDP sessions.
 
 ---
 

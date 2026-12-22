@@ -927,6 +927,7 @@ mod win_mf {
                 return Ok(None);
             }
 
+            let sample = self.build_input_sample(annex_b)?;
             let mut decoded_any: Option<DecodedVideoFrameMeta> = None;
 
             // Async MFT contract: wait for a matched METransformNeedInput token (draining any
@@ -976,7 +977,6 @@ mod win_mf {
                 self.pending_need_input = self.pending_need_input.saturating_sub(1);
             }
 
-            let sample = self.build_input_sample(annex_b)?;
             self.frame_index = self.frame_index.saturating_add(1);
             unsafe {
                 self.transform
@@ -1068,56 +1068,73 @@ mod win_mf {
             display_h: u32,
             rgba_out: &mut Vec<u8>,
         ) -> Result<Option<DecodedVideoFrameMeta>, String> {
-            let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
-                None
-            } else {
-                let s: IMFSample = unsafe { MFCreateSample() }
-                    .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
-                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
-                    .map_err(|e| format!("MFCreateMemoryBuffer(out) failed: {e}"))?;
-                unsafe {
-                    s.AddBuffer(&b)
-                        .map_err(|e| format!("Output AddBuffer failed: {e}"))?;
-                }
-                Some(s)
-            };
+            // Bounded stream-change retry loop (never unbounded recursion on malformed bitstreams).
+            for _ in 0..3 {
+                let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
+                    None
+                } else {
+                    let s: IMFSample = unsafe { MFCreateSample() }
+                        .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
+                    let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
+                        .map_err(|e| format!("MFCreateMemoryBuffer(out) failed: {e}"))?;
+                    unsafe {
+                        s.AddBuffer(&b)
+                            .map_err(|e| format!("Output AddBuffer failed: {e}"))?;
+                    }
+                    Some(s)
+                };
 
-            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
 
-            let out_sample = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pSample) };
-            let _out_events = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents) };
+                let out_sample = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pSample) };
+                let _out_events = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents) };
 
-            match res {
-                Ok(()) => {
-                    let Some(sample) = out_sample else {
-                        return Ok(None);
-                    };
-                    self.extract_nv12_sample_to_rgba(&sample, display_w, display_h, rgba_out)?;
-                    Ok(Some(DecodedVideoFrameMeta {
-                        width: display_w,
-                        height: display_h,
-                    }))
+                match res {
+                    Ok(()) => {
+                        let Some(sample) = out_sample else {
+                            return Ok(None);
+                        };
+                        let (actual_w, actual_h) = self.extract_nv12_sample_to_rgba(
+                            &sample,
+                            display_w,
+                            display_h,
+                            rgba_out,
+                        )?;
+                        return Ok(Some(DecodedVideoFrameMeta {
+                            width: actual_w,
+                            height: actual_h,
+                        }));
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        let (cw, ch, stride, provides, buf_sz) =
+                            Self::select_nv12_output_type(&self.transform, display_w, display_h)?;
+                        self.coded_w = cw;
+                        self.coded_h = ch;
+                        self.default_stride = stride;
+                        self.provides_samples = provides;
+                        self.output_buf_size = buf_sz;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Decoder ProcessOutput({:?}) failed: {e}",
+                            self.codec
+                        ));
+                    }
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    let (cw, ch, stride, provides, buf_sz) =
-                        Self::select_nv12_output_type(&self.transform, display_w, display_h)?;
-                    self.coded_w = cw;
-                    self.coded_h = ch;
-                    self.default_stride = stride;
-                    self.provides_samples = provides;
-                    self.output_buf_size = buf_sz;
-                    self.pull_one_output(display_w, display_h, rgba_out)
-                }
-                Err(e) => Err(format!("Decoder ProcessOutput({:?}) failed: {e}", self.codec)),
             }
+            Err(format!(
+                "Decoder ProcessOutput({:?}) exceeded MF_E_TRANSFORM_STREAM_CHANGE retry limit",
+                self.codec
+            ))
         }
 
         fn extract_nv12_sample_to_rgba(
@@ -1126,32 +1143,47 @@ mod win_mf {
             display_w: u32,
             display_h: u32,
             rgba_out: &mut Vec<u8>,
-        ) -> Result<(), String> {
+        ) -> Result<(u32, u32), String> {
             let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }
                 .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?;
             let dw = display_w.min(self.coded_w);
             let dh = display_h.min(self.coded_h);
+            let max_sane_stride = (MAX_NATIVE_FB_WIDTH as usize + 1024) * 4;
 
             // Prefer `IMF2DBuffer::Lock2D` when supported so exact GPU/MFT row pitch is honored.
             if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
                 let mut scan0: *mut u8 = std::ptr::null_mut();
                 let mut pitch: i32 = 0;
                 match unsafe { buf2d.Lock2D(&mut scan0, &mut pitch) } {
-                    Ok(()) if !scan0.is_null() && pitch > 0 => {
-                        let stride = pitch as usize;
-                        let uv_offset = stride * (self.coded_h as usize);
-                        let uv_rows = (self.coded_h as usize).div_ceil(2);
-                        let total = uv_offset + stride * uv_rows;
-                        let slice = unsafe { std::slice::from_raw_parts(scan0, total) };
-                        let conv_res = nv12_to_rgba_bt709(
-                            slice, stride, uv_offset, stride, dw, dh, rgba_out,
-                        );
-                        unsafe {
-                            let _ = buf2d.Unlock2D();
-                        }
-                        return conv_res;
-                    }
                     Ok(()) => {
+                        let maybe_slice_bounds = if !scan0.is_null() && pitch > 0 {
+                            let stride = pitch as usize;
+                            let uv_rows = (self.coded_h as usize).div_ceil(2);
+                            if stride >= self.coded_w as usize && stride <= max_sane_stride {
+                                stride
+                                    .checked_mul(self.coded_h as usize)
+                                    .and_then(|uv_off| {
+                                        stride
+                                            .checked_mul(uv_rows)
+                                            .and_then(|uv_bytes| uv_off.checked_add(uv_bytes))
+                                            .map(|total| (stride, uv_off, total))
+                                    })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((stride, uv_offset, total)) = maybe_slice_bounds {
+                            let slice = unsafe { std::slice::from_raw_parts(scan0, total) };
+                            let conv_res = nv12_to_rgba_bt709(
+                                slice, stride, uv_offset, stride, dw, dh, rgba_out,
+                            );
+                            unsafe {
+                                let _ = buf2d.Unlock2D();
+                            }
+                            return conv_res.map(|()| (dw, dh));
+                        }
                         unsafe {
                             let _ = buf2d.Unlock2D();
                         }
@@ -1175,12 +1207,19 @@ mod win_mf {
             }
             let slice = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
             let stride = self.default_stride.max(self.coded_w as usize);
-            let uv_offset = stride * (self.coded_h as usize);
+            let uv_offset = stride
+                .checked_mul(self.coded_h as usize)
+                .ok_or_else(|| {
+                    unsafe {
+                        let _ = buf.Unlock();
+                    }
+                    "NV12 UV plane offset overflow".to_string()
+                })?;
             let conv_res = nv12_to_rgba_bt709(slice, stride, uv_offset, stride, dw, dh, rgba_out);
             unsafe {
                 let _ = buf.Unlock();
             }
-            conv_res
+            conv_res.map(|()| (dw, dh))
         }
     }
 

@@ -323,6 +323,18 @@ impl HostVideoSession {
         let bitrate_changed = clean.max_bitrate_kbps != self.config.max_bitrate_kbps;
         self.config = clean;
         self.status_dirty = true;
+        // Always update ABR ceiling BEFORE checking `mode_changed` so simultaneous mode + ceiling
+        // changes immediately initialize the new encoder & status within the requested bitrate cap.
+        let updated_kbps = if bitrate_changed {
+            self.abr.evaluate(
+                Instant::now(),
+                15,
+                0,
+                self.config.effective_max_bitrate_kbps(),
+            )
+        } else {
+            None
+        };
         if mode_changed {
             self.encoder = None;
             self.lossless_tracker.reset();
@@ -336,13 +348,7 @@ impl HostVideoSession {
             self.plan_idx = 0;
             return true;
         }
-        if bitrate_changed
-            && let Some(new_kbps) = self.abr.evaluate(
-                Instant::now(),
-                15,
-                0,
-                self.config.effective_max_bitrate_kbps(),
-            )
+        if let Some(new_kbps) = updated_kbps
             && let Some(ref mut enc) = self.encoder
         {
             enc.set_bitrate_kbps(new_kbps);
@@ -903,6 +909,32 @@ mod win_mf_enc {
                 };
             }
 
+            // Prepare the NV12 input sample BEFORE consuming an Async MFT NeedInput token so
+            // token accounting stays exact even if buffer allocation fails.
+            let frame_dur_100ns = (10_000_000i64 / i64::from(self.fps.max(1))).max(1);
+            let sample: IMFSample = unsafe { MFCreateSample() }
+                .map_err(|e| format!("MFCreateSample(enc in) failed: {e}"))?;
+            let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.nv12_scratch.len() as u32) }
+                .map_err(|e| format!("MFCreateMemoryBuffer(enc in) failed: {e}"))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            unsafe {
+                buf.Lock(&mut ptr, None, None)
+                    .map_err(|e| format!("Enc input Lock failed: {e}"))?;
+                std::ptr::copy_nonoverlapping(
+                    self.nv12_scratch.as_ptr(),
+                    ptr,
+                    self.nv12_scratch.len(),
+                );
+                let _ = buf.Unlock();
+                buf.SetCurrentLength(self.nv12_scratch.len() as u32)
+                    .map_err(|e| format!("Enc input SetCurrentLength failed: {e}"))?;
+                sample
+                    .AddBuffer(&buf)
+                    .map_err(|e| format!("Enc input AddBuffer failed: {e}"))?;
+                let _ = sample.SetSampleTime(self.frame_index * frame_dur_100ns);
+                let _ = sample.SetSampleDuration(frame_dur_100ns);
+            }
+
             let mut produced: Vec<EncodedVideoUnit> = Vec::with_capacity(2);
             if self.event_gen.is_some() {
                 // Async MFT contract (NVENC / QSV / AMF): NEVER call ProcessInput without a
@@ -947,29 +979,6 @@ mod win_mf_enc {
                 self.pending_need_input = self.pending_need_input.saturating_sub(1);
             }
 
-            let frame_dur_100ns = (10_000_000i64 / i64::from(self.fps.max(1))).max(1);
-            let sample: IMFSample = unsafe { MFCreateSample() }
-                .map_err(|e| format!("MFCreateSample(enc in) failed: {e}"))?;
-            let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.nv12_scratch.len() as u32) }
-                .map_err(|e| format!("MFCreateMemoryBuffer(enc in) failed: {e}"))?;
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            unsafe {
-                buf.Lock(&mut ptr, None, None)
-                    .map_err(|e| format!("Enc input Lock failed: {e}"))?;
-                std::ptr::copy_nonoverlapping(
-                    self.nv12_scratch.as_ptr(),
-                    ptr,
-                    self.nv12_scratch.len(),
-                );
-                let _ = buf.Unlock();
-                buf.SetCurrentLength(self.nv12_scratch.len() as u32)
-                    .map_err(|e| format!("Enc input SetCurrentLength failed: {e}"))?;
-                sample
-                    .AddBuffer(&buf)
-                    .map_err(|e| format!("Enc input AddBuffer failed: {e}"))?;
-                let _ = sample.SetSampleTime(self.frame_index * frame_dur_100ns);
-                let _ = sample.SetSampleDuration(frame_dur_100ns);
-            }
             self.frame_index = self.frame_index.saturating_add(1);
 
             unsafe {
@@ -1032,80 +1041,95 @@ mod win_mf_enc {
         }
 
         fn pull_one_output(&mut self) -> Result<Option<EncodedVideoUnit>, String> {
-            let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
-                None
-            } else {
-                let s: IMFSample = unsafe { MFCreateSample() }
-                    .map_err(|e| format!("MFCreateSample(enc out) failed: {e}"))?;
-                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
-                    .map_err(|e| format!("MFCreateMemoryBuffer(enc out) failed: {e}"))?;
-                unsafe {
-                    s.AddBuffer(&b)
-                        .map_err(|e| format!("Enc output AddBuffer failed: {e}"))?;
-                }
-                Some(s)
-            };
-
-            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
-
-            let out_sample = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pSample) };
-            let _out_events = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents) };
-
-            match res {
-                Ok(()) => {
-                    let Some(sample) = out_sample else {
-                        return Ok(None);
-                    };
-                    let is_keyframe =
-                        unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
-                    let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }
-                        .map_err(|e| format!("Enc ConvertToContiguousBuffer failed: {e}"))?;
-                    let mut ptr: *mut u8 = std::ptr::null_mut();
-                    let mut cur_len: u32 = 0;
+            // Bounded retry loop on MF_E_TRANSFORM_STREAM_CHANGE (re-negotiates output type and
+            // never recurses unboundedly).
+            for _ in 0..3 {
+                let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
+                    None
+                } else {
+                    let s: IMFSample = unsafe { MFCreateSample() }
+                        .map_err(|e| format!("MFCreateSample(enc out) failed: {e}"))?;
+                    let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
+                        .map_err(|e| format!("MFCreateMemoryBuffer(enc out) failed: {e}"))?;
                     unsafe {
-                        buf.Lock(&mut ptr, None, Some(&mut cur_len))
-                            .map_err(|e| format!("Enc output Lock failed: {e}"))?;
+                        s.AddBuffer(&b)
+                            .map_err(|e| format!("Enc output AddBuffer failed: {e}"))?;
                     }
-                    let data = if !ptr.is_null() && cur_len > 0 {
-                        let len = (cur_len as usize).min(MAX_VIDEO_FRAME_BYTES);
-                        let v = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                    Some(s)
+                };
+
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+
+                let out_sample = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pSample) };
+                let _out_events = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents) };
+
+                match res {
+                    Ok(()) => {
+                        let Some(sample) = out_sample else {
+                            return Ok(None);
+                        };
+                        let is_keyframe =
+                            unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }
+                                .unwrap_or(0)
+                                != 0;
+                        let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }
+                            .map_err(|e| format!("Enc ConvertToContiguousBuffer failed: {e}"))?;
+                        let mut ptr: *mut u8 = std::ptr::null_mut();
+                        let mut cur_len: u32 = 0;
                         unsafe {
-                            let _ = buf.Unlock();
+                            buf.Lock(&mut ptr, None, Some(&mut cur_len))
+                                .map_err(|e| format!("Enc output Lock failed: {e}"))?;
                         }
-                        if cur_len as usize > MAX_VIDEO_FRAME_BYTES {
-                            return Err(format!(
-                                "Encoded video frame ({cur_len} B) exceeded {MAX_VIDEO_FRAME_BYTES} B cap"
-                            ));
-                        }
-                        v
-                    } else {
-                        unsafe {
-                            let _ = buf.Unlock();
-                        }
-                        return Ok(None);
-                    };
-                    Ok(Some(EncodedVideoUnit { data, is_keyframe }))
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(0) } {
-                        self.provides_samples =
-                            (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
-                        if info.cbSize > 0 {
-                            self.output_buf_size = self.output_buf_size.max(info.cbSize);
-                        }
+                        let data = if !ptr.is_null() && cur_len > 0 {
+                            let len = (cur_len as usize).min(MAX_VIDEO_FRAME_BYTES);
+                            let v = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                            unsafe {
+                                let _ = buf.Unlock();
+                            }
+                            if cur_len as usize > MAX_VIDEO_FRAME_BYTES {
+                                return Err(format!(
+                                    "Encoded video frame ({cur_len} B) exceeded {MAX_VIDEO_FRAME_BYTES} B cap"
+                                ));
+                            }
+                            v
+                        } else {
+                            unsafe {
+                                let _ = buf.Unlock();
+                            }
+                            return Ok(None);
+                        };
+                        return Ok(Some(EncodedVideoUnit { data, is_keyframe }));
                     }
-                    self.pull_one_output()
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        let new_out = unsafe { self.transform.GetOutputAvailableType(0, 0) }
+                            .map_err(|e2| {
+                                format!("Encoder stream-change GetOutputAvailableType failed: {e2}")
+                            })?;
+                        unsafe { self.transform.SetOutputType(0, &new_out, 0) }.map_err(|e2| {
+                            format!("Encoder stream-change SetOutputType failed: {e2}")
+                        })?;
+                        if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(0) } {
+                            self.provides_samples = (info.dwFlags
+                                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32))
+                                != 0;
+                            if info.cbSize > 0 {
+                                self.output_buf_size = self.output_buf_size.max(info.cbSize);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(format!("Encoder ProcessOutput failed: {e}")),
                 }
-                Err(e) => Err(format!("Encoder ProcessOutput failed: {e}")),
             }
+            Err("Encoder ProcessOutput exceeded MF_E_TRANSFORM_STREAM_CHANGE retry limit".into())
         }
     }
 
@@ -1216,6 +1240,11 @@ mod tests {
         let st_h264 = sess.take_status_if_dirty().expect("h264 status");
         assert_eq!(st_h264.active_codec, ActiveVideoCodec::H264);
         assert!(!st_h264.lossless_text_refinement);
+        assert!(
+            st_h264.target_bitrate_kbps <= 3_000 && st_h264.target_bitrate_kbps >= VIDEO_MIN_BITRATE_KBPS,
+            "simultaneous mode + bitrate ceiling change must clamp immediately (got {})",
+            st_h264.target_bitrate_kbps
+        );
     }
 
     #[cfg(target_os = "windows")]

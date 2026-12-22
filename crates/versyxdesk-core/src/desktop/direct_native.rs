@@ -2052,18 +2052,18 @@ struct VideoDecodeJob {
 /// preserved, Tokio async workers never block on video decoding, and zero threads exist in Tile
 /// mode or at idle. Dropping the sender terminates the worker thread cleanly without blocking.
 struct VideoDecodeWorker {
-    tx: std::sync::mpsc::SyncSender<VideoDecodeJob>,
+    tx: mpsc::Sender<VideoDecodeJob>,
 }
 
 impl VideoDecodeWorker {
     fn spawn() -> Result<Self, String> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<VideoDecodeJob>(1);
+        let (tx, mut rx) = mpsc::channel::<VideoDecodeJob>(1);
         std::thread::Builder::new()
             .name("versyxdesk-mf-video-dec".into())
             .spawn(move || {
                 let mut decoder: Option<MfVideoDecoder> = None;
                 let mut active_dims: (u32, u32) = (0, 0);
-                while let Ok(mut job) = rx.recv() {
+                while let Some(mut job) = rx.blocking_recv() {
                     let need_reinit = match decoder.as_ref() {
                         Some(d) => d.codec() != job.codec || active_dims != (job.width, job.height),
                         None => true,
@@ -2115,7 +2115,7 @@ impl VideoDecodeWorker {
             rgba_buf,
             reply: reply_tx,
         };
-        if let Err(err) = self.tx.send(job) {
+        if let Err(err) = self.tx.send(job).await {
             return (
                 Err("Video decoder worker channel closed".into()),
                 err.0.rgba_buf,

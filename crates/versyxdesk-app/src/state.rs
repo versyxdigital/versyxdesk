@@ -1173,8 +1173,8 @@ pub struct VersyxDeskWorkbench {
     display_mode_req_gen: u64,
     /// Active 15-second Keep / Revert countdown banner state after a dynamic display change.
     pub pending_display_confirm: Option<PendingDisplayConfirm>,
-    /// Whether enabling Privacy Curtain also locks physical local mouse & keyboard input.
-    pub privacy_curtain_lock_local_input: bool,
+    /// Per-session Privacy Curtain "lock local keyboard & mouse" checkbox preference (default `true`).
+    pub session_curtain_lock_prefs: HashMap<String, bool>,
     /// Per-session adaptive video codec preferences (`Auto`, `Tiles`, `H264`, `Hevc`, bitrate, polish).
     pub session_video_configs: HashMap<String, versyxdesk_core::types::VideoCodecConfigPayload>,
     /// Per-host 2-second UI cooldown for Wake-on-LAN Magic Packet triggers.
@@ -1724,7 +1724,7 @@ impl VersyxDeskWorkbench {
             display_mode_in_flight: HashMap::new(),
             display_mode_req_gen: 0,
             pending_display_confirm: None,
-            privacy_curtain_lock_local_input: true,
+            session_curtain_lock_prefs: HashMap::new(),
             session_video_configs: HashMap::new(),
             wol_last_sent: HashMap::new(),
             clipboard_input,
@@ -3914,16 +3914,17 @@ impl VersyxDeskWorkbench {
                     }
                 }
                 SessionStreamEvent::PrivacyCurtainStatus { status } => {
-                    if let Some(ref sid) = self.active_session_id
-                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
-                    {
-                        existing.privacy_curtain_allowed = status.allowed;
-                        existing.privacy_curtain_active = status.active;
-                        existing.privacy_curtain_local_input_locked =
-                            status.active && status.local_input_locked;
-                    }
-                    if status.active {
-                        self.privacy_curtain_lock_local_input = status.local_input_locked;
+                    if let Some(ref sid) = self.active_session_id {
+                        if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid) {
+                            existing.privacy_curtain_allowed = status.allowed;
+                            existing.privacy_curtain_active = status.active;
+                            existing.privacy_curtain_local_input_locked =
+                                status.active && status.local_input_locked;
+                        }
+                        if status.active {
+                            self.session_curtain_lock_prefs
+                                .insert(sid.clone(), status.local_input_locked);
+                        }
                     }
                     if let Some(err) = status.error {
                         self.hud_toast = Some(HudToast {
@@ -3946,6 +3947,12 @@ impl VersyxDeskWorkbench {
                         }
                         let entry = self.session_video_configs.entry(sid.clone()).or_default();
                         entry.lossless_text_refinement = status.lossless_text_refinement;
+                        if status.active_codec == versyxdesk_core::types::ActiveVideoCodec::Tiles
+                            && status.message.is_some()
+                        {
+                            // Sync UI mode pill when host/client automatically degrades to Tiles.
+                            entry.mode = versyxdesk_core::types::VideoCodecMode::Tiles;
+                        }
                     }
                     if let Some(msg) = status.message {
                         self.hud_toast = Some(HudToast {
@@ -5013,6 +5020,7 @@ impl VersyxDeskWorkbench {
         self.dismissed_remote_update_status.remove(session_id);
         self.power_actions_in_flight.remove(session_id);
         self.display_mode_in_flight.remove(session_id);
+        self.session_curtain_lock_prefs.remove(session_id);
         self.session_video_configs.remove(session_id);
         self.display_modes_cache
             .retain(|(sid, _), _| sid != session_id);
@@ -8807,12 +8815,21 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    pub fn active_privacy_curtain_lock_local_input(&self) -> bool {
+        self.active_session_id
+            .as_deref()
+            .and_then(|sid| self.session_curtain_lock_prefs.get(sid).copied())
+            .unwrap_or(true)
+    }
+
     pub fn set_privacy_curtain_lock_local_input(
         &mut self,
         locked: bool,
         cx: &mut Context<Self>,
     ) {
-        self.privacy_curtain_lock_local_input = locked;
+        if let Some(sid) = self.active_session_id.clone() {
+            self.session_curtain_lock_prefs.insert(sid, locked);
+        }
         if let Some(ref s) = self.active_session {
             let info = s.get_info();
             if info.connected
@@ -8830,7 +8847,7 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
-        let lock_local = self.privacy_curtain_lock_local_input;
+        let lock_local = self.active_privacy_curtain_lock_local_input();
         if let Err(err) = s.set_privacy_curtain(enabled, lock_local) {
             self.show_toast(err, "warning", cx);
         } else {

@@ -2021,7 +2021,7 @@ pub fn render_controls_tab(
                     let lock_checked = if is_active {
                         local_locked
                     } else {
-                        wb.privacy_curtain_lock_local_input
+                        wb.active_privacy_curtain_lock_local_input()
                     };
                     let (badge_label, badge_bg, badge_fg) = match curtain_state {
                         PrivacyCurtainUiState::Ready if is_active => {
@@ -2177,6 +2177,7 @@ pub fn render_controls_tab(
                         .map(|v| v.active_codec)
                         .unwrap_or(ActiveVideoCodec::Tiles);
                     let hw_accel = vstat.is_some_and(|v| v.hardware_accelerated);
+                    let h264_avail = vstat.is_some_and(|v| v.h264_supported);
                     let hevc_avail = vstat.is_some_and(|v| v.hevc_supported);
                     let target_kbps = vstat.map(|v| v.target_bitrate_kbps).unwrap_or(0);
                     let encoder_name = vstat.and_then(|v| v.encoder_name.clone());
@@ -2242,11 +2243,21 @@ pub fn render_controls_tab(
                                 )
                             })
                             .when(codec_state == VideoCodecUiState::Ready, |inner| {
-                                let mode_options: [(&str, VideoCodecMode, bool); 4] = [
-                                    ("Auto", VideoCodecMode::Auto, true),
-                                    ("Tiles", VideoCodecMode::Tiles, true),
-                                    ("H.264", VideoCodecMode::H264, true),
-                                    ("HEVC HW", VideoCodecMode::Hevc, hevc_avail),
+                                let mode_options: [(&str, VideoCodecMode, bool, &'static str); 4] = [
+                                    ("Auto", VideoCodecMode::Auto, true, ""),
+                                    ("Tiles", VideoCodecMode::Tiles, true, ""),
+                                    (
+                                        "H.264",
+                                        VideoCodecMode::H264,
+                                        h264_avail,
+                                        "Requires an H.264 Media Foundation encoder on host and decoder on client",
+                                    ),
+                                    (
+                                        "HEVC HW",
+                                        VideoCodecMode::Hevc,
+                                        hevc_avail,
+                                        "Requires hardware HEVC encoder on host and HEVC decoder on client",
+                                    ),
                                 ];
                                 let bitrate_options: [(&str, u32); 4] = [
                                     ("Auto", 0),
@@ -2262,7 +2273,7 @@ pub fn render_controls_tab(
                                             .items_center()
                                             .gap(px(4.))
                                             .children(mode_options.into_iter().enumerate().map(
-                                                |(idx, (lbl, mode_val, enabled))| {
+                                                |(idx, (lbl, mode_val, enabled, disabled_tip))| {
                                                     let selected = cur_mode == mode_val;
                                                     div()
                                                         .id(("ctrl-vcodec-mode", idx))
@@ -2311,8 +2322,8 @@ pub fn render_controls_tab(
                                                                 ))
                                                         })
                                                         .when(!enabled, |btn| {
-                                                            btn.tooltip(|window, cx| {
-                                                                Tooltip::new("Requires hardware HEVC encoder on host and HEVC decoder on client")
+                                                            btn.tooltip(move |window, cx| {
+                                                                Tooltip::new(disabled_tip)
                                                                     .build(window, cx)
                                                             })
                                                         })
@@ -2320,7 +2331,10 @@ pub fn render_controls_tab(
                                                 },
                                             )),
                                     )
-                                    .when(cur_mode != VideoCodecMode::Tiles, |inner2| {
+                                    .when(
+                                        cur_mode != VideoCodecMode::Tiles
+                                            && active_codec != ActiveVideoCodec::Tiles,
+                                        |inner2| {
                                         inner2
                                             .child(
                                                 div()

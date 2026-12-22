@@ -1176,25 +1176,27 @@ mod win_curtain {
                         "Privacy Curtain disabled automatically on Secure Desktop (UAC / Lock Screen).",
                     );
                 } else {
-                    CURTAIN_TLS.with(|cell| {
-                        if let Ok(guard) = cell.try_borrow()
-                            && let Some(st) = guard.as_ref()
-                        {
-                            for &w in &st.windows {
-                                unsafe {
-                                    let _ = SetWindowPos(
-                                        w,
-                                        Some(HWND_TOPMOST),
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                                    );
-                                }
-                            }
-                        }
+                    // Clone HWNDs out of CURTAIN_TLS before calling synchronous `SetWindowPos` so
+                    // re-entrant window/hook callbacks never contend on the TLS `RefCell` borrow.
+                    let hwnds: Vec<HWND> = CURTAIN_TLS.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|st| st.windows.clone()))
+                            .unwrap_or_default()
                     });
+                    for w in hwnds {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                w,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
                 }
                 return LRESULT(0);
             }

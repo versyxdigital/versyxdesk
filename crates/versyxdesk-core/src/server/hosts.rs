@@ -9,9 +9,10 @@ use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
 use crate::types::{
     HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
 };
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -369,31 +370,46 @@ struct WakeHostBody {
     broadcast_ip: Option<String>,
 }
 
-async fn wake_host(Path(id): Path<String>, body: axum::body::Bytes) -> impl IntoResponse {
-    let parsed_body: WakeHostBody = if body.is_empty() {
-        WakeHostBody::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("Invalid Wake-on-LAN request body: {e}") })),
-                );
-            }
+async fn wake_host(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<WakeHostBody>, JsonRejection>,
+) -> Response {
+    let is_empty_body = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| v.trim() == "0")
+        && headers.get(header::TRANSFER_ENCODING).is_none();
+    let parsed_body: WakeHostBody = match body {
+        Ok(Json(b)) => b,
+        Err(JsonRejection::MissingJsonContentType(_))
+            if headers.get(header::CONTENT_TYPE).is_none() && is_empty_body =>
+        {
+            WakeHostBody::default()
+        }
+        Err(JsonRejection::JsonSyntaxError(_)) if is_empty_body => WakeHostBody::default(),
+        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid Wake-on-LAN request body: {err}") })),
+            )
+                .into_response();
         }
     };
     let Some(host) = CONFIG_STORE.get_host(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Host not found: {id}") })),
-        );
+        )
+            .into_response();
     };
     if host.protocol == HostProtocol::Sandbox {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Built-in Sandbox does not use Wake-on-LAN." })),
-        );
+        )
+            .into_response();
     }
     let Some(mac) = host.mac_address.clone().filter(|s| !s.trim().is_empty()) else {
         return (
@@ -401,10 +417,11 @@ async fn wake_host(Path(id): Path<String>, body: axum::body::Bytes) -> impl Into
             Json(json!({
                 "error": format!("Host '{}' does not have a Wake-on-LAN MAC address configured.", host.name)
             })),
-        );
+        )
+            .into_response();
     };
     if let Err(err) = parse_and_normalize_mac(&mac) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
     }
     let req_broadcast = parsed_body
         .broadcast_ip
@@ -422,7 +439,7 @@ async fn wake_host(Path(id): Path<String>, body: axum::body::Bytes) -> impl Into
     if let Some(ref bcast) = broadcast_override
         && let Err(err) = validate_wol_broadcast(bcast)
     {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err })));
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
     }
     if let Err(msg) = wol_rate_limiter()
         .lock()
@@ -432,7 +449,8 @@ async fn wake_host(Path(id): Path<String>, body: axum::body::Bytes) -> impl Into
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": msg })),
-        );
+        )
+            .into_response();
     }
     match tokio::task::spawn_blocking(move || {
         send_wol_magic_packet(&mac, broadcast_override.as_deref())
@@ -451,8 +469,9 @@ async fn wake_host(Path(id): Path<String>, body: axum::body::Bytes) -> impl Into
                 "packetsSent": report.packets_sent,
                 "targets": report.targets,
             })),
-        ),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
     }
 }
 

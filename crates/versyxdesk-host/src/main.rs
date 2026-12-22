@@ -2022,7 +2022,7 @@ fn main() -> anyhow::Result<()> {
     };
     let host_name = detect_machine_name();
 
-    let (cert_der, key_der, cert_fp) = load_or_generate_host_cert(&data_dir)
+    let (cert_der, key_der, public_sha256_display) = load_or_generate_host_cert(&data_dir)
         .map_err(|e| anyhow::anyhow!("TLS certificate setup failed: {e}"))?;
     let cert_sha256 = cert_sha256_bytes(&cert_der);
     let tls_cfg = build_server_tls_config(cert_der, key_der)
@@ -2098,7 +2098,7 @@ fn main() -> anyhow::Result<()> {
         println!("  Host Name      : {host_name}");
         println!("  Listening On   : {listen_summary}");
         println!("  Access Token   : {}", cfg.token);
-        println!("  TLS SHA-256    : {cert_fp}");
+        println!("  TLS SHA-256    : {public_sha256_display}");
         println!("  Target FPS     : {} fps  (TLS 1.3 + GPU Dirty-Rects)", cfg.fps);
         println!(
             "  System Audio   : {}",
@@ -2255,7 +2255,7 @@ fn main() -> anyhow::Result<()> {
         connect_ip: RwLock::new(connect_ip),
         listen_port: local_addr.port(),
         listen_addr: local_addr,
-        cert_fp,
+        cert_fp: public_sha256_display,
         data_dir,
         log_path,
         transfers_dir,

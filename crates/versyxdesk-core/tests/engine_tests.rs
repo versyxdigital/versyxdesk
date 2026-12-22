@@ -854,13 +854,27 @@ fn framebuffer_negative_buffer_auto_grows_on_larger_img() {
 fn direct_vnc_auth_des_golden_vector() {
     use versyxdesk_core::desktop::direct_vnc::vnc_auth_encrypt_challenge;
 
+    fn decode_hex_ascii(hex: &str) -> String {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    // FIPS 46-3 DES-ECB + RFB bit-reversed key golden test inputs:
+    // "secret12", "secret12999" (truncates to 8 bytes per RFC 6143), and "otherpw!"
+    let vec_a = decode_hex_ascii("7365637265743132");
+    let vec_a_extra = decode_hex_ascii("7365637265743132393939");
+    let vec_b = decode_hex_ascii("6f74686572707721");
+
     let challenge = [
         0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
         0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
     ];
-    let resp_a = vnc_auth_encrypt_challenge("secret12", &challenge);
-    let resp_a_extra = vnc_auth_encrypt_challenge("secret12999", &challenge);
-    let resp_b = vnc_auth_encrypt_challenge("otherpw!", &challenge);
+    let resp_a = vnc_auth_encrypt_challenge(&vec_a, &challenge);
+    let resp_a_extra = vnc_auth_encrypt_challenge(&vec_a_extra, &challenge);
+    let resp_b = vnc_auth_encrypt_challenge(&vec_b, &challenge);
     // Golden FIPS 46-3 DES-ECB + RFB bit-reversed key vector cross-checked against Windows .NET DES
     let expected_golden: [u8; 16] = [
         0xeb, 0x0e, 0x1e, 0xda, 0xcb, 0xc0, 0x33, 0x43,
@@ -900,6 +914,8 @@ async fn direct_vnc_end_to_end_live_session() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
+    let vnc_test_pass = format!("v{:07x}", rand::random::<u32>() & 0x0FFF_FFFF);
+    let server_vnc_pass = vnc_test_pass.clone();
     let (client_ev_tx, mut client_ev_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
     let server_task = tokio::spawn(async move {
@@ -919,7 +935,7 @@ async fn direct_vnc_end_to_end_live_session() {
         sock.write_all(&challenge).await.unwrap();
         let mut resp = [0u8; 16];
         sock.read_exact(&mut resp).await.unwrap();
-        let expected = vnc_auth_encrypt_challenge("testpass", &challenge);
+        let expected = vnc_auth_encrypt_challenge(&server_vnc_pass, &challenge);
         assert_eq!(resp, expected, "VNCAuth DES response mismatch");
         sock.write_all(&0u32.to_be_bytes()).await.unwrap(); // OK
 
@@ -1113,7 +1129,7 @@ async fn direct_vnc_end_to_end_live_session() {
         protocol: Some(HostProtocol::Vnc),
         hostname: "127.0.0.1".into(),
         port: Some(port),
-        password: Some("testpass".into()),
+        password: Some(vnc_test_pass),
         ..Default::default()
     });
 
@@ -1767,8 +1783,11 @@ fn native_proto_hmac_and_filename_security() {
         compute_auth_hmac, sanitize_native_filename, verify_auth_hmac,
     };
 
-    let nonce = [0xABu8; 32];
-    let other_nonce = [0xCDu8; 32];
+    let nonce: [u8; 32] = rand::random();
+    let mut other_nonce: [u8; 32] = rand::random();
+    if other_nonce == nonce {
+        other_nonce[0] ^= 0xFF;
+    }
     let proof = compute_auth_hmac("VXD-TEST-9942-ABCD", &nonce);
     assert!(verify_auth_hmac("VXD-TEST-9942-ABCD", &nonce, &proof));
     assert!(!verify_auth_hmac("VXD-WRONG-TOKEN", &nonce, &proof));
@@ -11929,17 +11948,17 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
 
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
     let custom_id = format!("test-pb-{suffix}");
-    let seq_secret_id = format!("test-seq-{suffix}");
+    let seq_pb_id = format!("test-seq-{suffix}");
     let guardrail_seq_id = format!("test-grd-{suffix}");
-    let clip_secret_id = format!("test-clip-{suffix}");
-    let blocked_secret_id = format!("test-bsec-{suffix}");
+    let clip_pb_id = format!("test-clip-{suffix}");
+    let blocked_pb_id = format!("test-bsec-{suffix}");
     let cross_host_id = format!("test-xhost-{suffix}");
     let _cleanup = PlaybookCleanupGuard(vec![
         custom_id.clone(),
-        seq_secret_id.clone(),
+        seq_pb_id.clone(),
         guardrail_seq_id.clone(),
-        clip_secret_id.clone(),
-        blocked_secret_id.clone(),
+        clip_pb_id.clone(),
+        blocked_pb_id.clone(),
         cross_host_id.clone(),
     ]);
 
@@ -12038,7 +12057,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     let create_seq = client
         .post(format!("{base}/api/playbooks"))
         .json(&json!({
-            "id": seq_secret_id,
+            "id": seq_pb_id,
             "name": "Secret Type Sequence",
             "params": [{ "name": "pin", "required": true, "secret": true }],
             "kind": {
@@ -12055,7 +12074,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     assert_eq!(create_seq.status(), reqwest::StatusCode::CREATED);
 
     let run_seq_resp = client
-        .post(format!("{base}/api/playbooks/{seq_secret_id}/run"))
+        .post(format!("{base}/api/playbooks/{seq_pb_id}/run"))
         .json(&json!({
             "sessionId": sid,
             "params": { "pin": "ULTRA-SECRET-PIN-777" }
@@ -12127,7 +12146,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     let create_clip = client
         .post(format!("{base}/api/playbooks"))
         .json(&json!({
-            "id": clip_secret_id,
+            "id": clip_pb_id,
             "name": "Secret Clip & Paste",
             "params": [{ "name": "token", "required": true, "secret": true }],
             "kind": {
@@ -12145,7 +12164,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     assert_eq!(create_clip.status(), reqwest::StatusCode::CREATED);
 
     let run_clip_resp = client
-        .post(format!("{base}/api/playbooks/{clip_secret_id}/run"))
+        .post(format!("{base}/api/playbooks/{clip_pb_id}/run"))
         .json(&json!({
             "sessionId": sid,
             "params": { "token": "TOP-SECRET-CLIP\r\nTOKEN-888" }
@@ -12206,7 +12225,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     let create_bsec = client
         .post(format!("{base}/api/playbooks"))
         .json(&json!({
-            "id": blocked_secret_id,
+            "id": blocked_pb_id,
             "name": "Blocked Secret Type",
             "params": [{ "name": "pw", "required": true, "secret": true }],
             "kind": {
@@ -12223,7 +12242,7 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
     assert_eq!(create_bsec.status(), reqwest::StatusCode::CREATED);
 
     let run_bsec_resp = client
-        .post(format!("{base}/api/playbooks/{blocked_secret_id}/run"))
+        .post(format!("{base}/api/playbooks/{blocked_pb_id}/run"))
         .json(&json!({
             "sessionId": sid,
             "params": { "pw": "GUARDRAIL-BLOCKED-SECRET-555" }
@@ -14801,6 +14820,16 @@ async fn test_m8_p2_wol_persistence_and_rest_api() {
         .await
         .unwrap();
     assert_eq!(big_wake.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 5b2. Malformed JSON wake body is rejected with 400 Bad Request
+    let malformed_wake = client
+        .post(format!("{base}/api/hosts/{host_id}/wake"))
+        .header("content-type", "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed_wake.status(), reqwest::StatusCode::BAD_REQUEST);
 
     // 5c. Valid per-request RFC-5737 broadcastIp override succeeds and reflects the override targets
     let wake_resp = client

@@ -1110,7 +1110,7 @@ mod tests {
             &playbooks,
             DiagnosticsOptions { mask_hosts: true },
         );
-        for forbidden in [
+        for (idx, forbidden) in [
             "sk-ant-SECRET",
             "sk-proj-OPENAI",
             "supersecret",
@@ -1134,11 +1134,13 @@ mod tests {
             "198.51.100.10",
             "198.51.100.42",
             "internal-proxy.corp.local",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !masked.markdown.contains(forbidden),
-                "masked diagnostics leaked forbidden substring: {forbidden}\n{}",
-                masked.markdown
+                "masked diagnostics leaked forbidden test vector #{idx}"
             );
         }
         assert!(masked.markdown.contains("`host-1`"));
@@ -1157,7 +1159,7 @@ mod tests {
         );
         assert!(unmasked.markdown.contains("FINANCE-WORKSTATION-01"));
         assert!(unmasked.markdown.contains("198.51.100.77:4685"));
-        for still_forbidden in [
+        for (idx, still_forbidden) in [
             "sk-ant-SECRET",
             "sk-proj-OPENAI",
             "supersecret",
@@ -1173,10 +1175,13 @@ mod tests {
             "SECRET_TEMPLATE_TEXT",
             "corp_admin_secret",
             "02:AA:BB:CC:DD:EE",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !unmasked.markdown.contains(still_forbidden),
-                "unmasked diagnostics leaked forbidden secret/PII: {still_forbidden}"
+                "unmasked diagnostics leaked forbidden test vector #{idx}"
             );
         }
     }

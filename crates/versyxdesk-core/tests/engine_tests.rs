@@ -2005,6 +2005,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                         power_actions_supported: false,
                         power_actions_allowed: false,
                         host_mac_address: None,
+                        display_resize_supported: false,
+                        display_resize_allowed: false,
+                        headless_display: None,
                     }),
                 )
                 .await
@@ -2049,6 +2052,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -2254,6 +2260,7 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::ClipboardImage(_)
             | DirectNativeEvent::Telemetry(_)
             | DirectNativeEvent::HostUpdateStatus(_)
+            | DirectNativeEvent::DisplayModeUpdate { .. }
             | DirectNativeEvent::MonitorFrame { .. } => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
@@ -2419,6 +2426,9 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await
@@ -4469,6 +4479,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         power_actions_supported: false,
         power_actions_allowed: false,
         host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4540,6 +4553,10 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         power_actions_supported: false,
         power_actions_allowed: false,
         host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        display_mode_modified: false,
         remote_update: None,
         reconnect: None,
     };
@@ -4668,6 +4685,9 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -5153,6 +5173,9 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -5457,6 +5480,9 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -5996,6 +6022,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         power_actions_supported: false,
                         power_actions_allowed: false,
                         host_mac_address: None,
+                        display_resize_supported: false,
+                        display_resize_allowed: false,
+                        headless_display: None,
                     }),
                 )
                 .await
@@ -6045,6 +6074,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -6470,6 +6502,9 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -6708,6 +6743,10 @@ fn milestone2_json_camel_case_wire_contract() {
         power_actions_supported: false,
         power_actions_allowed: false,
         host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        display_mode_modified: false,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -7029,6 +7068,9 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -7617,6 +7659,9 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -8145,6 +8190,9 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await;
@@ -8345,6 +8393,9 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -8611,6 +8662,9 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -9801,6 +9855,9 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -10078,6 +10135,9 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -10155,6 +10215,9 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -10582,6 +10645,9 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -10862,6 +10928,9 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await
@@ -11208,6 +11277,9 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await
@@ -13289,6 +13361,9 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await
@@ -13805,6 +13880,9 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await
@@ -14208,6 +14286,9 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await
@@ -15077,6 +15158,9 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                         power_actions_supported: supported,
                         power_actions_allowed: allowed,
                         host_mac_address: mac,
+                        display_resize_supported: false,
+                        display_resize_allowed: false,
+                        headless_display: None,
                     }),
                 )
                 .await
@@ -15845,6 +15929,475 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
     });
     assert_eq!(rdp_opt_out.enable_audio, Some(false));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn display_mode_wire_protocol_validation_sanitization_and_closest_mode_picker() {
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
+        DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+        DisplayModeResponsePayload, HeadlessDisplayStatus, MAX_DISPLAY_MODES_PER_RESPONSE,
+        NativeMessage, pick_closest_display_mode, read_native_message, write_native_message,
+    };
+
+    // 1. Legacy handshake JSON defaults cleanly to false/None
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "Legacy",
+        "preferredQuality": 80
+    }))
+    .unwrap();
+    assert!(!legacy_auth.display_mode_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Host",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1280,
+        "height": 720
+    }))
+    .unwrap();
+    assert!(!legacy_res.display_resize_supported);
+    assert!(!legacy_res.display_resize_allowed);
+    assert!(legacy_res.headless_display.is_none());
+
+    // 2. Request roundtrip & bounds validation (verifies exact wire tag 0x32)
+    let valid_req = DisplayModeRequestPayload {
+        request_id: 42,
+        op: DisplayModeOp::ApplyMode {
+            monitor_index: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: Some(60),
+            dpi_scale_pct: Some(125),
+            auto_restore_on_disconnect: true,
+        },
+    };
+    let mut wire_req = Vec::new();
+    write_native_message(&mut wire_req, &NativeMessage::DisplayModeRequest(valid_req.clone()))
+        .await
+        .expect("encode DisplayModeRequest");
+    assert_eq!(wire_req[4], 0x32);
+    let mut req_cur = std::io::Cursor::new(wire_req);
+    match read_native_message(&mut req_cur)
+        .await
+        .expect("decode DisplayModeRequest")
+    {
+        NativeMessage::DisplayModeRequest(decoded) => assert_eq!(decoded, valid_req),
+        other => panic!("unexpected message: {other:?}"),
+    }
+
+    // Reject out-of-bounds resolution, invalid DPI, and invalid monitor index
+    for bad in [
+        DisplayModeRequestPayload {
+            request_id: 1,
+            op: DisplayModeOp::ApplyMode {
+                monitor_index: 0,
+                width: 640,
+                height: 480,
+                refresh_hz: Some(60),
+                dpi_scale_pct: None,
+                auto_restore_on_disconnect: true,
+            },
+        },
+        DisplayModeRequestPayload {
+            request_id: 2,
+            op: DisplayModeOp::ApplyMode {
+                monitor_index: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: Some(60),
+                dpi_scale_pct: Some(133),
+                auto_restore_on_disconnect: true,
+            },
+        },
+        DisplayModeRequestPayload {
+            request_id: 3,
+            op: DisplayModeOp::QueryModes { monitor_index: 99 },
+        },
+    ] {
+        assert!(bad.validated().is_err());
+    }
+
+    // 3. Response sanitization caps mode list, filters invalid entries, strips control chars
+    let mut oversized_modes = Vec::new();
+    oversized_modes.push(DisplayModeEntry {
+        width: 320,
+        height: 200,
+        refresh_hz: 60,
+    });
+    for i in 0..40u32 {
+        oversized_modes.push(DisplayModeEntry {
+            width: 1000 + i * 20,
+            height: 700 + i * 10,
+            refresh_hz: 60,
+        });
+    }
+    let raw_resp = DisplayModeResponsePayload {
+        request_id: 42,
+        ok: true,
+        monitor_index: 0,
+        current_mode: Some(DisplayModeEntry {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }),
+        current_dpi_scale_pct: Some(125),
+        supported_modes: oversized_modes,
+        modified: true,
+        awaiting_confirm: true,
+        confirm_timeout_secs: 999,
+        resize_allowed: Some(true),
+        headless_status: Some(HeadlessDisplayStatus {
+            has_physical_monitor: false,
+            vdd_detected: true,
+            vdd_name: Some("Virtual\x07 Display\nDriver".into()),
+            virtual_monitor_active: true,
+        }),
+        message: Some("Applied\r\nOK".into()),
+        error: None,
+        code: Some(DisplayModeErrorCode::PolicyDisabled),
+    };
+    let mut wire_resp = Vec::new();
+    write_native_message(&mut wire_resp, &NativeMessage::DisplayModeResponse(raw_resp))
+        .await
+        .expect("encode resp");
+    assert_eq!(wire_resp[4], 0x42);
+    let mut resp_cur = std::io::Cursor::new(wire_resp);
+    match read_native_message(&mut resp_cur).await.expect("decode resp") {
+        NativeMessage::DisplayModeResponse(dec) => {
+            assert_eq!(dec.supported_modes.len(), MAX_DISPLAY_MODES_PER_RESPONSE);
+            assert!(dec.supported_modes.iter().all(|m| m.is_valid()));
+            assert_eq!(dec.confirm_timeout_secs, 60);
+            assert_eq!(
+                dec.headless_status.as_ref().and_then(|h| h.vdd_name.as_deref()),
+                Some("Virtual DisplayDriver")
+            );
+            assert_eq!(dec.message.as_deref(), Some("AppliedOK"));
+            assert_eq!(DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, 15);
+        }
+        other => panic!("unexpected message: {other:?}"),
+    }
+
+    // 4. Closest display mode picker favors exact/near match + higher refresh rate on ties
+    let modes = vec![
+        DisplayModeEntry { width: 3840, height: 2160, refresh_hz: 60 },
+        DisplayModeEntry { width: 2560, height: 1440, refresh_hz: 144 },
+        DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 60 },
+        DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 120 },
+        DisplayModeEntry { width: 1600, height: 900, refresh_hz: 60 },
+        DisplayModeEntry { width: 1280, height: 720, refresh_hz: 60 },
+    ];
+    assert_eq!(
+        pick_closest_display_mode(&modes, 1900, 1020),
+        Some(DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 120 })
+    );
+    assert_eq!(
+        pick_closest_display_mode(&modes, 1440, 810),
+        Some(DisplayModeEntry { width: 1600, height: 900, refresh_hz: 60 })
+    );
+}
+
+#[tokio::test]
+async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, DisplayModeEntry, DisplayModeOp, DisplayModeResponsePayload,
+        HeadlessDisplayStatus, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-disp-mode-tls-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let token = "VXD-DEMO-DISP-2026";
+
+    // Case 1: Modern host supporting dynamic display resize + unsolicited revert notice
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acc_c = acceptor.clone();
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_c.accept(tcp).await.unwrap();
+        let nonce = [7u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(auth.display_mode_capable);
+        assert!(verify_client_auth_hmac(
+            token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac = compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Headless-VDD".into(),
+                host_version: "0.1.17".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1920,
+                height: 1080,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
+                display_resize_supported: true,
+                display_resize_allowed: true,
+                headless_display: Some(HeadlessDisplayStatus {
+                    has_physical_monitor: false,
+                    vdd_detected: true,
+                    vdd_name: Some("Virtual Display Driver (VDD)".into()),
+                    virtual_monitor_active: true,
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let modes = vec![
+            DisplayModeEntry { width: 2560, height: 1440, refresh_hz: 60 },
+            DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 60 },
+            DisplayModeEntry { width: 1280, height: 720, refresh_hz: 60 },
+        ];
+        loop {
+            let Ok(msg) = read_native_message(&mut tls).await else {
+                break;
+            };
+            match msg {
+                NativeMessage::Ping(ts) => {
+                    let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                }
+                NativeMessage::DisplayModeRequest(req) => match req.op {
+                    DisplayModeOp::QueryModes { monitor_index } => {
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                                request_id: req.request_id,
+                                ok: true,
+                                monitor_index,
+                                current_mode: Some(modes[1]),
+                                current_dpi_scale_pct: Some(100),
+                                supported_modes: modes.clone(),
+                                modified: false,
+                                awaiting_confirm: false,
+                                confirm_timeout_secs: 0,
+                                resize_allowed: Some(true),
+                                headless_status: None,
+                                message: None,
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                    }
+                    DisplayModeOp::ApplyMode {
+                        monitor_index,
+                        width,
+                        height,
+                        refresh_hz,
+                        dpi_scale_pct,
+                        ..
+                    } => {
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                                request_id: req.request_id,
+                                ok: true,
+                                monitor_index,
+                                current_mode: Some(DisplayModeEntry {
+                                    width,
+                                    height,
+                                    refresh_hz: refresh_hz.unwrap_or(60),
+                                }),
+                                current_dpi_scale_pct: dpi_scale_pct.or(Some(100)),
+                                supported_modes: modes.clone(),
+                                modified: true,
+                                awaiting_confirm: true,
+                                confirm_timeout_secs: 15,
+                                resize_allowed: Some(true),
+                                headless_status: None,
+                                message: Some("Applied".into()),
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                        // Emit unsolicited rollback notice (request_id = 0) shortly after so the
+                        // client observes both the ApplyMode reply and the async auto-revert.
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                                request_id: 0,
+                                ok: true,
+                                monitor_index,
+                                current_mode: Some(modes[1]),
+                                current_dpi_scale_pct: Some(100),
+                                supported_modes: modes.clone(),
+                                modified: false,
+                                awaiting_confirm: false,
+                                confirm_timeout_secs: 0,
+                                resize_allowed: Some(true),
+                                headless_status: None,
+                                message: Some("Reverted on timeout".into()),
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+
+    let host_cfg = HostConfig {
+        id: "host-disp-test".into(),
+        name: "Headless-VDD".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let sess = DesktopSession::new(host_cfg, None, None);
+    let mut ev_rx = sess.subscribe_events();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !sess.get_info().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let info = sess.get_info();
+    assert!(info.connected);
+    assert!(info.display_resize_supported);
+    assert!(info.display_resize_allowed);
+    assert!(
+        info.headless_display
+            .as_ref()
+            .is_some_and(|h| h.virtual_monitor_active && h.vdd_detected)
+    );
+
+    let queried = sess.query_display_modes(0).await.expect("query modes");
+    assert!(queried.ok);
+    assert_eq!(queried.supported_modes.len(), 3);
+
+    let applied = sess
+        .apply_display_mode(0, 1280, 720, Some(60), Some(125), true)
+        .await
+        .expect("apply mode");
+    assert!(applied.ok);
+    assert!(applied.awaiting_confirm);
+    assert!(applied.modified);
+
+    // Wait for unsolicited DisplayModeUpdate (request_id == 0) rollback event
+    let mut saw_unsolicited_revert = false;
+    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl2 {
+        if let Ok(Ok(SessionStreamEvent::DisplayModeUpdate { response })) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), ev_rx.recv()).await
+            && response.request_id == 0
+            && !response.awaiting_confirm
+            && !response.modified
+        {
+            saw_unsolicited_revert = true;
+            break;
+        }
+    }
+    assert!(saw_unsolicited_revert);
+    assert!(!sess.get_info().display_mode_modified);
+
+    sess.dispose();
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&cert_dir);
+
+    // Verify MCP tools strictly never expose display resize controls
+    let mcp_tools = versyxdesk_core::mcp::mcp_tool_definitions();
+    let arr = mcp_tools.as_array().expect("mcp tools array");
+    assert!(
+        !arr.iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("display_mode"))
+    );
 }
 
 

@@ -516,6 +516,7 @@ pub(crate) struct HostCardView {
     active_tab: HostCardTab,
     clear_audit_armed_until: Option<Instant>,
     open_menu: Option<FooterMenu>,
+    vdd_guide_expanded: bool,
     copied: Option<(CopiedField, Instant)>,
     toast: Option<ToastMsg>,
 }
@@ -665,6 +666,7 @@ impl HostCardView {
             active_tab: HostCardTab::Overview,
             clear_audit_armed_until: None,
             open_menu: None,
+            vdd_guide_expanded: false,
             copied: None,
             toast: if is_post_update {
                 Some(ToastMsg {
@@ -937,6 +939,7 @@ impl HostCardView {
 
     fn close_footer_menu(&mut self, cx: &mut Context<Self>) {
         if self.open_menu.take().is_some() {
+            self.vdd_guide_expanded = false;
             cx.notify();
         }
     }
@@ -950,6 +953,7 @@ impl HostCardView {
             return true;
         }
         if self.open_menu.take().is_some() {
+            self.vdd_guide_expanded = false;
             cx.notify();
             return true;
         }
@@ -1220,6 +1224,18 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::DisplayResize => {
+                let next = !self.snapshot.allow_display_resize;
+                (
+                    next,
+                    if next {
+                        "Dynamic display resize enabled"
+                    } else {
+                        "Dynamic display resize disabled"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1300,6 +1316,27 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::DisplayResize => {
+                        shared.allow_display_resize.store(next, Ordering::SeqCst);
+                        let notice = shared.display_manager.build_policy_update_notice(next);
+                        let _ = shared.display_mode_event_tx.send(notice);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            if let Err(err) = res {
+                                tracing::warn!("Failed persisting allowDisplayResize={next}: {err}");
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_menu = None;
+                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -1339,6 +1376,15 @@ impl HostCardView {
                     self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to toggle Remote power actions",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if kind == PermissionKind::DisplayResize && self.service_lacks_m9_ipc() {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to toggle Dynamic display resize",
                         true,
                         cx,
                     );
@@ -1925,6 +1971,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_m8_audit_ipc(&self) -> bool {
         update_ui::service_lacks_m8_audit_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_m9_ipc(&self) -> bool {
+        update_ui::service_lacks_m9_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -4774,10 +4829,45 @@ impl HostCardView {
         let allow_remote_update = self.snapshot.allow_remote_update;
         let allow_discovery = self.snapshot.allow_discovery;
         let allow_power_actions = self.snapshot.allow_power_actions;
+        let allow_display_resize = self.snapshot.allow_display_resize;
         let m4_ipc_unsupported = self.service_lacks_m4_ipc();
         let m8_power_ipc_unsupported = self.service_lacks_m8_power_ipc();
+        let m9_ipc_unsupported = self.service_lacks_m9_ipc();
         let host_policy_disabled = unreachable || m4_ipc_unsupported;
         let power_policy_disabled = unreachable || m8_power_ipc_unsupported;
+        let m9_policy_disabled = unreachable || m9_ipc_unsupported;
+        let headless_info = self.snapshot.headless_display.as_ref();
+        let vdd_badge: (&str, Hsla, Hsla) = if m9_ipc_unsupported || unreachable {
+            ("—", bg_field(), text_dim())
+        } else if let Some(h) = headless_info {
+            if h.virtual_monitor_active {
+                ("VDD Active", live_bg(), live_text())
+            } else if h.vdd_detected {
+                ("VDD Ready", bg_field(), text_secondary())
+            } else if h.has_physical_monitor {
+                ("Physical", bg_field(), text_dim())
+            } else {
+                ("Headless", amber_bg(), amber_text())
+            }
+        } else {
+            ("Physical", bg_field(), text_dim())
+        };
+        let vdd_subtitle = if let Some(h) = headless_info {
+            if let Some(ref name) = h.vdd_name {
+                if h.virtual_monitor_active {
+                    format!("{name} · active")
+                } else {
+                    format!("{name} · installed")
+                }
+            } else if !h.has_physical_monitor {
+                "No physical monitor · Click for VDD guide".to_string()
+            } else {
+                "Physical GPU · Click for headless VDD setup".to_string()
+            }
+        } else {
+            "Click for headless Virtual Display guide".to_string()
+        };
+        let vdd_guide_expanded = self.vdd_guide_expanded;
         let busy = self.service_busy;
         let any_disabled = busy.is_some() || self.is_installing_update();
         let can_start = unreachable
@@ -4792,18 +4882,31 @@ impl HostCardView {
             .absolute()
             .bottom(px(36.))
             .right(px(16.))
-            .w(px(256.))
+            .w(px(268.))
+            .max_h(px(CARD_HEIGHT - 84.))
+            .min_h(px(0.))
             .rounded(px(RADIUS_MD))
             .bg(bg_elevated())
             .border_1()
             .border_color(border_hairline())
             .shadow_lg()
-            .p(px(5.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("popover-host-settings-scroll")
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(5.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
             // Row 1: Auto-check updates toggle
             .child(
                 div()
@@ -4957,6 +5060,171 @@ impl HostCardView {
                         unreachable,
                     )),
             )
+            // Row 2c: Opt-in dynamic display resolution & DPI matching policy (default Off)
+            .child(
+                div()
+                    .id("settings-allow-display-resize")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::DisplayResize, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if m9_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("Dynamic display resize"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m9_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m9_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Resolution & DPI matching (opt-in)"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_display_resize && !m9_ipc_unsupported,
+                        m9_ipc_unsupported,
+                        unreachable,
+                    )),
+            )
+            // Row 2d: Headless / Windows Virtual Display Driver (VDD) status & quick-setup hint
+            .child(
+                div()
+                    .id("settings-headless-vdd")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.vdd_guide_expanded = !this.vdd_guide_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_primary())
+                                    .child("Headless / Virtual Display"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(text_dim())
+                                    .child(vdd_subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(RADIUS_XS))
+                            .bg(vdd_badge.1)
+                            .font_family(MONO_FONT)
+                            .text_size(px(9.5))
+                            .text_color(vdd_badge.2)
+                            .child(vdd_badge.0),
+                    ),
+            )
+            .when(vdd_guide_expanded, |col| {
+                const VDD_GUIDE_TEXT: &str = "Headless Windows Virtual Display Setup:\n1. Install a signed Windows Indirect Display Driver (e.g. Virtual Display Driver / MikeTheTech VDD or Parsec VDD).\n2. Enable 1 virtual monitor in Windows Display Settings (or the VDD companion tool).\n3. Enable \"Dynamic display resize\" above so VersyxDesk can match your client window resolution on demand and restore on disconnect.";
+                col.child(
+                    div()
+                        .mx(px(4.))
+                        .mb(px(4.))
+                        .p(px(8.))
+                        .rounded(px(RADIUS_SM))
+                        .bg(bg_field())
+                        .border_1()
+                        .border_color(border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .text_color(text_secondary())
+                                .child("For monitorless PCs, install a Windows Virtual Display Driver (MikeTheTech VDD or Parsec VDD). VersyxDesk detects active virtual monitors automatically and matches resolution when Dynamic display resize is enabled."),
+                        )
+                        .child(
+                            div()
+                                .id("settings-copy-vdd-guide")
+                                .w_full()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(RADIUS_XS))
+                                .bg(bg_card())
+                                .border_1()
+                                .border_color(border_hairline())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_primary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(bg_hover()).text_color(text_white()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        VDD_GUIDE_TEXT.to_string(),
+                                    ));
+                                    this.show_toast("Copied Virtual Display setup guide", false, cx);
+                                }))
+                                .child("Copy setup guide"),
+                        ),
+                )
+            })
             // Row 3: Zero-idle-CPU LAN mDNS discovery policy (default On)
             .child(
                 div()
@@ -5232,6 +5500,8 @@ impl HostCardView {
                                 "Quit VersyxDesk Host"
                             }),
                     ),
+            ),
+            ),
             )
     }
 

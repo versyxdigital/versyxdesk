@@ -1,15 +1,16 @@
 use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::native_proto::{
-    ClientAuthPayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
-    FileTransferBeginPayload, FileTransferCancelPayload, FileTransferEventPayload,
-    FrameDecodeScratch, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
-    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
-    MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
-    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION,
-    NativeClipboardImage, NativeMessage, PowerActionKind, PowerActionRequestPayload,
-    PowerActionResultPayload, RemoteCursorShape, SubscribeMonitorsPayload,
-    apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
-    compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
+    ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload,
+    FileChunkPayload, FileListRequestPayload, FileListResponsePayload, FileTransferBeginPayload,
+    FileTransferCancelPayload, FileTransferEventPayload, FrameDecodeScratch, HeadlessDisplayStatus,
+    HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_NATIVE_FB_HEIGHT,
+    MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
+    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage,
+    NativeMessage, PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
+    RemoteCursorShape, SubscribeMonitorsPayload, apply_frame_update_to_rgba_with_scratch,
+    build_client_tls_config, cert_sha256_bytes, compute_client_auth_hmac,
+    decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
     write_native_message,
 };
@@ -185,6 +186,9 @@ pub enum DirectNativeEvent {
         power_actions_supported: bool,
         power_actions_allowed: bool,
         host_mac_address: Option<String>,
+        display_resize_supported: bool,
+        display_resize_allowed: bool,
+        headless_display: Option<HeadlessDisplayStatus>,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -211,6 +215,10 @@ pub enum DirectNativeEvent {
         allowed: bool,
         active: bool,
         message: Option<String>,
+    },
+    DisplayModeUpdate {
+        seq: u64,
+        response: DisplayModeResponsePayload,
     },
     Error(String),
     Closed,
@@ -253,12 +261,14 @@ enum NativeOutbound {
     FileTransferBegin(FileTransferBeginPayload),
     FileTransferCancel(FileTransferCancelPayload),
     PowerActionRequest(PowerActionRequestPayload),
+    DisplayModeRequest(DisplayModeRequestPayload),
     Close,
 }
 
 const MAX_PENDING_UI_TREE_REQUESTS: usize = 4;
 const MAX_PENDING_FILE_LIST_REQUESTS: usize = 4;
 const MAX_PENDING_POWER_REQUESTS: usize = 2;
+const MAX_PENDING_DISPLAY_REQUESTS: usize = 4;
 const CLIENT_BULK_CHUNK_QUEUE_CAPACITY: usize = 2;
 const CLIENT_TRANSFER_SINK_CAPACITY: usize = 8;
 
@@ -272,6 +282,8 @@ pub enum FileTransferWireMessage {
 type PendingUiReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<UiTreeResponsePayload>>>>;
 type PendingFileListReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<FileListResponsePayload>>>>;
 type PendingPowerReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<PowerActionResultPayload>>>>;
+type PendingDisplayReqMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<(u64, DisplayModeResponsePayload)>>>>;
 type TransferSinkMap = Arc<Mutex<HashMap<u64, mpsc::Sender<FileTransferWireMessage>>>>;
 
 struct PendingUiReqGuard {
@@ -316,6 +328,20 @@ impl Drop for PendingPowerReqGuard {
     }
 }
 
+struct PendingDisplayReqGuard {
+    map: PendingDisplayReqMap,
+    request_id: u64,
+}
+
+impl Drop for PendingDisplayReqGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
 /// RAII guard unregistering a chunked transfer wire sink when the transfer task finishes or cancels.
 pub struct TransferSinkGuard {
     map: TransferSinkMap,
@@ -341,12 +367,15 @@ pub struct DirectNativeHandle {
     file_transfer_v2_supported: Arc<AtomicBool>,
     max_chunked_file_bytes: Arc<AtomicU64>,
     power_actions_supported: Arc<AtomicBool>,
+    display_resize_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_file_list_req_id: Arc<AtomicU64>,
     pending_file_list_reqs: PendingFileListReqMap,
     next_power_req_id: Arc<AtomicU64>,
     pending_power_reqs: PendingPowerReqMap,
+    next_display_req_id: Arc<AtomicU64>,
+    pending_display_reqs: PendingDisplayReqMap,
     active_transfer_sinks: TransferSinkMap,
 }
 
@@ -649,6 +678,48 @@ impl DirectNativeHandle {
         }
     }
 
+    /// Sends a human-initiated dynamic display mode/DPI request (`0x32`) to a `v0.1.17+` host.
+    /// Returns `(wire_seq, response)` so callers never let a late-waking oneshot reply overwrite
+    /// a newer unsolicited host rollback/restore event.
+    /// Legacy hosts (`<= v0.1.16`) never receive `0x32` and return a clear upgrade message.
+    pub async fn request_display_mode(
+        &self,
+        op: DisplayModeOp,
+        timeout: Duration,
+    ) -> Result<(u64, DisplayModeResponsePayload), String> {
+        if !self.display_resize_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support dynamic display resizing (upgrade VersyxDesk Host to v0.1.17+)."
+                    .into(),
+            );
+        }
+        let request_id = self.next_display_req_id.fetch_add(1, Ordering::Relaxed);
+        let validated = DisplayModeRequestPayload { request_id, op }.validated()?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending_display_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_DISPLAY_REQUESTS {
+                return Err("Too many concurrent display mode requests in flight.".into());
+            }
+            map.insert(request_id, resp_tx);
+        }
+        let _guard = PendingDisplayReqGuard {
+            map: self.pending_display_reqs.clone(),
+            request_id,
+        };
+        self.tx
+            .send(NativeOutbound::DisplayModeRequest(validated))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())?;
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(_)) => Err("Connection closed while awaiting display mode response.".into()),
+            Err(_) => Err("Timed out waiting for remote display mode response.".into()),
+        }
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -685,12 +756,15 @@ pub fn connect_direct_native_with_sinks(
     let file_transfer_v2_supported = Arc::new(AtomicBool::new(false));
     let max_chunked_file_bytes = Arc::new(AtomicU64::new(0));
     let power_actions_supported = Arc::new(AtomicBool::new(false));
+    let display_resize_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_file_list_req_id = Arc::new(AtomicU64::new(1));
     let pending_file_list_reqs: PendingFileListReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_power_req_id = Arc::new(AtomicU64::new(1));
     let pending_power_reqs: PendingPowerReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let next_display_req_id = Arc::new(AtomicU64::new(1));
+    let pending_display_reqs: PendingDisplayReqMap = Arc::new(Mutex::new(HashMap::new()));
     let active_transfer_sinks: TransferSinkMap = Arc::new(Mutex::new(HashMap::new()));
 
     let loop_ui_supported = ui_automation_supported.clone();
@@ -698,9 +772,11 @@ pub fn connect_direct_native_with_sinks(
     let loop_ft2_supported = file_transfer_v2_supported.clone();
     let loop_max_chunked = max_chunked_file_bytes.clone();
     let loop_power_supported = power_actions_supported.clone();
+    let loop_display_supported = display_resize_supported.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_file_list = pending_file_list_reqs.clone();
     let loop_pending_power = pending_power_reqs.clone();
+    let loop_pending_display = pending_display_reqs.clone();
     let loop_transfer_sinks = active_transfer_sinks.clone();
     tokio::spawn(async move {
         if let Err(err) = run_direct_native_loop(
@@ -717,9 +793,11 @@ pub fn connect_direct_native_with_sinks(
             loop_ft2_supported.clone(),
             loop_max_chunked.clone(),
             loop_power_supported.clone(),
+            loop_display_supported.clone(),
             loop_pending_ui.clone(),
             loop_pending_file_list.clone(),
             loop_pending_power.clone(),
+            loop_pending_display.clone(),
             loop_transfer_sinks.clone(),
         )
         .await
@@ -732,6 +810,7 @@ pub fn connect_direct_native_with_sinks(
         loop_ft2_supported.store(false, Ordering::Release);
         loop_max_chunked.store(0, Ordering::Release);
         loop_power_supported.store(false, Ordering::Release);
+        loop_display_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -741,6 +820,10 @@ pub fn connect_direct_native_with_sinks(
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         loop_pending_power
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        loop_pending_display
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -761,12 +844,15 @@ pub fn connect_direct_native_with_sinks(
             file_transfer_v2_supported,
             max_chunked_file_bytes,
             power_actions_supported,
+            display_resize_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_file_list_req_id,
             pending_file_list_reqs,
             next_power_req_id,
             pending_power_reqs,
+            next_display_req_id,
+            pending_display_reqs,
             active_transfer_sinks,
         },
         ev_rx,
@@ -788,9 +874,11 @@ async fn run_direct_native_loop(
     file_transfer_v2_supported_flag: Arc<AtomicBool>,
     max_chunked_file_bytes_slot: Arc<AtomicU64>,
     power_actions_supported_flag: Arc<AtomicBool>,
+    display_resize_supported_flag: Arc<AtomicBool>,
     pending_ui_reqs: PendingUiReqMap,
     pending_file_list_reqs: PendingFileListReqMap,
     pending_power_reqs: PendingPowerReqMap,
+    pending_display_reqs: PendingDisplayReqMap,
     active_transfer_sinks: TransferSinkMap,
 ) -> Result<(), String> {
     let port = if host.port == 0 {
@@ -901,6 +989,7 @@ async fn run_direct_native_loop(
             multi_monitor_capable: true,
             file_transfer_v2_capable: true,
             power_actions_capable: true,
+            display_mode_capable: true,
         }),
     )
     .await?;
@@ -968,11 +1057,15 @@ async fn run_direct_native_loop(
         .host_mac_address
         .as_deref()
         .and_then(|raw| parse_and_normalize_mac(raw).ok().map(|(_, canon)| canon));
+    let host_display_resize_supported = auth.display_resize_supported;
+    let host_display_resize_allowed = auth.display_resize_supported && auth.display_resize_allowed;
+    let host_headless_display = auth.headless_display.map(HeadlessDisplayStatus::sanitized);
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
     max_chunked_file_bytes_slot.store(host_max_chunked_file_bytes, Ordering::Release);
     power_actions_supported_flag.store(host_power_actions_supported, Ordering::Release);
+    display_resize_supported_flag.store(host_display_resize_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1040,6 +1133,9 @@ async fn run_direct_native_loop(
             power_actions_supported: host_power_actions_supported,
             power_actions_allowed: host_power_actions_allowed,
             host_mac_address,
+            display_resize_supported: host_display_resize_supported,
+            display_resize_allowed: host_display_resize_allowed,
+            headless_display: host_headless_display,
         })
         .await;
 
@@ -1220,6 +1316,12 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::PowerActionRequest(req)
                             }
+                            NativeOutbound::DisplayModeRequest(req) => {
+                                if !host_display_resize_supported {
+                                    continue;
+                                }
+                                NativeMessage::DisplayModeRequest(req)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -1264,6 +1366,7 @@ async fn run_direct_native_loop(
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
     let reader_pending_file_list = pending_file_list_reqs.clone();
     let reader_pending_power = pending_power_reqs.clone();
+    let reader_pending_display = pending_display_reqs.clone();
     let reader_transfer_sinks = active_transfer_sinks.clone();
     let reader_primary_mon = active_primary_mon.clone();
     let reader_subscribed_set = subscribed_monitors_set.clone();
@@ -1282,6 +1385,7 @@ async fn run_direct_native_loop(
         let mut has_completed_window = false;
         let mut last_rtt_ms: Option<u32> = None;
         let mut last_host_tel: Option<HostTelemetryPayload> = None;
+        let mut next_display_wire_seq: u64 = 0;
 
         loop {
             let next_msg = match tokio::time::timeout(
@@ -1542,6 +1646,31 @@ async fn run_direct_native_loop(
                             .remove(&res.request_id);
                         if let Some(tx) = tx {
                             let _ = tx.send(res.sanitized());
+                        }
+                    }
+                }
+                NativeMessage::DisplayModeResponse(resp) => {
+                    if host_display_resize_supported {
+                        next_display_wire_seq = next_display_wire_seq.saturating_add(1);
+                        let wire_seq = next_display_wire_seq;
+                        let clean = resp.sanitized();
+                        let waiter = if clean.request_id != 0 {
+                            reader_pending_display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&clean.request_id)
+                        } else {
+                            None
+                        };
+                        if let Some(tx) = waiter {
+                            let _ = tx.send((wire_seq, clean));
+                        } else {
+                            let _ = reader_ev_tx
+                                .send(DirectNativeEvent::DisplayModeUpdate {
+                                    seq: wire_seq,
+                                    response: clean,
+                                })
+                                .await;
                         }
                     }
                 }

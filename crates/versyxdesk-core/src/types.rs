@@ -1,6 +1,8 @@
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
 pub use crate::desktop::native_proto::{
-    HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+    DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
+    HostUpdateRequestPayload, HostUpdateStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
@@ -1406,6 +1408,14 @@ pub struct SessionInfo {
     pub power_actions_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_mac_address: Option<String>,
+    #[serde(default)]
+    pub display_resize_supported: bool,
+    #[serde(default)]
+    pub display_resize_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_display: Option<HeadlessDisplayStatus>,
+    #[serde(default)]
+    pub display_mode_modified: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1474,6 +1484,10 @@ pub enum SessionStreamEvent {
     #[serde(rename = "file_transfer_progress")]
     FileTransferProgress {
         transfer: Box<FileTransferProgressInfo>,
+    },
+    #[serde(rename = "display_mode_update")]
+    DisplayModeUpdate {
+        response: Box<DisplayModeResponsePayload>,
     },
 }
 

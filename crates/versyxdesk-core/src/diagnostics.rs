@@ -1055,6 +1055,10 @@ mod tests {
             power_actions_supported: true,
             power_actions_allowed: false,
             host_mac_address: Some("02:AA:BB:CC:DD:EE".into()),
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
             remote_update: None,
             reconnect: None,
         }]

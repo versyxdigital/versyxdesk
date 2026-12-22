@@ -7,6 +7,7 @@ mod capture;
 mod clipboard;
 mod desktop_switch;
 mod discovery;
+mod display;
 mod input;
 mod ipc;
 mod service;
@@ -47,20 +48,22 @@ use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DisconnectNoticePayload,
-    FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
-    FileTransferAckPayload, FileTransferBeginPayload, FileTransferCancelPayload,
-    FileTransferDirection, FileTransferEventPayload, FileTransferPhase, HostTelemetryPayload,
-    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, IncrementalSha256,
-    MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES,
-    MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES, MonitorsChangedPayload,
-    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage,
-    NativeFrameUpdate, NativeMessage, PowerActionKind, PowerActionRequestPayload,
-    PowerActionResultPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
-    build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
-    cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
-    encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
-    read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
+    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
+    DisconnectNoticePayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+    DisplayModeResponsePayload, FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload,
+    FileListResponsePayload, FileTransferAckPayload, FileTransferBeginPayload,
+    FileTransferCancelPayload, FileTransferDirection, FileTransferEventPayload, FileTransferPhase,
+    HeadlessDisplayStatus, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
+    HostUpdateStatusPayload, IncrementalSha256, MAX_CHUNKED_FILE_BYTES,
+    MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES, MAX_PREAUTH_PACKET_BYTES,
+    MAX_REMOTE_FILE_LIST_ENTRIES, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
+    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
+    NativeMessage, PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
+    RemoteFileEntry, ServerHelloPayload, StandardCursorKind, build_server_tls_config,
+    build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
+    compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_rgba,
+    is_disallowed_reparse_path, load_or_generate_host_cert, read_native_message_or_eof,
+    read_native_message_with_limit, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
     verify_client_auth_hmac, write_native_message,
 };
@@ -108,6 +111,10 @@ struct HostAgentConfig {
     /// (`0x31 PowerActionRequest`). Defaults to `false`.
     #[serde(default)]
     allow_power_actions: bool,
+    /// Opt-in policy permitting authenticated human operators to dynamically adjust display
+    /// resolution & DPI scaling (`0x32 DisplayModeRequest`). Defaults to `false`.
+    #[serde(default)]
+    allow_display_resize: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +145,8 @@ struct CliArgs {
     no_discovery: bool,
     allow_power_actions: bool,
     no_power_actions: bool,
+    allow_display_resize: bool,
+    no_display_resize: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -180,6 +189,8 @@ where
         no_discovery: false,
         allow_power_actions: false,
         no_power_actions: false,
+        allow_display_resize: false,
+        no_display_resize: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -258,6 +269,14 @@ where
             "--no-power-actions" => {
                 out.no_power_actions = true;
                 out.allow_power_actions = false;
+            }
+            "--allow-display-resize" => {
+                out.allow_display_resize = true;
+                out.no_display_resize = false;
+            }
+            "--no-display-resize" => {
+                out.no_display_resize = true;
+                out.allow_display_resize = false;
             }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
@@ -402,6 +421,8 @@ OPTIONS:
   --no-remote-update      Block remote client-triggered host self-updates (default)
   --allow-power-actions   Allow authenticated human operators to trigger Lock / Sleep / Restart
   --no-power-actions      Block remote Lock / Sleep / Restart actions (default)
+  --allow-display-resize  Allow authenticated human operators to change display resolution & DPI
+  --no-display-resize     Block remote display resolution & DPI changes (default)
   --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
   --no-discovery          Disable LAN mDNS discovery broadcasts
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
@@ -542,6 +563,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_remote_update: false,
                 allow_discovery: true,
                 allow_power_actions: false,
+                allow_display_resize: false,
             })
     } else {
         HostAgentConfig {
@@ -556,6 +578,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_remote_update: false,
             allow_discovery: true,
             allow_power_actions: false,
+            allow_display_resize: false,
         }
     };
 
@@ -622,6 +645,15 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.allow_power_actions && !cfg.allow_power_actions {
         cfg.allow_power_actions = true;
+        dirty = true;
+    }
+    if cli.no_display_resize {
+        if cfg.allow_display_resize {
+            cfg.allow_display_resize = false;
+            dirty = true;
+        }
+    } else if cli.allow_display_resize && !cfg.allow_display_resize {
+        cfg.allow_display_resize = true;
         dirty = true;
     }
 
@@ -794,6 +826,10 @@ pub struct SharedHostState {
     pub relaunch_args: Vec<OsString>,
     pub hidden_in_tray: Arc<AtomicBool>,
     pub active_desktop_name: RwLock<String>,
+    pub headless_display: RwLock<HeadlessDisplayStatus>,
+    pub display_manager: Arc<display::HostDisplayManager>,
+    pub display_mode_event_tx: broadcast::Sender<DisplayModeResponsePayload>,
+    pub display_reinit_gen: Arc<AtomicU64>,
 
     access_token: RwLock<String>,
     config_snapshot: Mutex<HostAgentConfig>,
@@ -838,6 +874,7 @@ pub struct SharedHostState {
     pub allow_remote_update: Arc<AtomicBool>,
     pub allow_discovery: Arc<AtomicBool>,
     pub allow_power_actions: Arc<AtomicBool>,
+    pub allow_display_resize: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<HostDisconnectKind>,
@@ -1395,6 +1432,7 @@ impl SharedHostState {
         let allow_remote_update = self.allow_remote_update.load(Ordering::Acquire);
         let allow_discovery = self.allow_discovery.load(Ordering::Acquire);
         let allow_power_actions = self.allow_power_actions.load(Ordering::Acquire);
+        let allow_display_resize = self.allow_display_resize.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
             .lock()
@@ -1402,6 +1440,7 @@ impl SharedHostState {
         cfg.allow_remote_update = allow_remote_update;
         cfg.allow_discovery = allow_discovery;
         cfg.allow_power_actions = allow_power_actions;
+        cfg.allow_display_resize = allow_display_resize;
         let json =
             serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?;
         self.persist_config_json(json.as_bytes())
@@ -1432,6 +1471,30 @@ impl SharedHostState {
         tracing::info!("Remote power actions policy set to {allow}");
     }
 
+    pub fn set_allow_display_resize(&self, allow: bool) {
+        self.allow_display_resize.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting allowDisplayResize={allow}: {err}");
+        }
+        let notice = self.display_manager.build_policy_update_notice(allow);
+        let _ = self.display_mode_event_tx.send(notice);
+        tracing::info!("Remote display resize policy set to {allow}");
+    }
+
+    pub fn update_headless_display_status(&self, status: HeadlessDisplayStatus) {
+        let clean = status.sanitized();
+        let mut changed = false;
+        if let Ok(mut slot) = self.headless_display.write()
+            && *slot != clean
+        {
+            *slot = clean;
+            changed = true;
+        }
+        if changed {
+            self.ui_notify.notify_waiters();
+        }
+    }
+
     pub fn set_pause_screen(&self, paused: bool) {
         self.pause_screen.store(paused, Ordering::SeqCst);
     }
@@ -1448,6 +1511,7 @@ impl SharedHostState {
         });
         let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
         let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
+        let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
         let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
         let (shutdown_tx, _) = watch::channel(false);
         Self {
@@ -1467,6 +1531,10 @@ impl SharedHostState {
             relaunch_args: Vec::new(),
             hidden_in_tray: Arc::new(AtomicBool::new(false)),
             active_desktop_name: RwLock::new("Default".into()),
+            headless_display: RwLock::new(HeadlessDisplayStatus::default()),
+            display_manager: Arc::new(display::HostDisplayManager::new()),
+            display_mode_event_tx,
+            display_reinit_gen: Arc::new(AtomicU64::new(0)),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             config_snapshot: Mutex::new(HostAgentConfig {
                 bind: "127.0.0.1".into(),
@@ -1480,6 +1548,7 @@ impl SharedHostState {
                 allow_remote_update: false,
                 allow_discovery: true,
                 allow_power_actions: false,
+                allow_display_resize: false,
             }),
             persist_config: false,
             cert_sha256: [0u8; 32],
@@ -1520,6 +1589,7 @@ impl SharedHostState {
             allow_remote_update: Arc::new(AtomicBool::new(false)),
             allow_discovery: Arc::new(AtomicBool::new(true)),
             allow_power_actions: Arc::new(AtomicBool::new(false)),
+            allow_display_resize: Arc::new(AtomicBool::new(false)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
@@ -2151,6 +2221,13 @@ fn main() -> anyhow::Result<()> {
         } else {
             cfg.allow_power_actions
         };
+        let banner_display_resize = if cli.no_display_resize {
+            false
+        } else if cli.allow_display_resize {
+            true
+        } else {
+            cfg.allow_display_resize
+        };
         println!(
             "  Remote Updates : {}",
             if banner_remote_update {
@@ -2165,6 +2242,14 @@ fn main() -> anyhow::Result<()> {
                 "Allowed (Lock / Sleep / Restart — human-confirmed only)"
             } else {
                 "Disabled (opt-in via Settings or --allow-power-actions)"
+            }
+        );
+        println!(
+            "  Display Resize : {}",
+            if banner_display_resize {
+                "Allowed (dynamic non-registry resolution & DPI, auto-restore on disconnect)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-display-resize)"
             }
         );
         println!(
@@ -2229,6 +2314,14 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.allow_power_actions
     };
+    let initial_allow_display_resize = if cli.no_display_resize {
+        false
+    } else if cli.allow_display_resize {
+        true
+    } else {
+        cfg.allow_display_resize
+    };
+    let initial_headless_display = display::detect_headless_display_status();
     let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
     let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
@@ -2244,6 +2337,7 @@ fn main() -> anyhow::Result<()> {
     });
     let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
     let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
+    let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
     let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -2267,6 +2361,10 @@ fn main() -> anyhow::Result<()> {
         relaunch_args: launch_ctx.relaunch_args.clone(),
         hidden_in_tray: Arc::new(AtomicBool::new(cli.minimized)),
         active_desktop_name: RwLock::new("Default".to_string()),
+        headless_display: RwLock::new(initial_headless_display),
+        display_manager: Arc::new(display::HostDisplayManager::new()),
+        display_mode_event_tx,
+        display_reinit_gen: Arc::new(AtomicU64::new(0)),
         access_token: RwLock::new(cfg.token.clone()),
         config_snapshot: Mutex::new(cfg),
         persist_config: true,
@@ -2308,6 +2406,7 @@ fn main() -> anyhow::Result<()> {
         allow_remote_update: Arc::new(AtomicBool::new(initial_allow_remote_update)),
         allow_discovery: Arc::new(AtomicBool::new(initial_allow_discovery)),
         allow_power_actions: Arc::new(AtomicBool::new(initial_allow_power_actions)),
+        allow_display_resize: Arc::new(AtomicBool::new(initial_allow_display_resize)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
@@ -2475,6 +2574,8 @@ fn main() -> anyhow::Result<()> {
             // Allow active client tasks to flush `0x19 DisconnectNotice(HostShutdown)` and TLS
             // `close_notify` cleanly before dropping the Tokio runtime.
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            let dm = shared.display_manager.clone();
+            let _ = tokio::task::spawn_blocking(move || dm.restore_on_disconnect_or_shutdown(true)).await;
             shared.flush_audit_persist().await;
         });
     } else {
@@ -2486,6 +2587,8 @@ fn main() -> anyhow::Result<()> {
                 let _ = tokio::time::timeout(Duration::from_millis(400), t).await;
             }
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            let dm = shared.display_manager.clone();
+            let _ = tokio::task::spawn_blocking(move || dm.restore_on_disconnect_or_shutdown(true)).await;
             shared.flush_audit_persist().await;
         });
     }
@@ -3608,6 +3711,16 @@ fn negotiate_client_power_actions(
     client_auth.power_actions_capable && host_power_actions_supported
 }
 
+/// Negotiates dynamic display resolution/DPI mode control (`0x32`/`0x42`) from `ClientAuth`.
+/// Legacy clients (`<= v0.1.16`) omit `displayModeCapable` (defaults to `false`) so the host
+/// never emits unknown tag `0x42` on legacy connections.
+fn negotiate_client_display_mode(
+    client_auth: &ClientAuthPayload,
+    host_display_resize_supported: bool,
+) -> bool {
+    client_auth.display_mode_capable && host_display_resize_supported
+}
+
 /// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
 /// backward compatibility with legacy `<= v0.1.6` clients (`audio_capable == false`):
 /// - Legacy clients NEVER subscribe to `audio_tx` / `audio_status_tx` and NEVER wake WASAPI.
@@ -3729,6 +3842,9 @@ async fn handle_client(
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await;
@@ -3780,6 +3896,9 @@ async fn handle_client(
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
             }),
         )
         .await;
@@ -3824,6 +3943,9 @@ async fn handle_client(
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
                 }),
             )
             .await;
@@ -3852,14 +3974,19 @@ async fn handle_client(
     let host_multi_monitor_supported = cfg!(target_os = "windows");
     let host_file_transfer_v2_supported = true;
     let host_power_actions_supported = cfg!(target_os = "windows");
-    // Detect the live primary physical LAN MAC post-auth (off the async runtime) so boot-race
-    // DHCP or dock/undock changes always report the current adapter MAC without leaking pre-auth.
-    let live_host_mac = tokio::task::spawn_blocking(
-        versyxdesk_core::desktop::power::detect_primary_lan_mac,
-    )
+    let host_display_resize_supported = cfg!(target_os = "windows");
+    // Detect live primary LAN MAC and headless/VDD display status strictly post-auth off the async
+    // runtime so pre-auth handshakes never leak host topology or stall Tokio.
+    let (live_host_mac, live_headless_display) = tokio::task::spawn_blocking(|| {
+        (
+            versyxdesk_core::desktop::power::detect_primary_lan_mac(),
+            display::detect_headless_display_status(),
+        )
+    })
     .await
     .ok()
-    .flatten();
+    .unwrap_or_else(|| (None, HeadlessDisplayStatus::default()));
+    shared.update_headless_display_status(live_headless_display.clone());
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -3901,6 +4028,10 @@ async fn handle_client(
             power_actions_allowed: host_power_actions_supported
                 && shared.allow_power_actions.load(Ordering::Acquire),
             host_mac_address: live_host_mac,
+            display_resize_supported: host_display_resize_supported,
+            display_resize_allowed: host_display_resize_supported
+                && shared.allow_display_resize.load(Ordering::Acquire),
+            headless_display: Some(live_headless_display),
         }),
     )
     .await?;
@@ -3917,8 +4048,12 @@ async fn handle_client(
         negotiate_client_file_transfer_v2(&client_auth, host_file_transfer_v2_supported);
     let client_power_actions_capable =
         negotiate_client_power_actions(&client_auth, host_power_actions_supported);
+    let client_display_mode_capable =
+        negotiate_client_display_mode(&client_auth, host_display_resize_supported);
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
+    let client_display_mode_rx = client_display_mode_capable
+        .then(|| shared.display_mode_event_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -4143,6 +4278,16 @@ async fn handle_client(
         ))
     });
 
+    // Task C4b: Per-client subscriber to unsolicited host-wide `0x42 DisplayModeResponse` events
+    // (15s rollback timeout / restore notices). Never emits `0x42` to legacy `<= v0.1.16` clients.
+    let display_mode_event_task = client_display_mode_rx.map(|d_rx| {
+        tokio::spawn(run_client_display_mode_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            d_rx,
+        ))
+    });
+
     // Task C5: Autonomous secondary-capture topology reconciler (wakes when `run_capture_thread`
     // detects monitor hot-unplug/replug or primary fallback without placing the inbound TCP reader
     // inside `tokio::select!`). Serialized with `reader_task` via `reconcile_lock`.
@@ -4230,6 +4375,8 @@ async fn handle_client(
     let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_update_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_power_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_display_mode_sem = Arc::new(Semaphore::new(2));
+    let client_display_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_file_list_sem = Arc::new(Semaphore::new(2));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
@@ -4548,6 +4695,17 @@ async fn handle_client(
                         &client_power_fast_err_sem,
                     );
                 }
+                Ok(Some(NativeMessage::DisplayModeRequest(req))) => {
+                    dispatch_client_display_mode_request(
+                        req,
+                        client_display_mode_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                        &client_display_mode_sem,
+                        &client_display_fast_err_sem,
+                    );
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -4641,6 +4799,9 @@ async fn handle_client(
     if let Some(t) = remote_update_task {
         t.abort();
     }
+    if let Some(t) = display_mode_event_task {
+        t.abort();
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     // Record & durably flush session termination BEFORE decrementing `active_clients` and
     // signaling `ui_notify` so graceful host shutdown (`wait_for_clients_drain`) never exits
@@ -4662,6 +4823,15 @@ async fn handle_client(
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     if remaining == 0 {
         shared.wake_clipboard_watcher();
+        // Auto-restore any dynamically resized displays when the last authenticated client disconnects.
+        let dm = shared.display_manager.clone();
+        let reinit_gen = shared.display_reinit_gen.clone();
+        let restored = tokio::task::spawn_blocking(move || dm.restore_on_disconnect_or_shutdown(false))
+            .await
+            .unwrap_or(0);
+        if restored > 0 {
+            reinit_gen.fetch_add(1, Ordering::SeqCst);
+        }
     }
     shared.ui_notify.notify_waiters();
     match (host_disconnected_kind, read_err) {
@@ -6242,6 +6412,276 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
     });
 }
 
+async fn run_client_display_mode_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut event_rx: broadcast::Receiver<DisplayModeResponsePayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = event_rx.recv() => {
+                match res {
+                    Ok(payload) => {
+                        if ctrl_tx
+                            .send(NativeMessage::DisplayModeResponse(payload.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_client_display_mode_request(
+    req: DisplayModeRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    display_sem: &Arc<Semaphore>,
+    fast_err_sem: &Arc<Semaphore>,
+) {
+    if !client_capable {
+        return;
+    }
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    let req_id = req.request_id;
+    let monitor_index = req.op.monitor_index();
+
+    let validated = match req.validated() {
+        Ok(v) => v,
+        Err(err) => {
+            if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+                let allow = shared.allow_display_resize.load(Ordering::Acquire);
+                tokio::spawn(async move {
+                    let _permit = fast_permit;
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                            request_id: req_id,
+                            ok: false,
+                            monitor_index,
+                            current_mode: None,
+                            current_dpi_scale_pct: None,
+                            supported_modes: Vec::new(),
+                            modified: false,
+                            awaiting_confirm: false,
+                            confirm_timeout_secs: 0,
+                            resize_allowed: Some(allow),
+                            headless_status: None,
+                            message: None,
+                            error: Some(err),
+                            code: Some(DisplayModeErrorCode::UnsupportedMode),
+                        }),
+                    )
+                    .await;
+                });
+            }
+            return;
+        }
+    };
+
+    // Enforce opt-in `allow_display_resize` strictly on `ApplyMode`. Read-only `QueryModes`,
+    // `ConfirmMode`, `RevertPending`, and `RestoreOriginal` remain permitted so operators can
+    // inspect capabilities or safely restore an already-modified monitor even if the owner disables
+    // resize mid-session.
+    if matches!(validated.op, DisplayModeOp::ApplyMode { .. })
+        && !shared.allow_display_resize.load(Ordering::Acquire)
+    {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                        request_id: req_id,
+                        ok: false,
+                        monitor_index,
+                        current_mode: None,
+                        current_dpi_scale_pct: None,
+                        supported_modes: Vec::new(),
+                        modified: false,
+                        awaiting_confirm: false,
+                        confirm_timeout_secs: 0,
+                        resize_allowed: Some(false),
+                        headless_status: None,
+                        message: None,
+                        error: Some(
+                            "Remote display resizing is disabled on this host. Enable \"Dynamic display resize\" in Host Card Settings."
+                                .into(),
+                        ),
+                        code: Some(DisplayModeErrorCode::PolicyDisabled),
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+
+    let Ok(permit) = display_sem.clone().try_acquire_owned() else {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let allow = shared.allow_display_resize.load(Ordering::Acquire);
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                        request_id: req_id,
+                        ok: false,
+                        monitor_index,
+                        current_mode: None,
+                        current_dpi_scale_pct: None,
+                        supported_modes: Vec::new(),
+                        modified: false,
+                        awaiting_confirm: false,
+                        confirm_timeout_secs: 0,
+                        resize_allowed: Some(allow),
+                        headless_status: None,
+                        message: None,
+                        error: Some("Another display mode request is already in progress.".into()),
+                        code: Some(DisplayModeErrorCode::Busy),
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    };
+
+    let shared_ref = shared.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let dm = shared_ref.display_manager.clone();
+        let allow_now = shared_ref.allow_display_resize.load(Ordering::Acquire);
+        let op = validated.op;
+        let result = tokio::task::spawn_blocking(move || match op {
+            DisplayModeOp::QueryModes { monitor_index } => {
+                (dm.query_modes(req_id, monitor_index, allow_now), false, None)
+            }
+            DisplayModeOp::ApplyMode {
+                monitor_index,
+                width,
+                height,
+                refresh_hz,
+                dpi_scale_pct,
+                auto_restore_on_disconnect,
+            } => {
+                let outcome = dm.apply_mode(
+                    req_id,
+                    monitor_index,
+                    width,
+                    height,
+                    refresh_hz,
+                    dpi_scale_pct,
+                    auto_restore_on_disconnect,
+                );
+                (
+                    outcome.response,
+                    outcome.changed_os_mode,
+                    outcome.pending_rollback,
+                )
+            }
+            DisplayModeOp::ConfirmMode { monitor_index } => {
+                (dm.confirm_mode(req_id, monitor_index, allow_now), false, None)
+            }
+            DisplayModeOp::RevertPending { monitor_index } => {
+                let (resp, changed) = dm.revert_pending(req_id, monitor_index, allow_now);
+                (resp, changed, None)
+            }
+            DisplayModeOp::RestoreOriginal { monitor_index } => {
+                let (resp, changed) = dm.restore_original(req_id, monitor_index, allow_now);
+                (resp, changed, None)
+            }
+        })
+        .await;
+
+        let (resp, changed_os, pending_rollback) = match result {
+            Ok(tuple) => tuple,
+            Err(err) => (
+                DisplayModeResponsePayload {
+                    request_id: req_id,
+                    ok: false,
+                    monitor_index,
+                    current_mode: None,
+                    current_dpi_scale_pct: None,
+                    supported_modes: Vec::new(),
+                    modified: false,
+                    awaiting_confirm: false,
+                    confirm_timeout_secs: 0,
+                    resize_allowed: Some(shared_ref.allow_display_resize.load(Ordering::Acquire)),
+                    headless_status: None,
+                    message: None,
+                    error: Some(format!("Display mode worker failed: {err}")),
+                    code: Some(DisplayModeErrorCode::OsFailed),
+                },
+                false,
+                None,
+            ),
+        };
+
+        if let Some(ref headless) = resp.headless_status {
+            shared_ref.update_headless_display_status(headless.clone());
+        }
+        if changed_os {
+            shared_ref.display_reinit_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::DisplayModeResponse(resp)).await;
+
+        if let Some((device_name, mon_idx, generation)) = pending_rollback {
+            let rollback_shared = shared_ref.clone();
+            let mut host_shutdown_rx = rollback_shared.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let sleep_fut =
+                    tokio::time::sleep(Duration::from_secs(u64::from(DISPLAY_MODE_CONFIRM_TIMEOUT_SECS)));
+                tokio::select! {
+                    _ = host_shutdown_rx.changed() => {
+                        if *host_shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = sleep_fut => {}
+                }
+                if *host_shutdown_rx.borrow() {
+                    return;
+                }
+                let dm = rollback_shared.display_manager.clone();
+                let allow = rollback_shared.allow_display_resize.load(Ordering::Acquire);
+                let maybe_reverted = tokio::task::spawn_blocking(move || {
+                    dm.handle_confirm_timeout(&device_name, mon_idx, generation, allow)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(reverted_resp) = maybe_reverted {
+                    rollback_shared
+                        .display_reinit_gen
+                        .fetch_add(1, Ordering::SeqCst);
+                    if let Some(ref headless) = reverted_resp.headless_status {
+                        rollback_shared.update_headless_display_status(headless.clone());
+                    }
+                    let _ = rollback_shared.display_mode_event_tx.send(reverted_resp);
+                }
+            });
+        }
+    });
+}
+
 fn pick_monitor(monitors: &[EnumeratedMonitor], requested: u32) -> EnumeratedMonitor {
     monitors
         .iter()
@@ -6258,6 +6698,7 @@ fn pick_monitor(monitors: &[EnumeratedMonitor], requested: u32) -> EnumeratedMon
                 y: 0,
                 primary: true,
             },
+            device_name: r"\\.\DISPLAY1".into(),
             adapter_index: 0,
             output_index: 0,
         })
@@ -6410,9 +6851,43 @@ fn run_secondary_capture_thread(
     let mut frame_seq: u64 = 0;
     let mut user_paused_notice_sent = false;
     let mut paused_notice_sent = false;
+    let mut seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() && !*stop_rx.borrow() {
+        let cur_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
+        if cur_display_gen != seen_display_gen {
+            seen_display_gen = cur_display_gen;
+            drop(capturer);
+            let mons = enumerate_monitors();
+            let mons_info: Vec<MonitorInfo> = mons.iter().map(|m| m.info.clone()).collect();
+            *known_monitors.lock().unwrap() = mons_info.clone();
+            let Some(next_mon) = mons.into_iter().find(|m| m.info.index == mon_idx) else {
+                let primary = active_monitor_info.lock().unwrap().clone();
+                let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                    MonitorsChangedPayload {
+                        monitors: mons_info,
+                        active_monitor: primary.index,
+                        width: primary.width,
+                        height: primary.height,
+                    },
+                ));
+                return;
+            };
+            current_mon = next_mon;
+            capturer = DesktopCapturer::open_quiet(&current_mon);
+            keyframe_flag.store(true, Ordering::SeqCst);
+            paused_notice_sent = false;
+            let primary = active_monitor_info.lock().unwrap().clone();
+            let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                MonitorsChangedPayload {
+                    monitors: mons_info,
+                    active_monitor: primary.index,
+                    width: primary.width,
+                    height: primary.height,
+                },
+            ));
+        }
         if last_desktop_check.elapsed() >= Duration::from_millis(250) {
             last_desktop_check = Instant::now();
             if let Ok(true) = desktop_tracker.sync_to_input_desktop() {
@@ -6655,9 +7130,41 @@ fn run_capture_thread(
     let mut paused_notice_sent = false;
     let mut user_paused_notice_sent = false;
     let mut consecutive_secure_reinits: u32 = 0;
+    let mut seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() {
+        let cur_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
+        if cur_display_gen != seen_display_gen {
+            seen_display_gen = cur_display_gen;
+            drop(capturer);
+            monitors = enumerate_monitors();
+            let mons_info: Vec<MonitorInfo> = monitors.iter().map(|m| m.info.clone()).collect();
+            *known_monitors.lock().unwrap() = mons_info.clone();
+            current_mon = pick_monitor(&monitors, current_idx);
+            let prev_idx = current_idx;
+            current_idx = current_mon.info.index;
+            *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+            if current_idx != prev_idx {
+                signal_stop_colliding_secondary(&secondary_captures, current_idx, &shutdown_rx);
+                active_monitor_idx.store(current_idx, Ordering::SeqCst);
+                primary_switch_gen = primary_switch_gen.wrapping_add(1);
+                let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
+            }
+            dxgi_disabled_for_format = false;
+            capturer = DesktopCapturer::open_quiet(&current_mon);
+            keyframe_flag.store(true, Ordering::SeqCst);
+            paused_notice_sent = false;
+            let msg = NativeMessage::MonitorsChanged(MonitorsChangedPayload {
+                monitors: mons_info,
+                active_monitor: current_idx,
+                width: current_mon.info.width,
+                height: current_mon.info.height,
+            });
+            if ctrl_tx.blocking_send(msg).is_err() {
+                break;
+            }
+        }
         // Proactively detect Windows desktop transitions (Default <-> Winlogon UAC / Lock Screen)
         // when running as SYSTEM so we reattach DXGI/GDI within milliseconds without pausing!
         if last_desktop_check.elapsed() >= Duration::from_millis(250) {
@@ -7379,6 +7886,7 @@ mod tests {
                 y: 0,
                 primary: idx == 0,
             },
+            device_name: format!(r"\\.\DISPLAY{}", idx + 1),
             adapter_index: 0,
             output_index: idx,
         };
@@ -9489,5 +9997,151 @@ mod tests {
         assert_eq!(AuditLog::load_from_dir(&dir).snapshot_recent(10).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_resize_policy_defaults_off_persists_and_enforces_legacy_and_policy_gates() {
+        use super::{
+            HostAgentConfig, SharedHostState, build_safe_relaunch_args,
+            dispatch_client_display_mode_request, load_or_create_host_config,
+            negotiate_client_display_mode, parse_cli_args_from,
+        };
+        use std::sync::Arc;
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+            NativeMessage,
+        };
+
+        // 1. Default config has allow_display_resize = false; CLI toggles & safe relaunch args
+        let legacy_cfg: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"127.0.0.1","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60}"#,
+        )
+        .expect("legacy host.json");
+        assert!(!legacy_cfg.allow_display_resize);
+
+        let cli_allow = parse_cli_args_from(["--allow-display-resize"]);
+        assert!(cli_allow.allow_display_resize);
+        assert!(!cli_allow.no_display_resize);
+        assert!(
+            !build_safe_relaunch_args(&cli_allow)
+                .iter()
+                .any(|a| a == "--allow-display-resize"),
+            "policy flags must not override persisted host.json across relaunches"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "versyxdesk-disp-policy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = load_or_create_host_config(&dir, &parse_cli_args_from(Vec::<String>::new()))
+            .expect("initial config");
+        assert!(!cfg.allow_display_resize);
+        let cfg_on = load_or_create_host_config(&dir, &cli_allow).expect("enable via cli");
+        assert!(cfg_on.allow_display_resize);
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.data_dir = dir.clone();
+        fixture.persist_config = true;
+        fixture.set_allow_display_resize(true);
+        let saved: HostAgentConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("host.json")).unwrap())
+                .unwrap();
+        assert!(saved.allow_display_resize);
+        fixture.set_allow_display_resize(false);
+        let saved2: HostAgentConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("host.json")).unwrap())
+                .unwrap();
+        assert!(!saved2.allow_display_resize);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Capability negotiation gates legacy clients
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "Legacy",
+            "preferredQuality": 80
+        }))
+        .unwrap();
+        assert!(!negotiate_client_display_mode(&legacy_auth, true));
+        let modern_auth = ClientAuthPayload {
+            display_mode_capable: true,
+            ..legacy_auth
+        };
+        assert!(negotiate_client_display_mode(&modern_auth, true));
+        assert!(!negotiate_client_display_mode(&modern_auth, false));
+
+        // 3. PolicyDisabled enforced on ApplyMode when allow_display_resize == false;
+        //    legacy clients receive zero replies.
+        let shared = Arc::new(SharedHostState::new_test_fixture());
+        let mut policy_rx = shared.display_mode_event_tx.subscribe();
+        shared.set_allow_display_resize(true);
+        let notice_on = policy_rx.try_recv().expect("live toggle on broadcasts notice");
+        assert_eq!(notice_on.request_id, 0);
+        assert_eq!(notice_on.resize_allowed, Some(true));
+        shared.set_allow_display_resize(false);
+        let notice_off = policy_rx.try_recv().expect("live toggle off broadcasts notice");
+        assert_eq!(notice_off.resize_allowed, Some(false));
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (_sh_tx, sh_rx) = watch::channel(false);
+        let sem = Arc::new(Semaphore::new(2));
+        let fast_sem = Arc::new(Semaphore::new(4));
+
+        dispatch_client_display_mode_request(
+            DisplayModeRequestPayload {
+                request_id: 10,
+                op: DisplayModeOp::ApplyMode {
+                    monitor_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: Some(60),
+                    dpi_scale_pct: None,
+                    auto_restore_on_disconnect: true,
+                },
+            },
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &sem,
+            &fast_sem,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(ctrl_rx.try_recv().is_err(), "legacy client must receive zero 0x42 replies");
+
+        dispatch_client_display_mode_request(
+            DisplayModeRequestPayload {
+                request_id: 11,
+                op: DisplayModeOp::ApplyMode {
+                    monitor_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: Some(60),
+                    dpi_scale_pct: None,
+                    auto_restore_on_disconnect: true,
+                },
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &sem,
+            &fast_sem,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("response")
+        {
+            NativeMessage::DisplayModeResponse(resp) => {
+                assert_eq!(resp.request_id, 11);
+                assert!(!resp.ok);
+                assert_eq!(resp.code, Some(DisplayModeErrorCode::PolicyDisabled));
+                assert_eq!(resp.resize_allowed, Some(false));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 }

@@ -31,8 +31,9 @@ use versyxdesk_core::desktop::dvr_export::{
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{
-    FileTransferDirection, HostUpdatePhase, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
-    MAX_SUBSCRIBED_MONITORS, PowerActionKind, RemoteFileEntry, StandardCursorKind,
+    DisplayModeEntry, DisplayModeResponsePayload, FileTransferDirection, HostUpdatePhase,
+    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_SUBSCRIBED_MONITORS, PowerActionKind,
+    RemoteFileEntry, StandardCursorKind, pick_closest_display_mode,
 };
 use versyxdesk_core::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
@@ -470,6 +471,56 @@ pub struct HudToast {
     pub text: String,
     pub kind: String,
     pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct DisplayModesCache {
+    pub current_mode: Option<DisplayModeEntry>,
+    pub current_dpi_scale_pct: Option<u32>,
+    pub supported_modes: Vec<DisplayModeEntry>,
+    pub modified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingDisplayConfirm {
+    pub session_id: String,
+    pub monitor_index: u32,
+    pub mode: Option<DisplayModeEntry>,
+    pub dpi_scale_pct: Option<u32>,
+    pub expires_at: Instant,
+    pub last_rendered_secs: u64,
+}
+
+/// Computes target `(physical_width, physical_height, optional_dpi_scale_pct)` for the 1-click
+/// "Match Window" display action from GPUI's logical viewport size and display scale factor.
+/// On standard 100% displays (`scale_factor <= 1.05`), matches logical dimensions without changing
+/// remote DPI. On HiDPI displays (`125%–200%`), scales to native physical pixels paired with the
+/// nearest Windows DPI preset for crisp 1:1 text rendering.
+pub fn compute_match_window_target(
+    logical_w: f32,
+    logical_h: f32,
+    scale_factor: f32,
+) -> (u32, u32, Option<u32>) {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.5 {
+        scale_factor.clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
+    if sf <= 1.05 {
+        let w = (logical_w.round().clamp(800.0, 7680.0)) as u32;
+        let h = (logical_h.round().clamp(600.0, 4320.0)) as u32;
+        (w, h, None)
+    } else {
+        let w = ((logical_w * sf).round().clamp(800.0, 7680.0)) as u32;
+        let h = ((logical_h * sf).round().clamp(600.0, 4320.0)) as u32;
+        let target_pct = (sf * 100.0).round() as i32;
+        let dpi_presets: [u32; 4] = [125, 150, 175, 200];
+        let best_dpi = dpi_presets
+            .into_iter()
+            .min_by_key(|&p| (p as i32 - target_pct).abs())
+            .unwrap_or(150);
+        (w, h, Some(best_dpi))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1114,6 +1165,14 @@ pub struct VersyxDeskWorkbench {
     /// switching tabs never allows duplicate overlapping requests or stale-request clear races.
     pub power_actions_in_flight: HashMap<String, u64>,
     power_action_gen: u64,
+    /// Per-(session, monitor) cached host display modes, DPI scale, and modified flag.
+    pub display_modes_cache: HashMap<(String, u32), DisplayModesCache>,
+    pub display_modes_loading: HashSet<(String, u32)>,
+    pub display_modes_attempted: HashSet<(String, u32)>,
+    pub display_mode_in_flight: HashMap<String, u64>,
+    display_mode_req_gen: u64,
+    /// Active 15-second Keep / Revert countdown banner state after a dynamic display change.
+    pub pending_display_confirm: Option<PendingDisplayConfirm>,
     /// Per-host 2-second UI cooldown for Wake-on-LAN Magic Packet triggers.
     wol_last_sent: HashMap<String, Instant>,
 
@@ -1655,6 +1714,12 @@ impl VersyxDeskWorkbench {
             pending_power_action: None,
             power_actions_in_flight: HashMap::new(),
             power_action_gen: 0,
+            display_modes_cache: HashMap::new(),
+            display_modes_loading: HashSet::new(),
+            display_modes_attempted: HashSet::new(),
+            display_mode_in_flight: HashMap::new(),
+            display_mode_req_gen: 0,
+            pending_display_confirm: None,
             wol_last_sent: HashMap::new(),
             clipboard_input,
             resize_w_input,
@@ -3435,6 +3500,7 @@ impl VersyxDeskWorkbench {
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
             || self.pending_power_action.is_some()
+            || self.pending_display_confirm.is_some()
             || self.pending_delete_playbook.is_some()
             || self.fullscreen_pill_hide_at.is_some()
             || self.dvr_playing
@@ -3480,6 +3546,10 @@ impl VersyxDeskWorkbench {
                             || a.power_actions_supported != b.power_actions_supported
                             || a.power_actions_allowed != b.power_actions_allowed
                             || a.host_mac_address != b.host_mac_address
+                            || a.display_resize_supported != b.display_resize_supported
+                            || a.display_resize_allowed != b.display_resize_allowed
+                            || a.headless_display != b.headless_display
+                            || a.display_mode_modified != b.display_mode_modified
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -3507,6 +3577,17 @@ impl VersyxDeskWorkbench {
                         self.disarm_keyboard_grab_and_release(cx);
                         if !active_info.connected {
                             self.pending_power_action = None;
+                            let sid = active_info.id.clone();
+                            self.display_modes_cache.retain(|(k, _), _| k != &sid);
+                            self.display_modes_loading.retain(|(k, _)| k != &sid);
+                            self.display_modes_attempted.retain(|(k, _)| k != &sid);
+                            if self
+                                .pending_display_confirm
+                                .as_ref()
+                                .is_some_and(|p| p.session_id == sid)
+                            {
+                                self.pending_display_confirm = None;
+                            }
                         }
                     } else if self.pending_fullscreen_auto_grab
                         && self.is_fullscreen
@@ -3812,6 +3893,12 @@ impl VersyxDeskWorkbench {
                         }
                     }
                 }
+                SessionStreamEvent::DisplayModeUpdate { response } => {
+                    if let Some(ref sid) = self.active_session_id {
+                        let sid = sid.clone();
+                        self.apply_display_mode_response_to_ui(&sid, &response);
+                    }
+                }
             }
         }
         // Fallback reconciliation AFTER draining `collected` (handles broadcast `Lagged(_)` without
@@ -3926,6 +4013,40 @@ impl VersyxDeskWorkbench {
         {
             self.pending_power_action = None;
             changed = true;
+        }
+        if let Some(ref mut confirm) = self.pending_display_confirm {
+            if now >= confirm.expires_at {
+                self.pending_display_confirm = None;
+                changed = true;
+            } else {
+                let rem = confirm
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .saturating_add(1);
+                if rem != confirm.last_rendered_secs {
+                    confirm.last_rendered_secs = rem;
+                    changed = true;
+                }
+            }
+        }
+        // Auto-fetch display modes once for connected Native sessions supporting dynamic display resize
+        // when the Controls sidebar is open and this monitor has not been queried yet.
+        if self.show_sidebar
+            && self.sidebar_tab == SidebarTab::Controls
+            && let Some(ref sess) = self.active_session
+        {
+            let info = sess.get_info();
+            let key = (info.id.clone(), info.active_monitor_index);
+            if info.protocol == HostProtocol::Native
+                && info.connected
+                && info.display_resize_supported
+                && !self.display_modes_cache.contains_key(&key)
+                && !self.display_modes_loading.contains(&key)
+                && !self.display_modes_attempted.contains(&key)
+            {
+                self.refresh_remote_display_modes(cx);
+            }
         }
         if let Some(hide_at) = self.fullscreen_pill_hide_at
             && now >= hide_at
@@ -4835,6 +4956,20 @@ impl VersyxDeskWorkbench {
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
         self.power_actions_in_flight.remove(session_id);
+        self.display_mode_in_flight.remove(session_id);
+        self.display_modes_cache
+            .retain(|(sid, _), _| sid != session_id);
+        self.display_modes_loading
+            .retain(|(sid, _)| sid != session_id);
+        self.display_modes_attempted
+            .retain(|(sid, _)| sid != session_id);
+        if self
+            .pending_display_confirm
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id)
+        {
+            self.pending_display_confirm = None;
+        }
         if self
             .pending_power_action
             .as_ref()
@@ -6364,6 +6499,476 @@ impl VersyxDeskWorkbench {
 
     pub fn is_power_action_in_flight_for(&self, session_id: &str) -> bool {
         self.power_actions_in_flight.contains_key(session_id)
+    }
+
+    pub fn is_display_mode_in_flight_for(&self, session_id: &str) -> bool {
+        self.display_mode_in_flight.contains_key(session_id)
+    }
+
+    fn apply_display_mode_response_to_ui(
+        &mut self,
+        session_id: &str,
+        resp: &DisplayModeResponsePayload,
+    ) {
+        let key = (session_id.to_string(), resp.monitor_index);
+        if resp.ok || !resp.supported_modes.is_empty() || resp.current_mode.is_some() {
+            let entry = self
+                .display_modes_cache
+                .entry(key)
+                .or_insert_with(|| DisplayModesCache {
+                    current_mode: None,
+                    current_dpi_scale_pct: None,
+                    supported_modes: Vec::new(),
+                    modified: false,
+                });
+            if resp.current_mode.is_some() {
+                entry.current_mode = resp.current_mode;
+            }
+            if resp.current_dpi_scale_pct.is_some() {
+                entry.current_dpi_scale_pct = resp.current_dpi_scale_pct;
+            }
+            if !resp.supported_modes.is_empty() {
+                entry.supported_modes = resp.supported_modes.clone();
+            }
+            entry.modified = resp.modified;
+        }
+
+        if resp.awaiting_confirm {
+            // Preserve an existing active confirmation timer if this is a lightweight policy-only
+            // notice (`current_mode.is_none() && current_dpi_scale_pct.is_none()`).
+            let is_policy_only =
+                resp.request_id == 0 && resp.current_mode.is_none() && resp.current_dpi_scale_pct.is_none();
+            if !is_policy_only
+                || !self
+                    .pending_display_confirm
+                    .as_ref()
+                    .is_some_and(|p| p.session_id == session_id)
+            {
+                let timeout_secs = u64::from(resp.confirm_timeout_secs.clamp(1, 60));
+                self.pending_display_confirm = Some(PendingDisplayConfirm {
+                    session_id: session_id.to_string(),
+                    monitor_index: resp.monitor_index,
+                    mode: resp.current_mode,
+                    dpi_scale_pct: resp.current_dpi_scale_pct,
+                    expires_at: Instant::now() + Duration::from_secs(timeout_secs),
+                    last_rendered_secs: timeout_secs,
+                });
+            }
+        } else if self
+            .pending_display_confirm
+            .as_ref()
+            .is_some_and(|p| p.session_id == session_id && p.monitor_index == resp.monitor_index)
+        {
+            self.pending_display_confirm = None;
+        }
+    }
+
+    /// Queries the connected Native host's supported resolutions and active DPI scale for the
+    /// active monitor. Strictly human-initiated — never called by MCP/AI.
+    pub fn refresh_remote_display_modes(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native
+            || !info.connected
+            || !info.display_resize_supported
+        {
+            return;
+        }
+        let key = (sess.id.clone(), info.active_monitor_index);
+        if self.display_modes_loading.contains(&key) {
+            return;
+        }
+        self.display_modes_attempted.insert(key.clone());
+        self.display_modes_loading.insert(key.clone());
+        cx.notify();
+
+        let mon_idx = info.active_monitor_index;
+        let expected_sid = sess.id.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.query_display_modes(mon_idx).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Display query task failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                this.display_modes_loading.remove(&(expected_sid.clone(), mon_idx));
+                if let Ok(resp) = res {
+                    this.apply_display_mode_response_to_ui(&expected_sid, &resp);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 1-click "Match Window": snaps the remote host's active display to the closest supported
+    /// resolution (and HiDPI scale when running on a >100% display) matching the local viewport.
+    pub fn match_viewport_display_resolution(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Native Windows host first", "warning", cx);
+            return;
+        };
+        if self.display_mode_in_flight.contains_key(&sess.id) {
+            return;
+        }
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native || !info.connected {
+            self.show_toast("Display matching requires a live Native session", "warning", cx);
+            return;
+        }
+        if !info.display_resize_supported {
+            self.show_toast(
+                "Upgrade VersyxDesk Host to v0.1.17+ for dynamic display matching",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.display_resize_allowed {
+            self.show_toast(
+                "Enable \"Dynamic display resize\" in Host Card Settings on the remote PC",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        let scale_factor = window.scale_factor();
+        let (target_w, target_h, target_dpi) = self
+            .viewport_bounds
+            .get()
+            .map(|b| {
+                let w: f32 = b.size.width.into();
+                let h: f32 = b.size.height.into();
+                compute_match_window_target(w, h, scale_factor)
+            })
+            .unwrap_or((1920, 1080, None));
+
+        let mon_idx = info.active_monitor_index;
+        let expected_sid = sess.id.clone();
+        let cached_modes = self
+            .display_modes_cache
+            .get(&(expected_sid.clone(), mon_idx))
+            .map(|c| c.supported_modes.clone())
+            .filter(|m| !m.is_empty());
+
+        self.display_mode_req_gen = self.display_mode_req_gen.wrapping_add(1);
+        let req_gen = self.display_mode_req_gen;
+        self.display_mode_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    let modes = if let Some(m) = cached_modes {
+                        m
+                    } else {
+                        let q = sess.query_display_modes(mon_idx).await?;
+                        if !q.ok {
+                            return Err(q
+                                .error
+                                .unwrap_or_else(|| "Failed querying remote display modes.".into()));
+                        }
+                        q.supported_modes
+                    };
+                    let Some(best) = pick_closest_display_mode(&modes, target_w, target_h) else {
+                        return Err("Remote host reported no compatible display modes.".into());
+                    };
+                    sess.apply_display_mode(
+                        mon_idx,
+                        best.width,
+                        best.height,
+                        Some(best.refresh_hz),
+                        target_dpi,
+                        true,
+                    )
+                    .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Display match task failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.display_mode_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(resp) => {
+                        this.apply_display_mode_response_to_ui(&expected_sid, &resp);
+                        if !resp.ok {
+                            this.show_toast(
+                                resp.error
+                                    .unwrap_or_else(|| "Host rejected display resize.".into()),
+                                "warning",
+                                cx,
+                            );
+                        } else if !resp.awaiting_confirm
+                            && let Some(msg) = resp.message
+                        {
+                            this.show_toast(msg, "info", cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(err, "warning", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Applies an explicit resolution and/or DPI scale to the remote Native host's active monitor
+    /// with a 15-second confirmation window and guaranteed auto-restore on disconnect.
+    pub fn apply_remote_display_mode(
+        &mut self,
+        width: u32,
+        height: u32,
+        refresh_hz: Option<u32>,
+        dpi_scale_pct: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        if self.display_mode_in_flight.contains_key(&sess.id) {
+            return;
+        }
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native
+            || !info.connected
+            || !info.display_resize_supported
+            || !info.display_resize_allowed
+        {
+            return;
+        }
+        let mon_idx = info.active_monitor_index;
+        let expected_sid = sess.id.clone();
+        self.display_mode_req_gen = self.display_mode_req_gen.wrapping_add(1);
+        let req_gen = self.display_mode_req_gen;
+        self.display_mode_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move {
+                    sess.apply_display_mode(mon_idx, width, height, refresh_hz, dpi_scale_pct, true)
+                        .await
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Display resize task failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.display_mode_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(resp) => {
+                        this.apply_display_mode_response_to_ui(&expected_sid, &resp);
+                        if !resp.ok {
+                            this.show_toast(
+                                resp.error
+                                    .unwrap_or_else(|| "Host rejected display mode change.".into()),
+                                "warning",
+                                cx,
+                            );
+                        } else if !resp.awaiting_confirm
+                            && let Some(msg) = resp.message
+                        {
+                            this.show_toast(msg, "info", cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(err, "warning", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_remote_dpi_scale(&mut self, dpi_scale_pct: u32, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        let info = sess.get_info();
+        let (w, h, hz) = self
+            .display_modes_cache
+            .get(&(info.id.clone(), info.active_monitor_index))
+            .and_then(|c| c.current_mode)
+            .map(|m| (m.width, m.height, Some(m.refresh_hz)))
+            .unwrap_or((info.width, info.height, None));
+        self.apply_remote_display_mode(w, h, hz, Some(dpi_scale_pct), cx);
+    }
+
+    /// Confirms the pending remote display mode (cancels the host's 15-second rollback timer).
+    pub fn confirm_remote_display_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let mon_idx = self
+            .pending_display_confirm
+            .as_ref()
+            .filter(|p| p.session_id == sess.id)
+            .map(|p| p.monitor_index)
+            .unwrap_or_else(|| sess.get_info().active_monitor_index);
+        self.pending_display_confirm = None;
+        let expected_sid = sess.id.clone();
+        self.display_mode_req_gen = self.display_mode_req_gen.wrapping_add(1);
+        let req_gen = self.display_mode_req_gen;
+        self.display_mode_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.confirm_display_mode(mon_idx).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Confirm display mode task failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.display_mode_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(resp) => {
+                        this.apply_display_mode_response_to_ui(&expected_sid, &resp);
+                        if resp.ok {
+                            this.show_toast(
+                                resp.message.unwrap_or_else(|| {
+                                    "Display settings kept (auto-restores on disconnect)".into()
+                                }),
+                                "info",
+                                cx,
+                            );
+                        } else if let Some(err) = resp.error {
+                            this.show_toast(err, "warning", cx);
+                        }
+                    }
+                    Err(err) => this.show_toast(err, "warning", cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reverts ONLY the currently unconfirmed display change back to the last confirmed mode
+    /// (preserving any earlier confirmed pre-session baseline for Restore / disconnect).
+    pub fn revert_pending_remote_display_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let mon_idx = self
+            .pending_display_confirm
+            .as_ref()
+            .filter(|p| p.session_id == sess.id)
+            .map(|p| p.monitor_index)
+            .unwrap_or_else(|| sess.get_info().active_monitor_index);
+        self.pending_display_confirm = None;
+        let expected_sid = sess.id.clone();
+        self.display_mode_req_gen = self.display_mode_req_gen.wrapping_add(1);
+        let req_gen = self.display_mode_req_gen;
+        self.display_mode_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.revert_pending_display_mode(mon_idx).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Revert display mode task failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.display_mode_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(resp) => {
+                        this.apply_display_mode_response_to_ui(&expected_sid, &resp);
+                        if resp.ok {
+                            this.show_toast(
+                                resp.message.unwrap_or_else(|| {
+                                    "Reverted to previous display settings".into()
+                                }),
+                                "info",
+                                cx,
+                            );
+                        } else if let Some(err) = resp.error {
+                            this.show_toast(err, "warning", cx);
+                        }
+                    }
+                    Err(err) => this.show_toast(err, "warning", cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Restores the remote monitor's pre-session original resolution and DPI scale immediately.
+    pub fn restore_remote_display_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            return;
+        };
+        let mon_idx = self
+            .pending_display_confirm
+            .as_ref()
+            .filter(|p| p.session_id == sess.id)
+            .map(|p| p.monitor_index)
+            .unwrap_or_else(|| sess.get_info().active_monitor_index);
+        self.pending_display_confirm = None;
+        let expected_sid = sess.id.clone();
+        self.display_mode_req_gen = self.display_mode_req_gen.wrapping_add(1);
+        let req_gen = self.display_mode_req_gen;
+        self.display_mode_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.restore_display_mode(mon_idx).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Restore display mode task failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.display_mode_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.display_mode_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(resp) => {
+                        this.apply_display_mode_response_to_ui(&expected_sid, &resp);
+                        if resp.ok {
+                            this.show_toast(
+                                resp.message.unwrap_or_else(|| {
+                                    "Restored original host display settings".into()
+                                }),
+                                "info",
+                                cx,
+                            );
+                        } else if let Some(err) = resp.error {
+                            this.show_toast(err, "warning", cx);
+                        }
+                    }
+                    Err(err) => this.show_toast(err, "warning", cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Step 1 of the two-step inline confirmation for remote Lock / Sleep / Restart.

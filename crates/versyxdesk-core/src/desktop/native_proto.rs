@@ -61,6 +61,22 @@ pub const MAX_NATIVE_HOST_UPDATE_STATUS_BYTES: usize = 4 * 1024;
 pub const MAX_POWER_ACTION_REQUEST_BYTES: usize = 256;
 /// Maximum JSON bytes permitted in a single `0x40 PowerActionResult` packet.
 pub const MAX_POWER_ACTION_RESULT_BYTES: usize = 1024;
+/// Maximum JSON bytes permitted in a single `0x32 DisplayModeRequest` packet.
+pub const MAX_DISPLAY_MODE_REQUEST_BYTES: usize = 512;
+/// Maximum JSON bytes permitted in a single `0x42 DisplayModeResponse` packet.
+pub const MAX_DISPLAY_MODE_RESPONSE_BYTES: usize = 8 * 1024;
+/// Maximum discrete supported display modes returned in one `0x42 DisplayModeResponse`.
+pub const MAX_DISPLAY_MODES_PER_RESPONSE: usize = 32;
+/// Minimum safe resolution width/height allowed for dynamic display resizing.
+pub const DISPLAY_MODE_MIN_WIDTH: u32 = 800;
+pub const DISPLAY_MODE_MIN_HEIGHT: u32 = 600;
+/// Maximum safe resolution width/height allowed for dynamic display resizing.
+pub const DISPLAY_MODE_MAX_WIDTH: u32 = 7680;
+pub const DISPLAY_MODE_MAX_HEIGHT: u32 = 4320;
+/// Default rollback confirmation timeout (seconds) after applying a new remote display mode.
+pub const DISPLAY_MODE_CONFIRM_TIMEOUT_SECS: u32 = 15;
+/// Supported Windows DPI scaling percentages for dynamic display scaling.
+pub const SUPPORTED_DPI_SCALE_PRESETS: [u32; 5] = [100, 125, 150, 175, 200];
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
 /// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
 pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
@@ -124,8 +140,10 @@ const TAG_FILE_TRANSFER_BEGIN: u8 = 0x2E;
 const TAG_FILE_CHUNK_UPLOAD: u8 = 0x2F;
 const TAG_FILE_TRANSFER_CANCEL: u8 = 0x30;
 const TAG_POWER_ACTION_REQUEST: u8 = 0x31;
-// Placed at 0x40 (skipping 0x20..=0x3F client->host range) so it never collides with TAG_MOUSE_EVENT (0x20).
+const TAG_DISPLAY_MODE_REQUEST: u8 = 0x32;
+// Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
+const TAG_DISPLAY_MODE_RESPONSE: u8 = 0x42;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -976,6 +994,10 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.15` clients.
     #[serde(default)]
     pub power_actions_capable: bool,
+    /// True on clients that understand `0x32 DisplayModeRequest` and `0x42 DisplayModeResponse`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub display_mode_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1050,6 +1072,15 @@ pub struct AuthResultPayload {
     /// configuration. Strictly post-auth (NEVER disclosed in `ServerHello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_mac_address: Option<String>,
+    /// Post-auth dynamic display resolution/DPI capability (`0x32`/`0x42`, defaults to false on `<= v0.1.16` hosts).
+    #[serde(default)]
+    pub display_resize_supported: bool,
+    /// Whether the host owner has opted into remote display resizing (`allowDisplayResize`, default false).
+    #[serde(default)]
+    pub display_resize_allowed: bool,
+    /// Optional post-auth headless / Virtual Display Driver (VDD) status. Strictly post-auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_display: Option<HeadlessDisplayStatus>,
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
@@ -1353,6 +1384,262 @@ impl PowerActionResultPayload {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Discrete supported display mode on a Windows monitor (`0x42 DisplayModeResponse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeEntry {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+impl DisplayModeEntry {
+    pub fn is_valid(self) -> bool {
+        (DISPLAY_MODE_MIN_WIDTH..=DISPLAY_MODE_MAX_WIDTH).contains(&self.width)
+            && (DISPLAY_MODE_MIN_HEIGHT..=DISPLAY_MODE_MAX_HEIGHT).contains(&self.height)
+            && (24..=360).contains(&self.refresh_hz)
+    }
+}
+
+/// Post-auth Windows physical vs. Virtual Display Driver (VDD / Indirect Display Driver) status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessDisplayStatus {
+    #[serde(default)]
+    pub has_physical_monitor: bool,
+    #[serde(default)]
+    pub vdd_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_name: Option<String>,
+    #[serde(default)]
+    pub virtual_monitor_active: bool,
+}
+
+impl HeadlessDisplayStatus {
+    pub fn sanitized(self) -> Self {
+        Self {
+            has_physical_monitor: self.has_physical_monitor,
+            vdd_detected: self.vdd_detected,
+            vdd_name: sanitize_update_text(self.vdd_name, 96),
+            virtual_monitor_active: self.virtual_monitor_active,
+        }
+    }
+}
+
+/// Human-initiated dynamic display mode & DPI operations (`0x32`).
+/// Strictly excluded from MCP tools and autonomous AI Co-Pilot runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DisplayModeOp {
+    QueryModes {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+    ApplyMode {
+        #[serde(default)]
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_hz: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dpi_scale_pct: Option<u32>,
+        #[serde(default = "default_true_bool")]
+        auto_restore_on_disconnect: bool,
+    },
+    ConfirmMode {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+    RevertPending {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+    RestoreOriginal {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+}
+
+impl DisplayModeOp {
+    pub fn monitor_index(&self) -> u32 {
+        match *self {
+            Self::QueryModes { monitor_index }
+            | Self::ApplyMode { monitor_index, .. }
+            | Self::ConfirmMode { monitor_index }
+            | Self::RevertPending { monitor_index }
+            | Self::RestoreOriginal { monitor_index } => monitor_index,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeRequestPayload {
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub op: DisplayModeOp,
+}
+
+impl DisplayModeRequestPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        if self.op.monitor_index() > 31 {
+            return Err(format!(
+                "Display monitor index {} out of range (max 31).",
+                self.op.monitor_index()
+            ));
+        }
+        if let DisplayModeOp::ApplyMode {
+            width,
+            height,
+            refresh_hz,
+            dpi_scale_pct,
+            ..
+        } = self.op
+        {
+            if !(DISPLAY_MODE_MIN_WIDTH..=DISPLAY_MODE_MAX_WIDTH).contains(&width)
+                || !(DISPLAY_MODE_MIN_HEIGHT..=DISPLAY_MODE_MAX_HEIGHT).contains(&height)
+            {
+                return Err(format!(
+                    "Requested resolution {width}×{height} is outside safe bounds ({DISPLAY_MODE_MIN_WIDTH}×{DISPLAY_MODE_MIN_HEIGHT}..={DISPLAY_MODE_MAX_WIDTH}×{DISPLAY_MODE_MAX_HEIGHT})."
+                ));
+            }
+            if let Some(hz) = refresh_hz
+                && !(24..=360).contains(&hz)
+            {
+                return Err(format!(
+                    "Requested refresh rate {hz} Hz is outside safe bounds (24..=360 Hz)."
+                ));
+            }
+            if let Some(dpi) = dpi_scale_pct
+                && !SUPPORTED_DPI_SCALE_PRESETS.contains(&dpi)
+            {
+                return Err(format!(
+                    "Unsupported DPI scale {dpi}% (supported: 100%, 125%, 150%, 175%, 200%)."
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayModeErrorCode {
+    PolicyDisabled,
+    UnsupportedMode,
+    MonitorNotFound,
+    Busy,
+    NoOriginalMode,
+    OsFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeResponsePayload {
+    /// Matches `DisplayModeRequestPayload::request_id`, or `0` for unsolicited host notices
+    /// (e.g. automatic 15-second rollback timeout or restore event).
+    #[serde(default)]
+    pub request_id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub monitor_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mode: Option<DisplayModeEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_dpi_scale_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_modes: Vec<DisplayModeEntry>,
+    #[serde(default)]
+    pub modified: bool,
+    #[serde(default)]
+    pub awaiting_confirm: bool,
+    #[serde(default)]
+    pub confirm_timeout_secs: u32,
+    /// Optional authoritative live policy state (`allowDisplayResize`) from the host so client UI
+    /// updates immediately if the owner toggles Host Card Settings mid-session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_status: Option<HeadlessDisplayStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<DisplayModeErrorCode>,
+}
+
+impl DisplayModeResponsePayload {
+    pub fn sanitized(self) -> Self {
+        let supported_modes: Vec<DisplayModeEntry> = self
+            .supported_modes
+            .into_iter()
+            .filter(|m| m.is_valid())
+            .take(MAX_DISPLAY_MODES_PER_RESPONSE)
+            .collect();
+        let current_mode = self.current_mode.filter(|m| m.is_valid());
+        let current_dpi_scale_pct = self
+            .current_dpi_scale_pct
+            .filter(|d| (50..=500).contains(d));
+        Self {
+            request_id: self.request_id,
+            ok: self.ok,
+            monitor_index: self.monitor_index.min(31),
+            current_mode,
+            current_dpi_scale_pct,
+            supported_modes,
+            modified: self.modified,
+            awaiting_confirm: self.awaiting_confirm,
+            confirm_timeout_secs: self.confirm_timeout_secs.min(60),
+            resize_allowed: self.resize_allowed,
+            headless_status: self.headless_status.map(HeadlessDisplayStatus::sanitized),
+            message: sanitize_update_text(self.message, 200),
+            error: sanitize_update_text(self.error, 240),
+            code: self.code,
+        }
+    }
+}
+
+/// Picks the closest supported discrete display mode for a desired client viewport target
+/// `(target_w, target_h)`, minimizing relative dimension error + aspect ratio deviation and
+/// preferring higher refresh rate & higher pixel count on ties.
+pub fn pick_closest_display_mode(
+    modes: &[DisplayModeEntry],
+    target_w: u32,
+    target_h: u32,
+) -> Option<DisplayModeEntry> {
+    let tw = target_w.clamp(DISPLAY_MODE_MIN_WIDTH, DISPLAY_MODE_MAX_WIDTH) as f64;
+    let th = target_h.clamp(DISPLAY_MODE_MIN_HEIGHT, DISPLAY_MODE_MAX_HEIGHT) as f64;
+    let target_aspect = tw / th;
+
+    modes
+        .iter()
+        .copied()
+        .filter(|m| m.is_valid())
+        .min_by(|a, b| {
+            let score = |m: DisplayModeEntry| -> u64 {
+                let w = m.width as f64;
+                let h = m.height as f64;
+                let dim_err = ((w - tw).abs() / tw) + ((h - th).abs() / th);
+                let aspect_err = ((w / h) - target_aspect).abs();
+                let combined = (dim_err + 0.35 * aspect_err).max(0.0);
+                (combined * 1_000_000.0).round().min(u64::MAX as f64) as u64
+            };
+            score(*a)
+                .cmp(&score(*b))
+                .then_with(|| b.refresh_hz.cmp(&a.refresh_hz))
+                .then_with(|| {
+                    (u64::from(b.width) * u64::from(b.height))
+                        .cmp(&(u64::from(a.width) * u64::from(a.height)))
+                })
+        })
+}
+
 #[derive(Debug, Clone)]
 pub enum NativeMessage {
     ServerHello(ServerHelloPayload),
@@ -1375,6 +1662,7 @@ pub enum NativeMessage {
     FileChunkData(FileChunkPayload),
     FileTransferEvent(FileTransferEventPayload),
     PowerActionResult(PowerActionResultPayload),
+    DisplayModeResponse(DisplayModeResponsePayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -1412,6 +1700,7 @@ pub enum NativeMessage {
     FileChunkUpload(FileChunkPayload),
     FileTransferCancel(FileTransferCancelPayload),
     PowerActionRequest(PowerActionRequestPayload),
+    DisplayModeRequest(DisplayModeRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -2094,6 +2383,22 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_POWER_ACTION_RESULT, bytes))
         }
+        NativeMessage::DisplayModeRequest(p) => {
+            let clean = p.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_DISPLAY_MODE_REQUEST_BYTES {
+                return Err("DisplayModeRequest exceeds 512 B limit".into());
+            }
+            Ok((TAG_DISPLAY_MODE_REQUEST, bytes))
+        }
+        NativeMessage::DisplayModeResponse(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_DISPLAY_MODE_RESPONSE_BYTES {
+                return Err("DisplayModeResponse exceeds 8 KiB limit".into());
+            }
+            Ok((TAG_DISPLAY_MODE_RESPONSE, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::UiTreeRequest(p) => {
@@ -2710,6 +3015,22 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: PowerActionResultPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid PowerActionResult: {e}"))?;
             Ok(NativeMessage::PowerActionResult(payload.sanitized()))
+        }
+        TAG_DISPLAY_MODE_REQUEST => {
+            if data.len() > MAX_DISPLAY_MODE_REQUEST_BYTES {
+                return Err("DisplayModeRequest exceeds 512 B limit".into());
+            }
+            let payload: DisplayModeRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid DisplayModeRequest: {e}"))?;
+            Ok(NativeMessage::DisplayModeRequest(payload.validated()?))
+        }
+        TAG_DISPLAY_MODE_RESPONSE => {
+            if data.len() > MAX_DISPLAY_MODE_RESPONSE_BYTES {
+                return Err("DisplayModeResponse exceeds 8 KiB limit".into());
+            }
+            let payload: DisplayModeResponsePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid DisplayModeResponse: {e}"))?;
+            Ok(NativeMessage::DisplayModeResponse(payload.sanitized()))
         }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }

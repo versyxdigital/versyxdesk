@@ -50,6 +50,7 @@ pub struct CaptureOutput {
 #[derive(Debug, Clone)]
 pub struct EnumeratedMonitor {
     pub info: MonitorInfo,
+    pub device_name: String,
     pub adapter_index: u32,
     pub output_index: u32,
 }
@@ -102,6 +103,12 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                         } else {
                             format!("Display {display_num}")
                         };
+                        let device_name_len = desc
+                            .DeviceName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.DeviceName.len());
+                        let device_name = String::from_utf16_lossy(&desc.DeviceName[..device_name_len]);
                         monitors.push(EnumeratedMonitor {
                             info: MonitorInfo {
                                 index: monitors.len() as u32,
@@ -112,6 +119,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                                 y: r.top,
                                 primary,
                             },
+                            device_name,
                             adapter_index: adapter_idx,
                             output_index: output_idx,
                         });
@@ -149,6 +157,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                 y: 0,
                 primary: true,
             },
+            device_name: r"\\.\DISPLAY1".into(),
             adapter_index: 0,
             output_index: 0,
         }]
@@ -166,6 +175,7 @@ pub fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
                 y: 0,
                 primary: true,
             },
+            device_name: r"\\.\DISPLAY1".into(),
             adapter_index: 0,
             output_index: 0,
         }]

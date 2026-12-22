@@ -2777,6 +2777,127 @@ pub fn render_viewport(
                     ),
             )
         })
+        // ---------------- FLOATING 15s DISPLAY MODE KEEP / REVERT BANNER ----------------
+        .when_some(
+            wb.pending_display_confirm
+                .as_ref()
+                .filter(|p| info.connected && p.session_id == info.id)
+                .cloned(),
+            |stage, confirm| {
+                let rem_secs = confirm
+                    .expires_at
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs()
+                    .saturating_add(1)
+                    .min(60);
+                let top_offset = if wb.is_fullscreen && wb.fullscreen_pill_visible {
+                    px(52.)
+                } else {
+                    px(14.)
+                };
+                let mode_desc = match (confirm.mode, confirm.dpi_scale_pct) {
+                    (Some(m), Some(dpi)) => format!("{}×{} ({dpi}% DPI)", m.width, m.height),
+                    (Some(m), None) => format!("{}×{} ({} Hz)", m.width, m.height, m.refresh_hz),
+                    (None, Some(dpi)) => format!("{dpi}% DPI"),
+                    (None, None) => "new display settings".to_string(),
+                };
+                stage.child(
+                    div()
+                        .absolute()
+                        .top(top_offset)
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("vp-display-confirm-banner")
+                                .occlude()
+                                .cursor_default()
+                                .px(px(12.))
+                                .py(px(7.))
+                                .rounded(px(theme::RADIUS_MD))
+                                .bg(rgba(0x0e0e0ef5))
+                                .border_1()
+                                .border_color(theme::amber_border())
+                                .shadow_lg()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.update_remote_cursor_local_pos(None, cx);
+                                    }
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .size(px(6.5))
+                                                .rounded_full()
+                                                .bg(theme::amber_400()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::text_primary())
+                                                .child(format!("Keep {mode_desc}?")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("vp-display-keep-btn")
+                                        .flex_none()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::signal_live_bg())
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::signal_live_text())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0x22c55e33)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_remote_display_mode(cx);
+                                        }))
+                                        .child("Keep"),
+                                )
+                                .child(
+                                    div()
+                                        .id("vp-display-revert-btn")
+                                        .flex_none()
+                                        .px(px(9.))
+                                        .py(px(4.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::amber_bg())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::amber_300())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgba(0xf59e0b36)).text_color(theme::amber_200())
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.revert_pending_remote_display_mode(cx);
+                                        }))
+                                        .child(format!("Revert ({rem_secs}s)")),
+                                ),
+                        ),
+                )
+            },
+        )
         // ---------------- BOTTOM-LEFT INPUT FOCUS + LIVE COORDS ----------------
         // Pure click-through translucent status HUD (no cursor override or occlusion so Fill-mode
         // bottom-left remote clicks like Windows Start still pass through with a single cursor).

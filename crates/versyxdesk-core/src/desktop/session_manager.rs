@@ -5,11 +5,12 @@ use crate::desktop::direct_native::{
     connect_direct_native_with_sinks,
 };
 use crate::desktop::native_proto::{
-    FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
-    FileTransferDirection, FileTransferPhase, HostInstallMode, HostUpdatePhase,
+    DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
+    FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload, FileTransferDirection,
+    FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
-    NativeClipboardImage, PowerActionKind, PowerActionResultPayload,
-    RemoteCursorShape, cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
+    NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
+    cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
@@ -538,6 +539,11 @@ struct SessionMutableState {
     pub power_actions_supported: bool,
     pub power_actions_allowed: bool,
     pub host_mac_address: Option<String>,
+    pub display_resize_supported: bool,
+    pub display_resize_allowed: bool,
+    pub headless_display: Option<HeadlessDisplayStatus>,
+    pub display_mode_modified: bool,
+    pub display_mode_state_seq: u64,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -632,6 +638,11 @@ impl DesktopSession {
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                display_mode_modified: false,
+                display_mode_state_seq: 0,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -852,6 +863,10 @@ impl DesktopSession {
             power_actions_supported: st.power_actions_supported,
             power_actions_allowed: st.power_actions_allowed,
             host_mac_address: st.host_mac_address.clone(),
+            display_resize_supported: st.display_resize_supported,
+            display_resize_allowed: st.display_resize_allowed,
+            headless_display: st.headless_display.clone(),
+            display_mode_modified: st.display_mode_modified,
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
@@ -1046,6 +1061,11 @@ impl DesktopSession {
             st.power_actions_supported = false;
             st.power_actions_allowed = false;
             st.host_mac_address = None;
+            st.display_resize_supported = false;
+            st.display_resize_allowed = false;
+            st.headless_display = None;
+            st.display_mode_modified = false;
+            st.display_mode_state_seq = 0;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1108,6 +1128,11 @@ impl DesktopSession {
                 st.power_actions_supported = false;
                 st.power_actions_allowed = false;
                 st.host_mac_address = None;
+                st.display_resize_supported = false;
+                st.display_resize_allowed = false;
+                st.headless_display = None;
+                st.display_mode_modified = false;
+                st.display_mode_state_seq = 0;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1771,6 +1796,9 @@ impl DesktopSession {
                         power_actions_supported,
                         power_actions_allowed,
                         host_mac_address,
+                        display_resize_supported,
+                        display_resize_allowed,
+                        headless_display,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1816,6 +1844,12 @@ impl DesktopSession {
                                 st.power_actions_allowed =
                                     power_actions_supported && power_actions_allowed;
                                 st.host_mac_address = host_mac_address;
+                                st.display_resize_supported = display_resize_supported;
+                                st.display_resize_allowed =
+                                    display_resize_supported && display_resize_allowed;
+                                st.headless_display = headless_display;
+                                st.display_mode_modified = false;
+                                st.display_mode_state_seq = 0;
                                 if !multi_monitor_supported {
                                     st.subscribed_monitors.clear();
                                 }
@@ -2057,6 +2091,49 @@ impl DesktopSession {
                         sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                             session: Box::new(sess.get_info()),
                         });
+                    }
+                    DirectNativeEvent::DisplayModeUpdate { seq, response: resp } => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.display_resize_supported
+                            {
+                                None
+                            } else {
+                                if seq > st.display_mode_state_seq {
+                                    st.display_mode_state_seq = seq;
+                                    st.display_mode_modified = resp.modified;
+                                    if let Some(allowed) = resp.resize_allowed {
+                                        st.display_resize_allowed = allowed;
+                                    } else if resp.code == Some(DisplayModeErrorCode::PolicyDisabled)
+                                    {
+                                        st.display_resize_allowed = false;
+                                    }
+                                    if let Some(ref headless) = resp.headless_status {
+                                        st.headless_display = Some(headless.clone());
+                                    }
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            if let Some(ref msg) = resp.message
+                                && !msg.is_empty()
+                            {
+                                sess.broadcast_event(SessionStreamEvent::AgentHud {
+                                    text: msg.clone(),
+                                    kind: "info".into(),
+                                    timestamp: Utc::now().timestamp_millis(),
+                                });
+                            }
+                            sess.broadcast_event(SessionStreamEvent::DisplayModeUpdate {
+                                response: Box::new(resp),
+                            });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
                     }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
@@ -4857,6 +4934,162 @@ impl DesktopSession {
         }
     }
 
+    async fn send_display_mode_request(
+        &self,
+        op: DisplayModeOp,
+        timeout: Duration,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(
+                "Dynamic display resolution matching is only supported for Versyx Native sessions."
+                    .into(),
+            );
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err("Session is not currently connected to a remote host.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected to a remote host.".into());
+            }
+            if !st.display_resize_supported {
+                return Err(
+                    "Remote host does not support dynamic display resizing (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                );
+            }
+        }
+        let (wire_seq, resp_raw) = handle.request_display_mode(op, timeout).await?;
+        let mut resp = resp_raw.sanitized();
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            if !self.disposed.load(Ordering::Acquire)
+                && self.active_conn_id.load(Ordering::SeqCst) == handle_conn_id
+            {
+                if wire_seq > st.display_mode_state_seq {
+                    st.display_mode_state_seq = wire_seq;
+                    st.display_mode_modified = resp.modified;
+                    if let Some(allowed) = resp.resize_allowed {
+                        st.display_resize_allowed = allowed;
+                    } else if resp.code == Some(DisplayModeErrorCode::PolicyDisabled) {
+                        st.display_resize_allowed = false;
+                    }
+                    if let Some(ref headless) = resp.headless_status {
+                        st.headless_display = Some(headless.clone());
+                    }
+                    Some(self.build_session_info_locked(&st))
+                } else {
+                    // A newer unsolicited host event (e.g. rollback/restore) already superseded
+                    // this reply on the TLS stream; reflect authoritative newer state without
+                    // regressing `SessionState` or popping a stale Keep/Revert banner.
+                    resp.modified = st.display_mode_modified;
+                    resp.awaiting_confirm = false;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+        Ok(resp)
+    }
+
+    /// Queries supported resolutions, active DPI scale, and headless/VDD status for a remote monitor.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn query_display_modes(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::QueryModes { monitor_index },
+            Duration::from_secs(6),
+        )
+        .await
+    }
+
+    /// Applies a dynamic non-registry display resolution and/or DPI scale on the remote Native host
+    /// with a 15-second confirmation window and optional auto-restore on disconnect.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn apply_display_mode(
+        &self,
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        refresh_hz: Option<u32>,
+        dpi_scale_pct: Option<u32>,
+        auto_restore_on_disconnect: bool,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::ApplyMode {
+                monitor_index,
+                width,
+                height,
+                refresh_hz,
+                dpi_scale_pct,
+                auto_restore_on_disconnect,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// Confirms the most recently applied remote display resolution/DPI mode (cancels 15s rollback).
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn confirm_display_mode(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::ConfirmMode { monitor_index },
+            Duration::from_secs(6),
+        )
+        .await
+    }
+
+    /// Reverts ONLY the currently unconfirmed pending display mode back to the last confirmed mode
+    /// (preserving any earlier confirmed pre-session baseline). Falls back to restoring the
+    /// baseline if the pending change was the first resize of the session.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn revert_pending_display_mode(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::RevertPending { monitor_index },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// Restores the remote monitor's pre-session original resolution and DPI scale.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn restore_display_mode(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::RestoreOriginal { monitor_index },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
     /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let signalled = {
@@ -6101,6 +6334,11 @@ impl DesktopSession {
             st.power_actions_supported = false;
             st.power_actions_allowed = false;
             st.host_mac_address = None;
+            st.display_resize_supported = false;
+            st.display_resize_allowed = false;
+            st.headless_display = None;
+            st.display_mode_modified = false;
+            st.display_mode_state_seq = 0;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;

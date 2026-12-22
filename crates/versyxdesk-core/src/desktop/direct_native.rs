@@ -1,9 +1,11 @@
 use crate::desktop::native_proto::{
-    ClientAuthPayload, FrameDecodeScratch, HostInstallMode, HostTelemetryPayload,
-    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
-    MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_SUBSCRIBED_MONITORS,
-    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage,
-    NativeMessage, RemoteCursorShape, SubscribeMonitorsPayload,
+    ClientAuthPayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
+    FileTransferBeginPayload, FileTransferCancelPayload, FileTransferEventPayload,
+    FrameDecodeScratch, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
+    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
+    MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
+    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    NativeClipboardImage, NativeMessage, RemoteCursorShape, SubscribeMonitorsPayload,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
     compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
@@ -174,6 +176,8 @@ pub enum DirectNativeEvent {
         host_install_mode: Option<HostInstallMode>,
         cursor_shape_supported: bool,
         multi_monitor_supported: bool,
+        file_transfer_v2_supported: bool,
+        max_chunked_file_bytes: u64,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -238,12 +242,27 @@ enum NativeOutbound {
     SetAudio(bool),
     UiTreeRequest(UiTreeRequestPayload),
     HostUpdateRequest(HostUpdateRequestPayload),
+    FileListRequest(FileListRequestPayload),
+    FileTransferBegin(FileTransferBeginPayload),
+    FileTransferCancel(FileTransferCancelPayload),
     Close,
 }
 
 const MAX_PENDING_UI_TREE_REQUESTS: usize = 4;
+const MAX_PENDING_FILE_LIST_REQUESTS: usize = 4;
+const CLIENT_BULK_CHUNK_QUEUE_CAPACITY: usize = 2;
+const CLIENT_TRANSFER_SINK_CAPACITY: usize = 8;
+
+/// Wire message routed directly to an active chunked transfer task (bypasses video `ev_tx`).
+#[derive(Debug, Clone)]
+pub enum FileTransferWireMessage {
+    Chunk(FileChunkPayload),
+    Event(FileTransferEventPayload),
+}
 
 type PendingUiReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<UiTreeResponsePayload>>>>;
+type PendingFileListReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<FileListResponsePayload>>>>;
+type TransferSinkMap = Arc<Mutex<HashMap<u64, mpsc::Sender<FileTransferWireMessage>>>>;
 
 struct PendingUiReqGuard {
     map: PendingUiReqMap,
@@ -259,14 +278,49 @@ impl Drop for PendingUiReqGuard {
     }
 }
 
+struct PendingFileListReqGuard {
+    map: PendingFileListReqMap,
+    request_id: u64,
+}
+
+impl Drop for PendingFileListReqGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
+/// RAII guard unregistering a chunked transfer wire sink when the transfer task finishes or cancels.
+pub struct TransferSinkGuard {
+    map: TransferSinkMap,
+    transfer_id: u64,
+}
+
+impl Drop for TransferSinkGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.transfer_id);
+    }
+}
+
 #[derive(Clone)]
 pub struct DirectNativeHandle {
     tx: mpsc::UnboundedSender<NativeOutbound>,
+    bulk_tx: mpsc::Sender<FileChunkPayload>,
     shutdown_tx: watch::Sender<bool>,
     ui_automation_supported: Arc<AtomicBool>,
     remote_update_supported: Arc<AtomicBool>,
+    file_transfer_v2_supported: Arc<AtomicBool>,
+    max_chunked_file_bytes: Arc<AtomicU64>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
+    next_file_list_req_id: Arc<AtomicU64>,
+    pending_file_list_reqs: PendingFileListReqMap,
+    active_transfer_sinks: TransferSinkMap,
 }
 
 impl DirectNativeHandle {
@@ -401,6 +455,131 @@ impl DirectNativeHandle {
             .map_err(|_| "Versyx Native connection is closed.".to_string())
     }
 
+    pub fn file_transfer_v2_capabilities(&self) -> (bool, u64) {
+        let supported = self.file_transfer_v2_supported.load(Ordering::Acquire);
+        let max_bytes = if supported {
+            self.max_chunked_file_bytes.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        (supported, max_bytes)
+    }
+
+    /// Lists regular files inside the remote host's `VersyxDesk Transfers` directory (`0x2D` / `0x1D`).
+    pub async fn list_remote_files(
+        &self,
+        timeout: Duration,
+    ) -> Result<FileListResponsePayload, String> {
+        if !self.file_transfer_v2_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support remote transfer browsing (upgrade VersyxDesk-Host to v0.1.16+)."
+                    .into(),
+            );
+        }
+        let req_id = self.next_file_list_req_id.fetch_add(1, Ordering::Relaxed);
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending_file_list_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_FILE_LIST_REQUESTS {
+                return Err("Too many concurrent remote file list requests in flight.".into());
+            }
+            map.insert(req_id, resp_tx);
+        }
+        let _guard = PendingFileListReqGuard {
+            map: self.pending_file_list_reqs.clone(),
+            request_id: req_id,
+        };
+        if self
+            .tx
+            .send(NativeOutbound::FileListRequest(FileListRequestPayload {
+                request_id: req_id,
+            }))
+            .is_err()
+        {
+            return Err("Versyx Native connection is closed.".into());
+        }
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err("Versyx Native connection closed before file list arrived.".into()),
+            Err(_) => Err(format!(
+                "Timed out waiting for remote file list ({} ms).",
+                timeout.as_millis()
+            )),
+        }
+    }
+
+    /// Registers a bounded per-transfer sink to receive `0x1E FileChunkData` and `0x1F FileTransferEvent`.
+    pub fn register_transfer_sink(
+        &self,
+        transfer_id: u64,
+    ) -> Result<(mpsc::Receiver<FileTransferWireMessage>, TransferSinkGuard), String> {
+        let mut map = self
+            .active_transfer_sinks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_CONCURRENT_FILE_TRANSFERS * 2 {
+            return Err("Too many active chunked file transfers in flight.".into());
+        }
+        if map.contains_key(&transfer_id) {
+            return Err(format!("Duplicate transfer_id {transfer_id}."));
+        }
+        let (tx, rx) = mpsc::channel(CLIENT_TRANSFER_SINK_CAPACITY);
+        map.insert(transfer_id, tx);
+        Ok((
+            rx,
+            TransferSinkGuard {
+                map: self.active_transfer_sinks.clone(),
+                transfer_id,
+            },
+        ))
+    }
+
+    pub fn send_file_transfer_begin(&self, req: FileTransferBeginPayload) -> Result<(), String> {
+        if !self.file_transfer_v2_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support chunked bidirectional file transfers (upgrade VersyxDesk-Host to v0.1.16+)."
+                    .into(),
+            );
+        }
+        let clean = req.validated()?;
+        self.tx
+            .send(NativeOutbound::FileTransferBegin(clean))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
+    /// Sends a single upload chunk onto the lowest-priority bounded bulk queue (applies async
+    /// backpressure so multi-GB uploads keep RAM flat and never starve mouse/keyboard input).
+    pub async fn send_file_chunk_upload(&self, chunk: FileChunkPayload) -> Result<(), String> {
+        if !self.file_transfer_v2_supported.load(Ordering::Acquire) {
+            return Err("Chunked file transfers are not supported by this host.".into());
+        }
+        self.bulk_tx
+            .send(chunk)
+            .await
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
+    pub fn send_file_transfer_cancel(
+        &self,
+        transfer_id: u64,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        if !self.file_transfer_v2_supported.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let payload = FileTransferCancelPayload {
+            transfer_id,
+            reason,
+        }
+        .sanitized();
+        self.tx
+            .send(NativeOutbound::FileTransferCancel(payload))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -430,15 +609,25 @@ pub fn connect_direct_native_with_sinks(
 ) -> (DirectNativeHandle, mpsc::Receiver<DirectNativeEvent>) {
     let (ev_tx, ev_rx) = mpsc::channel(NATIVE_EVENT_CHANNEL_CAPACITY);
     let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (bulk_tx, bulk_rx) = mpsc::channel(CLIENT_BULK_CHUNK_QUEUE_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let ui_automation_supported = Arc::new(AtomicBool::new(false));
     let remote_update_supported = Arc::new(AtomicBool::new(false));
+    let file_transfer_v2_supported = Arc::new(AtomicBool::new(false));
+    let max_chunked_file_bytes = Arc::new(AtomicU64::new(0));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let next_file_list_req_id = Arc::new(AtomicU64::new(1));
+    let pending_file_list_reqs: PendingFileListReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let active_transfer_sinks: TransferSinkMap = Arc::new(Mutex::new(HashMap::new()));
 
     let loop_ui_supported = ui_automation_supported.clone();
     let loop_remote_update_supported = remote_update_supported.clone();
+    let loop_ft2_supported = file_transfer_v2_supported.clone();
+    let loop_max_chunked = max_chunked_file_bytes.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
+    let loop_pending_file_list = pending_file_list_reqs.clone();
+    let loop_transfer_sinks = active_transfer_sinks.clone();
     tokio::spawn(async move {
         if let Err(err) = run_direct_native_loop(
             host,
@@ -447,19 +636,34 @@ pub fn connect_direct_native_with_sinks(
             cursor_sink,
             ev_tx.clone(),
             out_rx,
+            bulk_rx,
             shutdown_rx,
             loop_ui_supported.clone(),
             loop_remote_update_supported.clone(),
+            loop_ft2_supported.clone(),
+            loop_max_chunked.clone(),
             loop_pending_ui.clone(),
+            loop_pending_file_list.clone(),
+            loop_transfer_sinks.clone(),
         )
         .await
         {
             let _ = ev_tx.send(DirectNativeEvent::Error(err)).await;
         }
-        // Mark negotiated capabilities unsupported and wake any in-flight UI queries immediately on disconnect.
+        // Mark negotiated capabilities unsupported and wake any in-flight queries/transfers immediately on disconnect.
         loop_ui_supported.store(false, Ordering::Release);
         loop_remote_update_supported.store(false, Ordering::Release);
+        loop_ft2_supported.store(false, Ordering::Release);
+        loop_max_chunked.store(0, Ordering::Release);
         loop_pending_ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        loop_pending_file_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        loop_transfer_sinks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -469,11 +673,17 @@ pub fn connect_direct_native_with_sinks(
     (
         DirectNativeHandle {
             tx: out_tx,
+            bulk_tx,
             shutdown_tx,
             ui_automation_supported,
             remote_update_supported,
+            file_transfer_v2_supported,
+            max_chunked_file_bytes,
             next_ui_req_id,
             pending_ui_reqs,
+            next_file_list_req_id,
+            pending_file_list_reqs,
+            active_transfer_sinks,
         },
         ev_rx,
     )
@@ -487,10 +697,15 @@ async fn run_direct_native_loop(
     cursor_sink: Option<CursorSinkSlot>,
     ev_tx: mpsc::Sender<DirectNativeEvent>,
     mut out_rx: mpsc::UnboundedReceiver<NativeOutbound>,
+    mut bulk_rx: mpsc::Receiver<FileChunkPayload>,
     mut shutdown_rx: watch::Receiver<bool>,
     ui_automation_supported_flag: Arc<AtomicBool>,
     remote_update_supported_flag: Arc<AtomicBool>,
+    file_transfer_v2_supported_flag: Arc<AtomicBool>,
+    max_chunked_file_bytes_slot: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
+    pending_file_list_reqs: PendingFileListReqMap,
+    active_transfer_sinks: TransferSinkMap,
 ) -> Result<(), String> {
     let port = if host.port == 0 {
         NATIVE_DEFAULT_PORT
@@ -598,6 +813,7 @@ async fn run_direct_native_loop(
             remote_update_capable: true,
             cursor_shape_capable: true,
             multi_monitor_capable: true,
+            file_transfer_v2_capable: true,
         }),
     )
     .await?;
@@ -649,8 +865,20 @@ async fn run_direct_native_loop(
     let host_install_mode = normalize_host_install_mode(auth.host_install_mode.as_deref());
     let host_cursor_shape_supported = auth.cursor_shape_supported;
     let host_multi_monitor_supported = auth.multi_monitor_supported;
+    let host_file_transfer_v2_supported = auth.file_transfer_v2_supported;
+    let host_max_chunked_file_bytes = if host_file_transfer_v2_supported {
+        if auth.max_chunked_file_bytes == 0 {
+            MAX_CHUNKED_FILE_BYTES
+        } else {
+            auth.max_chunked_file_bytes.min(MAX_CHUNKED_FILE_BYTES)
+        }
+    } else {
+        0
+    };
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
+    file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
+    max_chunked_file_bytes_slot.store(host_max_chunked_file_bytes, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -713,6 +941,8 @@ async fn run_direct_native_loop(
             host_install_mode,
             cursor_shape_supported: host_cursor_shape_supported,
             multi_monitor_supported: host_multi_monitor_supported,
+            file_transfer_v2_supported: host_file_transfer_v2_supported,
+            max_chunked_file_bytes: host_max_chunked_file_bytes,
         })
         .await;
 
@@ -732,8 +962,11 @@ async fn run_direct_native_loop(
         let mut keepalive = tokio::time::interval_at(first_tick, Duration::from_secs(2));
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut bulk_closed = false;
+
         loop {
             tokio::select! {
+                biased;
                 _ = writer_shutdown.changed() => {
                     if *writer_shutdown.borrow() {
                         break;
@@ -865,6 +1098,25 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::HostUpdateRequest(req)
                             }
+                            NativeOutbound::FileListRequest(req) => {
+                                // Never send 0x2D FileListRequest to legacy <= v0.1.15 hosts.
+                                if !host_file_transfer_v2_supported {
+                                    continue;
+                                }
+                                NativeMessage::FileListRequest(req)
+                            }
+                            NativeOutbound::FileTransferBegin(req) => {
+                                if !host_file_transfer_v2_supported {
+                                    continue;
+                                }
+                                NativeMessage::FileTransferBegin(req)
+                            }
+                            NativeOutbound::FileTransferCancel(req) => {
+                                if !host_file_transfer_v2_supported {
+                                    continue;
+                                }
+                                NativeMessage::FileTransferCancel(req)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -875,6 +1127,22 @@ async fn run_direct_native_loop(
                             }
                         };
                         write_native_message(&mut writer, &wire_msg).await?;
+                    }
+                }
+                maybe_chunk = bulk_rx.recv(), if !bulk_closed => {
+                    match maybe_chunk {
+                        Some(chunk) => {
+                            if host_file_transfer_v2_supported {
+                                write_native_message(
+                                    &mut writer,
+                                    &NativeMessage::FileChunkUpload(chunk),
+                                )
+                                .await?;
+                            }
+                        }
+                        None => {
+                            bulk_closed = true;
+                        }
                     }
                 }
             }
@@ -891,6 +1159,8 @@ async fn run_direct_native_loop(
     let reader_shutdown = shutdown_rx.clone();
     let reader_last_ping_us = last_ping_us.clone();
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
+    let reader_pending_file_list = pending_file_list_reqs.clone();
+    let reader_transfer_sinks = active_transfer_sinks.clone();
     let reader_primary_mon = active_primary_mon.clone();
     let reader_subscribed_set = subscribed_monitors_set.clone();
     let reader_task = tokio::spawn(async move {
@@ -1109,6 +1379,54 @@ async fn run_direct_native_loop(
                             Err(err) => {
                                 tracing::debug!("Ignored invalid remote cursor shape packet: {err}");
                             }
+                        }
+                    }
+                }
+                NativeMessage::FileListResponse(resp) => {
+                    if host_file_transfer_v2_supported {
+                        let tx = reader_pending_file_list
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&resp.request_id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(resp.sanitized());
+                        }
+                    }
+                }
+                NativeMessage::FileChunkData(chunk) => {
+                    if host_file_transfer_v2_supported {
+                        let tid = chunk.transfer_id;
+                        let tx = reader_transfer_sinks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&tid)
+                            .cloned();
+                        if let Some(tx) = tx
+                            && tx.send(FileTransferWireMessage::Chunk(chunk)).await.is_err()
+                        {
+                            reader_transfer_sinks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&tid);
+                        }
+                    }
+                }
+                NativeMessage::FileTransferEvent(evt) => {
+                    if host_file_transfer_v2_supported {
+                        let clean = evt.sanitized();
+                        let tid = clean.transfer_id;
+                        let tx = reader_transfer_sinks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&tid)
+                            .cloned();
+                        if let Some(tx) = tx
+                            && tx.send(FileTransferWireMessage::Event(clean)).await.is_err()
+                        {
+                            reader_transfer_sinks
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&tid);
                         }
                     }
                 }

@@ -87,8 +87,8 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | Tag | Name | Direction | Encoding / Summary |
 | :--- | :--- | :--- | :--- |
 | `0x01` | `ServerHello` | Host → Client | JSON (`version`, `nonce[32]`; post-auth fields empty) |
-| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`, optional `audioCapable`, `enableAudio`, `clipboardImageCapable`, `telemetryCapable`, `uiAutomationCapable`, `remoteUpdateCapable`, `cursorShapeCapable`, `multiMonitorCapable`) |
-| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `hostVersion`, `monitors`, `activeMonitor`, `width`, `height`, optional `audioSupported`, `audioAllowed`, `audioSampleRate`, `audioChannels`, `clipboardImageSupported`, `telemetrySupported`, `uiAutomationSupported`, `uiAutomationAllowed`, `remoteUpdateSupported`, `remoteUpdateAllowed`, `hostInstallMode`, `cursorShapeSupported`, `multiMonitorSupported`) |
+| `0x02` | `ClientAuth` | Client → Host | JSON (`hmacSha256`, `clientNonce`, `clientName`, `preferredQuality`, optional `audioCapable`, `enableAudio`, `clipboardImageCapable`, `telemetryCapable`, `uiAutomationCapable`, `remoteUpdateCapable`, `cursorShapeCapable`, `multiMonitorCapable`, `fileTransferV2Capable`) |
+| `0x03` | `AuthResult` | Host → Client | JSON (`ok`, `message`, `serverHmac`, `hostName`, `hostVersion`, `monitors`, `activeMonitor`, `width`, `height`, optional `audioSupported`, `audioAllowed`, `audioSampleRate`, `audioChannels`, `clipboardImageSupported`, `telemetrySupported`, `uiAutomationSupported`, `uiAutomationAllowed`, `remoteUpdateSupported`, `remoteUpdateAllowed`, `hostInstallMode`, `cursorShapeSupported`, `multiMonitorSupported`, `fileTransferV2Supported`, `maxChunkedFileBytes`) |
 | `0x10` | `FrameUpdate` | Host → Client | Binary (`seq`, `width`, `height`, `monitor_index`, `MoveRect[]`, `DirtyTile[]`) — multiplexed across both primary and subscribed secondary monitors over the single TLS 1.3 connection |
 | `0x11` | `MonitorsChanged` | Host → Client | JSON (`monitors`, `activeMonitor`, `width`, `height`) |
 | `0x12` | `ClipboardUpdate` | Host → Client | UTF-8 string (up to `1 MiB`) |
@@ -102,6 +102,9 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | `0x1A` | `UiTreeResponse` | Host → Client | JSON (`requestId`, `ok`, `error`, `desktopName`, `monitorIndex`, `windowTitle`, `processName` [basename only], `processId`, `focusedNodeId`, `truncated`, `elapsedMs`, `nodes[]`; ≤ `512 KiB`) — sent only when client negotiated `uiAutomationCapable: true`; password values and `Winlogon` `edit`/`document`/`custom`/`combobox` values are unconditionally redacted (`value: None`) |
 | `0x1B` | `HostUpdateStatus` | Host → Client | JSON (`phase`: `idle` \| `checking` \| `downloading` \| `verifying` \| `installing` \| `restarting` \| `up_to_date` \| `failed`, optional `targetVersion`, `downloadedBytes`, `totalBytes`, `message`, `error`; ≤ `4 KiB`) — sent only when client negotiated `remoteUpdateCapable: true` |
 | `0x1C` | `CursorShapeUpdate` | Host → Client | Binary (`shape_id: u64 BE`, `flags: u8` [`0` = hidden, `1` = visible], `standard: u8`, `width: u16 BE`, `height: u16 BE`, `hotspot_x: u16 BE`, `hotspot_y: u16 BE`, `encoding: u8` [`0 = None`, `1 = Lz4Rgba`], optional LZ4-compressed RGBA ≤ `128×128`; total ≤ `128 KiB`) — sent only when client negotiated `cursorShapeCapable: true`; standard OS cursors (`Arrow`, `IBeam`, `PointingHand`, `Crosshair`, `ResizeWe`, `ResizeNs`, `NotAllowed`) transmit as zero-bitmap 19-byte updates |
+| `0x1D` | `FileListResponse` | Host → Client | JSON (`requestId`, `ok`, `files[]` [capped at 256 regular files inside `VersyxDesk Transfers`], optional `transfersDir`, `error`; ≤ `64 KiB`) — sent only when client negotiated `fileTransferV2Capable: true` |
+| `0x1E` | `FileChunkData` | Host → Client | Binary (`transfer_id: u64 BE`, `seq: u32 BE`, `offset: u64 BE`, `flags: u8` [`bit 0 = eof`], raw bytes ≤ `256 KiB`) — queued on the host's **5th lowest-priority bulk tier** (`disconnect > ctrl > audio > clip_img > video > bulk`) so large pulls never stall interactive frames, audio, or keepalives |
+| `0x1F` | `FileTransferEvent` | Host → Client | JSON (`transferId`, `direction`, `phase`: `accepted` \| `progress` \| `completed` \| `cancelled` \| `failed`, `filename`, `bytesTransferred`, `totalBytes`, optional `sha256`, `savedPath`, `error`; ≤ `4 KiB`). Download `Completed` events travel on `bulk_tx` strictly FIFO behind the final `eof` chunk while errors/cancels preempt on `ctrl_tx`. |
 | `0x20` | `MouseEvent` | Client → Host | Binary (`x: i32`, `y: i32`, `button_mask: u8`, `wheel_delta_y: i16`, `wheel_delta_x: i16`) |
 | `0x21` | `KeyEvent` | Client → Host | Binary (`keysym: u32`, `pressed: u8`) |
 | `0x22` | `ClipboardSet` | Client → Host | UTF-8 string (up to `1 MiB`) |
@@ -115,6 +118,10 @@ Every framed packet starts with `[len: u32 BE][tag: u8][body...]`:
 | `0x2A` | `HostUpdateRequest` | Client → Host | JSON (optional `targetVersion`: stable `MAJOR.MINOR.PATCH` SemVer, no prereleases or `+build`; ≤ `512 B`) — sent only when host negotiated `remoteUpdateSupported: true` and `remoteUpdateAllowed: true`; never carries download URLs or hashes (host strictly queries pinned official GitHub Releases HTTPS + `SHA256SUMS.txt` and enforces single-flight locking + anti-downgrade) |
 | `0x2B` | `SubscribeMonitors` | Client → Host | JSON (`monitors: u32[]`, deduplicated, `<= 4` entries, ≤ `256 B`) — sent only when host negotiated `multiMonitorSupported: true`; spawns per-monitor secondary capture loops on the host (0% idle CPU when empty or unsubscribed) and auto-resubscribes on reconnect |
 | `0x2C` | `MonitorMouseEvent` | Client → Host | Binary (`monitor_index: u32 BE`, `x: i32 BE`, `y: i32 BE`, `button_mask: u8`, `wheel_delta_y: i16 BE`, `wheel_delta_x: i16 BE`; exact 17 bytes) — sent only when host negotiated `multiMonitorSupported: true`; routes pointer & scroll coordinates directly to the specified remote monitor's virtual-desktop rect without switching the primary monitor |
+| `0x2D` | `FileListRequest` | Client → Host | JSON (`requestId`; ≤ `256 B`) — sent only when host negotiated `fileTransferV2Supported: true`; lists regular non-symlink files directly inside the host's `VersyxDesk Transfers` folder |
+| `0x2E` | `FileTransferBegin` | Client → Host | JSON (`transferId`, `direction`: `upload` \| `download`, `filename`, `totalBytes` ≤ `2 GiB`, optional `sha256`; ≤ `2 KiB`) — sent only when host negotiated `fileTransferV2Supported: true` (max 2 concurrent transfers per connection) |
+| `0x2F` | `FileChunkUpload` | Client → Host | Binary (`transfer_id: u64 BE`, `seq: u32 BE`, `offset: u64 BE`, `flags: u8` [`bit 0 = eof`], raw bytes ≤ `256 KiB`) — drained from the client's bounded lowest-priority bulk queue behind interactive input/control traffic |
+| `0x30` | `FileTransferCancel` | Client → Host | JSON (`transferId`, optional `reason`; ≤ `512 B`) — high-priority control abort triggering immediate `.vxd-part-*.tmp` deletion |
 
 ---
 
@@ -138,7 +145,7 @@ The host companion exposes six atomic flags toggled instantaneously from the GPU
 
 - **`allow_input`**: Drops incoming `MouseEvent` / `KeyEvent` packets when disabled.
 - **`allow_clipboard`**: Suppresses both incoming `ClipboardSet`/`ClipboardImageSet` writes and outgoing `ClipboardUpdate`/`ClipboardImageUpdate` broadcasts when disabled (and discards changes copied during the disabled or Secure Desktop window so secrets are never retroactively leaked).
-- **`allow_files`**: Rejects incoming `FileUpload` packets with a clear `FileTransferAck` error when disabled.
+- **`allow_files`**: Rejects incoming legacy `0x25 FileUpload`, `0x2D FileListRequest`, and `0x2E FileTransferBegin` requests when disabled, and immediately aborts any in-flight chunked upload or download mid-stream with `.vxd-part-*.tmp` cleanup.
 - **`allow_audio`**: Halts WASAPI loopback capture and suppresses outgoing `AudioFrame` packets when disabled, broadcasting `AudioStatus { allowed: false }` to audio-capable clients.
 - **`allow_ui_automation`**: Controls on-demand Win32 `IUIAutomation` queries (`0x29`/`0x1A`); when disabled (live via Host Card **"UI inspection"** toggle, `--no-ui-automation`, or `host.json`), incoming `UiTreeRequest` packets are immediately rejected without metadata leakage (0% idle CPU when unused).
 - **`pause_screen`**: Freezes outgoing frame streaming and blocks incoming `UiTreeRequest` privacy-shield inspection while keeping the connection alive.
@@ -159,12 +166,13 @@ versyxdesk://pair?host=192.0.2.10&port=4685&name=STUDIO-PC&token=VXD-DEMO-...&fp
 - `token=` is optional for shareable links (`parse_pairing_uri` accepts canonical `versyxdesk://pair?...` and shorthand `versyxdesk://host:port?...`, rejecting control/BiDi characters, embedded `user@host` credentials, duplicate query keys, and malformed fingerprints).
 - On the client, opening **Add Windows Target** runs a single on-demand discovery pass (`discover_nearby_hosts`, zero background polling) combining LAN mDNS (`_versyxdesk._tcp.local.`) and local Tailscale peers (`tailscale status --json` with `CREATE_NO_WINDOW` + bounded concurrent TCP `:4685` readiness probes).
 
-### Incoming File Transfer Safety
+### Bidirectional File Transfer Safety
 
-Incoming `FileUpload` filenames pass through `sanitize_native_filename(...)`:
-- Strips directory separators (`/`, `\`), drive prefixes, control characters, and `..` traversal sequences.
+All legacy (`0x25`, ≤ `25 MiB`) and chunked v2 (`0x1D..=0x1F`, `0x2D..=0x30`, ≤ `2 GiB` in `256 KiB` chunks) filenames pass through `sanitize_native_filename(...)`:
+- Strips directory separators (`/`, `\`), drive prefixes, control characters, Unicode BiDi overrides, and `..` traversal sequences (re-checked after stripping).
 - Rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
-- Saves files into `Desktop\VersyxDesk Transfers` (or `--transfers-dir`), auto-deduplicating colliding filenames (`report (1).pdf`) and capping payload size at `25 MiB`.
+- Validates every existing component of the transfers directory chain against symlinks and NTFS junctions (while permitting Windows 11 OneDrive `IO_REPARSE_TAG_CLOUD*` tags), validates opened download handles via `GetFileInformationByHandleEx(FileAttributeTagInfo)` + `GetFinalPathNameByHandleW` (eliminating stat-then-open TOCTOU), and impersonates the active interactive console user token in `SYSTEM` service mode.
+- Streams chunked transfers through temporary `.vxd-part-*.tmp` staging files with RAII cleanup guards, mandatory SHA-256 verification in both directions, atomic commit (`MoveFileExW` on host; collision-safe `hard_link` / non-replacing `MoveFileExW` into `%USERPROFILE%\Downloads\VersyxDesk\` on client), and startup orphan sweeps (>24h).
 
 ### CLI Reference (`versyxdesk-host.exe`)
 

@@ -31,9 +31,12 @@ use versyxdesk_core::desktop::dvr_export::{
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{
-    HostUpdatePhase, HostUpdateStatusPayload, MAX_SUBSCRIBED_MONITORS, StandardCursorKind,
+    FileTransferDirection, HostUpdatePhase, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
+    MAX_SUBSCRIBED_MONITORS, RemoteFileEntry, StandardCursorKind,
 };
-use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
+use versyxdesk_core::desktop::session_manager::{
+    DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
+};
 use versyxdesk_core::playbooks::{
     RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
@@ -41,12 +44,12 @@ use versyxdesk_core::playbooks::{
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
-    ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset,
-    HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
-    McpActivityStatus, MonitorInfo, NewlineMode, OpenAISubMode, Playbook, PlaybookKind,
-    PlaybookParam, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
-    SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
-    TransferredFileInfo, TypeMethod,
+    ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
+    FileTransferState, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
+    KeyboardGrabEscapeChord, McpActivityRecord, McpActivityStatus, MonitorInfo, NewlineMode,
+    OpenAISubMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId, RdpSecurity,
+    RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo,
+    SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -909,6 +912,13 @@ pub struct VersyxDeskWorkbench {
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
     pub transferred_files: Vec<TransferredFileInfo>,
+    pub active_transfers: Vec<FileTransferProgressInfo>,
+    pub remote_files: Vec<RemoteFileEntry>,
+    pub remote_transfers_dir: Option<String>,
+    pub remote_files_loading: bool,
+    pub remote_files_loaded: bool,
+    pub remote_files_expanded: bool,
+    pub remote_files_error: Option<String>,
     pub recorded_actions: Vec<RecordedAction>,
 
     // Dedicated 60fps framebuffer & remote cursor view entities (avoids re-rendering TopBar/Sidebar/Markdown)
@@ -1451,6 +1461,13 @@ impl VersyxDeskWorkbench {
             mcp_activities: Vec::new(),
             timeline_frames: Vec::new(),
             transferred_files: Vec::new(),
+            active_transfers: Vec::new(),
+            remote_files: Vec::new(),
+            remote_transfers_dir: None,
+            remote_files_loading: false,
+            remote_files_loaded: false,
+            remote_files_expanded: false,
+            remote_files_error: None,
             recorded_actions: Vec::new(),
             desktop_frame_view,
             remote_cursor_view,
@@ -3457,6 +3474,7 @@ impl VersyxDeskWorkbench {
 
         // Coalesce bursty session events so large snapshots (e.g. 120 DVR frames) are cloned at most ONCE per tick
         let mut need_files_refresh = false;
+        let mut need_remote_files_refresh = false;
         let mut need_mcp_refresh = false;
         let mut need_timeline_refresh = false;
         let mut need_recorded_refresh = false;
@@ -3527,6 +3545,25 @@ impl VersyxDeskWorkbench {
                 SessionStreamEvent::FileTransferred { .. } => {
                     need_files_refresh = true;
                 }
+                SessionStreamEvent::FileTransferProgress { transfer } => {
+                    let completed_upload = transfer.status == FileTransferState::Completed
+                        && transfer.direction == FileTransferDirection::Upload;
+                    if let Some(existing) = self
+                        .active_transfers
+                        .iter_mut()
+                        .find(|t| t.transfer_id == transfer.transfer_id)
+                    {
+                        *existing = *transfer;
+                    } else {
+                        self.active_transfers.insert(0, *transfer);
+                        if self.active_transfers.len() > 24 {
+                            self.active_transfers.truncate(24);
+                        }
+                    }
+                    if completed_upload {
+                        need_remote_files_refresh = true;
+                    }
+                }
                 SessionStreamEvent::SessionUpdate { session } => {
                     saw_session_update = true;
                     if session.timeline_count != self.timeline_frames.len() {
@@ -3534,6 +3571,7 @@ impl VersyxDeskWorkbench {
                     }
                     let is_active = self.active_session_id.as_deref() == Some(session.id.as_str());
                     let is_connected = session.connected;
+                    let file_transfer_v2_supported = session.file_transfer_v2_supported;
                     let control_mode = session.control_mode;
                     let has_reconnect = session.reconnect.is_some();
                     let host_name = session.host_name.clone();
@@ -3560,6 +3598,16 @@ impl VersyxDeskWorkbench {
                         }
                         if !is_connected && self.viewport_draw.is_some() {
                             self.viewport_draw = None;
+                        }
+                        if !is_connected {
+                            self.remote_files_loaded = false;
+                            self.remote_files_error = None;
+                        } else if file_transfer_v2_supported
+                            && !self.remote_files_loaded
+                            && !self.remote_files_loading
+                            && self.remote_files_error.is_none()
+                        {
+                            need_remote_files_refresh = true;
                         }
                         if has_reconnect {
                             self.was_reconnecting = true;
@@ -3727,6 +3775,9 @@ impl VersyxDeskWorkbench {
         }
         if need_files_refresh {
             self.refresh_transferred_files_async(cx);
+        }
+        if need_remote_files_refresh {
+            self.refresh_remote_files_async(cx);
         }
 
         let now = Instant::now();
@@ -4157,6 +4208,7 @@ impl VersyxDeskWorkbench {
             self.mcp_activities = s.mcp_activities();
             self.timeline_frames = s.timeline_frames();
             self.recorded_actions = s.recorded_actions();
+            self.active_transfers = s.list_transfers();
             self.refresh_transferred_files_async(cx);
         }
         cx.notify();
@@ -4287,6 +4339,13 @@ impl VersyxDeskWorkbench {
         self.mcp_activities = sess.mcp_activities();
         self.timeline_frames = sess.timeline_frames();
         self.recorded_actions = sess.recorded_actions();
+        self.active_transfers = sess.list_transfers();
+        self.remote_files.clear();
+        self.remote_transfers_dir = None;
+        self.remote_files_loading = false;
+        self.remote_files_loaded = false;
+        self.remote_files_expanded = false;
+        self.remote_files_error = None;
         let (w, h) = sess.dimensions();
         self.resize_w_input
             .update(cx, |s, cx| s.set_value(w.to_string(), window, cx));
@@ -4305,6 +4364,9 @@ impl VersyxDeskWorkbench {
         self.start_cursor_watcher(sess.clone(), cx);
         self.sync_multi_monitor_subscriptions_for_session(&sess);
         self.refresh_all_snapshots(cx);
+        if initial_info.connected && initial_info.file_transfer_v2_supported {
+            self.refresh_remote_files_async(cx);
+        }
         window.focus(&self.viewport_focus);
         self.pending_fullscreen_auto_grab = false;
         if self.is_fullscreen {
@@ -4600,6 +4662,13 @@ impl VersyxDeskWorkbench {
         self.timeline_frames.clear();
         self.mcp_activities.clear();
         self.transferred_files.clear();
+        self.active_transfers.clear();
+        self.remote_files.clear();
+        self.remote_transfers_dir = None;
+        self.remote_files_loading = false;
+        self.remote_files_loaded = false;
+        self.remote_files_expanded = false;
+        self.remote_files_error = None;
         self.recorded_actions.clear();
         self.dvr_selected_index = None;
         self.dvr_playing = false;
@@ -7380,7 +7449,6 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn pick_and_upload_file(&mut self, cx: &mut Context<Self>) {
-        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
         let Some(sess) = self.active_session.clone() else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
@@ -7402,134 +7470,233 @@ impl VersyxDeskWorkbench {
             if paths.is_empty() {
                 return;
             }
-            let (uploaded, failed) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut count = 0usize;
-                    let mut errs = 0usize;
-                    for path in paths {
-                        let Ok(meta) = std::fs::metadata(&path) else {
-                            errs += 1;
-                            continue;
-                        };
-                        if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES {
-                            errs += 1;
-                            continue;
-                        }
-                        let fname = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("upload.bin")
-                            .to_string();
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                if sess.save_transferred_file(&fname, &bytes).is_ok() {
-                                    count += 1;
-                                } else {
-                                    errs += 1;
-                                }
-                            }
-                            Err(_) => errs += 1,
-                        }
-                    }
-                    (count, errs)
-                })
-                .await;
             let _ = weak.update(cx, |this, cx| {
-                if uploaded > 0 && failed == 0 {
-                    // For Native sessions, FileTransferAck delivers the remote confirmation toast
-                    if !is_native {
-                        this.show_toast(format!("Staged {uploaded} file(s)"), "info", cx);
-                    }
-                    this.refresh_transferred_files_async(cx);
-                } else if uploaded > 0 {
-                    this.show_toast(
-                        format!("Uploaded {uploaded} file(s); {failed} skipped (max 25 MB)"),
-                        "warning",
-                        cx,
-                    );
-                    this.refresh_transferred_files_async(cx);
-                } else if failed > 0 {
-                    this.show_toast(
-                        "Upload failed (file unreadable or exceeds 25 MB limit)",
-                        "warning",
-                        cx,
-                    );
-                }
+                this.upload_paths_to_active_session(paths, cx);
             });
         })
         .detach();
     }
 
     pub fn stage_dropped_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
-        let Some(sess) = self.active_session.clone() else {
-            return;
-        };
-        let is_native = sess.host.protocol == HostProtocol::Native;
-        let owned_paths: Vec<std::path::PathBuf> = paths.to_vec();
-        if owned_paths.is_empty() {
+        if paths.is_empty() {
             return;
         }
+        self.upload_paths_to_active_session(paths.to_vec(), cx);
+    }
+
+    fn upload_paths_to_active_session(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let is_native = sess.host.protocol == HostProtocol::Native;
+        let info = sess.get_info();
+        let v2_supported = info.file_transfer_v2_supported;
+        let max_label = if v2_supported {
+            let max_bytes = if info.max_chunked_file_bytes > 0 {
+                info.max_chunked_file_bytes
+            } else {
+                MAX_CHUNKED_FILE_BYTES
+            };
+            format_transfer_byte_limit(max_bytes)
+        } else {
+            "25 MB".to_string()
+        };
+        let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (count, failed) = cx
-                .background_executor()
+            let Ok((chunked_started, legacy_uploaded, first_err, failed)) = rt
                 .spawn(async move {
-                    let mut n = 0usize;
+                    let mut chunked_n = 0usize;
+                    let mut legacy_n = 0usize;
                     let mut errs = 0usize;
-                    for p in owned_paths {
-                        let Ok(meta) = std::fs::metadata(&p) else {
-                            errs += 1;
-                            continue;
-                        };
-                        if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES {
-                            errs += 1;
-                            continue;
-                        }
-                        let fname = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("dropped.bin")
-                            .to_string();
-                        match std::fs::read(&p) {
-                            Ok(bytes) => {
-                                if sess.save_transferred_file(&fname, &bytes).is_ok() {
-                                    n += 1;
-                                } else {
-                                    errs += 1;
+                    let mut first_error: Option<String> = None;
+                    for path in paths {
+                        match sess.upload_file_from_path(path).await {
+                            Ok(UploadPathOutcome::Chunked(_)) => chunked_n += 1,
+                            Ok(UploadPathOutcome::Legacy(_)) => legacy_n += 1,
+                            Err(err) => {
+                                errs += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(err);
                                 }
                             }
-                            Err(_) => errs += 1,
                         }
                     }
-                    (n, errs)
+                    (chunked_n, legacy_n, first_error, errs)
                 })
-                .await;
+                .await
+            else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
-                if count > 0 {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                    return;
+                }
+                if let Some(ref active) = this.active_session {
+                    this.active_transfers = active.list_transfers();
+                }
+                if legacy_uploaded > 0 {
                     this.refresh_transferred_files_async(cx);
-                    if failed > 0 {
+                }
+                let total_ok = chunked_started + legacy_uploaded;
+                if total_ok > 0 && failed == 0 {
+                    if !is_native && legacy_uploaded > 0 {
                         this.show_toast(
-                            format!("Transferred {count} file(s); {failed} skipped (folders or >25 MB)"),
-                            "warning",
-                            cx,
-                        );
-                    } else if !is_native {
-                        this.show_toast(
-                            format!("Staged {count} file(s) in local transfer folder"),
+                            format!("Staged {legacy_uploaded} file(s) in local transfer folder"),
                             "info",
                             cx,
                         );
                     }
-                } else if failed > 0 {
+                } else if total_ok > 0 {
+                    let detail = first_err
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_else(|| format!(" (folders or >{max_label})"));
                     this.show_toast(
-                        "Drop skipped (folders and files >25 MB are not supported)",
+                        format!("Started {total_ok} transfer(s); {failed} skipped{detail}"),
                         "warning",
                         cx,
                     );
+                } else if failed > 0 {
+                    let msg = first_err.unwrap_or_else(|| {
+                        format!("Transfer failed (folders or files >{max_label} are not supported)")
+                    });
+                    this.show_toast(msg, "warning", cx);
                 }
+                cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub fn refresh_remote_files_async(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.remote_files.clear();
+            self.remote_transfers_dir = None;
+            self.remote_files_loading = false;
+            self.remote_files_loaded = false;
+            self.remote_files_error = None;
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native || !info.connected || !info.file_transfer_v2_supported
+        {
+            self.remote_files.clear();
+            self.remote_transfers_dir = None;
+            self.remote_files_loading = false;
+            self.remote_files_loaded = false;
+            self.remote_files_error = None;
+            return;
+        }
+        let expected_sid = sess.id.clone();
+        self.remote_files_loading = true;
+        self.remote_files_error = None;
+        cx.notify();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.list_remote_files().await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Remote file list failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                    return;
+                }
+                this.remote_files_loading = false;
+                this.remote_files_loaded = true;
+                match res {
+                    Ok(resp) => {
+                        if resp.ok {
+                            this.remote_files = resp.files;
+                            this.remote_transfers_dir = resp.transfers_dir;
+                            this.remote_files_error = None;
+                        } else {
+                            this.remote_files_error = Some(
+                                resp.error
+                                    .unwrap_or_else(|| "Failed listing remote files.".into()),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        this.remote_files_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pull_remote_file(&mut self, filename: String, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.start_remote_file_pull(&filename, None).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Failed starting file pull: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                    return;
+                }
+                if let Some(ref active) = this.active_session {
+                    this.active_transfers = active.list_transfers();
+                }
+                if let Err(err) = res {
+                    this.show_toast(err, "warning", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_file_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        if sess.cancel_transfer(transfer_id) {
+            self.active_transfers = sess.list_transfers();
+            cx.notify();
+        }
+    }
+
+    pub fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = resolve_default_downloads_dir();
+        self.open_local_path_in_explorer(dir, false, cx);
+    }
+
+    /// Reveals a local file or opens a local folder in Windows Explorer off the GPUI UI thread
+    /// using `%SystemRoot%\explorer.exe` (`CREATE_NO_WINDOW`) so GPUI's `AppCell` is never borrowed
+    /// re-entrantly and PATH hijacking is impossible.
+    pub fn open_local_path_in_explorer(
+        &mut self,
+        path: std::path::PathBuf,
+        select_file: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { open_path_in_explorer_sync(&path, select_file) })
+                .await;
+            if let Err(err) = res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.show_toast(err, "warning", cx);
+                });
+            }
         })
         .detach();
     }
@@ -9045,6 +9212,158 @@ impl VersyxDeskWorkbench {
     }
 }
 
+/// Formats a file transfer byte limit consistently across controls copy and toasts (`2 GB`, `25 MB`).
+pub fn format_transfer_byte_limit(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GB", bytes / GIB)
+        } else {
+            format!("{:.1} GB", bytes as f64 / GIB as f64)
+        }
+    } else if bytes >= MIB {
+        if bytes.is_multiple_of(MIB) {
+            format!("{} MB", bytes / MIB)
+        } else {
+            format!("{:.1} MB", bytes as f64 / MIB as f64)
+        }
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\X:\` -> `X:\`) so
+/// Windows Explorer accepts the path cleanly without falling back to Documents.
+#[cfg(target_os = "windows")]
+fn strip_verbatim_explorer_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const VERBATIM: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = wide.strip_prefix(VERBATIM) {
+        if rest.len() >= 4
+            && matches!(rest[0], 0x55 | 0x75)
+            && matches!(rest[1], 0x4E | 0x6E)
+            && matches!(rest[2], 0x43 | 0x63)
+            && rest[3] == b'\\' as u16
+        {
+            let mut unc = Vec::with_capacity(2 + rest.len() - 4);
+            unc.push(b'\\' as u16);
+            unc.push(b'\\' as u16);
+            unc.extend_from_slice(&rest[4..]);
+            return std::path::PathBuf::from(OsString::from_wide(&unc));
+        }
+        if rest.len() >= 3
+            && u8::try_from(rest[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && rest[1] == b':' as u16
+            && rest[2] == b'\\' as u16
+        {
+            return std::path::PathBuf::from(OsString::from_wide(rest));
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_explorer_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    if path.as_os_str().is_empty() {
+        return std::path::PathBuf::new();
+    }
+    let slashed_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+        .collect();
+    let slashed = std::path::PathBuf::from(OsString::from_wide(&slashed_wide));
+    let unprefixed = strip_verbatim_explorer_prefix(&slashed);
+    let resolved = std::path::absolute(&unprefixed).unwrap_or(unprefixed);
+    let cleaned = strip_verbatim_explorer_prefix(&resolved);
+    let wide: Vec<u16> = cleaned
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+        .collect();
+    std::path::PathBuf::from(OsString::from_wide(&wide))
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_explorer_binary() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let candidate = root.join("explorer.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("explorer.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn explorer_select_raw_arg(path: &std::path::Path) -> String {
+    let normalized = normalize_explorer_path(path);
+    let mut sanitized = normalized.to_string_lossy().replace('"', "");
+    while sanitized.ends_with('\\') && sanitized.len() > 3 && !sanitized.ends_with(r":\") {
+        sanitized.pop();
+    }
+    if sanitized.ends_with('\\') {
+        let trailing = sanitized.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing {
+            sanitized.push('\\');
+        }
+    }
+    format!("/select,\"{sanitized}\"")
+}
+
+/// Opens a directory or reveals a specific file in Windows Explorer (blocking helper — always call
+/// from a background executor, never synchronously inside a GPUI `cx.update` borrow).
+fn open_path_in_explorer_sync(path: &std::path::Path, select_file: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let explorer = resolve_explorer_binary();
+        if select_file && path.is_file() {
+            let raw_arg = explorer_select_raw_arg(path);
+            std::process::Command::new(explorer)
+                .raw_arg(raw_arg)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open Explorer: {e}"))
+        } else {
+            let target_dir = if select_file {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            };
+            if !target_dir.exists() {
+                let _ = std::fs::create_dir_all(target_dir);
+            }
+            let normalized = normalize_explorer_path(target_dir);
+            std::process::Command::new(explorer)
+                .arg(&normalized)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open folder: {e}"))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, select_file);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod cursor_tests {
     use super::standard_cursor_to_gpui;
@@ -9253,5 +9572,23 @@ mod cursor_tests {
         let psz = p_img.size(0);
         assert!(psz.width.0 <= 320 && psz.height.0 == 180);
         assert!((psz.width.0 - 101).abs() <= 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn explorer_select_arg_sanitizes_verbatim_spaces_and_quotes() {
+        use super::{explorer_select_raw_arg, normalize_explorer_path};
+        use std::path::Path;
+
+        let norm = normalize_explorer_path(Path::new(r"\\?\C:\Users\demo\Downloads\VersyxDesk\report (1).pdf"));
+        assert_eq!(
+            norm.to_string_lossy(),
+            r"C:\Users\demo\Downloads\VersyxDesk\report (1).pdf"
+        );
+        let arg = explorer_select_raw_arg(Path::new(r"\\?\C:\Users\demo\Downloads\VersyxDesk\my file.zip"));
+        assert_eq!(
+            arg,
+            r#"/select,"C:\Users\demo\Downloads\VersyxDesk\my file.zip""#
+        );
     }
 }

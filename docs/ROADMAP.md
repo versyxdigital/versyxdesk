@@ -92,11 +92,11 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 8. Power-User Transfers, Power Control & Polish *(Planned)*
+## 8. Power-User Transfers, Power Control & Polish *(In Progress — `v0.1.16`)*
 
-- `[ ]` **Bidirectional & Chunked File Transfers (>25 MiB)**
+- `[~]` **Bidirectional & Chunked File Transfers (>25 MiB)** *(Implemented on `develop` for `v0.1.16`)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Add chunked file streaming with progress bars and cancellation to lift the 25 MiB single-packet cap, plus host-to-client file pull (lightweight remote `VersyxDesk Transfers` browser / drag-out) while preserving strict path-traversal sanitization and `allow_files` enforcement.
+  - **Scope:** Chunked file streaming up to `2 GiB` (`256 KiB` chunks, O(1) RAM, SHA-256 integrity verification, lowest-priority bulk wire tier) with progress bars and cancellation, plus host-to-client Remote Transfers browser & 1-click collision-safe pull into `Downloads\VersyxDesk` while preserving strict path/junction sanitization, OneDrive Cloud Files compatibility, `SYSTEM` user impersonation, and live `allow_files` enforcement.
 - `[ ]` **Wake-on-LAN (WoL) & Remote Power Actions**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Store an optional MAC address per saved host to wake sleeping PCs directly from Mission Control, alongside safe confirmed Lock / Sleep / Restart actions.

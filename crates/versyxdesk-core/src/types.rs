@@ -797,6 +797,43 @@ pub struct TransferredFileInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferState {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl FileTransferState {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::InProgress)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferProgressInfo {
+    pub transfer_id: u64,
+    pub direction: crate::desktop::native_proto::FileTransferDirection,
+    pub filename: String,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub status: FileTransferState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseButton {
     Left,
@@ -1347,6 +1384,10 @@ pub struct SessionInfo {
     pub cursor_shape_supported: bool,
     #[serde(default)]
     pub multi_monitor_supported: bool,
+    #[serde(default)]
+    pub file_transfer_v2_supported: bool,
+    #[serde(default)]
+    pub max_chunked_file_bytes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1412,6 +1453,10 @@ pub enum SessionStreamEvent {
     TimelineFrame { frame: TimelineFrame },
     #[serde(rename = "file_transferred")]
     FileTransferred { file: TransferredFileInfo },
+    #[serde(rename = "file_transfer_progress")]
+    FileTransferProgress {
+        transfer: Box<FileTransferProgressInfo>,
+    },
 }
 
 /// Raw RGBA8888 frame buffer shared cheaply across framebuffer, Sandbox, and GPUI viewport.

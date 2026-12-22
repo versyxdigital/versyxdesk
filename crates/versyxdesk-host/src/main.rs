@@ -18,8 +18,8 @@ mod update_ui;
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
 use crate::clipboard::{HostClipboardChange, HostClipboardSync};
 use crate::desktop_switch::{
-    InputDesktopTracker, is_input_desktop_secure, is_running_as_system,
-    resolve_active_user_transfers_dir, restrict_service_data_dir,
+    ActiveUserImpersonationGuard, InputDesktopTracker, is_input_desktop_secure,
+    is_running_as_system, resolve_active_user_transfers_dir, restrict_service_data_dir,
 };
 use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
 use crate::ui_automation::UiAutomationHandle;
@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
@@ -43,14 +43,20 @@ use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
     AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DisconnectNoticePayload,
-    FileTransferAckPayload, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
-    HostUpdateStatusPayload, MAX_PREAUTH_PACKET_BYTES, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
-    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
-    NativeMessage, ServerHelloPayload, StandardCursorKind, build_server_tls_config,
-    build_standard_cursor_update, cert_sha256_bytes, compute_server_auth_hmac,
-    encode_dirty_tile_from_rgba, load_or_generate_host_cert, read_native_message_or_eof,
-    read_native_message_with_limit, sanitize_native_filename, verify_client_auth_hmac,
-    write_native_message,
+    FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
+    FileTransferAckPayload, FileTransferBeginPayload, FileTransferCancelPayload,
+    FileTransferDirection, FileTransferEventPayload, FileTransferPhase, HostTelemetryPayload,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, IncrementalSha256,
+    MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES,
+    MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES, MonitorsChangedPayload,
+    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage,
+    NativeFrameUpdate, NativeMessage, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
+    build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
+    cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
+    encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
+    read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
+    validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
+    verify_client_auth_hmac, write_native_message,
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
@@ -1873,6 +1879,27 @@ fn main() -> anyhow::Result<()> {
         ui_notify: Arc::new(Notify::new()),
     });
 
+    // Sweep orphaned `.vxd-part-*.tmp` staging files older than 24h off the startup thread.
+    {
+        let sweep_shared = shared.clone();
+        rt.spawn_blocking(move || {
+            let dir = sweep_shared.current_transfers_dir();
+            if let Ok(_imp) = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir) {
+                let removed = cleanup_stale_part_files(
+                    &dir,
+                    HOST_PART_FILE_PREFIX,
+                    Duration::from_secs(24 * 60 * 60),
+                );
+                if removed > 0 {
+                    tracing::info!(
+                        "Cleaned up {removed} orphaned partial transfer file(s) from {}",
+                        dir.display()
+                    );
+                }
+            }
+        });
+    }
+
     // Expose the local Named Pipe IPC server when running as the SYSTEM session worker so
     // interactive tray cards attach cleanly without colliding on port 4685.
     if cli.session_worker {
@@ -3114,6 +3141,16 @@ fn negotiate_client_multi_monitor(
     client_auth.multi_monitor_capable && host_multi_monitor_supported
 }
 
+/// Negotiates bidirectional chunked file transfers (`0x1D..=0x1F`, `0x2D..=0x30`) from `ClientAuth`.
+/// Legacy clients (`v0.1.15` and older) omit `fileTransferV2Capable` (defaults to `false`) so the
+/// host never emits unknown v2 transfer tags on legacy connections.
+fn negotiate_client_file_transfer_v2(
+    client_auth: &ClientAuthPayload,
+    host_file_transfer_v2_supported: bool,
+) -> bool {
+    client_auth.file_transfer_v2_capable && host_file_transfer_v2_supported
+}
+
 /// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
 /// backward compatibility with legacy `<= v0.1.6` clients (`audio_capable == false`):
 /// - Legacy clients NEVER subscribe to `audio_tx` / `audio_status_tx` and NEVER wake WASAPI.
@@ -3227,6 +3264,8 @@ async fn handle_client(
                 host_install_mode: None,
                 cursor_shape_supported: false,
                 multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
             }),
         )
         .await;
@@ -3272,6 +3311,8 @@ async fn handle_client(
                 host_install_mode: None,
                 cursor_shape_supported: false,
                 multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
             }),
         )
         .await;
@@ -3311,6 +3352,8 @@ async fn handle_client(
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await;
@@ -3337,6 +3380,7 @@ async fn handle_client(
     let host_ui_automation_supported = cfg!(target_os = "windows");
     let host_cursor_shape_supported = cfg!(target_os = "windows");
     let host_multi_monitor_supported = cfg!(target_os = "windows");
+    let host_file_transfer_v2_supported = true;
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -3372,6 +3416,8 @@ async fn handle_client(
             host_install_mode: shared.host_install_mode().map(String::from),
             cursor_shape_supported: host_cursor_shape_supported,
             multi_monitor_supported: host_multi_monitor_supported,
+            file_transfer_v2_supported: host_file_transfer_v2_supported,
+            max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
         }),
     )
     .await?;
@@ -3384,6 +3430,8 @@ async fn handle_client(
         negotiate_client_cursor_shape(&client_auth, host_cursor_shape_supported);
     let client_multi_monitor_capable =
         negotiate_client_multi_monitor(&client_auth, host_multi_monitor_supported);
+    let client_file_transfer_v2_capable =
+        negotiate_client_file_transfer_v2(&client_auth, host_file_transfer_v2_supported);
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
 
@@ -3453,15 +3501,19 @@ async fn handle_client(
         "Client {peer} ({safe_client_name}) authenticated [active clients: {client_num}]"
     );
 
-    // 4-tier priority outbound queues: control > audio > clipboard image > video so 4K video and
-    // multi-MB PNG screenshots never stall keepalives or 48 kHz Opus audio!
+    // 5-tier priority outbound queues: disconnect notice > control > audio > clipboard image >
+    // video > bulk file transfer so 4K video, multi-MB screenshots, and multi-GB file pulls never
+    // stall keepalives, 48 kHz Opus audio, or interactive desktop frames!
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
     let (audio_out_tx, mut audio_out_rx) = mpsc::channel::<NativeMessage>(4);
     let (clip_img_tx, mut clip_img_rx) = mpsc::channel::<NativeMessage>(1);
     let (frame_tx, mut frame_rx) = mpsc::channel::<NativeMessage>(4);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<NativeMessage>(2);
     let (disconnect_notice_tx, mut disconnect_notice_rx) =
         oneshot::channel::<Option<NativeMessage>>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let active_file_transfers: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let active_monitor_idx = Arc::new(AtomicU32::new(initial_mon.info.index));
     let active_monitor_info = Arc::new(Mutex::new(initial_mon.info.clone()));
@@ -3476,9 +3528,10 @@ async fn handle_client(
     let last_reconciled_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
 
-    // Task A: Outbound TLS writer (preemptive disconnect notice > control > audio > clipboard image > video)
+    // Task A: Outbound TLS writer (disconnect notice > control > audio > clipboard image > video > bulk)
     let writer_shutdown = shutdown_tx.clone();
     let writer_task = tokio::spawn(async move {
+        let mut bulk_closed = false;
         loop {
             let msg = tokio::select! {
                 biased;
@@ -3507,6 +3560,13 @@ async fn handle_client(
                 opt = frame_rx.recv() => match opt {
                     Some(m) => m,
                     None => break,
+                },
+                opt = bulk_rx.recv(), if !bulk_closed => match opt {
+                    Some(m) => m,
+                    None => {
+                        bulk_closed = true;
+                        continue;
+                    }
                 },
             };
             if let Err(err) = write_native_message(&mut writer, &msg).await {
@@ -3671,15 +3731,18 @@ async fn handle_client(
     let reader_reconcile_lock = reconcile_lock.clone();
     let reader_last_reconciled_gen = last_reconciled_gen.clone();
     let reader_frame_tx = frame_tx.clone();
+    let reader_bulk_tx = bulk_tx.clone();
     let reader_keyframe = keyframe_flag.clone();
     let reader_ctrl_tx = ctrl_tx.clone();
     let reader_shutdown_tx = shutdown_tx.clone();
-    let reader_shutdown_rx = shutdown_rx.clone();
+    let mut reader_shutdown_rx = shutdown_rx.clone();
     let reader_audio_guard = audio_listener_guard.clone();
     let reader_audio_notify = client_audio_notify.clone();
+    let reader_transfers = active_file_transfers.clone();
     let client_uia_sem = Arc::new(Semaphore::new(1));
     let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_update_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_file_list_sem = Arc::new(Semaphore::new(2));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
             let next_msg = match tokio::time::timeout(
@@ -3893,8 +3956,9 @@ async fn handle_client(
                             .await;
                         continue;
                     }
-                    let dir = reader_shared.current_transfers_dir();
+                    let save_shared = reader_shared.clone();
                     let ack = tokio::task::spawn_blocking(move || {
+                        let dir = save_shared.current_transfers_dir();
                         save_incoming_file(&dir, &filename, &data)
                     })
                     .await
@@ -3939,6 +4003,42 @@ async fn handle_client(
                         &client_update_fast_err_sem,
                         &reader_shutdown_rx,
                     );
+                }
+                Ok(Some(NativeMessage::FileListRequest(req))) => {
+                    dispatch_client_file_list_request(
+                        req,
+                        client_file_transfer_v2_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &client_file_list_sem,
+                        &reader_shutdown_rx,
+                    );
+                }
+                Ok(Some(NativeMessage::FileTransferBegin(req))) => {
+                    dispatch_client_file_transfer_begin(
+                        req,
+                        client_file_transfer_v2_capable,
+                        &reader_shared,
+                        &reader_transfers,
+                        &reader_ctrl_tx,
+                        &reader_bulk_tx,
+                        &reader_shutdown_rx,
+                    );
+                }
+                Ok(Some(NativeMessage::FileChunkUpload(chunk))) => {
+                    if client_file_transfer_v2_capable {
+                        dispatch_client_file_chunk_upload(
+                            chunk,
+                            &reader_transfers,
+                            &mut reader_shutdown_rx,
+                        )
+                        .await;
+                    }
+                }
+                Ok(Some(NativeMessage::FileTransferCancel(cancel))) => {
+                    if client_file_transfer_v2_capable {
+                        dispatch_client_file_transfer_cancel(cancel, &reader_transfers);
+                    }
                 }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
@@ -3990,6 +4090,21 @@ async fn handle_client(
     drop(audio_out_tx);
     drop(clip_img_tx);
     drop(frame_tx);
+    drop(bulk_tx);
+    // Cancel & drain all in-flight chunked file transfers so RAII `HostPartFileGuard` always
+    // deletes partial `.vxd-part-*.tmp` files cleanly on disconnect or host kick!
+    let remaining_transfers: Vec<tokio::task::JoinHandle<()>> = {
+        let mut map = active_file_transfers.lock().unwrap();
+        map.drain()
+            .map(|(_, slot)| {
+                slot.cancel();
+                slot.into_task()
+            })
+            .collect()
+    };
+    for t in remaining_transfers {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
     shared.input.release_all();
     if let Some(t) = topology_reconcile_task {
         t.abort();
@@ -4053,6 +4168,25 @@ fn save_incoming_file(dir: &Path, raw_filename: &str, data: &[u8]) -> FileTransf
             };
         }
     };
+    let _imp_guard = match ActiveUserImpersonationGuard::enter_for_transfers_dir(dir) {
+        Ok(g) => g,
+        Err(err) => {
+            return FileTransferAckPayload {
+                filename: clean,
+                ok: false,
+                saved_path: None,
+                error: Some(err),
+            };
+        }
+    };
+    if let Err(err) = validate_dir_chain_no_disallowed_reparse(dir) {
+        return FileTransferAckPayload {
+            filename: clean,
+            ok: false,
+            saved_path: None,
+            error: Some(err),
+        };
+    }
     if let Err(err) = fs::create_dir_all(dir) {
         return FileTransferAckPayload {
             filename: clean,
@@ -4061,21 +4195,37 @@ fn save_incoming_file(dir: &Path, raw_filename: &str, data: &[u8]) -> FileTransf
             error: Some(format!("Failed creating transfers dir: {err}")),
         };
     }
-    let target = dir.join(&clean);
+    if let Err(err) = validate_dir_chain_no_disallowed_reparse(dir) {
+        return FileTransferAckPayload {
+            filename: clean,
+            ok: false,
+            saved_path: None,
+            error: Some(err),
+        };
+    }
+    let canon_dir = match fs::canonicalize(dir) {
+        Ok(c) => c,
+        Err(err) => {
+            return FileTransferAckPayload {
+                filename: clean,
+                ok: false,
+                saved_path: None,
+                error: Some(format!("Failed resolving transfers dir: {err}")),
+            };
+        }
+    };
+    let target = canon_dir.join(&clean);
     if let Ok(meta) = fs::symlink_metadata(&target)
-        && (meta.file_type().is_symlink() || meta.is_dir())
+        && (is_disallowed_reparse_path(&target).unwrap_or(true) || meta.is_dir())
     {
         return FileTransferAckPayload {
             filename: clean,
             ok: false,
             saved_path: None,
-            error: Some("Refusing to overwrite symlink or directory in transfers folder.".into()),
+            error: Some("Refusing to overwrite symlink, junction, or directory in transfers folder.".into()),
         };
     }
-    if let (Ok(canon_dir), Some(parent)) = (fs::canonicalize(dir), target.parent())
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-        && canon_parent != canon_dir
-    {
+    if target.parent() != Some(canon_dir.as_path()) {
         return FileTransferAckPayload {
             filename: clean,
             ok: false,
@@ -4083,13 +4233,18 @@ fn save_incoming_file(dir: &Path, raw_filename: &str, data: &[u8]) -> FileTransf
             error: Some("Resolved transfer target outside configured transfers directory.".into()),
         };
     }
+    let display_target = dir.join(&clean);
     match atomic_write_file(&target, data) {
         Ok(()) => {
-            tracing::info!("Saved incoming file ({} bytes) -> {}", data.len(), target.display());
+            tracing::info!(
+                "Saved incoming file ({} bytes) -> {}",
+                data.len(),
+                display_target.display()
+            );
             FileTransferAckPayload {
                 filename: clean,
                 ok: true,
-                saved_path: Some(target.to_string_lossy().to_string()),
+                saved_path: Some(display_target.to_string_lossy().to_string()),
                 error: None,
             }
         }
@@ -4099,6 +4254,1107 @@ fn save_incoming_file(dir: &Path, raw_filename: &str, data: &[u8]) -> FileTransf
             saved_path: None,
             error: Some(format!("Write failed: {err}")),
         },
+    }
+}
+
+const HOST_PART_FILE_PREFIX: &str = ".vxd-part-";
+const HOST_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Atomically replaces `target` with `part_path` (single Win32 `MoveFileExW` syscall on Windows so
+/// an existing destination file never briefly disappears between remove and rename).
+fn replace_file_atomically(part_path: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+
+        let src_wide: Vec<u16> = part_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| std::io::Error::other(format!("MoveFileExW failed: {e}")))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(part_path, target)
+    }
+}
+
+/// RAII cleanup guard ensuring partial `.vxd-part-*.tmp` staging files on the host are ALWAYS
+/// deleted off the async worker thread on cancel, error, timeout, or abrupt client disconnect
+/// unless explicitly committed.
+struct HostPartFileGuard {
+    path: Option<PathBuf>,
+    transfers_dir: PathBuf,
+}
+
+impl HostPartFileGuard {
+    fn new(path: PathBuf, transfers_dir: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            transfers_dir,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for HostPartFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let dir = self.transfers_dir.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _imp = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir);
+                    let _ = fs::remove_file(p);
+                });
+            } else {
+                let _imp = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir);
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// Ensures `transfer_id` is removed from `active_transfers` whenever a host upload/download task
+/// completes, errors, cancels, or is aborted.
+struct ActiveTransferSlotGuard {
+    transfers: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+    transfer_id: u64,
+}
+
+impl Drop for ActiveTransferSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.transfers.lock() {
+            map.remove(&self.transfer_id);
+        }
+    }
+}
+
+enum ActiveHostTransfer {
+    Upload {
+        chunk_tx: mpsc::Sender<FileChunkPayload>,
+        cancel_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    },
+    Download {
+        cancel_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    },
+}
+
+impl ActiveHostTransfer {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Upload { task, .. } | Self::Download { task, .. } => task.is_finished(),
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::Upload { cancel_tx, .. } | Self::Download { cancel_tx, .. } => {
+                let _ = cancel_tx.send(true);
+            }
+        }
+    }
+
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        match self {
+            Self::Upload { task, .. } | Self::Download { task, .. } => task,
+        }
+    }
+}
+
+async fn send_ctrl_or_shutdown(
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    msg: NativeMessage,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => false,
+        res = ctrl_tx.send(msg) => res.is_ok(),
+    }
+}
+
+fn spawn_transfer_event_reply(
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    ev: FileTransferEventPayload,
+) {
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::FileTransferEvent(ev)).await;
+    });
+}
+
+/// Lists regular non-symlink files directly inside `dir` (non-recursive, capped at
+/// [`MAX_REMOTE_FILE_LIST_ENTRIES`], sorted newest-first, skipping hidden `.vxd-part-*` temp files).
+/// Rejects symlinks and NTFS junctions anywhere along `dir` while permitting OneDrive Cloud Files.
+fn list_host_transfer_files(dir: &Path) -> Result<Vec<RemoteFileEntry>, String> {
+    let _imp_guard = ActiveUserImpersonationGuard::enter_for_transfers_dir(dir)?;
+    validate_dir_chain_no_disallowed_reparse(dir)?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let canon_dir =
+        fs::canonicalize(dir).map_err(|e| format!("Failed resolving transfers directory: {e}"))?;
+    let entries = fs::read_dir(&canon_dir)
+        .map_err(|e| format!("Failed reading transfers directory: {e}"))?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_disallowed_reparse_path(&path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let raw_name = entry.file_name().to_string_lossy().to_string();
+        if raw_name.starts_with(HOST_PART_FILE_PREFIX) {
+            continue;
+        }
+        let Ok(clean_name) = sanitize_native_filename(&raw_name) else {
+            continue;
+        };
+        if clean_name != raw_name || meta.len() > MAX_CHUNKED_FILE_BYTES {
+            continue;
+        }
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        out.push(RemoteFileEntry {
+            name: clean_name,
+            size: meta.len(),
+            modified_ms,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.truncate(MAX_REMOTE_FILE_LIST_ENTRIES);
+    Ok(out)
+}
+
+/// Opens a regular non-symlink file strictly inside `dir` for Host -> Client download, enforcing:
+/// 1. Active console user impersonation when running as `SYSTEM`.
+/// 2. Zero symlinks or NTFS junctions anywhere along `dir` (permitting OneDrive Cloud Files).
+/// 3. Handle-level validation (`FileAttributeTagInfo` + `GetFinalPathNameByHandleW`) AFTER opening
+///    so no symlink-swap TOCTOU window exists between inspection and open.
+fn open_host_transfer_file_for_download(
+    dir: &Path,
+    clean_name: &str,
+) -> Result<(fs::File, u64, PathBuf), String> {
+    if clean_name.starts_with(HOST_PART_FILE_PREFIX) {
+        return Err("Cannot download an in-progress temporary transfer file.".into());
+    }
+    let _imp_guard = ActiveUserImpersonationGuard::enter_for_transfers_dir(dir)?;
+    validate_dir_chain_no_disallowed_reparse(dir)?;
+    let canon_dir = fs::canonicalize(dir)
+        .map_err(|_| "Transfers directory does not exist on the remote host.".to_string())?;
+    let candidate = canon_dir.join(clean_name);
+    if is_disallowed_reparse_path(&candidate)
+        .map_err(|_| format!("File '{clean_name}' was not found in the host transfers folder."))?
+    {
+        return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
+    }
+    let file = fs::File::open(&candidate)
+        .map_err(|e| format!("Failed opening file for download: {e}"))?;
+    let _final_path = validate_opened_regular_file_in_dir(&file, &canon_dir)?;
+    let file_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed reading file metadata: {e}"))?;
+    let len = file_meta.len();
+    if len > MAX_CHUNKED_FILE_BYTES {
+        return Err(format!(
+            "File exceeds maximum chunked transfer size of {} MiB.",
+            MAX_CHUNKED_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((file, len, dir.join(clean_name)))
+}
+
+fn prepare_host_upload_staging(
+    dir: &Path,
+    clean_name: &str,
+    transfer_id: u64,
+) -> Result<(fs::File, PathBuf, PathBuf, PathBuf, PathBuf), String> {
+    if clean_name.starts_with(HOST_PART_FILE_PREFIX) {
+        return Err("Reserved temporary filename prefix is not permitted.".into());
+    }
+    let _imp_guard = ActiveUserImpersonationGuard::enter_for_transfers_dir(dir)?;
+    validate_dir_chain_no_disallowed_reparse(dir)?;
+    fs::create_dir_all(dir).map_err(|e| format!("Failed creating transfers dir: {e}"))?;
+    validate_dir_chain_no_disallowed_reparse(dir)?;
+    let canon_dir =
+        fs::canonicalize(dir).map_err(|e| format!("Failed resolving transfers dir: {e}"))?;
+    let target = canon_dir.join(clean_name);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && (is_disallowed_reparse_path(&target).unwrap_or(true) || meta.is_dir())
+    {
+        return Err("Refusing to overwrite symlink, junction, or directory.".into());
+    }
+    if target.parent() != Some(canon_dir.as_path()) {
+        return Err("Resolved upload target escapes configured transfers directory.".into());
+    }
+
+    let mut rand_bytes = [0u8; 6];
+    rand::rng().fill_bytes(&mut rand_bytes);
+    let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let part_path = canon_dir.join(format!(
+        "{HOST_PART_FILE_PREFIX}{}-{transfer_id}-{rand_hex}.tmp",
+        std::process::id()
+    ));
+    let std_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .map_err(|e| format!("Failed creating temporary upload staging file: {e}"))?;
+    let display_target = dir.join(clean_name);
+    Ok((std_file, part_path, target, canon_dir, display_target))
+}
+
+fn dispatch_client_file_list_request(
+    req: FileListRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    list_sem: &Arc<Semaphore>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if !client_capable {
+        return;
+    }
+    if !shared.allow_files.load(Ordering::Acquire) {
+        let tx = ctrl_tx.clone();
+        let mut sh = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = send_ctrl_or_shutdown(
+                &tx,
+                &mut sh,
+                NativeMessage::FileListResponse(FileListResponsePayload {
+                    request_id: req.request_id,
+                    ok: false,
+                    files: Vec::new(),
+                    transfers_dir: None,
+                    error: Some("File transfers are disabled by the host.".into()),
+                }),
+            )
+            .await;
+        });
+        return;
+    }
+    let Ok(permit) = list_sem.clone().try_acquire_owned() else {
+        let tx = ctrl_tx.clone();
+        let mut sh = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = send_ctrl_or_shutdown(
+                &tx,
+                &mut sh,
+                NativeMessage::FileListResponse(FileListResponsePayload {
+                    request_id: req.request_id,
+                    ok: false,
+                    files: Vec::new(),
+                    transfers_dir: None,
+                    error: Some("Another remote file list request is already in progress.".into()),
+                }),
+            )
+            .await;
+        });
+        return;
+    };
+    let shared_ref = shared.clone();
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let dir_shared = shared_ref.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            let dir = dir_shared.current_transfers_dir();
+            let dir_display = dir.to_string_lossy().to_string();
+            list_host_transfer_files(&dir).map(|files| (files, dir_display))
+        })
+        .await
+        .map_err(|e| format!("File list worker failed: {e}"))
+        .and_then(|r| r);
+        let resp = if !shared_ref.allow_files.load(Ordering::Acquire) {
+            FileListResponsePayload {
+                request_id: req.request_id,
+                ok: false,
+                files: Vec::new(),
+                transfers_dir: None,
+                error: Some("File transfers are disabled by the host.".into()),
+            }
+        } else {
+            match listed {
+                Ok((files, dir_display)) => FileListResponsePayload {
+                    request_id: req.request_id,
+                    ok: true,
+                    files,
+                    transfers_dir: Some(dir_display),
+                    error: None,
+                },
+                Err(err) => FileListResponsePayload {
+                    request_id: req.request_id,
+                    ok: false,
+                    files: Vec::new(),
+                    transfers_dir: None,
+                    error: Some(err),
+                },
+            }
+        };
+        let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::FileListResponse(resp)).await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_file_transfer_begin(
+    raw_req: FileTransferBeginPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    bulk_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if !client_capable {
+        return;
+    }
+    let raw_id = raw_req.transfer_id;
+    let raw_dir = raw_req.direction;
+    let raw_name = raw_req.filename.clone();
+    let req = match raw_req.validated() {
+        Ok(v) => v,
+        Err(err) => {
+            spawn_transfer_event_reply(
+                ctrl_tx,
+                shutdown_rx,
+                FileTransferEventPayload {
+                    transfer_id: raw_id,
+                    direction: raw_dir,
+                    phase: FileTransferPhase::Failed,
+                    filename: raw_name,
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some(err),
+                },
+            );
+            return;
+        }
+    };
+    if !shared.allow_files.load(Ordering::Acquire) {
+        spawn_transfer_event_reply(
+            ctrl_tx,
+            shutdown_rx,
+            FileTransferEventPayload {
+                transfer_id: req.transfer_id,
+                direction: req.direction,
+                phase: FileTransferPhase::Failed,
+                filename: req.filename,
+                bytes_transferred: 0,
+                total_bytes: req.total_bytes,
+                sha256: None,
+                saved_path: None,
+                error: Some("File transfers are disabled by the host.".into()),
+            },
+        );
+        return;
+    }
+
+    {
+        let mut map = active_transfers.lock().unwrap();
+        map.retain(|_, slot| !slot.is_finished());
+        if map.contains_key(&req.transfer_id) {
+            spawn_transfer_event_reply(
+                ctrl_tx,
+                shutdown_rx,
+                FileTransferEventPayload {
+                    transfer_id: req.transfer_id,
+                    direction: req.direction,
+                    phase: FileTransferPhase::Failed,
+                    filename: req.filename,
+                    bytes_transferred: 0,
+                    total_bytes: req.total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("Transfer ID is already active.".into()),
+                },
+            );
+            return;
+        }
+        if map.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
+            spawn_transfer_event_reply(
+                ctrl_tx,
+                shutdown_rx,
+                FileTransferEventPayload {
+                    transfer_id: req.transfer_id,
+                    direction: req.direction,
+                    phase: FileTransferPhase::Failed,
+                    filename: req.filename,
+                    bytes_transferred: 0,
+                    total_bytes: req.total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some(format!(
+                        "Maximum of {MAX_CONCURRENT_FILE_TRANSFERS} concurrent file transfers reached."
+                    )),
+                },
+            );
+            return;
+        }
+    }
+
+    match req.direction {
+        FileTransferDirection::Upload => {
+            start_host_chunked_upload(req, shared, active_transfers, ctrl_tx, shutdown_rx);
+        }
+        FileTransferDirection::Download => {
+            start_host_chunked_download(
+                req,
+                shared,
+                active_transfers,
+                ctrl_tx,
+                bulk_tx,
+                shutdown_rx,
+            );
+        }
+    }
+}
+
+fn start_host_chunked_upload(
+    req: FileTransferBeginPayload,
+    shared: &Arc<SharedHostState>,
+    active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    // Deeper bounded buffer (8 x 256 KiB = 2 MiB) so brief NTFS flushes / Defender scans never
+    // backpressure inbound mouse/keyboard/keepalive frames on `reader_task`.
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<FileChunkPayload>(8);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
+    let transfer_id = req.transfer_id;
+    let filename = req.filename.clone();
+    let total_bytes = req.total_bytes;
+    let expected_sha = req.sha256.clone();
+    let shared_ref = shared.clone();
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    let transfers_ref = active_transfers.clone();
+
+    let task = tokio::spawn(async move {
+        if ready_rx.await.is_err() {
+            return;
+        }
+        let _slot_guard = ActiveTransferSlotGuard {
+            transfers: transfers_ref,
+            transfer_id,
+        };
+
+        // Resolve transfers dir & open staged `.vxd-part-*.tmp` file inside `spawn_blocking` so
+        // `reader_task` never blocks on Win32 `WTSQueryUserToken`/`SHGetKnownFolderPath`/NTFS I/O!
+        let prep_shared = shared_ref.clone();
+        let prep_name = filename.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            let dir = prep_shared.current_transfers_dir();
+            prepare_host_upload_staging(&dir, &prep_name, transfer_id)
+                .map(|(f, p, t, c, d)| (f, p, t, c, d, dir))
+        })
+        .await
+        .map_err(|e| format!("Upload staging worker failed: {e}"))
+        .and_then(|r| r);
+
+        let (std_file, part_path, target_path, canon_dir, display_target, raw_dir) = match staged {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                        transfer_id,
+                        direction: FileTransferDirection::Upload,
+                        phase: FileTransferPhase::Failed,
+                        filename,
+                        bytes_transferred: 0,
+                        total_bytes,
+                        sha256: None,
+                        saved_path: None,
+                        error: Some(err),
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let mut part_guard = HostPartFileGuard::new(part_path.clone(), raw_dir.clone());
+        let mut file = tokio::fs::File::from_std(std_file);
+
+        // Emit Accepted only after active_transfers slot & part file exist so chunk #0 can never race.
+        if !send_ctrl_or_shutdown(
+            &tx,
+            &mut sh,
+            NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                transfer_id,
+                direction: FileTransferDirection::Upload,
+                phase: FileTransferPhase::Accepted,
+                filename: filename.clone(),
+                bytes_transferred: 0,
+                total_bytes,
+                sha256: None,
+                saved_path: None,
+                error: None,
+            }),
+        )
+        .await
+        {
+            drop(file);
+            return;
+        }
+
+        let mut hasher = IncrementalSha256::new();
+        let mut bytes_written: u64 = 0;
+        let mut expected_seq: u32 = 0;
+        let mut last_progress = Instant::now();
+
+        let outcome: Result<String, (FileTransferPhase, String)> = loop {
+            if *sh.borrow() {
+                break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
+            }
+            if *cancel_rx.borrow() {
+                break Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
+            }
+            if !shared_ref.allow_files.load(Ordering::Acquire) {
+                break Err((
+                    FileTransferPhase::Failed,
+                    "File transfers were disabled by the host.".into(),
+                ));
+            }
+
+            let next_chunk = tokio::select! {
+                biased;
+                _ = sh.changed() => {
+                    break Err((FileTransferPhase::Cancelled, "Session closed.".into()));
+                }
+                _ = cancel_rx.changed() => {
+                    break Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
+                }
+                res = tokio::time::timeout(HOST_CHUNK_IDLE_TIMEOUT, chunk_rx.recv()) => {
+                    match res {
+                        Ok(Some(c)) => c,
+                        Ok(None) => break Err((FileTransferPhase::Cancelled, "Upload channel closed.".into())),
+                        Err(_) => break Err((FileTransferPhase::Failed, "Timed out waiting for upload chunk.".into())),
+                    }
+                }
+            };
+
+            if !shared_ref.allow_files.load(Ordering::Acquire) {
+                break Err((
+                    FileTransferPhase::Failed,
+                    "File transfers were disabled by the host.".into(),
+                ));
+            }
+            if next_chunk.data.len() > MAX_FILE_CHUNK_BYTES {
+                break Err((FileTransferPhase::Failed, "Chunk exceeds maximum size.".into()));
+            }
+            if next_chunk.data.is_empty() && !next_chunk.eof {
+                break Err((
+                    FileTransferPhase::Failed,
+                    "Empty non-EOF upload chunk is not allowed.".into(),
+                ));
+            }
+            if next_chunk.seq != expected_seq || next_chunk.offset != bytes_written {
+                break Err((
+                    FileTransferPhase::Failed,
+                    format!(
+                        "Chunk order mismatch (expected seq {expected_seq} @ {bytes_written}, got {} @ {}).",
+                        next_chunk.seq, next_chunk.offset
+                    ),
+                ));
+            }
+            let Some(next_total) = bytes_written.checked_add(next_chunk.data.len() as u64) else {
+                break Err((FileTransferPhase::Failed, "Upload byte count overflow.".into()));
+            };
+            if next_total > total_bytes {
+                break Err((
+                    FileTransferPhase::Failed,
+                    "Upload exceeded declared file size.".into(),
+                ));
+            }
+            if !next_chunk.data.is_empty() {
+                if let Err(e) = file.write_all(&next_chunk.data).await {
+                    break Err((FileTransferPhase::Failed, format!("Disk write failed: {e}")));
+                }
+                hasher.update(&next_chunk.data);
+            }
+            bytes_written = next_total;
+            expected_seq = expected_seq.wrapping_add(1);
+
+            if next_chunk.eof {
+                if bytes_written != total_bytes {
+                    break Err((
+                        FileTransferPhase::Failed,
+                        format!("Incomplete upload ({bytes_written}/{total_bytes} bytes)."),
+                    ));
+                }
+                if let Err(e) = file.flush().await {
+                    break Err((FileTransferPhase::Failed, format!("Disk flush failed: {e}")));
+                }
+                break Ok(hasher.finalize_hex());
+            }
+
+            if last_progress.elapsed() >= Duration::from_millis(250) {
+                last_progress = Instant::now();
+                let _ = tx.try_send(NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Upload,
+                    phase: FileTransferPhase::Progress,
+                    filename: filename.clone(),
+                    bytes_transferred: bytes_written,
+                    total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: None,
+                }));
+            }
+        };
+
+        // Close file handle explicitly before Windows rename or delete!
+        drop(file);
+
+        match outcome {
+            Ok(actual_sha) => {
+                if !shared_ref.allow_files.load(Ordering::Acquire) {
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                            transfer_id,
+                            direction: FileTransferDirection::Upload,
+                            phase: FileTransferPhase::Failed,
+                            filename,
+                            bytes_transferred: bytes_written,
+                            total_bytes,
+                            sha256: None,
+                            saved_path: None,
+                            error: Some("File transfers were disabled by the host.".into()),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                if let Some(ref expected) = expected_sha
+                    && !constant_time_hex_eq(expected, &actual_sha)
+                {
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                            transfer_id,
+                            direction: FileTransferDirection::Upload,
+                            phase: FileTransferPhase::Failed,
+                            filename,
+                            bytes_transferred: bytes_written,
+                            total_bytes,
+                            sha256: None,
+                            saved_path: None,
+                            error: Some("SHA-256 integrity mismatch on uploaded file.".into()),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                let p_move = part_path.clone();
+                let t_move = target_path.clone();
+                let d_check = canon_dir.clone();
+                let raw_dir_commit = raw_dir.clone();
+                let commit_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let _imp_guard =
+                        ActiveUserImpersonationGuard::enter_for_transfers_dir(&raw_dir_commit)?;
+                    validate_dir_chain_no_disallowed_reparse(&raw_dir_commit)?;
+                    if let Ok(meta) = fs::symlink_metadata(&t_move)
+                        && (is_disallowed_reparse_path(&t_move).unwrap_or(true) || meta.is_dir())
+                    {
+                        return Err(
+                            "Refusing to overwrite symlink, junction, or directory.".into()
+                        );
+                    }
+                    if t_move.parent() != Some(d_check.as_path()) {
+                        return Err("Target escapes transfers directory.".into());
+                    }
+                    replace_file_atomically(&p_move, &t_move)
+                        .map_err(|e| format!("Failed finalizing uploaded file: {e}"))
+                })
+                .await
+                .map_err(|e| format!("Finalize worker failed: {e}"))
+                .and_then(|r| r);
+
+                match commit_res {
+                    Ok(()) => {
+                        part_guard.disarm();
+                        let saved_str = display_target.to_string_lossy().to_string();
+                        tracing::info!(
+                            "Saved chunked incoming file ({bytes_written} bytes, sha256={}) -> {saved_str}",
+                            &actual_sha[..12]
+                        );
+                        let _ = send_ctrl_or_shutdown(
+                            &tx,
+                            &mut sh,
+                            NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Completed,
+                                filename,
+                                bytes_transferred: bytes_written,
+                                total_bytes,
+                                sha256: Some(actual_sha),
+                                saved_path: Some(saved_str),
+                                error: None,
+                            }),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = send_ctrl_or_shutdown(
+                            &tx,
+                            &mut sh,
+                            NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Failed,
+                                filename,
+                                bytes_transferred: bytes_written,
+                                total_bytes,
+                                sha256: None,
+                                saved_path: None,
+                                error: Some(err),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err((phase, err)) => {
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                        transfer_id,
+                        direction: FileTransferDirection::Upload,
+                        phase,
+                        filename,
+                        bytes_transferred: bytes_written,
+                        total_bytes,
+                        sha256: None,
+                        saved_path: None,
+                        error: Some(err),
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+
+    active_transfers.lock().unwrap().insert(
+        transfer_id,
+        ActiveHostTransfer::Upload {
+            chunk_tx,
+            cancel_tx,
+            task,
+        },
+    );
+    let _ = ready_tx.send(());
+}
+
+fn start_host_chunked_download(
+    req: FileTransferBeginPayload,
+    shared: &Arc<SharedHostState>,
+    active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    bulk_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
+    let transfer_id = req.transfer_id;
+    let filename = req.filename.clone();
+    let shared_ref = shared.clone();
+    let c_tx = ctrl_tx.clone();
+    let b_tx = bulk_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    let transfers_ref = active_transfers.clone();
+
+    let task = tokio::spawn(async move {
+        if ready_rx.await.is_err() {
+            return;
+        }
+        let _slot_guard = ActiveTransferSlotGuard {
+            transfers: transfers_ref,
+            transfer_id,
+        };
+
+        // Open and handle-validate source file inside `spawn_blocking` so `reader_task` never
+        // blocks on Win32 user-token/folder queries or OneDrive/NTFS disk open!
+        let open_shared = shared_ref.clone();
+        let open_name = filename.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let dir = open_shared.current_transfers_dir();
+            open_host_transfer_file_for_download(&dir, &open_name)
+        })
+        .await
+        .map_err(|e| format!("Download open worker failed: {e}"))
+        .and_then(|r| r);
+
+        let (std_file, total_bytes, source_path) = match opened {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = send_ctrl_or_shutdown(
+                    &c_tx,
+                    &mut sh,
+                    NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                        transfer_id,
+                        direction: FileTransferDirection::Download,
+                        phase: FileTransferPhase::Failed,
+                        filename,
+                        bytes_transferred: 0,
+                        total_bytes: 0,
+                        sha256: None,
+                        saved_path: None,
+                        error: Some(err),
+                    }),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let mut file = tokio::fs::File::from_std(std_file);
+
+        if !send_ctrl_or_shutdown(
+            &c_tx,
+            &mut sh,
+            NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                transfer_id,
+                direction: FileTransferDirection::Download,
+                phase: FileTransferPhase::Accepted,
+                filename: filename.clone(),
+                bytes_transferred: 0,
+                total_bytes,
+                sha256: None,
+                saved_path: Some(source_path.to_string_lossy().to_string()),
+                error: None,
+            }),
+        )
+        .await
+        {
+            return;
+        }
+
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut hasher = IncrementalSha256::new();
+        let mut offset: u64 = 0;
+        let mut seq: u32 = 0;
+
+        let stream_err: Option<(FileTransferPhase, String)> = if total_bytes == 0 {
+            let chunk = FileChunkPayload {
+                transfer_id,
+                seq: 0,
+                offset: 0,
+                eof: true,
+                data: Vec::new(),
+            };
+            tokio::select! {
+                biased;
+                _ = sh.changed() => Some((FileTransferPhase::Cancelled, "Session closed.".into())),
+                _ = cancel_rx.changed() => Some((FileTransferPhase::Cancelled, "Transfer cancelled.".into())),
+                res = b_tx.send(NativeMessage::FileChunkData(chunk)) => {
+                    if res.is_err() {
+                        Some((FileTransferPhase::Cancelled, "Outbound connection closed.".into()))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            loop {
+                if *sh.borrow() {
+                    break Some((FileTransferPhase::Cancelled, "Session closed.".into()));
+                }
+                if *cancel_rx.borrow() {
+                    break Some((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
+                }
+                if !shared_ref.allow_files.load(Ordering::Acquire) {
+                    break Some((
+                        FileTransferPhase::Failed,
+                        "File transfers were disabled by the host.".into(),
+                    ));
+                }
+                let remaining = (total_bytes - offset).min(FILE_CHUNK_SIZE as u64) as usize;
+                let n = match file.read(&mut buf[..remaining]).await {
+                    Ok(0) => {
+                        break Some((
+                            FileTransferPhase::Failed,
+                            "Source file shrank while streaming.".into(),
+                        ));
+                    }
+                    Ok(n) => n,
+                    Err(e) => {
+                        break Some((
+                            FileTransferPhase::Failed,
+                            format!("Failed reading source file: {e}"),
+                        ));
+                    }
+                };
+                let next_offset = offset + n as u64;
+                let eof = next_offset >= total_bytes;
+                hasher.update(&buf[..n]);
+                let chunk = FileChunkPayload {
+                    transfer_id,
+                    seq,
+                    offset,
+                    eof,
+                    data: buf[..n].to_vec(),
+                };
+                let send_outcome = tokio::select! {
+                    biased;
+                    _ = sh.changed() => Err((FileTransferPhase::Cancelled, "Session closed.".into())),
+                    _ = cancel_rx.changed() => Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into())),
+                    res = b_tx.send(NativeMessage::FileChunkData(chunk)) => {
+                        if res.is_ok() {
+                            Ok(())
+                        } else {
+                            Err((FileTransferPhase::Cancelled, "Outbound connection closed.".into()))
+                        }
+                    }
+                };
+                if let Err(e) = send_outcome {
+                    break Some(e);
+                }
+                offset = next_offset;
+                seq = seq.wrapping_add(1);
+                if eof {
+                    break None;
+                }
+            }
+        };
+
+        drop(file);
+
+        if let Some((phase, err)) = stream_err {
+            // Errors/cancels go on high-priority ctrl_tx so client aborts immediately!
+            let _ = send_ctrl_or_shutdown(
+                &c_tx,
+                &mut sh,
+                NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Download,
+                    phase,
+                    filename,
+                    bytes_transferred: offset,
+                    total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some(err),
+                }),
+            )
+            .await;
+            return;
+        }
+
+        // CRITICAL FIFO ORDERING: Queue `Completed` onto `bulk_tx` right behind the `eof`
+        // `FileChunkData` frame so `Completed` can NEVER overtake the final data chunk on the wire!
+        let sha256_hex = hasher.finalize_hex();
+        tracing::info!(
+            "Streamed remote transfer file ({total_bytes} bytes, sha256={}) <- {}",
+            &sha256_hex[..12],
+            source_path.display()
+        );
+        let completed_msg = NativeMessage::FileTransferEvent(FileTransferEventPayload {
+            transfer_id,
+            direction: FileTransferDirection::Download,
+            phase: FileTransferPhase::Completed,
+            filename,
+            bytes_transferred: total_bytes,
+            total_bytes,
+            sha256: Some(sha256_hex),
+            saved_path: Some(source_path.to_string_lossy().to_string()),
+            error: None,
+        });
+        tokio::select! {
+            biased;
+            _ = sh.changed() => {}
+            _ = cancel_rx.changed() => {}
+            _ = b_tx.send(completed_msg) => {}
+        }
+    });
+
+    active_transfers.lock().unwrap().insert(
+        transfer_id,
+        ActiveHostTransfer::Download { cancel_tx, task },
+    );
+    let _ = ready_tx.send(());
+}
+
+async fn dispatch_client_file_chunk_upload(
+    chunk: FileChunkPayload,
+    active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let maybe_tx = {
+        let map = active_transfers.lock().unwrap();
+        match map.get(&chunk.transfer_id) {
+            Some(ActiveHostTransfer::Upload { chunk_tx, .. }) => Some(chunk_tx.clone()),
+            _ => None,
+        }
+    };
+    if let Some(tx) = maybe_tx {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {}
+            _ = tx.send(chunk) => {}
+        }
+    }
+}
+
+fn dispatch_client_file_transfer_cancel(
+    cancel: FileTransferCancelPayload,
+    active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
+) {
+    let clean = cancel.sanitized();
+    if let Some(slot) = active_transfers.lock().unwrap().get(&clean.transfer_id) {
+        slot.cancel();
     }
 }
 
@@ -6229,5 +7485,592 @@ mod tests {
 
         drop(held);
         assert!(!shared.remote_update_in_progress.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn chunked_file_transfer_v2_upload_download_cancel_and_policy_work_end_to_end() {
+        use super::{
+            ActiveHostTransfer, HOST_PART_FILE_PREFIX, SharedHostState,
+            dispatch_client_file_chunk_upload, dispatch_client_file_list_request,
+            dispatch_client_file_transfer_begin, dispatch_client_file_transfer_cancel,
+            list_host_transfer_files, negotiate_client_file_transfer_v2,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload,
+            FileTransferBeginPayload, FileTransferCancelPayload, FileTransferDirection,
+            FileTransferPhase, IncrementalSha256, MAX_CONCURRENT_FILE_TRANSFERS, NativeMessage,
+        };
+
+        // 1. Legacy v0.1.15 ClientAuth omits fileTransferV2Capable -> never emits v2 messages
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "VersyxDesk-0.1.15",
+            "preferredQuality": 82
+        }))
+        .unwrap();
+        assert!(!legacy_auth.file_transfer_v2_capable);
+        assert!(!negotiate_client_file_transfer_v2(&legacy_auth, true));
+
+        let modern_auth = ClientAuthPayload {
+            file_transfer_v2_capable: true,
+            ..legacy_auth
+        };
+        assert!(negotiate_client_file_transfer_v2(&modern_auth, true));
+        assert!(!negotiate_client_file_transfer_v2(&modern_auth, false));
+
+        // Set up isolated temporary transfers directory
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m8-p1-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.transfers_dir = tmp_dir.clone();
+        let shared = Arc::new(fixture);
+        let active_transfers: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let list_sem = Arc::new(Semaphore::new(2));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(32);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<NativeMessage>(4);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+
+        // Legacy client gets zero replies on FileListRequest
+        dispatch_client_file_list_request(
+            FileListRequestPayload { request_id: 1 },
+            false,
+            &shared,
+            &ctrl_tx,
+            &list_sem,
+            &sh_rx,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), ctrl_rx.recv())
+                .await
+                .is_err()
+        );
+
+        // 2. Multi-chunk upload (3 chunks = ~600 KiB) with SHA-256 verification
+        let payload: Vec<u8> = (0..(FILE_CHUNK_SIZE * 2 + 12_345))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let mut h = IncrementalSha256::new();
+        h.update(&payload);
+        let expected_sha = h.finalize_hex();
+
+        dispatch_client_file_transfer_begin(
+            FileTransferBeginPayload {
+                transfer_id: 10,
+                direction: FileTransferDirection::Upload,
+                filename: "multi-chunk.bin".into(),
+                total_bytes: payload.len() as u64,
+                sha256: Some(expected_sha.clone()),
+            },
+            true,
+            &shared,
+            &active_transfers,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::FileTransferEvent(ev)) => {
+                assert_eq!(ev.transfer_id, 10);
+                assert_eq!(ev.phase, FileTransferPhase::Accepted);
+            }
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+
+        let mut offset = 0usize;
+        let mut seq = 0u32;
+        while offset < payload.len() {
+            let end = (offset + FILE_CHUNK_SIZE).min(payload.len());
+            let eof = end == payload.len();
+            dispatch_client_file_chunk_upload(
+                FileChunkPayload {
+                    transfer_id: 10,
+                    seq,
+                    offset: offset as u64,
+                    eof,
+                    data: payload[offset..end].to_vec(),
+                },
+                &active_transfers,
+                &mut sh_rx,
+            )
+            .await;
+            offset = end;
+            seq += 1;
+        }
+
+        let completed = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                NativeMessage::FileTransferEvent(ev) if ev.phase == FileTransferPhase::Progress => {
+                    continue;
+                }
+                NativeMessage::FileTransferEvent(ev) => break ev,
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        };
+        assert_eq!(completed.phase, FileTransferPhase::Completed);
+        assert_eq!(completed.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(std::fs::read(tmp_dir.join("multi-chunk.bin")).unwrap(), payload);
+
+        // 3. List skips `.vxd-part-*` temp files and includes regular uploaded files
+        std::fs::write(tmp_dir.join(format!("{HOST_PART_FILE_PREFIX}stale.tmp")), b"temp").unwrap();
+        let listed = list_host_transfer_files(&tmp_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "multi-chunk.bin");
+        assert_eq!(listed[0].size, payload.len() as u64);
+
+        dispatch_client_file_list_request(
+            FileListRequestPayload { request_id: 42 },
+            true,
+            &shared,
+            &ctrl_tx,
+            &list_sem,
+            &sh_rx,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::FileListResponse(resp)) => {
+                assert_eq!(resp.request_id, 42);
+                assert!(resp.ok);
+                assert_eq!(resp.files.len(), 1);
+                assert_eq!(resp.files[0].name, "multi-chunk.bin");
+            }
+            other => panic!("expected FileListResponse, got {other:?}"),
+        }
+
+        // 4. Download streams chunks on bulk_tx followed in strict FIFO order by Completed on bulk_tx
+        dispatch_client_file_transfer_begin(
+            FileTransferBeginPayload {
+                transfer_id: 11,
+                direction: FileTransferDirection::Download,
+                filename: "multi-chunk.bin".into(),
+                total_bytes: 0,
+                sha256: None,
+            },
+            true,
+            &shared,
+            &active_transfers,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::FileTransferEvent(ev)) => {
+                assert_eq!(ev.transfer_id, 11);
+                assert_eq!(ev.phase, FileTransferPhase::Accepted);
+                assert_eq!(ev.total_bytes, payload.len() as u64);
+            }
+            other => panic!("expected Download Accepted, got {other:?}"),
+        }
+        let mut received = Vec::new();
+        let mut saw_eof = false;
+        let dl_done = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), bulk_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                NativeMessage::FileChunkData(ch) => {
+                    assert_eq!(ch.transfer_id, 11);
+                    assert_eq!(ch.offset, received.len() as u64);
+                    received.extend_from_slice(&ch.data);
+                    if ch.eof {
+                        saw_eof = true;
+                    }
+                }
+                NativeMessage::FileTransferEvent(ev) => break ev,
+                other => panic!("unexpected bulk msg: {other:?}"),
+            }
+        };
+        assert!(saw_eof);
+        assert_eq!(dl_done.phase, FileTransferPhase::Completed);
+        assert_eq!(dl_done.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(received, payload);
+
+        // 5. Mid-transfer cancellation deletes temporary `.vxd-part-*.tmp` file cleanly
+        let _ = std::fs::remove_file(tmp_dir.join(format!("{HOST_PART_FILE_PREFIX}stale.tmp")));
+        dispatch_client_file_transfer_begin(
+            FileTransferBeginPayload {
+                transfer_id: 12,
+                direction: FileTransferDirection::Upload,
+                filename: "cancelled.bin".into(),
+                total_bytes: 1024 * 1024,
+                sha256: None,
+            },
+            true,
+            &shared,
+            &active_transfers,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap();
+        dispatch_client_file_chunk_upload(
+            FileChunkPayload {
+                transfer_id: 12,
+                seq: 0,
+                offset: 0,
+                eof: false,
+                data: vec![0xAA; 4096],
+            },
+            &active_transfers,
+            &mut sh_rx,
+        )
+        .await;
+        dispatch_client_file_transfer_cancel(
+            FileTransferCancelPayload {
+                transfer_id: 12,
+                reason: Some("user cancelled".into()),
+            },
+            &active_transfers,
+        );
+        let cancel_ev = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                NativeMessage::FileTransferEvent(ev)
+                    if ev.transfer_id == 12 && ev.phase != FileTransferPhase::Progress =>
+                {
+                    break ev;
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(cancel_ev.phase, FileTransferPhase::Cancelled);
+        assert!(!tmp_dir.join("cancelled.bin").exists());
+        // Wait briefly for slot guard & HostPartFileGuard drop
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let stray_parts: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(HOST_PART_FILE_PREFIX))
+            .collect();
+        assert!(stray_parts.is_empty(), "stray part files left behind: {stray_parts:?}");
+
+        // 6. Concurrency cap rejects (MAX_CONCURRENT_FILE_TRANSFERS + 1)th active upload cleanly
+        for i in 0..MAX_CONCURRENT_FILE_TRANSFERS {
+            let tid = 20 + i as u64;
+            dispatch_client_file_transfer_begin(
+                FileTransferBeginPayload {
+                    transfer_id: tid,
+                    direction: FileTransferDirection::Upload,
+                    filename: format!("hold-{i}.bin"),
+                    total_bytes: 1024,
+                    sha256: None,
+                },
+                true,
+                &shared,
+                &active_transfers,
+                &ctrl_tx,
+                &bulk_tx,
+                &sh_rx,
+            );
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+                .await
+                .unwrap();
+        }
+        dispatch_client_file_transfer_begin(
+            FileTransferBeginPayload {
+                transfer_id: 99,
+                direction: FileTransferDirection::Upload,
+                filename: "overflow.bin".into(),
+                total_bytes: 1024,
+                sha256: None,
+            },
+            true,
+            &shared,
+            &active_transfers,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::FileTransferEvent(ev)) => {
+                assert_eq!(ev.transfer_id, 99);
+                assert_eq!(ev.phase, FileTransferPhase::Failed);
+                assert!(ev.error.as_deref().unwrap_or("").contains("concurrent"));
+            }
+            other => panic!("expected concurrency limit Failed, got {other:?}"),
+        }
+
+        // 7. Live allow_files=false revocation aborts active uploads & blocks new listings
+        shared.allow_files.store(false, Ordering::SeqCst);
+        for i in 0..MAX_CONCURRENT_FILE_TRANSFERS {
+            dispatch_client_file_chunk_upload(
+                FileChunkPayload {
+                    transfer_id: 20 + i as u64,
+                    seq: 0,
+                    offset: 0,
+                    eof: true,
+                    data: vec![1u8; 1024],
+                },
+                &active_transfers,
+                &mut sh_rx,
+            )
+            .await;
+        }
+        let mut saw_failed = 0usize;
+        while saw_failed < MAX_CONCURRENT_FILE_TRANSFERS {
+            if let Ok(Some(NativeMessage::FileTransferEvent(ev))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv()).await
+            {
+                if ev.transfer_id >= 20 && ev.phase == FileTransferPhase::Failed {
+                    assert!(ev.error.as_deref().unwrap_or("").contains("disabled"));
+                    saw_failed += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        assert_eq!(saw_failed, MAX_CONCURRENT_FILE_TRANSFERS);
+
+        dispatch_client_file_list_request(
+            FileListRequestPayload { request_id: 77 },
+            true,
+            &shared,
+            &ctrl_tx,
+            &list_sem,
+            &sh_rx,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::FileListResponse(resp)) => {
+                assert_eq!(resp.request_id, 77);
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("disabled"));
+            }
+            other => panic!("expected disabled FileListResponse, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn reparse_tag_classification_and_ntfs_junction_rejection_work() {
+        use super::{
+            HOST_PART_FILE_PREFIX, list_host_transfer_files, open_host_transfer_file_for_download,
+            prepare_host_upload_staging, save_incoming_file,
+        };
+        use versyxdesk_core::desktop::native_proto::{
+            cleanup_stale_part_files, is_cloud_files_reparse_tag,
+            validate_dir_chain_no_disallowed_reparse,
+        };
+
+        // 1. OneDrive Cloud Files tags (IO_REPARSE_TAG_CLOUD..CLOUD_F) are allowed;
+        //    symlinks, NTFS junctions, AppExecLinks, and unknown tags are fail-closed rejected.
+        assert!(is_cloud_files_reparse_tag(0x9000_001A));
+        assert!(is_cloud_files_reparse_tag(0x9000_101A));
+        assert!(is_cloud_files_reparse_tag(0x9000_201A));
+        assert!(is_cloud_files_reparse_tag(0x9000_F01A));
+        assert!(!is_cloud_files_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_cloud_files_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT (junction)
+        assert!(!is_cloud_files_reparse_tag(0x8000_001B)); // IO_REPARSE_TAG_APPEXECLINK
+        assert!(!is_cloud_files_reparse_tag(0x0000_0000));
+        assert!(!is_cloud_files_reparse_tag(0x1234_5678));
+
+        // 2. Orphan part-file sweep removes stale `.vxd-part-*.tmp` only
+        let tmp_root = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m8-junction-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let secret_dir = tmp_root.join("secret_target");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("host.json"), b"{\"token\":\"VXD-DEMO-SECRET\"}").unwrap();
+        std::fs::write(
+            secret_dir.join(format!("{HOST_PART_FILE_PREFIX}old.tmp")),
+            b"stale",
+        )
+        .unwrap();
+        let removed = cleanup_stale_part_files(
+            &secret_dir,
+            HOST_PART_FILE_PREFIX,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(removed, 1);
+        assert!(secret_dir.join("host.json").exists());
+
+        // 3. On Windows, creating an unprivileged NTFS junction for `transfers_dir` MUST be
+        //    rejected by validate_dir_chain, list, download, upload staging, and legacy save.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let junction_dir = tmp_root.join("transfers_junction");
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &secret_dir.to_string_lossy(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .expect("spawn cmd mklink /J");
+            assert!(status.success(), "mklink /J should succeed without admin");
+
+            assert!(validate_dir_chain_no_disallowed_reparse(&junction_dir).is_err());
+            assert!(list_host_transfer_files(&junction_dir).is_err());
+            assert!(open_host_transfer_file_for_download(&junction_dir, "host.json").is_err());
+            assert!(prepare_host_upload_staging(&junction_dir, "pwn.txt", 1).is_err());
+            let legacy_ack = save_incoming_file(&junction_dir, "pwn.txt", b"nope");
+            assert!(!legacy_ack.ok);
+            assert!(!secret_dir.join("pwn.txt").exists());
+
+            // Remove junction safely (remove_dir unlinks the reparse point without deleting target)
+            let _ = std::fs::remove_dir(&junction_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn chunked_file_transfer_v2_supports_zero_byte_upload_and_download() {
+        use super::{
+            ActiveHostTransfer, SharedHostState, dispatch_client_file_chunk_upload,
+            dispatch_client_file_transfer_begin,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            FileChunkPayload, FileTransferBeginPayload, FileTransferDirection, FileTransferPhase,
+            NativeMessage,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m8-zero-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.transfers_dir = tmp_dir.clone();
+        let shared = Arc::new(fixture);
+        let active_transfers: Arc<Mutex<HashMap<u64, ActiveHostTransfer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(16);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<NativeMessage>(4);
+        let (_sh_tx, mut sh_rx) = watch::channel(false);
+
+        const EMPTY_SHA: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        // 0-byte upload
+        dispatch_client_file_transfer_begin(
+            FileTransferBeginPayload {
+                transfer_id: 1,
+                direction: FileTransferDirection::Upload,
+                filename: "empty.txt".into(),
+                total_bytes: 0,
+                sha256: Some(EMPTY_SHA.into()),
+            },
+            true,
+            &shared,
+            &active_transfers,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+                .await
+                .unwrap(),
+            Some(NativeMessage::FileTransferEvent(ev)) if ev.phase == FileTransferPhase::Accepted
+        ));
+        dispatch_client_file_chunk_upload(
+            FileChunkPayload {
+                transfer_id: 1,
+                seq: 0,
+                offset: 0,
+                eof: true,
+                data: Vec::new(),
+            },
+            &active_transfers,
+            &mut sh_rx,
+        )
+        .await;
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::FileTransferEvent(ev)) => {
+                assert_eq!(ev.phase, FileTransferPhase::Completed);
+                assert_eq!(ev.sha256.as_deref(), Some(EMPTY_SHA));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(tmp_dir.join("empty.txt")).unwrap(), Vec::<u8>::new());
+
+        // 0-byte download
+        dispatch_client_file_transfer_begin(
+            FileTransferBeginPayload {
+                transfer_id: 2,
+                direction: FileTransferDirection::Download,
+                filename: "empty.txt".into(),
+                total_bytes: 0,
+                sha256: None,
+            },
+            true,
+            &shared,
+            &active_transfers,
+            &ctrl_tx,
+            &bulk_tx,
+            &sh_rx,
+        );
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+                .await
+                .unwrap(),
+            Some(NativeMessage::FileTransferEvent(ev)) if ev.phase == FileTransferPhase::Accepted && ev.total_bytes == 0
+        ));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), bulk_rx.recv())
+                .await
+                .unwrap(),
+            Some(NativeMessage::FileChunkData(ch)) if ch.eof && ch.data.is_empty()
+        ));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), bulk_rx.recv())
+                .await
+                .unwrap(),
+            Some(NativeMessage::FileTransferEvent(ev))
+                if ev.phase == FileTransferPhase::Completed && ev.sha256.as_deref() == Some(EMPTY_SHA)
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -4688,6 +4688,8 @@ mod tests {
             cursor_shape_supported: false,
             multi_monitor_supported: false,
             subscribed_monitors: vec![0],
+            file_transfer_v2_supported: false,
+            max_chunked_file_bytes: 0,
             remote_update: None,
             reconnect: None,
         }

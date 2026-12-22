@@ -1981,6 +1981,8 @@ async fn direct_native_tls_end_to_end_live_session() {
                         host_install_mode: None,
                         cursor_shape_supported: false,
                         multi_monitor_supported: false,
+                        file_transfer_v2_supported: false,
+                        max_chunked_file_bytes: 0,
                     }),
                 )
                 .await
@@ -2020,6 +2022,8 @@ async fn direct_native_tls_end_to_end_live_session() {
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -2383,6 +2387,8 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 host_install_mode: None,
                 cursor_shape_supported: false,
                 multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
             }),
         )
         .await
@@ -4426,6 +4432,8 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         host_install_mode: None,
         cursor_shape_supported: false,
         multi_monitor_supported: false,
+        file_transfer_v2_supported: false,
+        max_chunked_file_bytes: 0,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4492,6 +4500,8 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         cursor_shape_supported: false,
         multi_monitor_supported: false,
         subscribed_monitors: Vec::new(),
+        file_transfer_v2_supported: false,
+        max_chunked_file_bytes: 0,
         remote_update: None,
         reconnect: None,
     };
@@ -4615,6 +4625,8 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -5060,6 +5072,8 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -5356,6 +5370,8 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -5888,6 +5904,8 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         host_install_mode: None,
                         cursor_shape_supported: false,
                         multi_monitor_supported: false,
+                        file_transfer_v2_supported: false,
+                        max_chunked_file_bytes: 0,
                     }),
                 )
                 .await
@@ -5932,6 +5950,8 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -6348,6 +6368,8 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -6581,6 +6603,8 @@ fn milestone2_json_camel_case_wire_contract() {
         cursor_shape_supported: false,
         multi_monitor_supported: false,
         subscribed_monitors: Vec::new(),
+        file_transfer_v2_supported: false,
+        max_chunked_file_bytes: 0,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -6897,6 +6921,8 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -7478,6 +7504,8 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -7999,6 +8027,8 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     host_install_mode: Some("standalone".into()),
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await;
@@ -8192,6 +8222,8 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     host_install_mode: Some("service".into()),
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -8451,6 +8483,8 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     host_install_mode: (mode >= 1).then(|| "standalone".into()),
                     cursor_shape_supported: false,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -9632,6 +9666,8 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     host_install_mode: None,
                     cursor_shape_supported: host_supports_cursor,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -9902,6 +9938,8 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     host_install_mode: None,
                     cursor_shape_supported: true,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -9974,6 +10012,8 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     host_install_mode: None,
                     cursor_shape_supported: true,
                     multi_monitor_supported: false,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -10394,6 +10434,8 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: host_supports_mm,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -10667,6 +10709,8 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
                     host_install_mode: None,
                     cursor_shape_supported: false,
                     multi_monitor_supported: true,
+                    file_transfer_v2_supported: false,
+                    max_chunked_file_bytes: 0,
                 }),
             )
             .await
@@ -11004,6 +11048,8 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                 host_install_mode: None,
                 cursor_shape_supported: false,
                 multi_monitor_supported: true,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
             }),
         )
         .await
@@ -12748,6 +12794,1343 @@ async fn test_m7_p3_multi_host_mcp_tools_and_resources_end_to_end() {
 }
 
 #[tokio::test]
+async fn native_proto_m8_chunked_file_transfer_tags_validate_and_roundtrip() {
+    use tokio::io::BufReader;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, FileChunkPayload, FileListRequestPayload,
+        FileListResponsePayload, FileTransferBeginPayload, FileTransferCancelPayload,
+        FileTransferDirection, FileTransferEventPayload, FileTransferPhase, IncrementalSha256,
+        MAX_CHUNKED_FILE_BYTES, MAX_FILE_CHUNK_BYTES, NativeMessage, RemoteFileEntry,
+        constant_time_hex_eq, read_native_message, sanitize_native_filename, write_native_message,
+    };
+
+    // 1. Legacy <= v0.1.15 ClientAuth/AuthResult default file_transfer_v2 fields to false / 0
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "LegacyClient",
+        "preferredQuality": 82
+    }))
+    .unwrap();
+    assert!(!legacy_auth.file_transfer_v2_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "OK"
+    }))
+    .unwrap();
+    assert!(!legacy_res.file_transfer_v2_supported);
+    assert_eq!(legacy_res.max_chunked_file_bytes, 0);
+
+    // 2. BiDi override spoofing is stripped cleanly from filenames, and post-strip `..` is rejected
+    let spoofed = sanitize_native_filename("invoice_\u{202E}fdp.exe").expect("sanitized");
+    assert!(!spoofed.contains('\u{202E}'));
+    assert_eq!(spoofed, "invoice_fdp.exe");
+    assert!(
+        sanitize_native_filename("a.\u{202E}.b").is_err(),
+        "BiDi-split '..' must be rejected after stripping"
+    );
+
+    // 2b. FileListResponsePayload::sanitized drops entries exceeding MAX_CHUNKED_FILE_BYTES
+    let sanitized_list = FileListResponsePayload {
+        request_id: 1,
+        ok: true,
+        files: vec![
+            RemoteFileEntry {
+                name: "ok.bin".into(),
+                size: 1024,
+                modified_ms: 1,
+            },
+            RemoteFileEntry {
+                name: "too-big.iso".into(),
+                size: MAX_CHUNKED_FILE_BYTES + 1,
+                modified_ms: 2,
+            },
+        ],
+        transfers_dir: None,
+        error: None,
+    }
+    .sanitized();
+    assert_eq!(sanitized_list.files.len(), 1);
+    assert_eq!(sanitized_list.files[0].name, "ok.bin");
+
+    // 2c. commit_part_file_collision_safe rejects traversal names and preserves existing files
+    let col_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m8-collision-unit-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&col_dir);
+    std::fs::create_dir_all(&col_dir).unwrap();
+    let part = col_dir.join(".vxd-part-unit.tmp");
+    std::fs::write(&part, b"fresh").unwrap();
+    assert!(
+        versyxdesk_core::desktop::session_manager::commit_part_file_collision_safe(
+            &part,
+            &col_dir,
+            "..\\escape.txt"
+        )
+        .is_err()
+    );
+    std::fs::write(col_dir.join("report.pdf"), b"existing").unwrap();
+    let saved = versyxdesk_core::desktop::session_manager::commit_part_file_collision_safe(
+        &part,
+        &col_dir,
+        "report.pdf",
+    )
+    .unwrap();
+    assert_eq!(saved.file_name().unwrap().to_string_lossy(), "report (1).pdf");
+    assert_eq!(std::fs::read(col_dir.join("report.pdf")).unwrap(), b"existing");
+    assert_eq!(std::fs::read(&saved).unwrap(), b"fresh");
+    let _ = std::fs::remove_dir_all(&col_dir);
+
+    // 3. FileTransferBeginPayload::validated enforces transfer_id > 0, <= 2 GiB, valid hex sha256
+    assert!(
+        FileTransferBeginPayload {
+            transfer_id: 0,
+            direction: FileTransferDirection::Upload,
+            filename: "a.bin".into(),
+            total_bytes: 10,
+            sha256: None,
+        }
+        .validated()
+        .is_err()
+    );
+    assert!(
+        FileTransferBeginPayload {
+            transfer_id: 1,
+            direction: FileTransferDirection::Upload,
+            filename: "huge.bin".into(),
+            total_bytes: MAX_CHUNKED_FILE_BYTES + 1,
+            sha256: None,
+        }
+        .validated()
+        .is_err()
+    );
+    assert!(
+        FileTransferBeginPayload {
+            transfer_id: 1,
+            direction: FileTransferDirection::Upload,
+            filename: "badsha.bin".into(),
+            total_bytes: 10,
+            sha256: Some("not-a-sha256".into()),
+        }
+        .validated()
+        .is_err()
+    );
+
+    // 4. IncrementalSha256 matches known SHA-256 of empty & non-empty buffers
+    let empty_sha = IncrementalSha256::new().finalize_hex();
+    assert!(constant_time_hex_eq(
+        &empty_sha,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ));
+    assert!(!constant_time_hex_eq(&empty_sha, "deadbeef"));
+
+    // 5. Wire roundtrip of all 7 M8 Phase 1 messages (0x1D..=0x1F, 0x2D..=0x30)
+    let msgs = vec![
+        NativeMessage::FileListRequest(FileListRequestPayload { request_id: 9 }),
+        NativeMessage::FileListResponse(FileListResponsePayload {
+            request_id: 9,
+            ok: true,
+            files: vec![RemoteFileEntry {
+                name: "demo.zip".into(),
+                size: 123_456,
+                modified_ms: 1_766_200_000_000,
+            }],
+            transfers_dir: Some(r"C:\Users\Demo\Desktop\VersyxDesk Transfers".into()),
+            error: None,
+        }),
+        NativeMessage::FileTransferBegin(FileTransferBeginPayload {
+            transfer_id: 7,
+            direction: FileTransferDirection::Upload,
+            filename: "archive.tar.gz".into(),
+            total_bytes: 600_000,
+            sha256: Some(empty_sha.clone()),
+        }),
+        NativeMessage::FileChunkUpload(FileChunkPayload {
+            transfer_id: 7,
+            seq: 0,
+            offset: 0,
+            eof: false,
+            data: vec![0x5A; 4096],
+        }),
+        NativeMessage::FileChunkData(FileChunkPayload {
+            transfer_id: 8,
+            seq: 3,
+            offset: 786_432,
+            eof: true,
+            data: vec![0xA5; 512],
+        }),
+        NativeMessage::FileTransferEvent(FileTransferEventPayload {
+            transfer_id: 8,
+            direction: FileTransferDirection::Download,
+            phase: FileTransferPhase::Completed,
+            filename: "archive.tar.gz".into(),
+            bytes_transferred: 786_944,
+            total_bytes: 786_944,
+            sha256: Some(empty_sha),
+            saved_path: None,
+            error: None,
+        }),
+        NativeMessage::FileTransferCancel(FileTransferCancelPayload {
+            transfer_id: 7,
+            reason: Some("Cancelled by operator".into()),
+        }),
+    ];
+
+    let (mut writer, reader) = tokio::io::duplex(MAX_FILE_CHUNK_BYTES * 2);
+    let write_msgs = msgs.clone();
+    tokio::spawn(async move {
+        for m in &write_msgs {
+            write_native_message(&mut writer, m).await.unwrap();
+        }
+    });
+    let mut reader = BufReader::new(reader);
+    for expected in msgs {
+        let got = read_native_message(&mut reader).await.unwrap();
+        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+    }
+
+    // 6. Oversize chunk (> MAX_FILE_CHUNK_BYTES) is rejected by encoder
+    let (mut sink, _rx) = tokio::io::duplex(1024);
+    let oversized = NativeMessage::FileChunkUpload(FileChunkPayload {
+        transfer_id: 1,
+        seq: 0,
+        offset: 0,
+        eof: true,
+        data: vec![0u8; MAX_FILE_CHUNK_BYTES + 1],
+    });
+    assert!(write_native_message(&mut sink, &oversized).await.is_err());
+}
+
+#[tokio::test]
+async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload,
+        FileTransferDirection, FileTransferEventPayload, FileTransferPhase, IncrementalSha256,
+        MAX_CHUNKED_FILE_BYTES, NATIVE_PROTOCOL_VERSION, NativeMessage, RemoteFileEntry,
+        ServerHelloPayload, build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message_or_eof, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{SESSION_MANAGER, UploadPathOutcome};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::{FileTransferState, HostProtocol, MonitorInfo};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "versyxdesk-m8-p1-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let cert_dir = tmp_root.join("cert");
+    let src_dir = tmp_root.join("src");
+    let pull_dir = tmp_root.join("pull");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&pull_dir).unwrap();
+
+    let (certs, key, _fp) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&certs);
+    let tls_cfg = build_server_tls_config(certs, key).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let secret = "VXD-DEMO-M8P1-TEST-9999".to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Mock v2 host storing uploaded files in memory and serving remote list + chunked pulls
+    let stored_files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stored_ref = stored_files.clone();
+    let secret_srv = secret.clone();
+
+    let mock_host = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor.accept(stream).await else {
+            return;
+        };
+        let (r, mut w) = tokio::io::split(tls);
+        let mut reader = BufReader::new(r);
+        let nonce = [0x42u8; 32];
+        write_native_message(
+            &mut w,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let NativeMessage::ClientAuth(auth) =
+            read_native_message_or_eof(&mut reader).await.unwrap().unwrap()
+        else {
+            panic!("expected ClientAuth");
+        };
+        assert!(auth.file_transfer_v2_capable);
+        assert!(verify_client_auth_hmac(
+            &secret_srv,
+            &cert_sha,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(&secret_srv, &cert_sha, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut w,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "Authenticated".into(),
+                server_hmac,
+                host_name: "M8-Mock-Host".into(),
+                host_version: "0.1.16".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 1280,
+                    height: 720,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1280,
+                height: 720,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: true,
+                max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut in_progress_uploads: HashMap<u64, (String, u64, Vec<u8>)> = HashMap::new();
+        while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+            match msg {
+                NativeMessage::Ping(seq) => {
+                    let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                }
+                NativeMessage::FileListRequest(req) => {
+                    let files: Vec<RemoteFileEntry> = stored_ref
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| RemoteFileEntry {
+                            name: k.clone(),
+                            size: v.len() as u64,
+                            modified_ms: 1_766_200_000_000,
+                        })
+                        .collect();
+                    let _ = write_native_message(
+                        &mut w,
+                        &NativeMessage::FileListResponse(FileListResponsePayload {
+                            request_id: req.request_id,
+                            ok: true,
+                            files,
+                            transfers_dir: Some(r"C:\Users\Demo\Desktop\VersyxDesk Transfers".into()),
+                            error: None,
+                        }),
+                    )
+                    .await;
+                }
+                NativeMessage::FileTransferBegin(begin) => match begin.direction {
+                    FileTransferDirection::Upload => {
+                        in_progress_uploads.insert(
+                            begin.transfer_id,
+                            (begin.filename.clone(), begin.total_bytes, Vec::new()),
+                        );
+                        let _ = write_native_message(
+                            &mut w,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Accepted,
+                                filename: begin.filename,
+                                bytes_transferred: 0,
+                                total_bytes: begin.total_bytes,
+                                sha256: None,
+                                saved_path: None,
+                                error: None,
+                            }),
+                        )
+                        .await;
+                    }
+                    FileTransferDirection::Download => {
+                        let maybe_bytes = stored_ref.lock().unwrap().get(&begin.filename).cloned();
+                        let Some(bytes) = maybe_bytes else {
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: begin.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Failed,
+                                    filename: begin.filename,
+                                    bytes_transferred: 0,
+                                    total_bytes: 0,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: Some("Not found".into()),
+                                }),
+                            )
+                            .await;
+                            continue;
+                        };
+                        let total = bytes.len() as u64;
+                        let _ = write_native_message(
+                            &mut w,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Download,
+                                phase: FileTransferPhase::Accepted,
+                                filename: begin.filename.clone(),
+                                bytes_transferred: 0,
+                                total_bytes: total,
+                                sha256: None,
+                                saved_path: None,
+                                error: None,
+                            }),
+                        )
+                        .await;
+                        let mut h = IncrementalSha256::new();
+                        if bytes.is_empty() {
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileChunkData(FileChunkPayload {
+                                    transfer_id: begin.transfer_id,
+                                    seq: 0,
+                                    offset: 0,
+                                    eof: true,
+                                    data: Vec::new(),
+                                }),
+                            )
+                            .await;
+                        } else {
+                            let mut off = 0usize;
+                            let mut seq = 0u32;
+                            while off < bytes.len() {
+                                let end = (off + FILE_CHUNK_SIZE).min(bytes.len());
+                                let eof = end == bytes.len();
+                                h.update(&bytes[off..end]);
+                                let _ = write_native_message(
+                                    &mut w,
+                                    &NativeMessage::FileChunkData(FileChunkPayload {
+                                        transfer_id: begin.transfer_id,
+                                        seq,
+                                        offset: off as u64,
+                                        eof,
+                                        data: bytes[off..end].to_vec(),
+                                    }),
+                                )
+                                .await;
+                                off = end;
+                                seq += 1;
+                            }
+                        }
+                        let _ = write_native_message(
+                            &mut w,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Download,
+                                phase: FileTransferPhase::Completed,
+                                filename: begin.filename,
+                                bytes_transferred: total,
+                                total_bytes: total,
+                                sha256: Some(h.finalize_hex()),
+                                saved_path: None,
+                                error: None,
+                            }),
+                        )
+                        .await;
+                    }
+                },
+                NativeMessage::FileChunkUpload(ch) => {
+                    if let Some((fname, total, mut buf)) = in_progress_uploads.remove(&ch.transfer_id)
+                    {
+                        buf.extend_from_slice(&ch.data);
+                        if ch.eof {
+                            let mut h = IncrementalSha256::new();
+                            h.update(&buf);
+                            let sha = h.finalize_hex();
+                            stored_ref.lock().unwrap().insert(fname.clone(), buf);
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: ch.transfer_id,
+                                    direction: FileTransferDirection::Upload,
+                                    phase: FileTransferPhase::Completed,
+                                    filename: fname.clone(),
+                                    bytes_transferred: total,
+                                    total_bytes: total,
+                                    sha256: Some(sha),
+                                    saved_path: Some(format!(
+                                        r"C:\Users\Demo\Desktop\VersyxDesk Transfers\{fname}"
+                                    )),
+                                    error: None,
+                                }),
+                            )
+                            .await;
+                        } else {
+                            in_progress_uploads.insert(ch.transfer_id, (fname, total, buf));
+                        }
+                    }
+                }
+                NativeMessage::FileTransferCancel(c) => {
+                    in_progress_uploads.remove(&c.transfer_id);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let host_cfg = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: None,
+        name: "M8 Phase1 E2E Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let host_id = host_cfg.id.clone();
+
+    let sess = SESSION_MANAGER
+        .create_session(&host_id, Some(1280), Some(720))
+        .unwrap();
+    let sid = sess.id.clone();
+
+    // Wait for authenticated v2 handshake
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sess.get_info().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let info = sess.get_info();
+    assert!(info.connected, "session failed to connect");
+    assert!(info.file_transfer_v2_supported);
+    assert_eq!(info.max_chunked_file_bytes, MAX_CHUNKED_FILE_BYTES);
+
+    // 1. Multi-chunk upload (3 chunks = ~600 KiB)
+    let big_bytes: Vec<u8> = (0..(FILE_CHUNK_SIZE * 2 + 54_321))
+        .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+        .collect();
+    let src_file = src_dir.join("sample.bin");
+    std::fs::write(&src_file, &big_bytes).unwrap();
+
+    let up_outcome = sess.upload_file_from_path(src_file).await.unwrap();
+    let up_tid = match up_outcome {
+        UploadPathOutcome::Chunked(p) => p.transfer_id,
+        UploadPathOutcome::Legacy(_) => panic!("expected chunked upload on v2 host"),
+    };
+    let up_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let up_done = loop {
+        if let Some(t) = sess.list_transfers().into_iter().find(|t| t.transfer_id == up_tid)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < up_deadline, "upload timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(up_done.status, FileTransferState::Completed, "err={:?}", up_done.error);
+    assert_eq!(up_done.bytes_transferred, big_bytes.len() as u64);
+    assert!(up_done.sha256.is_some());
+
+    // 2. Remote transfers list returns the uploaded file
+    let list_resp = sess.list_remote_files().await.unwrap();
+    assert!(list_resp.ok);
+    assert_eq!(list_resp.files.len(), 1);
+    assert_eq!(list_resp.files[0].name, "sample.bin");
+    assert_eq!(list_resp.files[0].size, big_bytes.len() as u64);
+
+    // 3. Pull twice into `pull_dir` -> exact SHA-256 verified content + collision-safe `sample (1).bin`
+    let p1 = sess
+        .start_remote_file_pull("sample.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let dl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let p1_done = loop {
+        if let Some(t) = sess.list_transfers().into_iter().find(|t| t.transfer_id == p1.transfer_id)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < dl_deadline, "pull 1 timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(p1_done.status, FileTransferState::Completed, "err={:?}", p1_done.error);
+    assert_eq!(std::fs::read(pull_dir.join("sample.bin")).unwrap(), big_bytes);
+
+    let p2 = sess
+        .start_remote_file_pull("sample.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let dl2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let p2_done = loop {
+        if let Some(t) = sess.list_transfers().into_iter().find(|t| t.transfer_id == p2.transfer_id)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < dl2_deadline, "pull 2 timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(p2_done.status, FileTransferState::Completed);
+    assert_eq!(
+        std::fs::read(pull_dir.join("sample (1).bin")).unwrap(),
+        big_bytes
+    );
+
+    // 3b. 0-byte chunked upload & pull roundtrip
+    let empty_src = src_dir.join("empty.txt");
+    std::fs::write(&empty_src, b"").unwrap();
+    let empty_up = match sess.upload_file_from_path(empty_src).await.unwrap() {
+        UploadPathOutcome::Chunked(p) => p.transfer_id,
+        UploadPathOutcome::Legacy(_) => panic!("expected chunked upload"),
+    };
+    let empty_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let empty_up_done = loop {
+        if let Some(t) = sess.list_transfers().into_iter().find(|t| t.transfer_id == empty_up)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < empty_deadline, "empty upload timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(empty_up_done.status, FileTransferState::Completed);
+
+    let empty_pull = sess
+        .start_remote_file_pull("empty.txt", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let empty_pull_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let empty_pull_done = loop {
+        if let Some(t) = sess
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == empty_pull.transfer_id)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < empty_pull_deadline, "empty pull timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(empty_pull_done.status, FileTransferState::Completed);
+    assert_eq!(std::fs::read(pull_dir.join("empty.txt")).unwrap(), b"");
+
+    // 4. REST routes verify `/files/remote`, `/transfers`, and reject invalid traversal filenames
+    let app = build_router(None);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{http_port}");
+
+    let r_list: serde_json::Value = client
+        .get(format!("{base}/api/sessions/{sid}/files/remote"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_list["ok"], true);
+    assert_eq!(r_list["files"][0]["name"], "sample.bin");
+
+    let r_xfers: serde_json::Value = client
+        .get(format!("{base}/api/sessions/{sid}/transfers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r_xfers["transfers"].as_array().unwrap().len() >= 3);
+
+    // Path traversal pull request is rejected cleanly
+    let bad_pull = client
+        .post(format!("{base}/api/sessions/{sid}/files/pull"))
+        .json(&serde_json::json!({ "filename": "..\\..\\Windows\\win.ini" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pull.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    http_task.abort();
+    SESSION_MANAGER.delete_session(&sid);
+    CONFIG_STORE.delete_host(&host_id);
+    mock_host.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e2e() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, FILE_CHUNK_SIZE, FileChunkPayload, FileTransferAckPayload,
+        FileTransferDirection, FileTransferEventPayload, FileTransferPhase, MAX_CHUNKED_FILE_BYTES,
+        NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message_or_eof, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{SESSION_MANAGER, UploadPathOutcome};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::{DesktopAction, FileTransferState, HostProtocol, MonitorInfo};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "versyxdesk-m8-p1-edge-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let cert_dir = tmp_root.join("cert");
+    let src_dir = tmp_root.join("src");
+    let pull_dir = tmp_root.join("pull");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&pull_dir).unwrap();
+
+    let (certs, key, _fp) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&certs);
+    let tls_cfg = build_server_tls_config(certs, key).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let secret = "VXD-DEMO-M8P1-EDGE-7777".to_string();
+
+    // --- PART A: V2 Edge Cases (Cancel via REST, SHA-256 mismatch, Missing Upload SHA, Mouse liveness, Disconnect) ---
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mouse_seen = Arc::new(AtomicUsize::new(0));
+    let mouse_seen_srv = mouse_seen.clone();
+    let secret_srv = secret.clone();
+    let acc_v2 = acceptor.clone();
+
+    let mock_v2 = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acc_v2.accept(stream).await else {
+            return;
+        };
+        let (r, mut w) = tokio::io::split(tls);
+        let mut reader = BufReader::new(r);
+        let nonce = [0x33u8; 32];
+        write_native_message(
+            &mut w,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(auth) =
+            read_native_message_or_eof(&mut reader).await.unwrap().unwrap()
+        else {
+            panic!("expected ClientAuth");
+        };
+        assert!(verify_client_auth_hmac(
+            &secret_srv,
+            &cert_sha,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(&secret_srv, &cert_sha, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut w,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "Authenticated".into(),
+                server_hmac,
+                host_name: "M8-Edge-Host".into(),
+                host_version: "0.1.16".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 1280,
+                    height: 720,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1280,
+                height: 720,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: true,
+                max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+            }),
+        )
+        .await
+        .unwrap();
+
+        while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+            match msg {
+                NativeMessage::Ping(seq) => {
+                    let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                }
+                NativeMessage::MouseEvent { .. } => {
+                    mouse_seen_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                NativeMessage::FileTransferBegin(begin) => match begin.direction {
+                    FileTransferDirection::Download => {
+                        if begin.filename == "badsha.bin" {
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: begin.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: begin.filename.clone(),
+                                    bytes_transferred: 0,
+                                    total_bytes: 16,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                }),
+                            )
+                            .await;
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileChunkData(FileChunkPayload {
+                                    transfer_id: begin.transfer_id,
+                                    seq: 0,
+                                    offset: 0,
+                                    eof: true,
+                                    data: vec![0xAB; 16],
+                                }),
+                            )
+                            .await;
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: begin.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Completed,
+                                    filename: begin.filename,
+                                    bytes_transferred: 16,
+                                    total_bytes: 16,
+                                    sha256: Some("0".repeat(64)),
+                                    saved_path: None,
+                                    error: None,
+                                }),
+                            )
+                            .await;
+                        } else if begin.filename == "slow-cancel.bin" {
+                            // Send Accepted + chunk 0, then stall until cancelled via 0x30
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: begin.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: begin.filename.clone(),
+                                    bytes_transferred: 0,
+                                    total_bytes: (FILE_CHUNK_SIZE * 2) as u64,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                }),
+                            )
+                            .await;
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileChunkData(FileChunkPayload {
+                                    transfer_id: begin.transfer_id,
+                                    seq: 0,
+                                    offset: 0,
+                                    eof: false,
+                                    data: vec![0x55; 4096],
+                                }),
+                            )
+                            .await;
+                        } else if begin.filename == "drop-mid.bin" {
+                            // Send Accepted + partial chunk, then drop TCP stream abruptly
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                    transfer_id: begin.transfer_id,
+                                    direction: FileTransferDirection::Download,
+                                    phase: FileTransferPhase::Accepted,
+                                    filename: begin.filename.clone(),
+                                    bytes_transferred: 0,
+                                    total_bytes: 65_536,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: None,
+                                }),
+                            )
+                            .await;
+                            let _ = write_native_message(
+                                &mut w,
+                                &NativeMessage::FileChunkData(FileChunkPayload {
+                                    transfer_id: begin.transfer_id,
+                                    seq: 0,
+                                    offset: 0,
+                                    eof: false,
+                                    data: vec![0x77; 4096],
+                                }),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                    FileTransferDirection::Upload => {
+                        let _ = write_native_message(
+                            &mut w,
+                            &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                                transfer_id: begin.transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                phase: FileTransferPhase::Accepted,
+                                filename: begin.filename,
+                                bytes_transferred: 0,
+                                total_bytes: begin.total_bytes,
+                                sha256: None,
+                                saved_path: None,
+                                error: None,
+                            }),
+                        )
+                        .await;
+                    }
+                },
+                NativeMessage::FileChunkUpload(ch) if ch.eof => {
+                    // Deliberately omit SHA-256 on upload Completed to verify client rejects it
+                    let _ = write_native_message(
+                        &mut w,
+                        &NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                            transfer_id: ch.transfer_id,
+                            direction: FileTransferDirection::Upload,
+                            phase: FileTransferPhase::Completed,
+                            filename: "nosha.bin".into(),
+                            bytes_transferred: ch.offset + ch.data.len() as u64,
+                            total_bytes: ch.offset + ch.data.len() as u64,
+                            sha256: None,
+                            saved_path: None,
+                            error: None,
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let host_v2 = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: None,
+        name: "M8 Edge V2 Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(port),
+        username: None,
+        password: Some(secret.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let sess = SESSION_MANAGER
+        .create_session(&host_v2.id, Some(1280), Some(720))
+        .unwrap();
+    let sid = sess.id.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !sess.get_info().connected {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sess.get_info().connected);
+
+    // 1. Pull with wrong SHA-256 -> Failed, zero committed file, zero stray `.vxd-part-*.tmp`
+    let bad_pull = sess
+        .start_remote_file_pull("badsha.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let bad_done = loop {
+        if let Some(t) = sess
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == bad_pull.transfer_id)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < dl, "badsha pull timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(bad_done.status, FileTransferState::Failed);
+    assert!(bad_done.error.as_deref().unwrap_or("").contains("SHA-256"));
+    assert!(!pull_dir.join("badsha.bin").exists());
+
+    // 2. Upload where host omits SHA-256 on Completed -> Failed
+    let nosha_src = src_dir.join("nosha.bin");
+    std::fs::write(&nosha_src, vec![0x11u8; FILE_CHUNK_SIZE + 128]).unwrap();
+    let up_nosha = match sess.upload_file_from_path(nosha_src).await.unwrap() {
+        UploadPathOutcome::Chunked(p) => p.transfer_id,
+        UploadPathOutcome::Legacy(_) => panic!("expected chunked"),
+    };
+    // Simultaneously send a mouse move during multi-chunk upload to verify non-starvation!
+    let _ = sess
+        .execute_action(
+            DesktopAction::MoveMouse { x: 100, y: 120 },
+            versyxdesk_core::types::ActionSource::Human,
+        )
+        .await;
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let nosha_done = loop {
+        if let Some(t) = sess.list_transfers().into_iter().find(|t| t.transfer_id == up_nosha)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < dl, "nosha upload timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(nosha_done.status, FileTransferState::Failed);
+    assert!(nosha_done.error.as_deref().unwrap_or("").contains("SHA-256"));
+    assert!(mouse_seen.load(Ordering::SeqCst) >= 1, "mouse input must not starve during upload");
+
+    // 3. Mid-transfer cancel via REST POST /api/sessions/{id}/transfers/{tid}/cancel
+    let app = build_router(None);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+    let http_client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{http_port}");
+
+    let slow_pull = sess
+        .start_remote_file_pull("slow-cancel.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    // Wait until chunk 0 lands so the temp part file exists on disk
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if sess
+            .list_transfers()
+            .into_iter()
+            .any(|t| t.transfer_id == slow_pull.transfer_id && t.bytes_transferred > 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let cancel_resp = http_client
+        .post(format!(
+            "{base}/api/sessions/{sid}/transfers/{}/cancel",
+            slow_pull.transfer_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), reqwest::StatusCode::OK);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    let cancelled = loop {
+        if let Some(t) = sess
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == slow_pull.transfer_id)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < dl, "cancel did not settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(cancelled.status, FileTransferState::Cancelled);
+
+    // 4. Abrupt disconnect mid-download transitions to Failed and cleans up `.vxd-part-*.tmp`
+    let drop_pull = sess
+        .start_remote_file_pull("drop-mid.bin", Some(pull_dir.clone()))
+        .await
+        .unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let dropped = loop {
+        if let Some(t) = sess
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == drop_pull.transfer_id)
+            && !t.status.is_active()
+        {
+            break t;
+        }
+        assert!(tokio::time::Instant::now() < dl, "disconnect pull did not fail");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(dropped.status, FileTransferState::Failed);
+    // Allow off-thread TempPartFileGuard drop to complete
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let leftover_parts: Vec<_> = std::fs::read_dir(&pull_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".vxd-part-"))
+        .collect();
+    assert!(leftover_parts.is_empty(), "leftover part files: {leftover_parts:?}");
+
+    http_task.abort();
+    SESSION_MANAGER.delete_session(&sid);
+    CONFIG_STORE.delete_host(&host_v2.id);
+    mock_v2.abort();
+
+    // --- PART B: Legacy <= v0.1.15 Host Fallback (file_transfer_v2_supported == false) ---
+    let leg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leg_port = leg_listener.local_addr().unwrap().port();
+    let saw_v2_tag_on_legacy = Arc::new(AtomicBool::new(false));
+    let saw_v2_srv = saw_v2_tag_on_legacy.clone();
+    let secret_leg = secret.clone();
+
+    let mock_legacy = tokio::spawn(async move {
+        let Ok((stream, _)) = leg_listener.accept().await else {
+            return;
+        };
+        let Ok(tls) = acceptor.accept(stream).await else {
+            return;
+        };
+        let (r, mut w) = tokio::io::split(tls);
+        let mut reader = BufReader::new(r);
+        let nonce = [0x44u8; 32];
+        write_native_message(
+            &mut w,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let NativeMessage::ClientAuth(auth) =
+            read_native_message_or_eof(&mut reader).await.unwrap().unwrap()
+        else {
+            panic!("expected ClientAuth");
+        };
+        let server_hmac =
+            compute_server_auth_hmac(&secret_leg, &cert_sha, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut w,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "Authenticated".into(),
+                server_hmac,
+                host_name: "Legacy-0.1.15".into(),
+                host_version: "0.1.15".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 1280,
+                    height: 720,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1280,
+                height: 720,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+            }),
+        )
+        .await
+        .unwrap();
+
+        while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+            match msg {
+                NativeMessage::Ping(seq) => {
+                    let _ = write_native_message(&mut w, &NativeMessage::Pong(seq)).await;
+                }
+                NativeMessage::FileUpload { filename, .. } => {
+                    let _ = write_native_message(
+                        &mut w,
+                        &NativeMessage::FileTransferAck(FileTransferAckPayload {
+                            filename: filename.clone(),
+                            ok: true,
+                            saved_path: Some(format!(r"C:\Transfers\{filename}")),
+                            error: None,
+                        }),
+                    )
+                    .await;
+                }
+                NativeMessage::FileListRequest(_)
+                | NativeMessage::FileTransferBegin(_)
+                | NativeMessage::FileChunkUpload(_)
+                | NativeMessage::FileTransferCancel(_) => {
+                    saw_v2_srv.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let host_leg = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: None,
+        name: "M8 Legacy Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "127.0.0.1".into(),
+        port: Some(leg_port),
+        username: None,
+        password: Some(secret),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+    });
+    let leg_sess = SESSION_MANAGER
+        .create_session(&host_leg.id, Some(1280), Some(720))
+        .unwrap();
+    let leg_sid = leg_sess.id.clone();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < dl && !leg_sess.get_info().connected {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(leg_sess.get_info().connected);
+    assert!(!leg_sess.get_info().file_transfer_v2_supported);
+
+    // Small file falls back cleanly to Legacy 0x25 FileUpload
+    let small_file = src_dir.join("legacy-small.txt");
+    std::fs::write(&small_file, b"hello legacy host").unwrap();
+    assert!(matches!(
+        leg_sess.upload_file_from_path(small_file).await.unwrap(),
+        UploadPathOutcome::Legacy(_)
+    ));
+
+    // Remote list & pull return clear upgrade error and NEVER emit 0x2D..=0x30 on legacy host
+    assert!(
+        leg_sess
+            .list_remote_files()
+            .await
+            .unwrap_err()
+            .contains("v0.1.16")
+    );
+    assert!(
+        leg_sess
+            .start_remote_file_pull("any.txt", Some(pull_dir.clone()))
+            .await
+            .unwrap_err()
+            .contains("v0.1.16")
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !saw_v2_tag_on_legacy.load(Ordering::SeqCst),
+        "legacy host must never receive 0x2D..=0x30 packets"
+    );
+
+    SESSION_MANAGER.delete_session(&leg_sid);
+    CONFIG_STORE.delete_host(&host_leg.id);
+    mock_legacy.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
 async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
     use futures_util::StreamExt;
     use serde_json::{Value, json};
@@ -13052,3 +14435,4 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
     drop(cleanup);
     server_task.abort();
 }
+

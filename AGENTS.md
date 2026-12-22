@@ -131,7 +131,7 @@ These invariants were established from real bugs discovered during live Windows 
 9. **Versyx Native v2 security invariants (`native_proto.rs` & `versyxdesk-host`):**
    - Strictly enforce TLS 1.3 (never allow TLS 1.2 or plaintext downgrade).
    - Never disclose host name, monitor list, or resolutions in `ServerHello` prior to successful HMAC-SHA256 client authentication (`AuthResultPayload` carries post-auth metadata).
-   - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, and filename sanitization on all file transfers (max 25 MB, zero path traversal).
+   - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, and filename/junction/reparse-tag sanitization + SHA-256 integrity on all file transfers (max 25 MiB legacy single-shot, max 2 GiB chunked v2, zero path traversal or `SYSTEM` junction escape).
 10. **Local HTTP/MCP server security (`server/mod.rs`):**
     Preserve `security_guard_middleware` (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth).
 11. **Secrets, ACLs & Config Hygiene:**

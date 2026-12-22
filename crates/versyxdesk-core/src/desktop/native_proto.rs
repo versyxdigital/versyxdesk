@@ -26,6 +26,26 @@ pub const NATIVE_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_NATIVE_PACKET_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PREAUTH_PACKET_BYTES: usize = 8 * 1024;
 pub const MAX_NATIVE_FILE_BYTES: usize = 25 * 1024 * 1024;
+/// Maximum file size supported by Versyx Native v2 chunked bidirectional transfers (`2 GiB`).
+pub const MAX_CHUNKED_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Streaming chunk size (`256 KiB`) small enough to keep 60 FPS video, audio, and input responsive.
+pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
+/// Hard wire cap on any single `0x1E FileChunkData` / `0x2F FileChunkUpload` data slice.
+pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024;
+/// Maximum remote file entries returned in a single `0x1D FileListResponse`.
+pub const MAX_REMOTE_FILE_LIST_ENTRIES: usize = 256;
+/// Maximum concurrent active chunked file transfers per authenticated client connection.
+pub const MAX_CONCURRENT_FILE_TRANSFERS: usize = 2;
+/// Maximum JSON bytes permitted in `0x1D FileListResponse`.
+pub const MAX_FILE_LIST_RESPONSE_BYTES: usize = 64 * 1024;
+/// Maximum JSON bytes permitted in `0x1F FileTransferEvent`.
+pub const MAX_FILE_TRANSFER_EVENT_BYTES: usize = 4 * 1024;
+/// Maximum JSON bytes permitted in `0x2D FileListRequest`.
+pub const MAX_FILE_LIST_REQUEST_BYTES: usize = 256;
+/// Maximum JSON bytes permitted in `0x2E FileTransferBegin`.
+pub const MAX_FILE_TRANSFER_BEGIN_BYTES: usize = 2 * 1024;
+/// Maximum JSON bytes permitted in `0x30 FileTransferCancel`.
+pub const MAX_FILE_TRANSFER_CANCEL_BYTES: usize = 512;
 pub const MAX_NATIVE_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// Maximum JSON bytes permitted in a single `0x18 HostTelemetry` packet.
 pub const MAX_NATIVE_TELEMETRY_BYTES: usize = 1024;
@@ -79,6 +99,9 @@ const TAG_DISCONNECT_NOTICE: u8 = 0x19;
 const TAG_UI_TREE_RESPONSE: u8 = 0x1A;
 const TAG_HOST_UPDATE_STATUS: u8 = 0x1B;
 const TAG_CURSOR_SHAPE_UPDATE: u8 = 0x1C;
+const TAG_FILE_LIST_RESPONSE: u8 = 0x1D;
+const TAG_FILE_CHUNK_DATA: u8 = 0x1E;
+const TAG_FILE_TRANSFER_EVENT: u8 = 0x1F;
 const TAG_MOUSE_EVENT: u8 = 0x20;
 const TAG_KEY_EVENT: u8 = 0x21;
 const TAG_CLIPBOARD_SET: u8 = 0x22;
@@ -92,6 +115,10 @@ const TAG_UI_TREE_REQUEST: u8 = 0x29;
 const TAG_HOST_UPDATE_REQUEST: u8 = 0x2A;
 const TAG_SUBSCRIBE_MONITORS: u8 = 0x2B;
 const TAG_MONITOR_MOUSE_EVENT: u8 = 0x2C;
+const TAG_FILE_LIST_REQUEST: u8 = 0x2D;
+const TAG_FILE_TRANSFER_BEGIN: u8 = 0x2E;
+const TAG_FILE_CHUNK_UPLOAD: u8 = 0x2F;
+const TAG_FILE_TRANSFER_CANCEL: u8 = 0x30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -934,6 +961,10 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.13` clients.
     #[serde(default)]
     pub multi_monitor_capable: bool,
+    /// True on clients that understand `0x1D..=0x1F` and `0x2D..=0x30` bidirectional chunked transfers.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.15` clients.
+    #[serde(default)]
+    pub file_transfer_v2_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -992,6 +1023,12 @@ pub struct AuthResultPayload {
     /// Post-auth simultaneous multi-monitor multiplexing capability (`0x2B`/`0x2C`, defaults to false on `<= v0.1.13` hosts).
     #[serde(default)]
     pub multi_monitor_supported: bool,
+    /// Post-auth bidirectional chunked file transfer capability (`0x1D..=0x1F` / `0x2D..=0x30`, defaults to false on `<= v0.1.15` hosts).
+    #[serde(default)]
+    pub file_transfer_v2_supported: bool,
+    /// Maximum single-file byte limit advertised by the host for chunked v2 transfers (0 on legacy hosts).
+    #[serde(default)]
+    pub max_chunked_file_bytes: u64,
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
@@ -1040,6 +1077,199 @@ pub struct FileTransferAckPayload {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferDirection {
+    Upload,
+    Download,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferPhase {
+    Accepted,
+    Progress,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Entry representing a single regular file inside the host's `VersyxDesk Transfers` directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileEntry {
+    pub name: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileListRequestPayload {
+    pub request_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileListResponsePayload {
+    pub request_id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub files: Vec<RemoteFileEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfers_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl FileListResponsePayload {
+    pub fn sanitized(self) -> Self {
+        let mut clean_files = Vec::with_capacity(self.files.len().min(MAX_REMOTE_FILE_LIST_ENTRIES));
+        for entry in self.files.into_iter().take(MAX_REMOTE_FILE_LIST_ENTRIES) {
+            if entry.size > MAX_CHUNKED_FILE_BYTES {
+                continue;
+            }
+            if let Ok(name) = sanitize_native_filename(&entry.name) {
+                clean_files.push(RemoteFileEntry {
+                    name,
+                    size: entry.size,
+                    modified_ms: entry.modified_ms.max(0),
+                });
+            }
+        }
+        Self {
+            request_id: self.request_id,
+            ok: self.ok,
+            files: clean_files,
+            transfers_dir: sanitize_update_text(self.transfers_dir, 260),
+            error: sanitize_update_text(self.error, 240),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferBeginPayload {
+    pub transfer_id: u64,
+    pub direction: FileTransferDirection,
+    pub filename: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+fn sanitize_hex_sha256(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+impl FileTransferBeginPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        if self.transfer_id == 0 {
+            return Err("FileTransferBegin requires non-zero transfer_id.".into());
+        }
+        let clean_name = sanitize_native_filename(&self.filename)?;
+        if self.total_bytes > MAX_CHUNKED_FILE_BYTES {
+            return Err(format!(
+                "File exceeds maximum chunked transfer size of {} MiB.",
+                MAX_CHUNKED_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        let clean_sha = match self.sha256 {
+            None => None,
+            Some(ref s) if s.trim().is_empty() => None,
+            Some(s) => Some(
+                sanitize_hex_sha256(Some(s))
+                    .ok_or_else(|| "Invalid SHA-256 digest in FileTransferBegin.".to_string())?,
+            ),
+        };
+        Ok(Self {
+            transfer_id: self.transfer_id,
+            direction: self.direction,
+            filename: clean_name,
+            total_bytes: self.total_bytes,
+            sha256: clean_sha,
+        })
+    }
+}
+
+/// Binary file chunk wire frame (`0x1E FileChunkData` / `0x2F FileChunkUpload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChunkPayload {
+    pub transfer_id: u64,
+    pub seq: u32,
+    pub offset: u64,
+    pub eof: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferEventPayload {
+    pub transfer_id: u64,
+    pub direction: FileTransferDirection,
+    pub phase: FileTransferPhase,
+    pub filename: String,
+    #[serde(default)]
+    pub bytes_transferred: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl FileTransferEventPayload {
+    pub fn sanitized(self) -> Self {
+        let total = self.total_bytes.min(MAX_CHUNKED_FILE_BYTES);
+        let transferred = if total > 0 {
+            self.bytes_transferred.min(total)
+        } else {
+            self.bytes_transferred.min(MAX_CHUNKED_FILE_BYTES)
+        };
+        let safe_name = sanitize_native_filename(&self.filename)
+            .unwrap_or_else(|_| sanitize_update_text(Some(self.filename), 200).unwrap_or_else(|| "file".into()));
+        Self {
+            transfer_id: self.transfer_id,
+            direction: self.direction,
+            phase: self.phase,
+            filename: safe_name,
+            bytes_transferred: transferred,
+            total_bytes: total,
+            sha256: sanitize_hex_sha256(self.sha256),
+            saved_path: sanitize_update_text(self.saved_path, 320),
+            error: sanitize_update_text(self.error, 240),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferCancelPayload {
+    pub transfer_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl FileTransferCancelPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            transfer_id: self.transfer_id,
+            reason: sanitize_update_text(self.reason, 160),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum NativeMessage {
     ServerHello(ServerHelloPayload),
@@ -1058,6 +1288,9 @@ pub enum NativeMessage {
     UiTreeResponse(UiTreeResponsePayload),
     HostUpdateStatus(HostUpdateStatusPayload),
     CursorShapeUpdate(NativeCursorShapeUpdate),
+    FileListResponse(FileListResponsePayload),
+    FileChunkData(FileChunkPayload),
+    FileTransferEvent(FileTransferEventPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -1090,6 +1323,10 @@ pub enum NativeMessage {
         wheel_delta_y: i16,
         wheel_delta_x: i16,
     },
+    FileListRequest(FileListRequestPayload),
+    FileTransferBegin(FileTransferBeginPayload),
+    FileChunkUpload(FileChunkPayload),
+    FileTransferCancel(FileTransferCancelPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -1174,6 +1411,45 @@ pub fn compute_server_auth_hmac(
     let mut out = [0u8; 32];
     out.copy_from_slice(&result);
     out
+}
+
+/// Incremental SHA-256 helper shared by client and host streaming file transfers so both sides
+/// compute identical lowercase hex digests without duplicating hashing dependencies.
+pub struct IncrementalSha256 {
+    hasher: Sha256,
+}
+
+impl Default for IncrementalSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IncrementalSha256 {
+    pub fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let digest = self.hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+/// Constant-time comparison of two lowercase hex digests (returns `false` on length mismatch).
+pub fn constant_time_hex_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 /// Constant-time client-side verification of the host's mutual-auth `server_hmac`.
@@ -1650,6 +1926,73 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             out.push(c.encoding as u8);
             out.extend_from_slice(&c.payload);
             Ok((TAG_CURSOR_SHAPE_UPDATE, out))
+        }
+        NativeMessage::FileListResponse(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_LIST_RESPONSE_BYTES {
+                return Err("FileListResponse exceeds 64 KiB limit".into());
+            }
+            Ok((TAG_FILE_LIST_RESPONSE, bytes))
+        }
+        NativeMessage::FileChunkData(c) | NativeMessage::FileChunkUpload(c) => {
+            if c.transfer_id == 0 {
+                return Err("FileChunk requires non-zero transfer_id".into());
+            }
+            if c.data.len() > MAX_FILE_CHUNK_BYTES {
+                return Err(format!(
+                    "FileChunk data ({} bytes) exceeds {MAX_FILE_CHUNK_BYTES} byte limit",
+                    c.data.len()
+                ));
+            }
+            if c.offset > MAX_CHUNKED_FILE_BYTES
+                || c.offset.saturating_add(c.data.len() as u64) > MAX_CHUNKED_FILE_BYTES
+            {
+                return Err("FileChunk offset exceeds maximum file size".into());
+            }
+            let tag = if matches!(msg, NativeMessage::FileChunkData(_)) {
+                TAG_FILE_CHUNK_DATA
+            } else {
+                TAG_FILE_CHUNK_UPLOAD
+            };
+            let mut out = Vec::with_capacity(21 + c.data.len());
+            out.extend_from_slice(&c.transfer_id.to_be_bytes());
+            out.extend_from_slice(&c.seq.to_be_bytes());
+            out.extend_from_slice(&c.offset.to_be_bytes());
+            out.push(u8::from(c.eof));
+            out.extend_from_slice(&c.data);
+            Ok((tag, out))
+        }
+        NativeMessage::FileTransferEvent(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_TRANSFER_EVENT_BYTES {
+                return Err("FileTransferEvent exceeds 4 KiB limit".into());
+            }
+            Ok((TAG_FILE_TRANSFER_EVENT, bytes))
+        }
+        NativeMessage::FileListRequest(p) => {
+            let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_LIST_REQUEST_BYTES {
+                return Err("FileListRequest exceeds 256 B limit".into());
+            }
+            Ok((TAG_FILE_LIST_REQUEST, bytes))
+        }
+        NativeMessage::FileTransferBegin(p) => {
+            let clean = p.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_TRANSFER_BEGIN_BYTES {
+                return Err("FileTransferBegin exceeds 2 KiB limit".into());
+            }
+            Ok((TAG_FILE_TRANSFER_BEGIN, bytes))
+        }
+        NativeMessage::FileTransferCancel(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_FILE_TRANSFER_CANCEL_BYTES {
+                return Err("FileTransferCancel exceeds 512 B limit".into());
+            }
+            Ok((TAG_FILE_TRANSFER_CANCEL, bytes))
         }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
@@ -2178,6 +2521,80 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
                 tiles,
             }))
         }
+        TAG_FILE_LIST_RESPONSE => {
+            if data.len() > MAX_FILE_LIST_RESPONSE_BYTES {
+                return Err("FileListResponse exceeds 64 KiB limit".into());
+            }
+            let payload: FileListResponsePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileListResponse: {e}"))?;
+            Ok(NativeMessage::FileListResponse(payload.sanitized()))
+        }
+        TAG_FILE_CHUNK_DATA | TAG_FILE_CHUNK_UPLOAD => {
+            if data.len() < 21 || data.len() > 21 + MAX_FILE_CHUNK_BYTES {
+                return Err(format!("Invalid FileChunk length: {} bytes", data.len()));
+            }
+            let transfer_id = u64::from_be_bytes(data[0..8].try_into().unwrap());
+            if transfer_id == 0 {
+                return Err("FileChunk transfer_id must be non-zero".into());
+            }
+            let seq = u32::from_be_bytes(data[8..12].try_into().unwrap());
+            let offset = u64::from_be_bytes(data[12..20].try_into().unwrap());
+            let flags = data[20];
+            if flags & !0x01 != 0 {
+                return Err(format!("Invalid FileChunk flags byte 0x{flags:02x}"));
+            }
+            let eof = (flags & 0x01) != 0;
+            let payload = &data[21..];
+            if offset > MAX_CHUNKED_FILE_BYTES
+                || offset.saturating_add(payload.len() as u64) > MAX_CHUNKED_FILE_BYTES
+            {
+                return Err("FileChunk offset exceeds maximum file size".into());
+            }
+            let chunk = FileChunkPayload {
+                transfer_id,
+                seq,
+                offset,
+                eof,
+                data: payload.to_vec(),
+            };
+            if tag == TAG_FILE_CHUNK_DATA {
+                Ok(NativeMessage::FileChunkData(chunk))
+            } else {
+                Ok(NativeMessage::FileChunkUpload(chunk))
+            }
+        }
+        TAG_FILE_TRANSFER_EVENT => {
+            if data.len() > MAX_FILE_TRANSFER_EVENT_BYTES {
+                return Err("FileTransferEvent exceeds 4 KiB limit".into());
+            }
+            let payload: FileTransferEventPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileTransferEvent: {e}"))?;
+            Ok(NativeMessage::FileTransferEvent(payload.sanitized()))
+        }
+        TAG_FILE_LIST_REQUEST => {
+            if data.len() > MAX_FILE_LIST_REQUEST_BYTES {
+                return Err("FileListRequest exceeds 256 B limit".into());
+            }
+            let payload: FileListRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileListRequest: {e}"))?;
+            Ok(NativeMessage::FileListRequest(payload))
+        }
+        TAG_FILE_TRANSFER_BEGIN => {
+            if data.len() > MAX_FILE_TRANSFER_BEGIN_BYTES {
+                return Err("FileTransferBegin exceeds 2 KiB limit".into());
+            }
+            let payload: FileTransferBeginPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileTransferBegin: {e}"))?;
+            Ok(NativeMessage::FileTransferBegin(payload.validated()?))
+        }
+        TAG_FILE_TRANSFER_CANCEL => {
+            if data.len() > MAX_FILE_TRANSFER_CANCEL_BYTES {
+                return Err("FileTransferCancel exceeds 512 B limit".into());
+            }
+            let payload: FileTransferCancelPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid FileTransferCancel: {e}"))?;
+            Ok(NativeMessage::FileTransferCancel(payload.sanitized()))
+        }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }
 }
@@ -2673,9 +3090,29 @@ pub fn sanitize_native_filename(raw: &str) -> Result<String, String> {
     }
     let clean: String = trimmed
         .chars()
-        .filter(|c| !matches!(c, '<' | '>' | '"' | '|' | '?' | '*') && !c.is_control())
+        .filter(|c| {
+            !matches!(
+                c,
+                '<' | '>'
+                    | '"'
+                    | '|'
+                    | '?'
+                    | '*'
+                    | '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) && !c.is_control()
+        })
         .collect();
-    if clean.is_empty() || clean == "." || clean == ".." || clean.ends_with('.') || clean.ends_with(' ') {
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains("..")
+        || clean.ends_with('.')
+        || clean.ends_with(' ')
+    {
         return Err("Invalid filename.".into());
     }
     let stem_upper = clean
@@ -2718,4 +3155,275 @@ pub fn sanitize_native_filename(raw: &str) -> Result<String, String> {
         return Err("Reserved Windows filename.".into());
     }
     Ok(clean)
+}
+
+/// Returns `true` when `tag` is one of Microsoft's Cloud Files reparse tags
+/// (`IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F`, i.e., `(tag & 0xFFFF_0FFF) == 0x9000_001A`)
+/// used by Windows 11 OneDrive Desktop/Downloads sync. All symlinks (`0xA000_000C`), NTFS
+/// junctions (`0xA000_0003`), AppExecLinks (`0x8000_001B`), and unknown reparse tags return
+/// `false` (fail-closed).
+pub fn is_cloud_files_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_VARIANT_MASK: u32 = 0xFFFF_0FFF;
+    (tag & IO_REPARSE_TAG_CLOUD_VARIANT_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_reparse_tag(path: &std::path::Path) -> std::io::Result<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    use windows::core::PCWSTR;
+
+    // Strip trailing separators on non-root directory paths so FindFirstFileW queries the
+    // directory entry itself rather than failing with ERROR_FILE_NOT_FOUND.
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while wide.len() > 3 && matches!(wide.last().copied(), Some(0x005C | 0x002F)) {
+        wide.pop();
+    }
+    wide.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    unsafe {
+        let handle = FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data)
+            .map_err(|e| std::io::Error::other(format!("FindFirstFileW failed: {e}")))?;
+        let _ = FindClose(handle);
+    }
+    Ok(data.dwReserved0)
+}
+
+/// Returns `Ok(true)` if `path` is a symlink, NTFS directory junction, or any non-Cloud-Files
+/// reparse point. Returns `Ok(false)` for ordinary files/directories and Windows OneDrive Cloud
+/// Files entries (`IO_REPARSE_TAG_CLOUD*`), and fails closed (`Err`) if the reparse tag cannot
+/// be queried.
+pub fn is_disallowed_reparse_path(path: &std::path::Path) -> Result<bool, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed inspecting path metadata: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let tag = query_windows_reparse_tag(path)
+                .map_err(|e| format!("Failed inspecting Windows reparse tag: {e}"))?;
+            return Ok(!is_cloud_files_reparse_tag(tag));
+        }
+    }
+    Ok(false)
+}
+
+/// Walks every existing directory component of `dir` (excluding the volume root such as `C:\`)
+/// and fails closed if any component is a symlink, NTFS junction, or non-Cloud-Files reparse
+/// point. Prevents junction-redirection attacks before `std::fs::canonicalize` is ever called.
+pub fn validate_dir_chain_no_disallowed_reparse(dir: &std::path::Path) -> Result<(), String> {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut cur = std::path::PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Component does not exist yet (e.g., `VersyxDesk Transfers` prior to `create_dir_all`)
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting transfer directory component '{}': {e}",
+                    cur.display()
+                ));
+            }
+        }
+        if is_disallowed_reparse_path(&cur)? {
+            return Err(format!(
+                "Refusing to traverse symlink or NTFS junction in transfer directory path: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an **already-opened** regular file handle against `canon_dir` without any
+/// stat-then-open TOCTOU window:
+/// - On Windows, inspects `FileAttributeTagInfo` on the live `HANDLE` (rejecting directories,
+///   symlinks, junctions, and non-Cloud-Files reparse points) and verifies
+///   `GetFinalPathNameByHandleW` resides directly inside `canon_dir`.
+/// - On non-Windows, verifies `file.metadata()?.is_file()`.
+pub fn validate_opened_regular_file_in_dir(
+    file: &std::fs::File,
+    canon_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed reading opened file metadata: {e}"))?;
+    if !meta.is_file() {
+        return Err("Opened transfer target is not a regular file.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_NAME_NORMALIZED, FileAttributeTagInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+            GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        };
+
+        let raw_handle = HANDLE(file.as_raw_handle());
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                raw_handle,
+                FileAttributeTagInfo,
+                &mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut core::ffi::c_void,
+                core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+            .map_err(|e| format!("Failed verifying opened file attributes: {e}"))?;
+        }
+        if (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err("Opened transfer target is a directory.".into());
+        }
+        if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            && !is_cloud_files_reparse_tag(tag_info.ReparseTag)
+        {
+            return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
+        }
+
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
+        let needed = unsafe { GetFinalPathNameByHandleW(raw_handle, &mut [], flags) };
+        if needed == 0 {
+            return Err("Failed resolving final handle path.".into());
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = unsafe { GetFinalPathNameByHandleW(raw_handle, &mut buf, flags) };
+        if written == 0 || (written as usize) >= buf.len() {
+            return Err("Failed reading final handle path.".into());
+        }
+        let final_path = std::path::PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+        let canon_dir_str = canon_dir.to_string_lossy().to_ascii_lowercase();
+        let parent_str = final_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if parent_str != canon_dir_str {
+            return Err("Opened file path escapes configured transfers directory.".into());
+        }
+        Ok(final_path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(canon_dir.to_path_buf())
+    }
+}
+
+/// Moves `part_path` to `target` without ever overwriting an existing destination file.
+/// On Windows, uses `MoveFileExW(MOVEFILE_WRITE_THROUGH)` without `MOVEFILE_REPLACE_EXISTING`
+/// so collisions fail atomically with `AlreadyExists`.
+pub fn move_file_no_replace(
+    part_path: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        use windows::core::PCWSTR;
+
+        let src_wide: Vec<u16> = part_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            match MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVEFILE_WRITE_THROUGH,
+            ) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let code = e.code().0 as u32 & 0xFFFF;
+                    if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "Destination file already exists",
+                        ))
+                    } else {
+                        Err(std::io::Error::other(format!("MoveFileExW failed: {e}")))
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if target.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Destination file already exists",
+            ));
+        }
+        std::fs::rename(part_path, target)
+    }
+}
+
+/// Sweeps orphaned `.vxd-part-*.tmp` partial transfer files older than `max_age` directly inside
+/// `dir` (non-recursive, skipping symlinks/junctions). Safe to call on startup off the UI thread.
+pub fn cleanup_stale_part_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    max_age: std::time::Duration,
+) -> usize {
+    if !dir.exists() || validate_dir_chain_no_disallowed_reparse(dir).is_err() {
+        return 0;
+    }
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        if is_disallowed_reparse_path(&path).unwrap_or(true) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }

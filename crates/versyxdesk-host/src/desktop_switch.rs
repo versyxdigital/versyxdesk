@@ -376,3 +376,96 @@ pub fn restrict_service_data_dir(path: &Path) -> std::io::Result<()> {
     versyxdesk_core::store::config::restrict_dir_tree_to_system_admins(path)
         .map_err(std::io::Error::other)
 }
+
+/// Thread-local RAII guard (`!Send`) that impersonates the active interactive Windows console user
+/// when `versyxdesk-host` is running as `NT AUTHORITY\SYSTEM`, reverting via `RevertToSelf()` on
+/// drop. Always construct inside `spawn_blocking` (never across `.await` points) so transfer I/O
+/// in a user-writable Desktop folder enforces the signed-in user's ACLs instead of `SYSTEM`.
+pub struct ActiveUserImpersonationGuard {
+    impersonating: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ActiveUserImpersonationGuard {
+    /// Impersonates the active interactive console user when running as `SYSTEM`.
+    /// - In standalone non-SYSTEM mode: returns a no-op guard (`Ok`).
+    /// - In `SYSTEM` mode when an interactive user is signed in: impersonates their token (`Ok`).
+    /// - In `SYSTEM` mode when no interactive user is signed in: returns `Ok` no-op ONLY if the
+    ///   target path is under `Public\Desktop`; otherwise fails closed if `WTSQueryUserToken` fails
+    ///   while targeting a user profile directory.
+    pub fn enter_for_transfers_dir(transfers_dir: &Path) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            if !is_running_as_system() {
+                return Ok(Self {
+                    impersonating: false,
+                    _not_send: std::marker::PhantomData,
+                });
+            }
+
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::Security::ImpersonateLoggedOnUser;
+            use windows::Win32::System::RemoteDesktop::{
+                WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+            };
+
+            let sid = unsafe { WTSGetActiveConsoleSessionId() };
+            if sid != 0xFFFF_FFFF {
+                let mut token = HANDLE::default();
+                if unsafe { WTSQueryUserToken(sid, &mut token) }.is_ok() {
+                    let imp_res = unsafe { ImpersonateLoggedOnUser(token) };
+                    let _ = unsafe { CloseHandle(token) };
+                    imp_res.map_err(|e| format!("Failed impersonating active console user: {e}"))?;
+                    return Ok(Self {
+                        impersonating: true,
+                        _not_send: std::marker::PhantomData,
+                    });
+                }
+            }
+
+            // No active interactive console user signed in (e.g. Lock Screen before sign-in):
+            // permit only if the configured folder is NOT inside another user's profile, or fail
+            // closed if under `%SystemDrive%\Users\...` outside `Public\Desktop`.
+            let normalized = std::path::absolute(transfers_dir)
+                .unwrap_or_else(|_| transfers_dir.to_path_buf());
+            let mut lower = normalized.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if let Some(stripped) = lower.strip_prefix(r"\\?\") {
+                lower = stripped.to_string();
+            }
+            let public_desktop = std::env::var("PUBLIC").ok().map(|p| {
+                let norm = p.trim().replace('/', "\\").to_ascii_lowercase();
+                format!("{}\\desktop", norm.trim_end_matches('\\'))
+            });
+            let is_public = public_desktop.as_deref().is_some_and(|pub_d| {
+                lower == pub_d || lower.starts_with(&format!("{pub_d}\\"))
+            });
+            if lower.contains("\\users\\") && !is_public {
+                return Err(
+                    "No interactive console user session is available to access user transfers folder."
+                        .into(),
+                );
+            }
+            Ok(Self {
+                impersonating: false,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = transfers_dir;
+            Ok(Self {
+                impersonating: false,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+    }
+}
+
+impl Drop for ActiveUserImpersonationGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.impersonating {
+            let _ = unsafe { windows::Win32::Security::RevertToSelf() };
+        }
+    }
+}

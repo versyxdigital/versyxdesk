@@ -503,6 +503,8 @@ fn default_sandbox_host(now: String) -> HostConfig {
         security: None,
         ignore_cert: None,
         pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
         width: Some(1280),
         height: Some(720),
         dpi: Some(96),
@@ -541,6 +543,8 @@ fn default_hosts() -> Vec<HostConfig> {
             security: Some(RdpSecurity::Any),
             ignore_cert: Some(true),
             pinned_cert_sha256: None,
+            mac_address: None,
+            wol_broadcast: None,
             width: Some(1280),
             height: Some(720),
             dpi: Some(96),
@@ -770,6 +774,8 @@ pub struct UpsertHostInput {
     pub security: Option<RdpSecurity>,
     pub ignore_cert: Option<bool>,
     pub pinned_cert_sha256: Option<String>,
+    pub mac_address: Option<String>,
+    pub wol_broadcast: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub dpi: Option<u32>,
@@ -1063,6 +1069,8 @@ impl ConfigStore {
             security: host.security,
             ignore_cert: host.ignore_cert,
             pinned_cert_sha256: host.pinned_cert_sha256.clone(),
+            mac_address: host.mac_address.clone(),
+            wol_broadcast: host.wol_broadcast.clone(),
             width: host.width,
             height: host.height,
             dpi: host.dpi,
@@ -1119,11 +1127,44 @@ impl ConfigStore {
                     }
                 }
             };
+            let effective_proto = input.protocol.unwrap_or(existing.protocol);
+            let (next_mac_address, next_wol_broadcast) = if effective_proto == HostProtocol::Sandbox
+            {
+                (None, None)
+            } else {
+                let mac = match input.mac_address.as_deref() {
+                    None => existing.mac_address.clone(),
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            crate::desktop::power::parse_and_normalize_mac(trimmed)
+                                .ok()
+                                .map(|(_, canon)| canon)
+                        }
+                    }
+                };
+                let bcast = match input.wol_broadcast.as_deref() {
+                    None => existing.wol_broadcast.clone(),
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            crate::desktop::power::validate_wol_broadcast(trimmed)
+                                .ok()
+                                .map(|ip| ip.to_string())
+                        }
+                    }
+                };
+                (mac, bcast)
+            };
             let updated = HostConfig {
                 id: existing.id,
                 name: input.name,
                 description: input.description.or(existing.description),
-                protocol: input.protocol.unwrap_or(existing.protocol),
+                protocol: effective_proto,
                 hostname: input.hostname,
                 port: input.port.unwrap_or(existing.port),
                 username: input.username.or(existing.username),
@@ -1132,6 +1173,8 @@ impl ConfigStore {
                 security: input.security.or(existing.security),
                 ignore_cert: input.ignore_cert.or(existing.ignore_cert),
                 pinned_cert_sha256: next_pinned_cert,
+                mac_address: next_mac_address,
+                wol_broadcast: next_wol_broadcast,
                 width: input.width.or(existing.width),
                 height: input.height.or(existing.height),
                 dpi: input.dpi.or(existing.dpi),
@@ -1185,6 +1228,34 @@ impl ConfigStore {
                     .or_else(|| Some(trimmed.to_string()))
             }
         });
+        let initial_mac_address = if proto == HostProtocol::Sandbox {
+            None
+        } else {
+            input.mac_address.and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    crate::desktop::power::parse_and_normalize_mac(trimmed)
+                        .ok()
+                        .map(|(_, canon)| canon)
+                }
+            })
+        };
+        let initial_wol_broadcast = if proto == HostProtocol::Sandbox {
+            None
+        } else {
+            input.wol_broadcast.and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    crate::desktop::power::validate_wol_broadcast(trimmed)
+                        .ok()
+                        .map(|ip| ip.to_string())
+                }
+            })
+        };
         let created = HostConfig {
             id: new_id,
             name: input.name,
@@ -1198,6 +1269,8 @@ impl ConfigStore {
             security: Some(input.security.unwrap_or(RdpSecurity::Any)),
             ignore_cert: Some(input.ignore_cert.unwrap_or(true)),
             pinned_cert_sha256: initial_pinned_cert,
+            mac_address: initial_mac_address,
+            wol_broadcast: initial_wol_broadcast,
             width: Some(input.width.filter(|&w| w > 0).unwrap_or(1280)),
             height: Some(input.height.filter(|&h| h > 0).unwrap_or(720)),
             dpi: Some(input.dpi.filter(|&d| d > 0).unwrap_or(96)),

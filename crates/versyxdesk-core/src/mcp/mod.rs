@@ -2129,6 +2129,8 @@ mod tests {
             security: None,
             ignore_cert: None,
             pinned_cert_sha256: None,
+            mac_address: None,
+            wol_broadcast: None,
             width: None,
             height: None,
             dpi: None,

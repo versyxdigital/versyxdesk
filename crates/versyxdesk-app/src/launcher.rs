@@ -1045,8 +1045,14 @@ fn render_host_card(
     cx: &mut Context<VersyxDeskWorkbench>,
 ) -> impl IntoElement + use<> {
     let hid_connect = host.id.clone();
+    let hid_wake = host.id.clone();
     let hid_edit = host.id.clone();
     let hid_del = host.id.clone();
+    let wol_mac = if host.protocol != HostProtocol::Sandbox {
+        host.mac_address.clone()
+    } else {
+        None
+    };
     let confirming_del = wb
         .pending_delete_host
         .as_ref()
@@ -1235,33 +1241,70 @@ fn render_host_card(
                         })
                         .when(host.protocol != HostProtocol::Native, |r| {
                             r.child(meta_pill(&res_label))
-                        }),
+                        })
+                        .when(wol_mac.is_some(), |r| r.child(meta_pill("WOL"))),
                 )
                 .child(
                     div()
-                        .id(("host-connect", ix))
                         .flex_none()
-                        .h(px(30.))
-                        .px(px(12.))
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(theme::btn_primary_bg())
-                        .border_1()
-                        .border_color(theme::btn_primary_border())
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_size(px(theme::TEXT_XS))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::text_white())
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(theme::btn_primary_hover())
-                                .border_color(theme::btn_primary_border_hover())
+                        .gap(px(6.))
+                        .when_some(wol_mac, |row, _mac| {
+                            row.child(
+                                div()
+                                    .id(("host-wake", ix))
+                                    .flex_none()
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::bg_pill())
+                                    .border_1()
+                                    .border_color(theme::border_hairline())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill_hover())
+                                            .border_color(theme::border_strong())
+                                            .text_color(theme::text_white())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.wake_saved_host(&hid_wake, cx);
+                                    }))
+                                    .child("Wake"),
+                            )
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.launch_host(&hid_connect, window, cx);
-                        }))
-                        .child(format!("▶  {connect_label}")),
+                        .child(
+                            div()
+                                .id(("host-connect", ix))
+                                .flex_none()
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::btn_primary_bg())
+                                .border_1()
+                                .border_color(theme::btn_primary_border())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_white())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme::btn_primary_hover())
+                                        .border_color(theme::btn_primary_border_hover())
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.launch_host(&hid_connect, window, cx);
+                                }))
+                                .child(format!("▶  {connect_label}")),
+                        ),
                 ),
         )
 }

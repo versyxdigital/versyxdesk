@@ -5,6 +5,7 @@ use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
 use versyxdesk_core::desktop::native_proto::{
     FileTransferDirection, HostInstallMode, HostUpdatePhase, HostUpdateStatusPayload,
+    PowerActionKind,
 };
 use versyxdesk_core::types::{FileTransferState, HostProtocol, SessionInfo};
 use versyxdesk_core::updater::SemVer;
@@ -28,6 +29,47 @@ const REMOTE_HOST_UPDATE_GUIDANCE: &str =
     "Open VersyxDesk Host on the remote PC to update, or run VersyxDesk-Host.exe --update-service";
 const REMOTE_HOST_UPDATE_OPT_IN_GUIDANCE: &str =
     "Enable \"Allow remote updates\" in the remote Host Card Settings (⚙) menu for 1-click remote updates.";
+const REMOTE_POWER_OPT_IN_GUIDANCE: &str =
+    "Disabled on host. Enable \"Remote power actions\" in the remote Host Card Settings (⚙) menu to allow Lock, Sleep, or Restart.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePowerUiState {
+    Disconnected,
+    LegacyHost,
+    DisabledOnHost,
+    Ready,
+}
+
+pub fn remote_power_ui_state(info: Option<&SessionInfo>) -> Option<RemotePowerUiState> {
+    let info = info?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+    if !info.connected {
+        return Some(RemotePowerUiState::Disconnected);
+    }
+    if !info.power_actions_supported {
+        return Some(RemotePowerUiState::LegacyHost);
+    }
+    if !info.power_actions_allowed {
+        return Some(RemotePowerUiState::DisabledOnHost);
+    }
+    Some(RemotePowerUiState::Ready)
+}
+
+fn remote_power_confirm_copy(host_name: &str, action: PowerActionKind) -> String {
+    match action {
+        PowerActionKind::Lock => {
+            format!("Lock {host_name}? Active session will switch to the Windows Lock Screen.")
+        }
+        PowerActionKind::Sleep => {
+            format!("Sleep {host_name}? Auto-reconnect pauses while the PC is asleep.")
+        }
+        PowerActionKind::Restart => {
+            format!("Restart {host_name}? Windows will reboot in ~3s and auto-reconnect when back.")
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostUpdateNotice {
@@ -1409,6 +1451,317 @@ pub fn render_controls_tab(
                                         )
                                 })),
                         ))
+                })
+                // ---------------- 3b. REMOTE POWER (NATIVE ONLY) ----------------
+                .when_some(remote_power_ui_state(active_info), |col, power_state| {
+                    let host_name = active_info
+                        .as_ref()
+                        .map(|i| i.host_name.clone())
+                        .unwrap_or_else(|| "remote PC".to_string());
+                    let active_sid = active_info.as_ref().map(|i| i.id.clone());
+                    let armed_action = wb.pending_power_action.as_ref().and_then(|(sid, act, exp)| {
+                        if active_sid.as_deref() == Some(sid.as_str())
+                            && std::time::Instant::now() < *exp
+                        {
+                            Some(*act)
+                        } else {
+                            None
+                        }
+                    });
+                    let (badge_label, badge_bg, badge_fg) = match power_state {
+                        RemotePowerUiState::Ready => {
+                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
+                        }
+                        RemotePowerUiState::DisabledOnHost => {
+                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
+                        }
+                        RemotePowerUiState::LegacyHost => {
+                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
+                        }
+                        RemotePowerUiState::Disconnected => {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        }
+                    };
+                    let in_flight = active_sid
+                        .as_deref()
+                        .is_some_and(|sid| wb.is_power_action_in_flight_for(sid));
+
+                    col.child(section_card(
+                        "Remote Power",
+                        Some(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(badge_fg)
+                                .child(badge_label)
+                                .into_any_element(),
+                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(power_state == RemotePowerUiState::Disconnected, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Connect to send Lock, Sleep, or Restart commands."),
+                                )
+                            })
+                            .when(power_state == RemotePowerUiState::LegacyHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Upgrade VersyxDesk Host to v0.1.16+ for confirmed remote power actions."),
+                                )
+                            })
+                            .when(power_state == RemotePowerUiState::DisabledOnHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::amber_bg())
+                                        .border_1()
+                                        .border_color(theme::amber_border())
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::amber_300())
+                                        .child(REMOTE_POWER_OPT_IN_GUIDANCE),
+                                )
+                            })
+                            .when(power_state == RemotePowerUiState::Ready, |inner| {
+                                let buttons: [(&str, PowerActionKind, bool); 3] = [
+                                    ("Lock", PowerActionKind::Lock, false),
+                                    ("Sleep", PowerActionKind::Sleep, false),
+                                    ("Restart", PowerActionKind::Restart, true),
+                                ];
+                                inner
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .children(buttons.into_iter().enumerate().map(
+                                                |(ix, (label, kind, is_destructive))| {
+                                                    let is_armed = armed_action == Some(kind);
+                                                    div()
+                                                        .id(("ctrl-power-btn", ix))
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .h(px(28.))
+                                                        .px(px(8.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(if is_armed {
+                                                            if is_destructive {
+                                                                theme::rose_bg()
+                                                            } else {
+                                                                theme::amber_bg()
+                                                            }
+                                                        } else {
+                                                            theme::bg_input()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_armed {
+                                                            if is_destructive {
+                                                                theme::rose_border()
+                                                            } else {
+                                                                theme::amber_border()
+                                                            }
+                                                        } else {
+                                                            theme::border_hairline()
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if in_flight {
+                                                            theme::text_dim()
+                                                        } else if is_armed {
+                                                            if is_destructive {
+                                                                theme::rose_200()
+                                                            } else {
+                                                                theme::amber_300()
+                                                            }
+                                                        } else if is_destructive {
+                                                            theme::rose_300()
+                                                        } else {
+                                                            theme::text_primary()
+                                                        })
+                                                        .when(!in_flight, |btn| {
+                                                            btn.cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    if is_destructive {
+                                                                        s.bg(theme::rose_bg())
+                                                                            .border_color(
+                                                                                theme::rose_border(),
+                                                                            )
+                                                                            .text_color(
+                                                                                theme::rose_200(),
+                                                                            )
+                                                                    } else {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .border_color(
+                                                                                theme::border_strong(),
+                                                                            )
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                    }
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.arm_remote_power_action(
+                                                                            kind, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .child(label)
+                                                },
+                                            )),
+                                    )
+                                    .when_some(armed_action, |box_col, kind| {
+                                        let is_restart = kind == PowerActionKind::Restart;
+                                        box_col.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(9.))
+                                                .py(px(8.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(if is_restart {
+                                                    theme::rose_bg()
+                                                } else {
+                                                    theme::amber_bg()
+                                                })
+                                                .border_1()
+                                                .border_color(if is_restart {
+                                                    theme::rose_border()
+                                                } else {
+                                                    theme::amber_border()
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(7.))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .text_color(if is_restart {
+                                                            theme::rose_200()
+                                                        } else {
+                                                            theme::amber_300()
+                                                        })
+                                                        .child(remote_power_confirm_copy(
+                                                            &host_name, kind,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .id("ctrl-power-cancel")
+                                                                .h(px(24.))
+                                                                .px(px(8.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(theme::bg_pill())
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(theme::text_secondary())
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(
+                                                                            theme::text_white(),
+                                                                        )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.cancel_pending_power_action(cx);
+                                                                    },
+                                                                ))
+                                                                .child("Cancel"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("ctrl-power-confirm")
+                                                                .h(px(24.))
+                                                                .px(px(10.))
+                                                                .rounded(px(theme::RADIUS_SM))
+                                                                .bg(if is_restart {
+                                                                    theme::rose_500()
+                                                                } else {
+                                                                    theme::btn_elevated_bg()
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme::text_white())
+                                                                .cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    if is_restart {
+                                                                        s.bg(theme::rose_400())
+                                                                    } else {
+                                                                        s.bg(theme::btn_elevated_hover())
+                                                                    }
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.confirm_remote_power_action(cx);
+                                                                    },
+                                                                ))
+                                                                .child(format!(
+                                                                    "Confirm {}",
+                                                                    kind.label()
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .when(in_flight, |box_col| {
+                                        box_col.child(
+                                            div()
+                                                .w_full()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_muted())
+                                                .child("Sending confirmed power request…"),
+                                        )
+                                    })
+                                    .when(armed_action.is_none() && !in_flight, |box_col| {
+                                        box_col.child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::text_dim())
+                                                .child("Human-only · Two-step confirmation required · Never exposed to AI / MCP."),
+                                        )
+                                    })
+                            }),
+                    ))
                 })
                 // ---------------- 4. NAMED REGIONS ----------------
                 .child(
@@ -3048,6 +3401,9 @@ mod tests {
             subscribed_monitors: vec![0],
             file_transfer_v2_supported: false,
             max_chunked_file_bytes: 0,
+            power_actions_supported: false,
+            power_actions_allowed: false,
+            host_mac_address: None,
             remote_update: None,
             reconnect: None,
         };
@@ -3088,6 +3444,38 @@ mod tests {
             assert_eq!(disc_proto.tone, UiAutomationUiTone::Muted);
             assert_eq!(disc_proto.badge, "Disconnected");
         }
+
+        // Remote power card state mapping (Native-only, opt-in host policy)
+        use super::{RemotePowerUiState, remote_power_ui_state};
+        assert_eq!(remote_power_ui_state(None), None);
+        assert_eq!(
+            remote_power_ui_state(Some(&make_info(HostProtocol::Sandbox, true, true, true))),
+            None
+        );
+        assert_eq!(
+            remote_power_ui_state(Some(&make_info(HostProtocol::Rdp, true, true, true))),
+            None
+        );
+        let mut nat = make_info(HostProtocol::Native, false, false, false);
+        assert_eq!(
+            remote_power_ui_state(Some(&nat)),
+            Some(RemotePowerUiState::Disconnected)
+        );
+        nat.connected = true;
+        assert_eq!(
+            remote_power_ui_state(Some(&nat)),
+            Some(RemotePowerUiState::LegacyHost)
+        );
+        nat.power_actions_supported = true;
+        assert_eq!(
+            remote_power_ui_state(Some(&nat)),
+            Some(RemotePowerUiState::DisabledOnHost)
+        );
+        nat.power_actions_allowed = true;
+        assert_eq!(
+            remote_power_ui_state(Some(&nat)),
+            Some(RemotePowerUiState::Ready)
+        );
     }
 
     #[test]
@@ -3367,6 +3755,9 @@ mod tests {
             subscribed_monitors: vec![0],
             file_transfer_v2_supported: false,
             max_chunked_file_bytes: 0,
+            power_actions_supported: false,
+            power_actions_allowed: false,
+            host_mac_address: None,
             remote_update: None,
             reconnect: None,
         };

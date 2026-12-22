@@ -1,7 +1,10 @@
 use crate::desktop::dvr_export::{
     DvrExportError, export_dvr_replay, is_ffmpeg_available,
 };
-use crate::desktop::session_manager::{SESSION_MANAGER, TriggerHostUpdateError};
+use crate::desktop::native_proto::PowerActionKind;
+use crate::desktop::session_manager::{
+    SESSION_MANAGER, TriggerHostUpdateError, TriggerPowerActionError,
+};
 use crate::types::{
     ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, DvrExportFormat,
     DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, ScreenRegion,
@@ -93,6 +96,10 @@ pub fn router() -> Router<()> {
         .route(
             "/api/sessions/{id}/update-host",
             post(trigger_host_update).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/sessions/{id}/power",
+            post(trigger_power_action).layer(DefaultBodyLimit::max(1024)),
         )
 }
 
@@ -1162,6 +1169,53 @@ async fn cancel_transfer(Path((id, transfer_id)): Path<(String, u64)>) -> impl I
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Active transfer not found: {transfer_id}") })),
         )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PowerActionBody {
+    action: PowerActionKind,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn trigger_power_action(
+    Path(id): Path<String>,
+    Json(body): Json<PowerActionBody>,
+) -> impl IntoResponse {
+    if !body.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Remote power actions require explicit confirmation (`\"confirm\": true`)."
+            })),
+        );
+    }
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    match sess.trigger_remote_power_action(body.action).await {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        ),
+        Err(err) => {
+            let status = match err {
+                TriggerPowerActionError::DisabledOnHost => StatusCode::FORBIDDEN,
+                TriggerPowerActionError::SessionClosed
+                | TriggerPowerActionError::NotConnected
+                | TriggerPowerActionError::AlreadyInProgress => StatusCode::CONFLICT,
+                TriggerPowerActionError::UnsupportedProtocol
+                | TriggerPowerActionError::UnsupportedHost
+                | TriggerPowerActionError::Rejected(_) => StatusCode::BAD_REQUEST,
+                TriggerPowerActionError::Transport(_) => StatusCode::BAD_GATEWAY,
+            };
+            (status, Json(json!({ "error": err.to_string() })))
+        }
     }
 }
 

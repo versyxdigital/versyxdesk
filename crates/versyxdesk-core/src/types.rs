@@ -122,6 +122,12 @@ pub struct HostConfig {
     pub ignore_cert: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_cert_sha256: Option<String>,
+    /// Optional canonical MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN Magic Packets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    /// Optional IPv4 broadcast override for Wake-on-LAN (e.g. `192.168.1.255`; auto LAN when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_broadcast: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,6 +178,12 @@ pub struct HostPublicConfig {
     pub ignore_cert: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_cert_sha256: Option<String>,
+    /// Optional canonical MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN Magic Packets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    /// Optional IPv4 broadcast override for Wake-on-LAN (e.g. `192.168.1.255`; auto LAN when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_broadcast: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1388,6 +1400,12 @@ pub struct SessionInfo {
     pub file_transfer_v2_supported: bool,
     #[serde(default)]
     pub max_chunked_file_bytes: u64,
+    #[serde(default)]
+    pub power_actions_supported: bool,
+    #[serde(default)]
+    pub power_actions_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_mac_address: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

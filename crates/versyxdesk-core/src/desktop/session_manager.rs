@@ -7,8 +7,9 @@ use crate::desktop::native_proto::{
     FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
     FileTransferDirection, FileTransferPhase, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
-    NativeAudioFrame, NativeClipboardImage, RemoteCursorShape, cleanup_stale_part_files,
-    move_file_no_replace, sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
+    NativeAudioFrame, NativeClipboardImage, PowerActionKind, PowerActionResultPayload,
+    RemoteCursorShape, cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
+    validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
@@ -530,6 +531,9 @@ struct SessionMutableState {
     pub multi_monitor_supported: bool,
     pub file_transfer_v2_supported: bool,
     pub max_chunked_file_bytes: u64,
+    pub power_actions_supported: bool,
+    pub power_actions_allowed: bool,
+    pub host_mac_address: Option<String>,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -621,6 +625,9 @@ impl DesktopSession {
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: false,
                 max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -838,6 +845,9 @@ impl DesktopSession {
             multi_monitor_supported: st.multi_monitor_supported,
             file_transfer_v2_supported: st.file_transfer_v2_supported,
             max_chunked_file_bytes: st.max_chunked_file_bytes,
+            power_actions_supported: st.power_actions_supported,
+            power_actions_allowed: st.power_actions_allowed,
+            host_mac_address: st.host_mac_address.clone(),
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
@@ -1029,6 +1039,9 @@ impl DesktopSession {
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
             st.max_chunked_file_bytes = 0;
+            st.power_actions_supported = false;
+            st.power_actions_allowed = false;
+            st.host_mac_address = None;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1088,6 +1101,9 @@ impl DesktopSession {
                 st.multi_monitor_supported = false;
                 st.file_transfer_v2_supported = false;
                 st.max_chunked_file_bytes = 0;
+                st.power_actions_supported = false;
+                st.power_actions_allowed = false;
+                st.host_mac_address = None;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1740,6 +1756,9 @@ impl DesktopSession {
                         multi_monitor_supported,
                         file_transfer_v2_supported,
                         max_chunked_file_bytes,
+                        power_actions_supported,
+                        power_actions_allowed,
+                        host_mac_address,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1781,6 +1800,10 @@ impl DesktopSession {
                                 st.multi_monitor_supported = multi_monitor_supported;
                                 st.file_transfer_v2_supported = file_transfer_v2_supported;
                                 st.max_chunked_file_bytes = max_chunked_file_bytes;
+                                st.power_actions_supported = power_actions_supported;
+                                st.power_actions_allowed =
+                                    power_actions_supported && power_actions_allowed;
+                                st.host_mac_address = host_mac_address;
                                 if !multi_monitor_supported {
                                     st.subscribed_monitors.clear();
                                 }
@@ -4666,6 +4689,97 @@ impl DesktopSession {
         self.state.lock().unwrap().transfers.clone()
     }
 
+    /// Sends a human-confirmed remote power action (`Lock` / `Sleep` / `Restart`) to a connected
+    /// Versyx Native `v0.1.16+` host. Strictly excluded from MCP and AI Co-Pilot tools.
+    pub async fn trigger_remote_power_action(
+        &self,
+        action: PowerActionKind,
+    ) -> Result<PowerActionResultPayload, TriggerPowerActionError> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(TriggerPowerActionError::SessionClosed);
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(TriggerPowerActionError::UnsupportedProtocol);
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err(TriggerPowerActionError::NotConnected),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err(TriggerPowerActionError::NotConnected);
+            }
+            if !st.power_actions_supported {
+                return Err(TriggerPowerActionError::UnsupportedHost);
+            }
+            if !st.power_actions_allowed {
+                return Err(TriggerPowerActionError::DisabledOnHost);
+            }
+        }
+        let res = handle
+            .request_power_action(action, Duration::from_secs(10))
+            .await
+            .map_err(|e| {
+                if e.to_ascii_lowercase().contains("already in progress") {
+                    TriggerPowerActionError::AlreadyInProgress
+                } else {
+                    TriggerPowerActionError::Transport(e)
+                }
+            })?;
+        if res.ok {
+            let msg = if res.message.is_empty() {
+                format!("Remote {} triggered on {}", action.label(), self.host.name)
+            } else {
+                res.message.clone()
+            };
+            self.broadcast_event(SessionStreamEvent::AgentHud {
+                text: msg,
+                kind: "info".into(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+            Ok(res)
+        } else {
+            let err = res
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("Host rejected remote {} request.", action.label()));
+            let is_policy_disabled = res.code
+                == Some(crate::desktop::native_proto::PowerActionErrorCode::PolicyDisabled)
+                || (res.code.is_none()
+                    && err
+                        .to_ascii_lowercase()
+                        .contains("remote power actions are disabled on this host"));
+            if is_policy_disabled {
+                if self.active_conn_id.load(Ordering::SeqCst) == handle_conn_id {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.power_actions_allowed = false;
+                    }
+                    self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                        session: Box::new(self.get_info()),
+                    });
+                }
+                return Err(TriggerPowerActionError::DisabledOnHost);
+            }
+            if res.code == Some(crate::desktop::native_proto::PowerActionErrorCode::Busy)
+                || (res.code.is_none()
+                    && err
+                        .to_ascii_lowercase()
+                        .contains("already in progress"))
+            {
+                return Err(TriggerPowerActionError::AlreadyInProgress);
+            }
+            Err(TriggerPowerActionError::Rejected(err))
+        }
+    }
+
     /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let signalled = {
@@ -5930,6 +6044,9 @@ impl DesktopSession {
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
             st.max_chunked_file_bytes = 0;
+            st.power_actions_supported = false;
+            st.power_actions_allowed = false;
+            st.host_mac_address = None;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;
@@ -6434,6 +6551,42 @@ pub static SESSION_MANAGER: LazyLock<SessionManager> = LazyLock::new(SessionMana
 pub enum UploadPathOutcome {
     Chunked(FileTransferProgressInfo),
     Legacy(TransferredFileInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerPowerActionError {
+    SessionClosed,
+    UnsupportedProtocol,
+    NotConnected,
+    UnsupportedHost,
+    DisabledOnHost,
+    AlreadyInProgress,
+    Rejected(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for TriggerPowerActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionClosed => write!(f, "Session is closed."),
+            Self::UnsupportedProtocol => {
+                write!(f, "Remote power actions require a Versyx Native session.")
+            }
+            Self::NotConnected => write!(f, "Session is not currently connected."),
+            Self::UnsupportedHost => write!(
+                f,
+                "Remote host does not support remote power actions (upgrade VersyxDesk-Host to v0.1.16+)."
+            ),
+            Self::DisabledOnHost => write!(
+                f,
+                "Remote power actions are disabled on this host. Enable \"Remote power actions\" in Host Card Settings."
+            ),
+            Self::AlreadyInProgress => {
+                write!(f, "Another remote power action is already in progress on this host.")
+            }
+            Self::Rejected(e) | Self::Transport(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// Resolves the default local download folder for host-to-client pulled files

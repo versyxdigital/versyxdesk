@@ -97,9 +97,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Bidirectional & Chunked File Transfers (>25 MiB)** *(Implemented on `develop` for `v0.1.16`)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Chunked file streaming up to `2 GiB` (`256 KiB` chunks, O(1) RAM, SHA-256 integrity verification, lowest-priority bulk wire tier) with progress bars and cancellation, plus host-to-client Remote Transfers browser & 1-click collision-safe pull into `Downloads\VersyxDesk` while preserving strict path/junction sanitization, OneDrive Cloud Files compatibility, `SYSTEM` user impersonation, and live `allow_files` enforcement.
-- `[ ]` **Wake-on-LAN (WoL) & Remote Power Actions**
+- `[~]` **Wake-on-LAN (WoL) & Remote Power Actions** *(Implemented on `develop` for `v0.1.16`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Store an optional MAC address per saved host to wake sleeping PCs directly from Mission Control, alongside safe confirmed Lock / Sleep / Restart actions.
+  - **Scope:** Store an optional normalized MAC address and broadcast IP per saved host (with 1-click "Fill from live host" post-auth MAC hint) to broadcast 102-byte Wake-on-LAN Magic Packets directly from Mission Control or `POST /api/hosts/{id}/wake`, alongside opt-in (`allow_power_actions`, default `false`) two-step confirmed `Lock` / `Sleep` / `Restart` remote power actions strictly excluded from MCP/AI.
 - `[ ]` **Help, About, Shortcuts & MCP Quick-Setup Drawer**
   - **Target crates:** `versyxdesk-app`
   - **Scope:** Replace the reserved `About VersyxDesk` placeholder in the Help menu with an interactive drawer covering keyboard shortcuts, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity), engine port/auth status, and a sanitized diagnostics bundle export.

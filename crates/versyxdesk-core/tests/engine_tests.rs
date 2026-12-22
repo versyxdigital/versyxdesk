@@ -1983,6 +1983,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                         multi_monitor_supported: false,
                         file_transfer_v2_supported: false,
                         max_chunked_file_bytes: 0,
+                        power_actions_supported: false,
+                        power_actions_allowed: false,
+                        host_mac_address: None,
                     }),
                 )
                 .await
@@ -2024,6 +2027,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -2148,6 +2154,8 @@ async fn direct_native_tls_end_to_end_live_session() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -2389,6 +2397,9 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: false,
                 max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await
@@ -2452,6 +2463,8 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -4434,6 +4447,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         multi_monitor_supported: false,
         file_transfer_v2_supported: false,
         max_chunked_file_bytes: 0,
+        power_actions_supported: false,
+        power_actions_allowed: false,
+        host_mac_address: None,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4502,6 +4518,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         subscribed_monitors: Vec::new(),
         file_transfer_v2_supported: false,
         max_chunked_file_bytes: 0,
+        power_actions_supported: false,
+        power_actions_allowed: false,
+        host_mac_address: None,
         remote_update: None,
         reconnect: None,
     };
@@ -4627,6 +4646,9 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -4671,6 +4693,8 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -4929,6 +4953,8 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         enable_audio: None,
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     });
     assert_eq!(native_host.enable_audio, Some(true));
 
@@ -4956,6 +4982,8 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         enable_audio: None,
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     });
     assert_eq!(rdp_host.enable_audio, Some(false));
 
@@ -5074,6 +5102,9 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -5170,6 +5201,8 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -5372,6 +5405,9 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -5463,6 +5499,8 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -5906,6 +5944,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         multi_monitor_supported: false,
                         file_transfer_v2_supported: false,
                         max_chunked_file_bytes: 0,
+                        power_actions_supported: false,
+                        power_actions_allowed: false,
+                        host_mac_address: None,
                     }),
                 )
                 .await
@@ -5952,6 +5993,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -6072,6 +6116,8 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -6245,6 +6291,8 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -6370,6 +6418,9 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -6605,6 +6656,9 @@ fn milestone2_json_camel_case_wire_contract() {
         subscribed_monitors: Vec::new(),
         file_transfer_v2_supported: false,
         max_chunked_file_bytes: 0,
+        power_actions_supported: false,
+        power_actions_allowed: false,
+        host_mac_address: None,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -6923,6 +6977,9 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -7068,6 +7125,8 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -7506,6 +7565,9 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -7560,6 +7622,8 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -8029,6 +8093,9 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await;
@@ -8062,6 +8129,8 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -8224,6 +8293,9 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -8305,6 +8377,8 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -8485,6 +8559,9 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -8799,6 +8876,8 @@ fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_non
         enable_audio: None,
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     };
 
     // 1. Create Host A with an access token
@@ -9240,6 +9319,8 @@ fn saved_region_upsert_uses_unicode_case_folding_matching_delete() {
         enable_audio: None,
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     });
 
     let after_first = store
@@ -9668,6 +9749,9 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -9733,6 +9817,8 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
             saved_regions: None,
             guardrails: None,
             tags: None,
+            mac_address: None,
+            wol_broadcast: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -9940,6 +10026,9 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -10014,6 +10103,9 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -10061,6 +10153,8 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -10436,6 +10530,9 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
                     multi_monitor_supported: host_supports_mm,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -10541,6 +10638,8 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
             saved_regions: None,
             guardrails: None,
             tags: None,
+            mac_address: None,
+            wol_broadcast: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -10711,6 +10810,9 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
                     multi_monitor_supported: true,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await
@@ -10810,6 +10912,8 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -10909,6 +11013,8 @@ async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -11050,6 +11156,9 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                 multi_monitor_supported: true,
                 file_transfer_v2_supported: false,
                 max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await
@@ -11117,6 +11226,8 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -11307,6 +11418,8 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
         saved_regions: None,
         guardrails: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -13124,6 +13237,9 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: true,
                 max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await
@@ -13331,6 +13447,8 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     });
     let host_id = host_cfg.id.clone();
 
@@ -13481,7 +13599,14 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
         .await
         .unwrap();
     assert_eq!(r_list["ok"], true);
-    assert_eq!(r_list["files"][0]["name"], "sample.bin");
+    let r_names: Vec<&str> = r_list["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(r_names.contains(&"sample.bin"));
+    assert!(r_names.contains(&"empty.txt"));
 
     let r_xfers: serde_json::Value = client
         .get(format!("{base}/api/sessions/{sid}/transfers"))
@@ -13628,6 +13753,9 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: true,
                 max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await
@@ -13809,6 +13937,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     });
     let sess = SESSION_MANAGER
         .create_session(&host_v2.id, Some(1280), Some(720))
@@ -14026,6 +14156,9 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: false,
                 max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await
@@ -14083,6 +14216,8 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         enable_audio: Some(false),
         color_depth: None,
         tags: None,
+        mac_address: None,
+        wol_broadcast: None,
     });
     let leg_sess = SESSION_MANAGER
         .create_session(&host_leg.id, Some(1280), Some(720))
@@ -14434,5 +14569,696 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
 
     drop(cleanup);
     server_task.abort();
+}
+
+#[tokio::test]
+async fn test_m8_p2_power_action_wire_legacy_defaults_and_zero_preauth_mac_leak() {
+    use tokio::io::BufReader;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload, ServerHelloPayload,
+        read_native_message, write_native_message,
+    };
+
+    // 1. 0x31 PowerActionRequest & 0x40 PowerActionResult wire tags & roundtrip (no 0x20 tag collision)
+    let req = NativeMessage::PowerActionRequest(PowerActionRequestPayload {
+        request_id: 42,
+        action: PowerActionKind::Restart,
+    });
+    let res = NativeMessage::PowerActionResult(PowerActionResultPayload {
+        request_id: 42,
+        action: PowerActionKind::Sleep,
+        ok: true,
+        message: "Sleeping\u{202E} now".into(),
+        error: None,
+        code: None,
+    });
+    let mut raw_req = Vec::new();
+    write_native_message(&mut raw_req, &req).await.unwrap();
+    assert_eq!(raw_req[4], 0x31);
+    let mut raw_res = Vec::new();
+    write_native_message(&mut raw_res, &res).await.unwrap();
+    assert_eq!(raw_res[4], 0x40);
+    assert_ne!(raw_res[4], 0x20);
+
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    write_native_message(&mut writer, &req).await.unwrap();
+    write_native_message(&mut writer, &res).await.unwrap();
+    drop(writer);
+
+    let mut br = BufReader::new(reader);
+    match read_native_message(&mut br).await.unwrap() {
+        NativeMessage::PowerActionRequest(p) => {
+            assert_eq!(p.request_id, 42);
+            assert_eq!(p.action, PowerActionKind::Restart);
+        }
+        other => panic!("expected PowerActionRequest, got {other:?}"),
+    }
+    match read_native_message(&mut br).await.unwrap() {
+        NativeMessage::PowerActionResult(p) => {
+            assert_eq!(p.request_id, 42);
+            assert_eq!(p.action, PowerActionKind::Sleep);
+            assert!(p.ok);
+            assert!(!p.sanitized().message.contains('\u{202E}'));
+        }
+        other => panic!("expected PowerActionResult, got {other:?}"),
+    }
+
+    // 2. Legacy <= v0.1.15 ClientAuth & AuthResult default power/MAC fields cleanly
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "LegacyClient",
+        "preferredQuality": 82
+    }))
+    .unwrap();
+    assert!(!legacy_auth.power_actions_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "Authenticated",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "LEGACY-PC",
+        "monitors": [],
+        "activeMonitor": 0
+    }))
+    .unwrap();
+    assert!(!legacy_res.power_actions_supported);
+    assert!(!legacy_res.power_actions_allowed);
+    assert!(legacy_res.host_mac_address.is_none());
+
+    // 3. ServerHello pre-auth payload NEVER leaks MAC or power policy metadata
+    let hello = ServerHelloPayload {
+        version: NATIVE_PROTOCOL_VERSION,
+        host_name: String::new(),
+        nonce: [0x11u8; 32],
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+    };
+    let hello_json = serde_json::to_string(&hello).unwrap();
+    assert!(!hello_json.contains("mac"));
+    assert!(!hello_json.contains("hostMacAddress"));
+    assert!(!hello_json.contains("powerActions"));
+}
+
+#[tokio::test]
+async fn test_m8_p2_wol_persistence_and_rest_api() {
+    use serde_json::{Value, json};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(None)).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Invalid broadcast MAC & Sandbox MAC are rejected with 400
+    let bad_resp = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "name": "Bad MAC Host",
+            "protocol": "native",
+            "hostname": "192.0.2.50",
+            "port": 4685,
+            "macAddress": "FF:FF:FF:FF:FF:FF"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let sandbox_mac_resp = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "name": "Bad Sandbox MAC",
+            "protocol": "sandbox",
+            "hostname": "sandbox.local",
+            "macAddress": "02:AA:BB:CC:DD:EE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sandbox_mac_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // PUT /api/hosts/sandbox-win11 omitting `protocol` MUST also reject a MAC address
+    let sandbox_put_mac = client
+        .put(format!("{base}/api/hosts/sandbox-win11"))
+        .json(&json!({
+            "name": "Windows 11 Sandbox",
+            "hostname": "sandbox.local",
+            "macAddress": "02:AA:BB:CC:DD:EE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sandbox_put_mac.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Valid host CRUD normalizes MAC address & preserves wolBroadcast
+    let created: Value = client
+        .post(format!("{base}/api/hosts"))
+        .json(&json!({
+            "name": "M8 WoL Lab PC",
+            "protocol": "native",
+            "hostname": "192.0.2.55",
+            "port": 4685,
+            "macAddress": "aa-bb-cc-dd-ee-ff",
+            "wolBroadcast": "192.0.2.255"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host_id = created["host"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["host"]["macAddress"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(created["host"]["wolBroadcast"], "192.0.2.255");
+
+    // 3. Sandbox wake is rejected with 400
+    let sb_wake = client
+        .post(format!("{base}/api/hosts/sandbox-win11/wake"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sb_wake.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Host without MAC is rejected with 400
+    let no_mac_host = CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: None,
+        name: "M8 No-MAC Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.56".into(),
+        port: Some(4685),
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    let no_mac_resp = client
+        .post(format!("{base}/api/hosts/{}/wake", no_mac_host.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_mac_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5a. Invalid loopback broadcastIp override is rejected with 400 WITHOUT burning rate limit
+    let bad_bcast = client
+        .post(format!("{base}/api/hosts/{host_id}/wake"))
+        .json(&json!({ "broadcastIp": "127.0.0.1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_bcast.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5b. Oversized wake body (> 1 KiB) is rejected with 413 Payload Too Large
+    let big_wake = client
+        .post(format!("{base}/api/hosts/{host_id}/wake"))
+        .header("content-type", "application/json")
+        .body(format!("{{\"broadcastIp\":\"{}\"}}", "1".repeat(1200)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_wake.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 5c. Valid per-request RFC-5737 broadcastIp override succeeds and reflects the override targets
+    let wake_resp = client
+        .post(format!("{base}/api/hosts/{host_id}/wake"))
+        .json(&json!({ "broadcastIp": "198.51.100.255" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wake_resp.status(), reqwest::StatusCode::OK);
+    let wake_body: Value = wake_resp.json().await.unwrap();
+    assert_eq!(wake_body["ok"], true);
+    assert_eq!(wake_body["macAddress"], "AA:BB:CC:DD:EE:FF");
+    let targets: Vec<&str> = wake_body["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(targets.contains(&"198.51.100.255:9"));
+    assert!(targets.contains(&"198.51.100.255:7"));
+
+    // 6. Immediate second empty-body wake for same host hits 429 rate limiter
+    let rate_limited = client
+        .post(format!("{base}/api/hosts/{host_id}/wake"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rate_limited.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // 7. Clearing MAC/broadcast via empty strings removes them cleanly
+    let cleared: Value = client
+        .put(format!("{base}/api/hosts/{host_id}"))
+        .json(&json!({
+            "name": "M8 WoL Lab PC",
+            "protocol": "native",
+            "hostname": "192.0.2.55",
+            "port": 4685,
+            "macAddress": "",
+            "wolBroadcast": ""
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared["host"].get("macAddress").is_none());
+    assert!(cleared["host"].get("wolBroadcast").is_none());
+
+    CONFIG_STORE.delete_host(&host_id);
+    CONFIG_STORE.delete_host(&no_mac_host.id);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, PowerActionErrorCode,
+        PowerActionKind, PowerActionResultPayload, ServerHelloPayload, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message_or_eof, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
+    use versyxdesk_core::mcp::{handle_mcp_json_rpc, mcp_tool_definitions};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput};
+    use versyxdesk_core::types::{HostProtocol, MonitorInfo};
+
+    // 1. Security Invariant: MCP tools/list MUST NEVER expose remote power actions or WoL!
+    let static_defs = mcp_tool_definitions();
+    assert!(static_defs.as_array().is_some_and(|a| !a.is_empty()));
+    let mcp_tools_resp = handle_mcp_json_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }),
+        None,
+        None,
+    )
+    .await
+    .expect("tools/list response");
+    let tools = mcp_tools_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    for t in tools {
+        let name = t["name"].as_str().unwrap_or("").to_ascii_lowercase();
+        assert!(
+            !name.contains("power")
+                && !name.contains("wake")
+                && !name.contains("wol")
+                && !name.contains("restart")
+                && !name.contains("reboot")
+                && !name.contains("sleep")
+                && !name.contains("shutdown"),
+            "MCP must NEVER expose power or WoL tools, found: {name}"
+        );
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "versyxdesk-m8-p2-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let cert_dir = tmp_root.join("cert");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let (certs, key, _fp) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha = cert_sha256_bytes(&certs);
+    let tls_cfg = build_server_tls_config(certs, key).unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let secret = "VXD-DEMO-POWER-M8P2-9999".to_string();
+
+    // Helper to spawn a mock TLS 1.3 Native host with configurable power capabilities
+    let spawn_mock_host = |supported: bool,
+                           allowed: bool,
+                           mac: Option<String>,
+                           saw_power: Arc<AtomicBool>| {
+        let acc = acceptor.clone();
+        let sec = secret.clone();
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(tls) = acc.accept(stream).await else {
+                    return;
+                };
+                let (r, mut w) = tokio::io::split(tls);
+                let mut reader = BufReader::new(r);
+                let nonce = [0x33u8; 32];
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::ServerHello(ServerHelloPayload {
+                        version: NATIVE_PROTOCOL_VERSION,
+                        host_name: String::new(),
+                        nonce,
+                        monitors: Vec::new(),
+                        active_monitor: 0,
+                        width: 0,
+                        height: 0,
+                    }),
+                )
+                .await
+                .unwrap();
+
+                let NativeMessage::ClientAuth(auth) = read_native_message_or_eof(&mut reader)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("expected ClientAuth");
+                };
+                assert!(auth.power_actions_capable);
+                assert!(verify_client_auth_hmac(
+                    &sec,
+                    &cert_sha,
+                    &nonce,
+                    &auth.client_nonce,
+                    &auth.hmac_sha256
+                ));
+                let server_hmac =
+                    compute_server_auth_hmac(&sec, &cert_sha, &nonce, &auth.client_nonce);
+                write_native_message(
+                    &mut w,
+                    &NativeMessage::AuthResult(AuthResultPayload {
+                        ok: true,
+                        message: "Authenticated".into(),
+                        server_hmac,
+                        host_name: "POWER-LAB-PC".into(),
+                        monitors: vec![MonitorInfo {
+                            index: 0,
+                            name: "DISPLAY1".into(),
+                            x: 0,
+                            y: 0,
+                            width: 1280,
+                            height: 720,
+                            primary: true,
+                        }],
+                        active_monitor: 0,
+                        width: 1280,
+                        height: 720,
+                        host_version: if supported {
+                            "0.1.16".into()
+                        } else {
+                            "0.1.15".into()
+                        },
+                        audio_supported: false,
+                        audio_allowed: false,
+                        audio_sample_rate: 48_000,
+                        audio_channels: 2,
+                        clipboard_image_supported: false,
+                        telemetry_supported: false,
+                        ui_automation_supported: false,
+                        ui_automation_allowed: false,
+                        remote_update_supported: false,
+                        remote_update_allowed: false,
+                        host_install_mode: None,
+                        cursor_shape_supported: false,
+                        multi_monitor_supported: false,
+                        file_transfer_v2_supported: false,
+                        max_chunked_file_bytes: 0,
+                        power_actions_supported: supported,
+                        power_actions_allowed: allowed,
+                        host_mac_address: mac,
+                    }),
+                )
+                .await
+                .unwrap();
+
+                while let Ok(Some(msg)) = read_native_message_or_eof(&mut reader).await {
+                    if let NativeMessage::PowerActionRequest(req) = msg {
+                        saw_power.store(true, Ordering::SeqCst);
+                        let reply = if !allowed {
+                            PowerActionResultPayload {
+                                request_id: req.request_id,
+                                action: req.action,
+                                ok: false,
+                                message: String::new(),
+                                error: Some("Remote power actions are disabled on this host.".into()),
+                                code: Some(PowerActionErrorCode::PolicyDisabled),
+                            }
+                        } else {
+                            match req.action {
+                                PowerActionKind::Lock => PowerActionResultPayload {
+                                    request_id: req.request_id,
+                                    action: req.action,
+                                    ok: true,
+                                    message: "Workstation locked.".into(),
+                                    error: None,
+                                    code: None,
+                                },
+                                // Simulate an OS error containing the word "disabled" (must NOT flip host policy!)
+                                PowerActionKind::Sleep => PowerActionResultPayload {
+                                    request_id: req.request_id,
+                                    action: req.action,
+                                    ok: false,
+                                    message: String::new(),
+                                    error: Some("Sleep may be disabled by Windows power policy.".into()),
+                                    code: Some(PowerActionErrorCode::OsFailed),
+                                },
+                                // Simulate a concurrent busy rejection (must return 409 Conflict!)
+                                PowerActionKind::Restart => PowerActionResultPayload {
+                                    request_id: req.request_id,
+                                    action: req.action,
+                                    ok: false,
+                                    message: String::new(),
+                                    error: Some("Another remote power action is already in progress.".into()),
+                                    code: Some(PowerActionErrorCode::Busy),
+                                },
+                            }
+                        };
+                        let _ = write_native_message(
+                            &mut w,
+                            &NativeMessage::PowerActionResult(reply),
+                        )
+                        .await;
+                    }
+                }
+            });
+            (port, task)
+        }
+    };
+
+    let saw_allowed = Arc::new(AtomicBool::new(false));
+    let saw_disabled = Arc::new(AtomicBool::new(false));
+    let saw_legacy = Arc::new(AtomicBool::new(false));
+    let (port_ok, task_ok) = spawn_mock_host(
+        true,
+        true,
+        Some("aa-11-bb-22-cc-33".into()),
+        saw_allowed.clone(),
+    )
+    .await;
+    let (port_dis, task_dis) = spawn_mock_host(true, false, None, saw_disabled.clone()).await;
+    let (port_leg, task_leg) = spawn_mock_host(false, false, None, saw_legacy.clone()).await;
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, build_router(None)).await;
+    });
+    let base = format!("http://{http_addr}");
+    let client = reqwest::Client::new();
+
+    let make_host = |name: &str, port: u16| {
+        CONFIG_STORE.upsert_host(UpsertHostInput {
+            id: None,
+            name: name.into(),
+            description: None,
+            protocol: Some(HostProtocol::Native),
+            hostname: "127.0.0.1".into(),
+            port: Some(port),
+            username: None,
+            password: Some(secret.clone()),
+            domain: None,
+            security: None,
+            ignore_cert: Some(true),
+            pinned_cert_sha256: None,
+            width: Some(1280),
+            height: Some(720),
+            dpi: None,
+            resize_method: None,
+            monitor_preset: None,
+            enable_wallpaper: None,
+            enable_font_smoothing: None,
+            enable_desktop_composition: None,
+            enable_audio: Some(false),
+            color_depth: None,
+            tags: None,
+            mac_address: None,
+            wol_broadcast: None,
+        })
+    };
+    let h_ok = make_host("M8 Power Allowed", port_ok);
+    let h_dis = make_host("M8 Power Disabled", port_dis);
+    let h_leg = make_host("M8 Power Legacy", port_leg);
+
+    let s_ok = SESSION_MANAGER
+        .create_session(&h_ok.id, Some(1280), Some(720))
+        .unwrap();
+    let s_dis = SESSION_MANAGER
+        .create_session(&h_dis.id, Some(1280), Some(720))
+        .unwrap();
+    let s_leg = SESSION_MANAGER
+        .create_session(&h_leg.id, Some(1280), Some(720))
+        .unwrap();
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < dl
+        && !(s_ok.get_info().connected && s_dis.get_info().connected && s_leg.get_info().connected)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ok_info = s_ok.get_info();
+    assert!(ok_info.connected);
+    assert!(ok_info.power_actions_supported);
+    assert!(ok_info.power_actions_allowed);
+    assert_eq!(
+        ok_info.host_mac_address.as_deref(),
+        Some("AA:11:BB:22:CC:33")
+    );
+
+    // Unconfirmed & missing-confirm REST requests MUST fail with 400 Bad Request
+    let unconfirmed = client
+        .post(format!("{base}/api/sessions/{}/power", s_ok.id))
+        .json(&json!({ "action": "lock", "confirm": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unconfirmed.status(), reqwest::StatusCode::BAD_REQUEST);
+    let missing_confirm = client
+        .post(format!("{base}/api/sessions/{}/power", s_ok.id))
+        .json(&json!({ "action": "lock" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_confirm.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!saw_allowed.load(Ordering::SeqCst));
+
+    // Unknown session -> 404 Not Found; body > 1 KiB -> 413 Payload Too Large
+    let unknown_sess = client
+        .post(format!("{base}/api/sessions/does-not-exist/power"))
+        .json(&json!({ "action": "lock", "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_sess.status(), reqwest::StatusCode::NOT_FOUND);
+    let big_power = client
+        .post(format!("{base}/api/sessions/{}/power", s_ok.id))
+        .header("content-type", "application/json")
+        .body(format!(
+            "{{\"action\":\"lock\",\"confirm\":true,\"pad\":\"{}\"}}",
+            "x".repeat(1200)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_power.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Confirmed REST Lock on allowed host succeeds with 200 OK
+    let confirmed = client
+        .post(format!("{base}/api/sessions/{}/power", s_ok.id))
+        .json(&json!({ "action": "lock", "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status(), reqwest::StatusCode::OK);
+    let body: Value = confirmed.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert!(saw_allowed.load(Ordering::SeqCst));
+
+    // OS failure whose message mentions "disabled" returns 400 and does NOT flip power_actions_allowed
+    let os_err = client
+        .post(format!("{base}/api/sessions/{}/power", s_ok.id))
+        .json(&json!({ "action": "sleep", "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(os_err.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        s_ok.get_info().power_actions_allowed,
+        "OS failure text containing 'disabled' must not falsely mark host policy disabled"
+    );
+
+    // Concurrent busy rejection returns 409 Conflict
+    let busy_resp = client
+        .post(format!("{base}/api/sessions/{}/power", s_ok.id))
+        .json(&json!({ "action": "restart", "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Confirmed REST request on opt-out host returns 403 Forbidden
+    let dis_resp = client
+        .post(format!("{base}/api/sessions/{}/power", s_dis.id))
+        .json(&json!({ "action": "lock", "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(!saw_disabled.load(Ordering::SeqCst));
+
+    // Confirmed REST request on legacy host returns 400 Bad Request and NEVER emits 0x31
+    let leg_resp = client
+        .post(format!("{base}/api/sessions/{}/power", s_leg.id))
+        .json(&json!({ "action": "lock", "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(leg_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!saw_legacy.load(Ordering::SeqCst));
+
+    SESSION_MANAGER.delete_session(&s_ok.id);
+    SESSION_MANAGER.delete_session(&s_dis.id);
+    SESSION_MANAGER.delete_session(&s_leg.id);
+    CONFIG_STORE.delete_host(&h_ok.id);
+    CONFIG_STORE.delete_host(&h_dis.id);
+    CONFIG_STORE.delete_host(&h_leg.id);
+    task_ok.abort();
+    task_dis.abort();
+    task_leg.abort();
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
 

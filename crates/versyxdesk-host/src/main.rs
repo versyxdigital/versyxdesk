@@ -19,7 +19,8 @@ use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate
 use crate::clipboard::{HostClipboardChange, HostClipboardSync};
 use crate::desktop_switch::{
     ActiveUserImpersonationGuard, InputDesktopTracker, is_input_desktop_secure,
-    is_running_as_system, resolve_active_user_transfers_dir, restrict_service_data_dir,
+    is_running_as_system, lock_active_console_workstation, resolve_active_user_transfers_dir,
+    restart_host_workstation, restrict_service_data_dir, suspend_host_workstation,
 };
 use crate::input::{InputThreadHandle, enable_per_monitor_dpi_awareness};
 use crate::ui_automation::UiAutomationHandle;
@@ -50,7 +51,8 @@ use versyxdesk_core::desktop::native_proto::{
     MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES,
     MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES, MonitorsChangedPayload,
     NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage,
-    NativeFrameUpdate, NativeMessage, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
+    NativeFrameUpdate, NativeMessage, PowerActionKind, PowerActionRequestPayload,
+    PowerActionResultPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
     build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
     cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
     encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
@@ -98,6 +100,10 @@ struct HostAgentConfig {
     /// Defaults to `true` (never advertises tokens or monitors).
     #[serde(default = "default_true")]
     allow_discovery: bool,
+    /// Opt-in policy permitting authenticated human operators to trigger Lock / Sleep / Restart
+    /// (`0x31 PowerActionRequest`). Defaults to `false`.
+    #[serde(default)]
+    allow_power_actions: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +132,8 @@ struct CliArgs {
     no_remote_update: bool,
     allow_discovery: bool,
     no_discovery: bool,
+    allow_power_actions: bool,
+    no_power_actions: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -166,6 +174,8 @@ where
         no_remote_update: false,
         allow_discovery: false,
         no_discovery: false,
+        allow_power_actions: false,
+        no_power_actions: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -236,6 +246,14 @@ where
             "--no-discovery" => {
                 out.no_discovery = true;
                 out.allow_discovery = false;
+            }
+            "--allow-power-actions" => {
+                out.allow_power_actions = true;
+                out.no_power_actions = false;
+            }
+            "--no-power-actions" => {
+                out.no_power_actions = true;
+                out.allow_power_actions = false;
             }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
@@ -348,8 +366,9 @@ fn build_safe_relaunch_args(cli: &CliArgs) -> Vec<OsString> {
         out.push(OsString::from("--no-ui-automation"));
     }
     // Intentionally omit `--allow-remote-update`/`--no-remote-update`/`--allow-discovery`/
-    // `--no-discovery` from standalone relaunch args so owner changes persisted in `host.json`
-    // via the Host Card Settings menu are never overridden by stale initial CLI flags.
+    // `--no-discovery`/`--allow-power-actions`/`--no-power-actions` from standalone relaunch args
+    // so owner changes persisted in `host.json` via the Host Card Settings menu are never
+    // overridden by stale initial CLI flags.
     out
 }
 
@@ -377,6 +396,8 @@ OPTIONS:
   --no-ui-automation      Start with remote Windows UI Automation inspection disabled
   --allow-remote-update   Allow authenticated clients to trigger 1-click official self-updates
   --no-remote-update      Block remote client-triggered host self-updates (default)
+  --allow-power-actions   Allow authenticated human operators to trigger Lock / Sleep / Restart
+  --no-power-actions      Block remote Lock / Sleep / Restart actions (default)
   --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
   --no-discovery          Disable LAN mDNS discovery broadcasts
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
@@ -513,6 +534,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_ui_automation: true,
                 allow_remote_update: false,
                 allow_discovery: true,
+                allow_power_actions: false,
             })
     } else {
         HostAgentConfig {
@@ -526,6 +548,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_ui_automation: true,
             allow_remote_update: false,
             allow_discovery: true,
+            allow_power_actions: false,
         }
     };
 
@@ -583,6 +606,15 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.allow_discovery && !cfg.allow_discovery {
         cfg.allow_discovery = true;
+        dirty = true;
+    }
+    if cli.no_power_actions {
+        if cfg.allow_power_actions {
+            cfg.allow_power_actions = false;
+            dirty = true;
+        }
+    } else if cli.allow_power_actions && !cfg.allow_power_actions {
+        cfg.allow_power_actions = true;
         dirty = true;
     }
 
@@ -726,6 +758,8 @@ pub enum HostDisconnectKind {
     OwnerKicked,
     /// Host process or Windows service is restarting/shutting down — allow clients to auto-reconnect.
     HostShutdown,
+    /// Host workstation is entering sleep mode — instruct clients not to hammer reconnect attempts.
+    HostPowerSleep,
 }
 
 #[derive(Debug, Clone)]
@@ -775,6 +809,7 @@ pub struct SharedHostState {
     pub telemetry_wake: Arc<(Mutex<()>, Condvar)>,
     pub remote_update_status_tx: broadcast::Sender<HostUpdateStatusPayload>,
     pub remote_update_in_progress: Arc<AtomicBool>,
+    pub power_action_in_progress: Arc<AtomicBool>,
     pub restart_exit_requested: AtomicBool,
     active_clients: AtomicU64,
     next_client_id: AtomicU64,
@@ -792,6 +827,7 @@ pub struct SharedHostState {
     pub allow_ui_automation: Arc<AtomicBool>,
     pub allow_remote_update: Arc<AtomicBool>,
     pub allow_discovery: Arc<AtomicBool>,
+    pub allow_power_actions: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<HostDisconnectKind>,
@@ -1004,12 +1040,14 @@ impl SharedHostState {
     pub fn persist_policy_from_atomics(&self) -> Result<(), String> {
         let allow_remote_update = self.allow_remote_update.load(Ordering::Acquire);
         let allow_discovery = self.allow_discovery.load(Ordering::Acquire);
+        let allow_power_actions = self.allow_power_actions.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         cfg.allow_remote_update = allow_remote_update;
         cfg.allow_discovery = allow_discovery;
+        cfg.allow_power_actions = allow_power_actions;
         let json =
             serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?;
         self.persist_config_json(json.as_bytes())
@@ -1030,6 +1068,14 @@ impl SharedHostState {
         }
         self.discovery_notify.notify_waiters();
         tracing::info!("LAN mDNS discovery policy set to {allow}");
+    }
+
+    pub fn set_allow_power_actions(&self, allow: bool) {
+        self.allow_power_actions.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting allowPowerActions={allow}: {err}");
+        }
+        tracing::info!("Remote power actions policy set to {allow}");
     }
 
     pub fn set_pause_screen(&self, paused: bool) {
@@ -1079,6 +1125,7 @@ impl SharedHostState {
                 allow_ui_automation: true,
                 allow_remote_update: false,
                 allow_discovery: true,
+                allow_power_actions: false,
             }),
             persist_config: false,
             cert_sha256: [0u8; 32],
@@ -1099,6 +1146,7 @@ impl SharedHostState {
             telemetry_wake: Arc::new((Mutex::new(()), Condvar::new())),
             remote_update_status_tx,
             remote_update_in_progress: Arc::new(AtomicBool::new(false)),
+            power_action_in_progress: Arc::new(AtomicBool::new(false)),
             restart_exit_requested: AtomicBool::new(false),
             active_clients: AtomicU64::new(0),
             next_client_id: AtomicU64::new(1),
@@ -1114,6 +1162,7 @@ impl SharedHostState {
             allow_ui_automation: Arc::new(AtomicBool::new(true)),
             allow_remote_update: Arc::new(AtomicBool::new(false)),
             allow_discovery: Arc::new(AtomicBool::new(true)),
+            allow_power_actions: Arc::new(AtomicBool::new(false)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
@@ -1738,12 +1787,27 @@ fn main() -> anyhow::Result<()> {
         } else {
             cfg.allow_discovery
         };
+        let banner_power_actions = if cli.no_power_actions {
+            false
+        } else if cli.allow_power_actions {
+            true
+        } else {
+            cfg.allow_power_actions
+        };
         println!(
             "  Remote Updates : {}",
             if banner_remote_update {
                 "Allowed (pinned GitHub Releases + SHA-256)"
             } else {
                 "Disabled (opt-in via Settings or --allow-remote-update)"
+            }
+        );
+        println!(
+            "  Power Actions  : {}",
+            if banner_power_actions {
+                "Allowed (Lock / Sleep / Restart — human-confirmed only)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-power-actions)"
             }
         );
         println!(
@@ -1801,6 +1865,13 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.allow_discovery
     };
+    let initial_allow_power_actions = if cli.no_power_actions {
+        false
+    } else if cli.allow_power_actions {
+        true
+    } else {
+        cfg.allow_power_actions
+    };
     let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
     let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
@@ -1857,6 +1928,7 @@ fn main() -> anyhow::Result<()> {
         telemetry_wake: Arc::new((Mutex::new(()), Condvar::new())),
         remote_update_status_tx,
         remote_update_in_progress: Arc::new(AtomicBool::new(false)),
+        power_action_in_progress: Arc::new(AtomicBool::new(false)),
         restart_exit_requested: AtomicBool::new(false),
         active_clients: AtomicU64::new(0),
         next_client_id: AtomicU64::new(1),
@@ -1872,6 +1944,7 @@ fn main() -> anyhow::Result<()> {
         allow_ui_automation: Arc::new(AtomicBool::new(initial_allow_ui_automation)),
         allow_remote_update: Arc::new(AtomicBool::new(initial_allow_remote_update)),
         allow_discovery: Arc::new(AtomicBool::new(initial_allow_discovery)),
+        allow_power_actions: Arc::new(AtomicBool::new(initial_allow_power_actions)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
@@ -3113,6 +3186,10 @@ fn disconnect_notice_for_kind(kind: HostDisconnectKind) -> DisconnectNoticePaylo
             reason: "Host is shutting down or restarting.".into(),
             allow_reconnect: true,
         },
+        HostDisconnectKind::HostPowerSleep => DisconnectNoticePayload {
+            reason: "Remote PC is entering sleep mode.".into(),
+            allow_reconnect: false,
+        },
     }
 }
 
@@ -3149,6 +3226,16 @@ fn negotiate_client_file_transfer_v2(
     host_file_transfer_v2_supported: bool,
 ) -> bool {
     client_auth.file_transfer_v2_capable && host_file_transfer_v2_supported
+}
+
+/// Negotiates safe human-confirmed remote power actions (`0x31`/`0x40`) from `ClientAuth`.
+/// Legacy clients (`v0.1.15` and older) omit `powerActionsCapable` (defaults to `false`) so the
+/// host never emits unknown tag `0x40` on legacy connections.
+fn negotiate_client_power_actions(
+    client_auth: &ClientAuthPayload,
+    host_power_actions_supported: bool,
+) -> bool {
+    client_auth.power_actions_capable && host_power_actions_supported
 }
 
 /// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
@@ -3266,6 +3353,9 @@ async fn handle_client(
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: false,
                 max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await;
@@ -3313,6 +3403,9 @@ async fn handle_client(
                 multi_monitor_supported: false,
                 file_transfer_v2_supported: false,
                 max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
             }),
         )
         .await;
@@ -3354,6 +3447,9 @@ async fn handle_client(
                     multi_monitor_supported: false,
                     file_transfer_v2_supported: false,
                     max_chunked_file_bytes: 0,
+                    power_actions_supported: false,
+                    power_actions_allowed: false,
+                    host_mac_address: None,
                 }),
             )
             .await;
@@ -3381,6 +3477,15 @@ async fn handle_client(
     let host_cursor_shape_supported = cfg!(target_os = "windows");
     let host_multi_monitor_supported = cfg!(target_os = "windows");
     let host_file_transfer_v2_supported = true;
+    let host_power_actions_supported = cfg!(target_os = "windows");
+    // Detect the live primary physical LAN MAC post-auth (off the async runtime) so boot-race
+    // DHCP or dock/undock changes always report the current adapter MAC without leaking pre-auth.
+    let live_host_mac = tokio::task::spawn_blocking(
+        versyxdesk_core::desktop::power::detect_primary_lan_mac,
+    )
+    .await
+    .ok()
+    .flatten();
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -3418,6 +3523,10 @@ async fn handle_client(
             multi_monitor_supported: host_multi_monitor_supported,
             file_transfer_v2_supported: host_file_transfer_v2_supported,
             max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
+            power_actions_supported: host_power_actions_supported,
+            power_actions_allowed: host_power_actions_supported
+                && shared.allow_power_actions.load(Ordering::Acquire),
+            host_mac_address: live_host_mac,
         }),
     )
     .await?;
@@ -3432,6 +3541,8 @@ async fn handle_client(
         negotiate_client_multi_monitor(&client_auth, host_multi_monitor_supported);
     let client_file_transfer_v2_capable =
         negotiate_client_file_transfer_v2(&client_auth, host_file_transfer_v2_supported);
+    let client_power_actions_capable =
+        negotiate_client_power_actions(&client_auth, host_power_actions_supported);
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
 
@@ -3742,6 +3853,7 @@ async fn handle_client(
     let client_uia_sem = Arc::new(Semaphore::new(1));
     let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_update_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_power_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_file_list_sem = Arc::new(Semaphore::new(2));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
@@ -4040,6 +4152,16 @@ async fn handle_client(
                         dispatch_client_file_transfer_cancel(cancel, &reader_transfers);
                     }
                 }
+                Ok(Some(NativeMessage::PowerActionRequest(req))) => {
+                    dispatch_client_power_action_request(
+                        req,
+                        client_power_actions_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                        &client_power_fast_err_sem,
+                    );
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -4145,6 +4267,9 @@ async fn handle_client(
         }
         (Some(HostDisconnectKind::HostShutdown), _) => {
             tracing::info!("Client {peer} closed for host shutdown [active clients: {remaining}]");
+        }
+        (Some(HostDisconnectKind::HostPowerSleep), _) => {
+            tracing::info!("Client {peer} closed for host sleep [active clients: {remaining}]");
         }
         (None, None) => {
             tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]");
@@ -5356,6 +5481,280 @@ fn dispatch_client_file_transfer_cancel(
     if let Some(slot) = active_transfers.lock().unwrap().get(&clean.transfer_id) {
         slot.cancel();
     }
+}
+
+struct PowerActionInFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl PowerActionInFlightGuard {
+    fn try_acquire(flag: Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self { flag })
+    }
+}
+
+impl Drop for PowerActionInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+fn execute_host_power_action_os(action: PowerActionKind) -> Result<(), String> {
+    match action {
+        PowerActionKind::Lock => lock_active_console_workstation(),
+        PowerActionKind::Sleep => suspend_host_workstation(),
+        PowerActionKind::Restart => restart_host_workstation(3),
+    }
+}
+
+fn dispatch_client_power_action_request(
+    req: PowerActionRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    fast_err_sem: &Arc<Semaphore>,
+) {
+    dispatch_client_power_action_request_with_executor(
+        req,
+        client_capable,
+        shared,
+        ctrl_tx,
+        shutdown_rx,
+        fast_err_sem,
+        desktop_switch::preflight_suspend_host_workstation,
+        execute_host_power_action_os,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_power_action_request_with_executor<P, F>(
+    req: PowerActionRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    fast_err_sem: &Arc<Semaphore>,
+    preflight_sleep: P,
+    executor: F,
+) where
+    P: FnOnce() -> Result<(), String> + Send + 'static,
+    F: FnOnce(PowerActionKind) -> Result<(), String> + Send + 'static,
+{
+    use versyxdesk_core::desktop::native_proto::PowerActionErrorCode;
+
+    if !client_capable {
+        return;
+    }
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    if !shared.allow_power_actions.load(Ordering::Acquire) {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PowerActionResult(PowerActionResultPayload {
+                        request_id: req.request_id,
+                        action: req.action,
+                        ok: false,
+                        message: String::new(),
+                        error: Some(
+                            "Remote power actions are disabled on this host. Enable \"Remote power actions\" in Host Card Settings."
+                                .into(),
+                        ),
+                        code: Some(PowerActionErrorCode::PolicyDisabled),
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+    let Some(in_flight_guard) =
+        PowerActionInFlightGuard::try_acquire(shared.power_action_in_progress.clone())
+    else {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PowerActionResult(PowerActionResultPayload {
+                        request_id: req.request_id,
+                        action: req.action,
+                        ok: false,
+                        message: String::new(),
+                        error: Some("Another remote power action is already in progress.".into()),
+                        code: Some(PowerActionErrorCode::Busy),
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    };
+
+    let shared_ref = shared.clone();
+    tokio::spawn(async move {
+        let _guard = in_flight_guard;
+        // Re-check live policy immediately before executing (anti-TOCTOU).
+        if !shared_ref.allow_power_actions.load(Ordering::Acquire) {
+            let _ = send_ctrl_or_shutdown(
+                &tx,
+                &mut sh,
+                NativeMessage::PowerActionResult(PowerActionResultPayload {
+                    request_id: req.request_id,
+                    action: req.action,
+                    ok: false,
+                    message: String::new(),
+                    error: Some("Remote power actions are disabled on this host.".into()),
+                    code: Some(PowerActionErrorCode::PolicyDisabled),
+                }),
+            )
+            .await;
+            return;
+        }
+        match req.action {
+            PowerActionKind::Lock => {
+                let exec_res = tokio::task::spawn_blocking(move || executor(PowerActionKind::Lock))
+                    .await
+                    .map_err(|e| format!("Power action worker failed: {e}"))
+                    .and_then(|r| r);
+                let reply = match exec_res {
+                    Ok(()) => {
+                        tracing::info!("Executed remote power action: Lock");
+                        PowerActionResultPayload {
+                            request_id: req.request_id,
+                            action: PowerActionKind::Lock,
+                            ok: true,
+                            message: "Remote workstation locked.".into(),
+                            error: None,
+                            code: None,
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("Remote Lock failed: {err}");
+                        PowerActionResultPayload {
+                            request_id: req.request_id,
+                            action: PowerActionKind::Lock,
+                            ok: false,
+                            message: String::new(),
+                            error: Some(err),
+                            code: Some(PowerActionErrorCode::OsFailed),
+                        }
+                    }
+                };
+                let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::PowerActionResult(reply))
+                    .await;
+            }
+            PowerActionKind::Restart => {
+                // Invoke InitiateSystemShutdownExW(..., 3s) FIRST — it returns immediately with a
+                // 3-second graceful countdown, so OS/privilege failures report cleanly to the
+                // client without kicking active sessions.
+                let exec_res =
+                    tokio::task::spawn_blocking(move || executor(PowerActionKind::Restart))
+                        .await
+                        .map_err(|e| format!("Power action worker failed: {e}"))
+                        .and_then(|r| r);
+                match exec_res {
+                    Ok(()) => {
+                        tracing::info!("Initiated remote power action: Restart (3s grace)");
+                        let _ = send_ctrl_or_shutdown(
+                            &tx,
+                            &mut sh,
+                            NativeMessage::PowerActionResult(PowerActionResultPayload {
+                                request_id: req.request_id,
+                                action: PowerActionKind::Restart,
+                                ok: true,
+                                message: "Restarting remote PC in 3 seconds…".into(),
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let _ = shared_ref.disconnect_tx.send(HostDisconnectKind::HostShutdown);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Remote Restart failed: {err}");
+                        let _ = send_ctrl_or_shutdown(
+                            &tx,
+                            &mut sh,
+                            NativeMessage::PowerActionResult(PowerActionResultPayload {
+                                request_id: req.request_id,
+                                action: PowerActionKind::Restart,
+                                ok: false,
+                                message: String::new(),
+                                error: Some(err),
+                                code: Some(PowerActionErrorCode::OsFailed),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            PowerActionKind::Sleep => {
+                // Pre-check privilege + OS suspend support BEFORE acknowledging or disconnecting
+                // clients so unsupported/disabled sleep hardware returns a clean error instead of
+                // disconnecting the user with `allow_reconnect: false`.
+                let pre_res = tokio::task::spawn_blocking(preflight_sleep)
+                    .await
+                    .map_err(|e| format!("Sleep preflight worker failed: {e}"))
+                    .and_then(|r| r);
+                if let Err(err) = pre_res {
+                    tracing::warn!("Remote Sleep preflight failed: {err}");
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::PowerActionResult(PowerActionResultPayload {
+                            request_id: req.request_id,
+                            action: PowerActionKind::Sleep,
+                            ok: false,
+                            message: String::new(),
+                            error: Some(err),
+                            code: Some(PowerActionErrorCode::OsFailed),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PowerActionResult(PowerActionResultPayload {
+                        request_id: req.request_id,
+                        action: PowerActionKind::Sleep,
+                        ok: true,
+                        message: "Putting remote PC to sleep…".into(),
+                        error: None,
+                        code: None,
+                    }),
+                )
+                .await;
+                // Brief flush window so 0x40 PowerActionResult reaches the client before DisconnectNotice.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if !shared_ref.allow_power_actions.load(Ordering::Acquire) {
+                    tracing::info!(
+                        "Aborted pending remote Sleep because host owner disabled power actions before suspend"
+                    );
+                    return;
+                }
+                let _ = shared_ref
+                    .disconnect_tx
+                    .send(HostDisconnectKind::HostPowerSleep);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                match tokio::task::spawn_blocking(move || executor(PowerActionKind::Sleep)).await {
+                    Ok(Ok(())) => tracing::info!("Executed remote power action: Sleep"),
+                    Ok(Err(err)) => tracing::warn!("Remote Sleep failed: {err}"),
+                    Err(err) => tracing::warn!("Remote Sleep worker panicked: {err}"),
+                }
+            }
+        }
+    });
 }
 
 fn pick_monitor(monitors: &[EnumeratedMonitor], requested: u32) -> EnumeratedMonitor {
@@ -8072,5 +8471,401 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn m8_p2_power_policy_defaults_cli_and_disconnect_notice() {
+        use super::{
+            HostAgentConfig, HostDisconnectKind, disconnect_notice_for_kind,
+            negotiate_client_power_actions, parse_cli_args_from,
+        };
+
+        // Host config defaults to opt-in disabled (`allow_power_actions = false`)
+        let cfg: HostAgentConfig = serde_json::from_str(
+            r#"{"token":"VXD-DEMO-1111-2222-3333","bind":"127.0.0.1","port":14685,"fps":30}"#,
+        )
+        .unwrap();
+        assert!(!cfg.allow_power_actions);
+
+        // CLI flag toggles parse cleanly & safe relaunch omits policy override flags
+        let enabled = parse_cli_args_from(["versyxdesk-host", "--allow-power-actions"]);
+        assert!(enabled.allow_power_actions);
+        let relaunch_args = super::build_safe_relaunch_args(&enabled);
+        assert!(
+            !relaunch_args
+                .iter()
+                .any(|a| a == "--allow-power-actions" || a == "--no-power-actions")
+        );
+        let disabled = parse_cli_args_from(["versyxdesk-host", "--no-power-actions"]);
+        assert!(!disabled.allow_power_actions);
+
+        // Policy persistence roundtrip to host.json via set_allow_power_actions
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m8-power-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mut fixture = super::SharedHostState::new_test_fixture();
+        fixture.data_dir = tmp_dir.clone();
+        fixture.persist_config = true;
+        assert!(!fixture
+            .allow_power_actions
+            .load(std::sync::atomic::Ordering::Acquire));
+        fixture.set_allow_power_actions(true);
+        let persisted_raw = std::fs::read_to_string(tmp_dir.join("host.json")).unwrap();
+        let persisted: HostAgentConfig = serde_json::from_str(&persisted_raw).unwrap();
+        assert!(persisted.allow_power_actions);
+        fixture.set_allow_power_actions(false);
+        let persisted2: HostAgentConfig =
+            serde_json::from_str(&std::fs::read_to_string(tmp_dir.join("host.json")).unwrap())
+                .unwrap();
+        assert!(!persisted2.allow_power_actions);
+
+        // CLI flag `--allow-power-actions` persists into host.json on load_or_create_host_config
+        let cli_dir = tmp_dir.join("cli-power-persist");
+        let cli_en = parse_cli_args_from([
+            "--allow-power-actions",
+            "--token",
+            "VXD-DEMO-POWER-CLI-0001",
+        ]);
+        let loaded = super::load_or_create_host_config(&cli_dir, &cli_en).unwrap();
+        assert!(loaded.allow_power_actions);
+        let cli_dis = parse_cli_args_from(["--no-power-actions"]);
+        let loaded2 = super::load_or_create_host_config(&cli_dir, &cli_dis).unwrap();
+        assert!(!loaded2.allow_power_actions);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Legacy clients (<= v0.1.15) never negotiate power actions
+        let legacy_auth: versyxdesk_core::desktop::native_proto::ClientAuthPayload =
+            serde_json::from_value(serde_json::json!({
+                "hmacSha256": vec![1u8; 32],
+                "clientNonce": vec![2u8; 32],
+                "clientName": "Legacy",
+                "preferredQuality": 82
+            }))
+            .unwrap();
+        let mut modern_auth = legacy_auth.clone();
+        modern_auth.power_actions_capable = true;
+        assert!(!negotiate_client_power_actions(&legacy_auth, true));
+        assert!(!negotiate_client_power_actions(&legacy_auth, false));
+        assert!(!negotiate_client_power_actions(&modern_auth, false));
+        assert!(negotiate_client_power_actions(&modern_auth, true));
+
+        // Sleep disconnect notice disables auto-reconnect so client does not hammer sleeping PC
+        let sleep_notice = disconnect_notice_for_kind(HostDisconnectKind::HostPowerSleep);
+        assert!(!sleep_notice.allow_reconnect);
+        assert!(sleep_notice.reason.to_ascii_lowercase().contains("sleep"));
+    }
+
+    #[tokio::test]
+    async fn m8_p2_power_action_dispatch_enforces_policy_single_flight_and_disconnect_modes() {
+        use super::{
+            HostDisconnectKind, SharedHostState,
+            dispatch_client_power_action_request_with_executor,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            NativeMessage, PowerActionKind, PowerActionRequestPayload,
+        };
+
+        let fixture = SharedHostState::new_test_fixture();
+        let shared = Arc::new(fixture);
+        let mut disc_rx = shared.disconnect_tx.subscribe();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(16);
+        let (_sh_tx, sh_rx) = watch::channel(false);
+        let fast_sem = Arc::new(tokio::sync::Semaphore::new(4));
+
+        // 1. Legacy client (`client_capable = false`) is silently ignored (zero 0x40 emitted)
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cl = called.clone();
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 1,
+                action: PowerActionKind::Lock,
+            },
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            move |_| {
+                called_cl.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(ctrl_rx.try_recv().is_err());
+
+        // 2. Default `allow_power_actions = false` rejects cleanly with PolicyDisabled and never calls executor
+        let called_dis = Arc::new(AtomicBool::new(false));
+        let called_dis_cl = called_dis.clone();
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 2,
+                action: PowerActionKind::Lock,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            move |_| {
+                called_dis_cl.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 2);
+                assert!(!res.ok);
+                assert_eq!(
+                    res.code,
+                    Some(versyxdesk_core::desktop::native_proto::PowerActionErrorCode::PolicyDisabled)
+                );
+            }
+            other => panic!("expected rejected PowerActionResult, got {other:?}"),
+        }
+        assert!(!called_dis.load(Ordering::SeqCst));
+
+        // 3. Enable policy -> Lock executes once and returns ok=true (no host disconnect broadcast)
+        shared.allow_power_actions.store(true, Ordering::Release);
+        let lock_count = Arc::new(AtomicUsize::new(0));
+        let lock_count_cl = lock_count.clone();
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 3,
+                action: PowerActionKind::Lock,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            move |kind| {
+                assert_eq!(kind, PowerActionKind::Lock);
+                lock_count_cl.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 3);
+                assert_eq!(res.action, PowerActionKind::Lock);
+                assert!(res.ok);
+            }
+            other => panic!("expected Lock ok PowerActionResult, got {other:?}"),
+        }
+        assert_eq!(lock_count.load(Ordering::SeqCst), 1);
+        assert!(disc_rx.try_recv().is_err());
+
+        // 4. Single-flight concurrency guard rejects overlapping request with Busy code
+        shared.power_action_in_progress.store(true, Ordering::Release);
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 4,
+                action: PowerActionKind::Lock,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            |_| panic!("executor must not run when another power action is in progress"),
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 4);
+                assert!(!res.ok);
+                assert_eq!(
+                    res.code,
+                    Some(versyxdesk_core::desktop::native_proto::PowerActionErrorCode::Busy)
+                );
+            }
+            other => panic!("expected busy PowerActionResult, got {other:?}"),
+        }
+        shared
+            .power_action_in_progress
+            .store(false, Ordering::Release);
+
+        // 5a. Sleep preflight failure returns OsFailed and NEVER disconnects clients
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 50,
+                action: PowerActionKind::Sleep,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Err("sleep disabled by power policy".into()),
+            |_| panic!("executor must not run when sleep preflight fails"),
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 50);
+                assert!(!res.ok);
+                assert_eq!(
+                    res.code,
+                    Some(versyxdesk_core::desktop::native_proto::PowerActionErrorCode::OsFailed)
+                );
+            }
+            other => panic!("expected Sleep preflight failure, got {other:?}"),
+        }
+        assert!(disc_rx.try_recv().is_err());
+
+        let dl0 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shared.power_action_in_progress.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < dl0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 5b. Sleep with passing preflight emits ok=true, broadcasts HostPowerSleep (allow_reconnect=false), and invokes executor
+        let sleep_ran = Arc::new(AtomicBool::new(false));
+        let sleep_ran_cl = sleep_ran.clone();
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 5,
+                action: PowerActionKind::Sleep,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            move |kind| {
+                assert_eq!(kind, PowerActionKind::Sleep);
+                sleep_ran_cl.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 5);
+                assert_eq!(res.action, PowerActionKind::Sleep);
+                assert!(res.ok);
+            }
+            other => panic!("expected Sleep ok PowerActionResult, got {other:?}"),
+        }
+        let disc_sleep = tokio::time::timeout(std::time::Duration::from_secs(2), disc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(disc_sleep, HostDisconnectKind::HostPowerSleep);
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !sleep_ran.load(Ordering::SeqCst) && tokio::time::Instant::now() < dl {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(sleep_ran.load(Ordering::SeqCst));
+
+        // Wait for single-flight guard release before testing Restart
+        while shared.power_action_in_progress.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < dl
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // 6a. Restart OS failure reports OsFailed and NEVER disconnects clients
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 60,
+                action: PowerActionKind::Restart,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            |_| Err("ACCESS_DENIED".into()),
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 60);
+                assert!(!res.ok);
+                assert_eq!(
+                    res.code,
+                    Some(versyxdesk_core::desktop::native_proto::PowerActionErrorCode::OsFailed)
+                );
+            }
+            other => panic!("expected Restart OS failure, got {other:?}"),
+        }
+        assert!(disc_rx.try_recv().is_err());
+
+        let dl_r = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shared.power_action_in_progress.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < dl_r
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 6b. Restart succeeds FIRST, then emits ok=true and broadcasts HostShutdown (allow_reconnect=true)
+        let restart_ran = Arc::new(AtomicBool::new(false));
+        let restart_ran_cl = restart_ran.clone();
+        dispatch_client_power_action_request_with_executor(
+            PowerActionRequestPayload {
+                request_id: 6,
+                action: PowerActionKind::Restart,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &fast_sem,
+            || Ok(()),
+            move |kind| {
+                assert_eq!(kind, PowerActionKind::Restart);
+                restart_ran_cl.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::PowerActionResult(res)) => {
+                assert_eq!(res.request_id, 6);
+                assert_eq!(res.action, PowerActionKind::Restart);
+                assert!(res.ok);
+                assert!(
+                    restart_ran.load(Ordering::SeqCst),
+                    "Restart executor must succeed before acknowledging ok=true"
+                );
+            }
+            other => panic!("expected Restart ok PowerActionResult, got {other:?}"),
+        }
+        let disc_restart = tokio::time::timeout(std::time::Duration::from_secs(2), disc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(disc_restart, HostDisconnectKind::HostShutdown);
     }
 }

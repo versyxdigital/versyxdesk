@@ -32,7 +32,10 @@ use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{
     FileTransferDirection, HostUpdatePhase, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
-    MAX_SUBSCRIBED_MONITORS, RemoteFileEntry, StandardCursorKind,
+    MAX_SUBSCRIBED_MONITORS, PowerActionKind, RemoteFileEntry, StandardCursorKind,
+};
+use versyxdesk_core::desktop::power::{
+    parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
 use versyxdesk_core::desktop::session_manager::{
     DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
@@ -717,6 +720,8 @@ pub struct HostModalInputs {
     pub width: Entity<InputState>,
     pub height: Entity<InputState>,
     pub dpi: Entity<InputState>,
+    pub mac_address: Entity<InputState>,
+    pub wol_broadcast: Entity<InputState>,
 }
 
 pub struct ControlInputs {
@@ -1069,6 +1074,14 @@ pub struct VersyxDeskWorkbench {
     host_discovery_abort: Option<tokio::task::AbortHandle>,
     /// Two-step delete confirmation for saved hosts (`(host_id, expires_at)`).
     pub pending_delete_host: Option<(String, Instant)>,
+    /// Two-step inline confirmation for destructive remote power actions (`(session_id, action, expires_at)`).
+    pub pending_power_action: Option<(String, PowerActionKind, Instant)>,
+    /// Per-session in-flight remote power action tracker (`session_id -> request_gen`) so
+    /// switching tabs never allows duplicate overlapping requests or stale-request clear races.
+    pub power_actions_in_flight: HashMap<String, u64>,
+    power_action_gen: u64,
+    /// Per-host 2-second UI cooldown for Wake-on-LAN Magic Packet triggers.
+    wol_last_sent: HashMap<String, Instant>,
 
     // Topbar inputs
     pub clipboard_input: Entity<InputState>,
@@ -1242,6 +1255,8 @@ impl VersyxDeskWorkbench {
             width: single_input("1280", "1280", false, window, cx),
             height: single_input("720", "720", false, window, cx),
             dpi: single_input("96", "96", false, window, cx),
+            mac_address: single_input("AA:BB:CC:DD:EE:FF (optional)", "", false, window, cx),
+            wol_broadcast: single_input("Auto (e.g. 192.0.2.255)", "", false, window, cx),
         };
 
         let control_inputs = ControlInputs {
@@ -1593,6 +1608,10 @@ impl VersyxDeskWorkbench {
             host_discovery_gen: 0,
             host_discovery_abort: None,
             pending_delete_host: None,
+            pending_power_action: None,
+            power_actions_in_flight: HashMap::new(),
+            power_action_gen: 0,
+            wol_last_sent: HashMap::new(),
             clipboard_input,
             resize_w_input,
             resize_h_input,
@@ -3336,6 +3355,7 @@ impl VersyxDeskWorkbench {
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
+            || self.pending_power_action.is_some()
             || self.pending_delete_playbook.is_some()
             || self.fullscreen_pill_hide_at.is_some()
             || self.dvr_playing
@@ -3378,6 +3398,9 @@ impl VersyxDeskWorkbench {
                             || a.subscribed_monitors != b.subscribed_monitors
                             || a.remote_monitors != b.remote_monitors
                             || a.active_monitor_index != b.active_monitor_index
+                            || a.power_actions_supported != b.power_actions_supported
+                            || a.power_actions_allowed != b.power_actions_allowed
+                            || a.host_mac_address != b.host_mac_address
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -3403,6 +3426,9 @@ impl VersyxDeskWorkbench {
                         || !Self::is_human_input_mode(active_info.control_mode)
                     {
                         self.disarm_keyboard_grab_and_release(cx);
+                        if !active_info.connected {
+                            self.pending_power_action = None;
+                        }
                     } else if self.pending_fullscreen_auto_grab
                         && self.is_fullscreen
                         && self.auto_grab_in_fullscreen
@@ -3410,6 +3436,11 @@ impl VersyxDeskWorkbench {
                         && let Err(err) = self.set_keyboard_grab_inner(true, true, None, cx)
                     {
                         self.show_toast(err, "warning", cx);
+                    }
+                    if (!active_info.power_actions_supported || !active_info.power_actions_allowed)
+                        && self.pending_power_action.is_some()
+                    {
+                        self.pending_power_action = None;
                     }
                 }
                 self.sync_audio_player_active();
@@ -3809,6 +3840,12 @@ impl VersyxDeskWorkbench {
             && now >= exp
         {
             self.pending_delete_host = None;
+            changed = true;
+        }
+        if let Some((_, _, exp)) = self.pending_power_action
+            && now >= exp
+        {
+            self.pending_power_action = None;
             changed = true;
         }
         if let Some(hide_at) = self.fullscreen_pill_hide_at
@@ -4333,6 +4370,7 @@ impl VersyxDeskWorkbench {
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
+        self.pending_power_action = None;
 
         self.active_session_id = Some(sess.id.clone());
         self.event_rx = Some(sess.subscribe_events());
@@ -4690,6 +4728,7 @@ impl VersyxDeskWorkbench {
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
+        self.pending_power_action = None;
         self.refresh_all_snapshots(cx);
     }
 
@@ -4708,6 +4747,14 @@ impl VersyxDeskWorkbench {
         self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
+        self.power_actions_in_flight.remove(session_id);
+        if self
+            .pending_power_action
+            .as_ref()
+            .is_some_and(|(sid, _, _)| sid == session_id)
+        {
+            self.pending_power_action = None;
+        }
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
             self.detach_session(window, cx);
@@ -5455,6 +5502,12 @@ impl VersyxDeskWorkbench {
         self.host_modal_inputs
             .password
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .mac_address
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .wol_broadcast
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
     }
 
     pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5539,6 +5592,15 @@ impl VersyxDeskWorkbench {
                     }
                     false
                 };
+                if switching_host {
+                    set(&self.host_modal_inputs.mac_address, String::new(), window, cx);
+                    set(
+                        &self.host_modal_inputs.wol_broadcast,
+                        String::new(),
+                        window,
+                        cx,
+                    );
+                }
                 let has_pin = parsed.fingerprint.is_some();
                 self.host_modal_pinned_cert = parsed.fingerprint;
                 let placeholder =
@@ -5681,6 +5743,13 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.port, next_port, window, cx);
         if self.host_modal_edit_id.is_none() || !same_host {
             set(&self.host_modal_inputs.password, String::new(), window, cx);
+            set(&self.host_modal_inputs.mac_address, String::new(), window, cx);
+            set(
+                &self.host_modal_inputs.wol_broadcast,
+                String::new(),
+                window,
+                cx,
+            );
         }
         if self.host_modal_edit_id.is_some() && !same_host {
             self.host_modal_require_new_password = true;
@@ -5743,6 +5812,8 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.width, "1280", window, cx);
         set(&self.host_modal_inputs.height, "720", window, cx);
         set(&self.host_modal_inputs.dpi, "96", window, cx);
+        set(&self.host_modal_inputs.mac_address, "", window, cx);
+        set(&self.host_modal_inputs.wol_broadcast, "", window, cx);
 
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -5830,6 +5901,18 @@ impl VersyxDeskWorkbench {
         set(
             &self.host_modal_inputs.dpi,
             h.dpi.unwrap_or(96).to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.mac_address,
+            h.mac_address.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.wol_broadcast,
+            h.wol_broadcast.unwrap_or_default(),
             window,
             cx,
         );
@@ -5933,6 +6016,62 @@ impl VersyxDeskWorkbench {
             None
         };
 
+        let mac_address = if self.host_modal_protocol == HostProtocol::Sandbox {
+            if self.host_modal_edit_id.is_some() {
+                Some(String::new())
+            } else {
+                None
+            }
+        } else {
+            let raw = get(&self.host_modal_inputs.mac_address, cx)
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                if self.host_modal_edit_id.is_some() {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            } else {
+                match parse_and_normalize_mac(&raw) {
+                    Ok((_, norm)) => Some(norm),
+                    Err(err) => {
+                        self.host_modal_error = Some(err.clone());
+                        self.show_toast(err, "warning", cx);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let wol_broadcast = if self.host_modal_protocol == HostProtocol::Sandbox {
+            if self.host_modal_edit_id.is_some() {
+                Some(String::new())
+            } else {
+                None
+            }
+        } else {
+            let raw = get(&self.host_modal_inputs.wol_broadcast, cx)
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                if self.host_modal_edit_id.is_some() {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            } else {
+                match validate_wol_broadcast(&raw) {
+                    Ok(valid) => Some(valid.to_string()),
+                    Err(err) => {
+                        self.host_modal_error = Some(err.clone());
+                        self.show_toast(err, "warning", cx);
+                        return;
+                    }
+                }
+            }
+        };
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -5957,6 +6096,8 @@ impl VersyxDeskWorkbench {
             enable_audio: Some(self.host_modal_audio),
             color_depth: Some(24),
             tags: None,
+            mac_address,
+            wol_broadcast,
         });
 
         // Dispose any stale or protocol/port/TLS-pin-changed sessions for the edited host cleanly via end_session
@@ -6003,6 +6144,223 @@ impl VersyxDeskWorkbench {
         self.restore_viewport_focus_if_unblocked(window);
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Saved target \"{}\"", saved.name), "info", cx);
+    }
+
+    /// Returns the post-auth MAC address reported by a live connected Native session for the
+    /// currently edited host, only while protocol remains Native and hostname was not repointed.
+    pub fn live_host_mac_for_modal(&self, cx: &App) -> Option<String> {
+        if self.host_modal_protocol != HostProtocol::Native {
+            return None;
+        }
+        let edit_id = self.host_modal_edit_id.as_deref()?;
+        let cur_hostname = self
+            .host_modal_inputs
+            .hostname
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if let Some(orig) = self.host_modal_orig_hostname.as_deref()
+            && !orig.trim().eq_ignore_ascii_case(&cur_hostname)
+        {
+            return None;
+        }
+        self.sessions.iter().find_map(|s| {
+            if s.host_id == edit_id && s.connected && s.protocol == HostProtocol::Native {
+                s.host_mac_address.clone()
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn fill_host_modal_mac_from_live_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mac) = self.live_host_mac_for_modal(cx) else {
+            self.show_toast(
+                "Connect to this Native host first to read its LAN MAC address",
+                "warning",
+                cx,
+            );
+            return;
+        };
+        self.host_modal_inputs
+            .mac_address
+            .update(cx, |s, cx| s.set_value(mac.clone(), window, cx));
+        self.host_modal_error = None;
+        self.show_toast(format!("Filled MAC {mac} from live host"), "info", cx);
+    }
+
+    /// Broadcasts a Wake-on-LAN Magic Packet off the UI thread for a saved host with a MAC address.
+    pub fn wake_saved_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let Some(host) = CONFIG_STORE.get_host(host_id) else {
+            self.show_toast("Saved target not found", "warning", cx);
+            return;
+        };
+        if host.protocol == HostProtocol::Sandbox {
+            self.show_toast("Wake-on-LAN is not applicable to the local Sandbox", "warning", cx);
+            return;
+        }
+        let Some(mac) = host.mac_address.clone() else {
+            self.show_toast(
+                format!("Configure a MAC address on \"{}\" first", host.name),
+                "warning",
+                cx,
+            );
+            return;
+        };
+        let now = Instant::now();
+        if let Some(prev) = self.wol_last_sent.get(host_id)
+            && now.duration_since(*prev) < Duration::from_secs(2)
+        {
+            self.show_toast("Wake packet just sent — please wait a moment", "info", cx);
+            return;
+        }
+        self.wol_last_sent.insert(host_id.to_string(), now);
+        self.wol_last_sent
+            .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+
+        let host_name = host.name.clone();
+        let broadcast = host.wol_broadcast.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let mac_for_send = mac.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { send_wol_magic_packet(&mac_for_send, broadcast.as_deref()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(report) => {
+                    this.show_toast(
+                        format!(
+                            "Sent Wake-on-LAN packet to {} ({}) ({} packet(s))",
+                            host_name,
+                            report.mac_address,
+                            report.packets_sent
+                        ),
+                        "info",
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    this.show_toast(format!("Wake-on-LAN failed: {err}"), "warning", cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn is_power_action_in_flight_for(&self, session_id: &str) -> bool {
+        self.power_actions_in_flight.contains_key(session_id)
+    }
+
+    /// Step 1 of the two-step inline confirmation for remote Lock / Sleep / Restart.
+    pub fn arm_remote_power_action(&mut self, action: PowerActionKind, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            self.show_toast("Connect to a Native Windows host first", "warning", cx);
+            return;
+        };
+        if self.power_actions_in_flight.contains_key(&sess.id) {
+            return;
+        }
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native || !info.connected {
+            self.show_toast("Remote power actions require a live Native session", "warning", cx);
+            return;
+        }
+        if !info.power_actions_supported {
+            self.show_toast(
+                "Upgrade VersyxDesk Host to v0.1.16+ for remote power actions",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.power_actions_allowed {
+            self.show_toast(
+                "Enable \"Remote power actions\" in Host Card Settings on the remote PC",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.pending_power_action = Some((
+            sess.id.clone(),
+            action,
+            Instant::now() + Duration::from_secs(6),
+        ));
+        cx.notify();
+    }
+
+    pub fn cancel_pending_power_action(&mut self, cx: &mut Context<Self>) {
+        if self.pending_power_action.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Step 2 of the two-step confirmation: dispatches the confirmed `0x31 PowerActionRequest`.
+    pub fn confirm_remote_power_action(&mut self, cx: &mut Context<Self>) {
+        let Some((armed_sid, action, expires_at)) = self.pending_power_action.take() else {
+            return;
+        };
+        if Instant::now() >= expires_at {
+            cx.notify();
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            cx.notify();
+            return;
+        };
+        if sess.id != armed_sid || self.power_actions_in_flight.contains_key(&sess.id) {
+            cx.notify();
+            return;
+        }
+
+        let host_name = sess.host.name.clone();
+        let expected_sid = sess.id.clone();
+        self.power_action_gen = self.power_action_gen.wrapping_add(1);
+        let req_gen = self.power_action_gen;
+        self.power_actions_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.trigger_remote_power_action(action).await })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(
+                        versyxdesk_core::desktop::session_manager::TriggerPowerActionError::Transport(
+                            format!("Power action task failed: {e}"),
+                        ),
+                    )
+                });
+            let _ = weak.update(cx, |this, cx| {
+                if this.power_actions_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.power_actions_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(payload) => {
+                        let msg = if payload.message.is_empty() {
+                            format!("{} sent to {}", action.label(), host_name)
+                        } else {
+                            payload.message
+                        };
+                        this.show_toast(msg, "info", cx);
+                    }
+                    Err(err) => {
+                        this.show_toast(err.to_string(), "warning", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn start_agent_run_with_goal(

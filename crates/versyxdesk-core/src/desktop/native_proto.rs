@@ -57,6 +57,10 @@ pub const MAX_SUBSCRIBED_MONITORS: usize = 4;
 pub const MAX_SUBSCRIBE_MONITORS_PACKET_BYTES: usize = 256;
 /// Maximum JSON bytes permitted in a single `0x1B HostUpdateStatus` packet.
 pub const MAX_NATIVE_HOST_UPDATE_STATUS_BYTES: usize = 4 * 1024;
+/// Maximum JSON bytes permitted in a single `0x31 PowerActionRequest` packet.
+pub const MAX_POWER_ACTION_REQUEST_BYTES: usize = 256;
+/// Maximum JSON bytes permitted in a single `0x40 PowerActionResult` packet.
+pub const MAX_POWER_ACTION_RESULT_BYTES: usize = 1024;
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
 /// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
 pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
@@ -119,6 +123,9 @@ const TAG_FILE_LIST_REQUEST: u8 = 0x2D;
 const TAG_FILE_TRANSFER_BEGIN: u8 = 0x2E;
 const TAG_FILE_CHUNK_UPLOAD: u8 = 0x2F;
 const TAG_FILE_TRANSFER_CANCEL: u8 = 0x30;
+const TAG_POWER_ACTION_REQUEST: u8 = 0x31;
+// Placed at 0x40 (skipping 0x20..=0x3F client->host range) so it never collides with TAG_MOUSE_EVENT (0x20).
+const TAG_POWER_ACTION_RESULT: u8 = 0x40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -965,6 +972,10 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.15` clients.
     #[serde(default)]
     pub file_transfer_v2_capable: bool,
+    /// True on clients that understand `0x31 PowerActionRequest` and `0x40 PowerActionResult`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.15` clients.
+    #[serde(default)]
+    pub power_actions_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1029,6 +1040,16 @@ pub struct AuthResultPayload {
     /// Maximum single-file byte limit advertised by the host for chunked v2 transfers (0 on legacy hosts).
     #[serde(default)]
     pub max_chunked_file_bytes: u64,
+    /// Post-auth remote power action capability (`0x31`/`0x40`, defaults to false on `<= v0.1.15` hosts).
+    #[serde(default)]
+    pub power_actions_supported: bool,
+    /// Whether the host owner has opted into remote power actions (`allowPowerActions`, default false).
+    #[serde(default)]
+    pub power_actions_allowed: bool,
+    /// Optional post-auth primary LAN MAC address hint (`AA:BB:CC:DD:EE:FF`) for 1-click Wake-on-LAN
+    /// configuration. Strictly post-auth (NEVER disclosed in `ServerHello`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_mac_address: Option<String>,
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
@@ -1270,6 +1291,68 @@ impl FileTransferCancelPayload {
     }
 }
 
+/// Safe human-initiated remote workstation power actions (`0x31`/`0x40`).
+/// Strictly excluded from MCP tools and autonomous AI Co-Pilot runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerActionKind {
+    Lock,
+    Sleep,
+    Restart,
+}
+
+impl PowerActionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lock => "Lock",
+            Self::Sleep => "Sleep",
+            Self::Restart => "Restart",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerActionRequestPayload {
+    pub request_id: u64,
+    pub action: PowerActionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerActionErrorCode {
+    PolicyDisabled,
+    Busy,
+    OsFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerActionResultPayload {
+    pub request_id: u64,
+    pub action: PowerActionKind,
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<PowerActionErrorCode>,
+}
+
+impl PowerActionResultPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            request_id: self.request_id,
+            action: self.action,
+            ok: self.ok,
+            message: sanitize_update_text(Some(self.message), 200).unwrap_or_default(),
+            error: sanitize_update_text(self.error, 240),
+            code: self.code,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum NativeMessage {
     ServerHello(ServerHelloPayload),
@@ -1291,6 +1374,7 @@ pub enum NativeMessage {
     FileListResponse(FileListResponsePayload),
     FileChunkData(FileChunkPayload),
     FileTransferEvent(FileTransferEventPayload),
+    PowerActionResult(PowerActionResultPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -1327,6 +1411,7 @@ pub enum NativeMessage {
     FileTransferBegin(FileTransferBeginPayload),
     FileChunkUpload(FileChunkPayload),
     FileTransferCancel(FileTransferCancelPayload),
+    PowerActionRequest(PowerActionRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -1994,6 +2079,21 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_FILE_TRANSFER_CANCEL, bytes))
         }
+        NativeMessage::PowerActionRequest(p) => {
+            let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_POWER_ACTION_REQUEST_BYTES {
+                return Err("PowerActionRequest exceeds 256 B limit".into());
+            }
+            Ok((TAG_POWER_ACTION_REQUEST, bytes))
+        }
+        NativeMessage::PowerActionResult(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_POWER_ACTION_RESULT_BYTES {
+                return Err("PowerActionResult exceeds 1 KiB limit".into());
+            }
+            Ok((TAG_POWER_ACTION_RESULT, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::UiTreeRequest(p) => {
@@ -2594,6 +2694,22 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: FileTransferCancelPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid FileTransferCancel: {e}"))?;
             Ok(NativeMessage::FileTransferCancel(payload.sanitized()))
+        }
+        TAG_POWER_ACTION_REQUEST => {
+            if data.len() > MAX_POWER_ACTION_REQUEST_BYTES {
+                return Err("PowerActionRequest exceeds 256 B limit".into());
+            }
+            let payload: PowerActionRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid PowerActionRequest: {e}"))?;
+            Ok(NativeMessage::PowerActionRequest(payload))
+        }
+        TAG_POWER_ACTION_RESULT => {
+            if data.len() > MAX_POWER_ACTION_RESULT_BYTES {
+                return Err("PowerActionResult exceeds 1 KiB limit".into());
+            }
+            let payload: PowerActionResultPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid PowerActionResult: {e}"))?;
+            Ok(NativeMessage::PowerActionResult(payload.sanitized()))
         }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }

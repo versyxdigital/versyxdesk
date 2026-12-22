@@ -1072,6 +1072,18 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::PowerActions => {
+                let next = !self.snapshot.allow_power_actions;
+                (
+                    next,
+                    if next {
+                        "Remote power actions enabled"
+                    } else {
+                        "Remote power actions disabled"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1133,6 +1145,25 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::PowerActions => {
+                        shared.allow_power_actions.store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            if let Err(err) = res {
+                                tracing::warn!("Failed persisting allowPowerActions={next}: {err}");
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_menu = None;
+                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -1163,6 +1194,15 @@ impl HostCardView {
                     self.open_menu = None;
                     self.show_toast(
                         "Update the SYSTEM service to change this setting",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if kind == PermissionKind::PowerActions && self.service_lacks_m8_power_ipc() {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to toggle Remote power actions",
                         true,
                         cx,
                     );
@@ -1731,6 +1771,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_m4_ipc(&self) -> bool {
         update_ui::service_lacks_m4_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_m8_power_ipc(&self) -> bool {
+        update_ui::service_lacks_m8_power_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -4078,8 +4127,11 @@ impl HostCardView {
         let auto_check = self.update_prefs.check_on_launch;
         let allow_remote_update = self.snapshot.allow_remote_update;
         let allow_discovery = self.snapshot.allow_discovery;
+        let allow_power_actions = self.snapshot.allow_power_actions;
         let m4_ipc_unsupported = self.service_lacks_m4_ipc();
+        let m8_power_ipc_unsupported = self.service_lacks_m8_power_ipc();
         let host_policy_disabled = unreachable || m4_ipc_unsupported;
+        let power_policy_disabled = unreachable || m8_power_ipc_unsupported;
         let busy = self.service_busy;
         let any_disabled = busy.is_some() || self.is_installing_update();
         let can_start = unreachable
@@ -4195,6 +4247,67 @@ impl HostCardView {
                     .child(toggle_switch(
                         allow_remote_update && !m4_ipc_unsupported,
                         m4_ipc_unsupported,
+                        unreachable,
+                    )),
+            )
+            // Row 2b: Opt-in remote power actions policy (Lock / Sleep / Restart; default Off)
+            .child(
+                div()
+                    .id("settings-allow-power-actions")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::PowerActions, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if power_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("Remote power actions"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m8_power_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m8_power_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Lock, Sleep & Restart (opt-in)"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_power_actions && !m8_power_ipc_unsupported,
+                        m8_power_ipc_unsupported,
                         unreachable,
                     )),
             )

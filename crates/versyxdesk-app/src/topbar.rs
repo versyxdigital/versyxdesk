@@ -4690,6 +4690,9 @@ mod tests {
             subscribed_monitors: vec![0],
             file_transfer_v2_supported: false,
             max_chunked_file_bytes: 0,
+            power_actions_supported: false,
+            power_actions_allowed: false,
+            host_mac_address: None,
             remote_update: None,
             reconnect: None,
         }

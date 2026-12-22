@@ -4554,8 +4554,12 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    fn protocol_supports_audio(protocol: HostProtocol) -> bool {
+        matches!(protocol, HostProtocol::Native | HostProtocol::Rdp)
+    }
+
     fn host_default_audio_enabled(sess: &DesktopSession) -> bool {
-        if sess.host.protocol != HostProtocol::Native {
+        if !Self::protocol_supports_audio(sess.host.protocol) {
             return false;
         }
         CONFIG_STORE
@@ -4565,17 +4569,20 @@ impl VersyxDeskWorkbench {
     }
 
     fn attach_audio_for_session(&self, sess: &DesktopSession) {
-        if sess.host.protocol == HostProtocol::Native {
+        if Self::protocol_supports_audio(sess.host.protocol) {
             let wants_audio = Self::host_default_audio_enabled(sess)
                 && !self.audio_muted
                 && self.audio_volume_percent > 0;
-            sess.attach_audio_sink(self.audio_player.sender(), wants_audio);
             let info = sess.get_info();
             let play_now = wants_audio
                 && info.connected
                 && info.audio_supported
-                && info.audio_allowed;
+                && info.audio_allowed
+                && (info.protocol != HostProtocol::Rdp || info.audio_active);
+            // Queue the FlushBarrier BEFORE attaching the replacement session sink so any stale
+            // packets still in `packet_rx` from the previous tab are discarded cleanly.
             self.audio_player.reset_for_session(play_now);
+            sess.attach_audio_sink(self.audio_player.sender(), wants_audio);
         } else {
             self.audio_player.set_active(false);
             sess.detach_audio_sink();
@@ -4584,7 +4591,7 @@ impl VersyxDeskWorkbench {
 
     /// Reconciles the local `cpal` output stream with live session state so ZERO OS audio output
     /// handles are held while connecting, disconnected, muted, at steady-state 0%, legacy `< v0.1.7`,
-    /// or blocked on host.
+    /// blocked/disabled on host, or while an RDP server has not negotiated RDPSND.
     pub fn sync_audio_player_active(&self) {
         let should_play = self
             .active_session
@@ -4597,11 +4604,12 @@ impl VersyxDeskWorkbench {
             })
             .map(|s| s.get_info())
             .is_some_and(|info| {
-                info.protocol == HostProtocol::Native
+                Self::protocol_supports_audio(info.protocol)
                     && info.connected
                     && info.audio_supported
                     && info.audio_allowed
                     && info.audio_streaming
+                    && (info.protocol != HostProtocol::Rdp || info.audio_active)
                     && !self.audio_muted
                     && (self.audio_volume_percent > 0 || self.audio_volume_dragging)
             });
@@ -4611,7 +4619,7 @@ impl VersyxDeskWorkbench {
     fn pause_audio_stream_if_zero_volume(&self) {
         if self.audio_volume_percent == 0 {
             if let Some(ref s) = self.active_session
-                && s.host.protocol == HostProtocol::Native
+                && Self::protocol_supports_audio(s.host.protocol)
                 && s.is_audio_streaming()
             {
                 s.set_audio_streaming(false);
@@ -4621,14 +4629,14 @@ impl VersyxDeskWorkbench {
     }
 
     /// True when audio for the active session is effectively silenced (either globally muted OR
-    /// paused on this Native host because `enable_audio` was disabled or volume is `0%`).
+    /// paused on this audio-capable host because `enable_audio` was disabled or volume is `0%`).
     pub fn is_active_audio_effectively_muted(&self) -> bool {
         self.audio_muted
             || self.audio_volume_percent == 0
             || self
                 .active_session
                 .as_ref()
-                .is_some_and(|s| s.host.protocol == HostProtocol::Native && !s.is_audio_streaming())
+                .is_some_and(|s| Self::protocol_supports_audio(s.host.protocol) && !s.is_audio_streaming())
     }
 
     pub fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
@@ -4652,7 +4660,7 @@ impl VersyxDeskWorkbench {
         self.audio_player.set_muted(muted);
 
         if let Some(ref s) = self.active_session
-            && s.host.protocol == HostProtocol::Native
+            && Self::protocol_supports_audio(s.host.protocol)
         {
             if !muted {
                 s.attach_audio_sink(self.audio_player.sender(), true);
@@ -4683,7 +4691,7 @@ impl VersyxDeskWorkbench {
                 self.audio_player.set_muted(false);
             }
             if let Some(ref s) = self.active_session
-                && s.host.protocol == HostProtocol::Native
+                && Self::protocol_supports_audio(s.host.protocol)
                 && !s.is_audio_streaming()
             {
                 s.attach_audio_sink(self.audio_player.sender(), true);
@@ -5937,7 +5945,7 @@ impl VersyxDeskWorkbench {
         self.host_modal_font_smoothing = h.enable_font_smoothing.unwrap_or(true);
         self.host_modal_audio = h
             .enable_audio
-            .unwrap_or(h.protocol == HostProtocol::Native);
+            .unwrap_or(Self::protocol_supports_audio(h.protocol));
 
         let set = |ent: &Entity<InputState>, v: String, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v, w, cx));
@@ -6211,14 +6219,23 @@ impl VersyxDeskWorkbench {
             self.end_session(&sid, window, cx);
         }
 
-        // If the edited host is currently active on a live Native session, sync its audio preference immediately.
+        // If the edited host is currently active on a live Native or RDP session, sync its audio preference.
+        let mut rdp_audio_reconnect_hint = false;
         if let Some(ref active) = self.active_session
             && active.host.id == saved.id
-            && active.host.protocol == HostProtocol::Native
+            && Self::protocol_supports_audio(active.host.protocol)
         {
             let wants = saved.enable_audio.unwrap_or(true)
                 && !self.audio_muted
                 && self.audio_volume_percent > 0;
+            if active.host.protocol == HostProtocol::Rdp
+                && saved.enable_audio.unwrap_or(true)
+                && active.get_info().connected
+                && active.get_info().audio_supported
+                && !active.get_info().audio_allowed
+            {
+                rdp_audio_reconnect_hint = true;
+            }
             if wants {
                 active.attach_audio_sink(self.audio_player.sender(), true);
             } else {
@@ -6230,7 +6247,12 @@ impl VersyxDeskWorkbench {
         self.reset_and_close_host_modal(window, cx);
         self.restore_viewport_focus_if_unblocked(window);
         self.refresh_all_snapshots(cx);
-        self.show_toast(format!("Saved target \"{}\"", saved.name), "info", cx);
+        let save_msg = if rdp_audio_reconnect_hint {
+            format!("Saved \"{}\" — reconnect to open RDP audio channel", saved.name)
+        } else {
+            format!("Saved target \"{}\"", saved.name)
+        };
+        self.show_toast(save_msg, "info", cx);
     }
 
     /// Returns the post-auth MAC address reported by a live connected Native session for the

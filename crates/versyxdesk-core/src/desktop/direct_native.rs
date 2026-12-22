@@ -1,10 +1,11 @@
+use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::native_proto::{
     ClientAuthPayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
     FileTransferBeginPayload, FileTransferCancelPayload, FileTransferEventPayload,
     FrameDecodeScratch, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
     HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
     MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
-    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION,
     NativeClipboardImage, NativeMessage, PowerActionKind, PowerActionRequestPayload,
     PowerActionResultPayload, RemoteCursorShape, SubscribeMonitorsPayload,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
@@ -47,13 +48,14 @@ fn normalize_audio_status_message(raw: Option<String>) -> Option<String> {
     }
 }
 
-/// Lock-minimal, swappable low-latency sink for incoming `NativeAudioFrame` packets.
+/// Lock-minimal, swappable low-latency sink for incoming audio packets (`NativeAudioFrame` Opus or
+/// `DirectRdp` decoded 48 kHz stereo PCM).
 /// Detached/headless sessions leave the slot empty so audio frames drop in O(1) without blocking video.
 /// Optionally gated by `(active_conn_id, expected_conn_id)` so a closing connection during `reconnect()`
 /// can never interleave stale audio packets with the replacement connection.
 #[derive(Clone, Default)]
 pub struct AudioSinkSlot {
-    inner: Arc<Mutex<Option<mpsc::Sender<NativeAudioFrame>>>>,
+    inner: Arc<Mutex<Option<mpsc::Sender<SessionAudioPacket>>>>,
     conn_gate: Option<(Arc<AtomicU64>, u64)>,
 }
 
@@ -71,7 +73,7 @@ impl AudioSinkSlot {
         }
     }
 
-    pub fn attach(&self, tx: mpsc::Sender<NativeAudioFrame>) {
+    pub fn attach(&self, tx: mpsc::Sender<SessionAudioPacket>) {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = Some(tx);
         }
@@ -83,7 +85,7 @@ impl AudioSinkSlot {
         }
     }
 
-    pub fn try_push(&self, frame: NativeAudioFrame) {
+    pub fn try_push(&self, frame: impl Into<SessionAudioPacket>) {
         if let Some((ref active, expected)) = self.conn_gate
             && active.load(Ordering::Acquire) != expected
         {
@@ -92,7 +94,7 @@ impl AudioSinkSlot {
         if let Ok(guard) = self.inner.lock()
             && let Some(ref tx) = *guard
         {
-            let _ = tx.try_send(frame);
+            let _ = tx.try_send(frame.into());
         }
     }
 }
@@ -1716,7 +1718,7 @@ mod tests {
         };
 
         conn1.try_push(make_frame(1));
-        assert_eq!(rx.try_recv().unwrap().seq, 1);
+        assert_eq!(rx.try_recv().unwrap().seq(), 1);
 
         // Advance active_conn to 2 (simulating reconnect): conn1 frames MUST be dropped immediately.
         active_conn.store(2, Ordering::SeqCst);
@@ -1724,7 +1726,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         conn2.try_push(make_frame(3));
-        assert_eq!(rx.try_recv().unwrap().seq, 3);
+        assert_eq!(rx.try_recv().unwrap().seq(), 3);
     }
 
     #[test]

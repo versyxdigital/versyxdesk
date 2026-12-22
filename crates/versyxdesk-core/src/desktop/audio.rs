@@ -1,4 +1,52 @@
+use crate::desktop::native_proto::NativeAudioFrame;
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
+use std::sync::Arc;
+
+/// Unified audio packet handed from Versyx Native (Opus) or Direct RDP (`RDPSND` PCM)
+/// into the client's shared low-latency `cpal` jitter buffer and playback engine.
+#[derive(Debug, Clone)]
+pub enum SessionAudioPacket {
+    /// 48 kHz stereo 20 ms Opus packet from Versyx Native v2 (`0x15 AudioFrame`).
+    Opus(NativeAudioFrame),
+    /// Pre-decoded interleaved stereo `f32` PCM at 48 kHz (`AUDIO_SAMPLE_RATE`) from Direct RDP (`RDPSND`).
+    PcmStereo48k {
+        seq: u32,
+        samples: Arc<[f32]>,
+    },
+    /// Internal session-switch / flush barrier queued by the local player to discard any stale
+    /// packets already sitting in the bounded channel before a replacement session starts playing.
+    FlushBarrier(u64),
+}
+
+impl SessionAudioPacket {
+    pub fn seq(&self) -> u32 {
+        match self {
+            Self::Opus(frame) => frame.seq,
+            Self::PcmStereo48k { seq, .. } => *seq,
+            Self::FlushBarrier(_) => 0,
+        }
+    }
+
+    pub fn as_opus(&self) -> Option<&NativeAudioFrame> {
+        match self {
+            Self::Opus(frame) => Some(frame),
+            Self::PcmStereo48k { .. } | Self::FlushBarrier(_) => None,
+        }
+    }
+
+    pub fn as_pcm_stereo_48k(&self) -> Option<(u32, &[f32])> {
+        match self {
+            Self::PcmStereo48k { seq, samples } => Some((*seq, samples.as_ref())),
+            Self::Opus(_) | Self::FlushBarrier(_) => None,
+        }
+    }
+}
+
+impl From<NativeAudioFrame> for SessionAudioPacket {
+    fn from(frame: NativeAudioFrame) -> Self {
+        Self::Opus(frame)
+    }
+}
 
 /// Canonical Versyx Native audio sample rate (48 kHz — native Opus fullband rate).
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;

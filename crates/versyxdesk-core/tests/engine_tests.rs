@@ -5004,7 +5004,36 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
     });
-    assert_eq!(rdp_host.enable_audio, Some(false));
+    assert_eq!(rdp_host.enable_audio, Some(true));
+
+    let vnc_host = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "My VNC PC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Vnc),
+        hostname: "192.0.2.52".into(),
+        port: Some(5900),
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    assert_eq!(vnc_host.enable_audio, Some(false));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -5252,6 +5281,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         .await
         .unwrap()
         .unwrap();
+    let got_audio = got_audio.as_opus().expect("expected Opus audio packet");
     assert_eq!(got_audio.seq, 1);
     let mut dec = NativeAudioDecoder::new().unwrap();
     let mut decoded_pcm = Vec::new();
@@ -5550,7 +5580,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(frame.seq, 7);
+    assert_eq!(frame.seq(), 7);
 
     let deadline_active = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
@@ -5612,7 +5642,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(frame_upgraded.seq, 7);
+    assert_eq!(frame_upgraded.seq(), 7);
 
     // Dispose detaches sink and rejects subsequent attach/set calls
     session.dispose();
@@ -15404,5 +15434,418 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
     assert!(!authed_err.contains(SECRET_TOK));
     auth_task.abort();
 }
+
+#[test]
+fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
+    use ironrdp_pdu::ironrdp_core::WriteBuf;
+    use ironrdp_rdpsnd::client::RdpsndClientHandler;
+    use ironrdp_rdpsnd::codec::AudioEncoder as RdpsndAudioEncoder;
+    use ironrdp_rdpsnd::pdu::{
+        AudioFormat, ServerAudioFormatPdu, ServerAudioOutputPdu, TrainingPdu, Version, Wave2Pdu,
+        WaveFormat,
+    };
+    use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
+    use ironrdp_dvc::DvcProcessor as _;
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use versyxdesk_core::desktop::direct_native::AudioSinkSlot;
+    use versyxdesk_core::desktop::direct_rdp::{
+        MAX_RDP_AUDIO_CHANNEL_MSG_BYTES, MAX_RDP_AUDIO_WAVE_BYTES, VersyxRdpsndHandler,
+        default_rdp_audio_formats, max_rdp_wave_input_bytes_for_format, rdp_audio_format_supported,
+        select_rdp_audio_formats,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let make_pcm16 = |rate: u32, channels: u16| AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: channels,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * u32::from(channels * 2),
+        n_block_align: channels * 2,
+        bits_per_sample: 16,
+        data: None,
+    };
+    let make_mulaw = |rate: u32, channels: u16| AudioFormat {
+        format: WaveFormat::MULAW,
+        n_channels: channels,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * u32::from(channels),
+        n_block_align: channels,
+        bits_per_sample: 8,
+        data: None,
+    };
+    let make_float32 = |rate: u32, channels: u16| AudioFormat {
+        format: WaveFormat::IEEE_FLOAT,
+        n_channels: channels,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * u32::from(channels * 4),
+        n_block_align: channels * 4,
+        bits_per_sample: 32,
+        data: None,
+    };
+    let ima_adpcm_stereo = AudioFormat {
+        format: WaveFormat::DVI_ADPCM,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 44_100,
+        n_block_align: 512,
+        bits_per_sample: 4,
+        data: None,
+    };
+    let gsm610_8k = AudioFormat {
+        format: WaveFormat::GSM610,
+        n_channels: 1,
+        n_samples_per_sec: 8_000,
+        n_avg_bytes_per_sec: 1_625,
+        n_block_align: 65,
+        bits_per_sample: 0,
+        data: Some(320u16.to_le_bytes().to_vec()),
+    };
+    let unsupported_aac = AudioFormat {
+        format: WaveFormat::AAC_MS,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 16_000,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    };
+    let invalid_zero_rate = AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: 2,
+        n_samples_per_sec: 0,
+        n_avg_bytes_per_sec: 0,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    };
+
+    // 1. Default format list is non-empty and all entries are supported
+    let defaults = default_rdp_audio_formats();
+    assert!(!defaults.is_empty());
+    assert!(defaults.iter().all(rdp_audio_format_supported));
+    assert!(rdp_audio_format_supported(&ima_adpcm_stereo));
+    assert!(rdp_audio_format_supported(&gsm610_8k));
+
+    // 2. Format selection filters unsupported/invalid codecs, deduplicates, and ranks 48k > 44.1k > 96k > 22.05k
+    assert!(!rdp_audio_format_supported(&unsupported_aac));
+    assert!(!rdp_audio_format_supported(&invalid_zero_rate));
+    let pcm48 = make_pcm16(48_000, 2);
+    let pcm96 = make_pcm16(96_000, 2);
+    let pcm22 = make_pcm16(22_050, 2);
+    let pcm44_mono = make_pcm16(44_100, 1);
+    let mulaw8 = make_mulaw(8_000, 1);
+    let float48 = make_float32(48_000, 2);
+    let chosen = select_rdp_audio_formats(&[
+        unsupported_aac.clone(),
+        mulaw8.clone(),
+        pcm22.clone(),
+        pcm96.clone(),
+        pcm44_mono.clone(),
+        pcm48.clone(),
+        pcm48.clone(), // duplicate
+        float48.clone(),
+        invalid_zero_rate.clone(),
+    ]);
+    assert_eq!(chosen.len(), 6);
+    assert_eq!(chosen[0], pcm48);
+    assert_eq!(chosen[1], float48);
+    assert_eq!(chosen[2], pcm96);
+    assert_eq!(chosen[3], pcm22);
+    assert_eq!(chosen[4], pcm44_mono);
+    assert_eq!(chosen[5], mulaw8);
+
+    // 3. Pre-decode byte caps prevent GSM610 / 8 kHz upsampling amplification bombs
+    assert!(
+        max_rdp_wave_input_bytes_for_format(&gsm610_8k) <= 2_000,
+        "8 kHz GSM610 1-sec cap should be <= 2000 bytes, got {}",
+        max_rdp_wave_input_bytes_for_format(&gsm610_8k)
+    );
+    assert_eq!(max_rdp_wave_input_bytes_for_format(&mulaw8), 8_000);
+    assert_eq!(max_rdp_wave_input_bytes_for_format(&unsupported_aac), 0);
+
+    // 4. Wave decoding (48 kHz PCM16 stereo) emits exact normalized stereo f32 chunks into AudioSinkSlot
+    let sink = AudioSinkSlot::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    sink.attach(tx);
+    let streaming = Arc::new(AtomicBool::new(true));
+    let (mut handler, status_rx) = VersyxRdpsndHandler::for_test(sink.clone(), streaming.clone());
+    assert!(!handler.playback_latency().is_zero());
+
+    let mut wave_bytes = Vec::with_capacity(960 * 4);
+    for _ in 0..960 {
+        wave_bytes.extend_from_slice(&16_384i16.to_le_bytes()); // L ≈ +0.5
+        wave_bytes.extend_from_slice(&(-16_384i16).to_le_bytes()); // R ≈ -0.5
+    }
+    handler.wave(&pcm48, 100, Cow::Borrowed(&wave_bytes));
+    let pkt = rx.try_recv().expect("expected decoded 48 kHz PCM packet");
+    let (seq, samples) = pkt.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert_eq!(seq, 1);
+    assert_eq!(samples.len(), 960 * 2);
+    assert!((samples[0] - 0.5).abs() < 0.01);
+    assert!((samples[1] + 0.5).abs() < 0.01);
+    assert!(status_rx.borrow().as_ref().is_some_and(|s| s.active && s.supported && s.allowed));
+
+    // 5. 44.1 kHz mono PCM16 upmixes to stereo and resamples cleanly to 48 kHz
+    let mut mono44_bytes = Vec::with_capacity(441 * 2);
+    for _ in 0..441 {
+        mono44_bytes.extend_from_slice(&8_192i16.to_le_bytes()); // ≈ +0.25
+    }
+    handler.wave(&pcm44_mono, 110, Cow::Borrowed(&mono44_bytes));
+    let pkt_resamp = rx.try_recv().expect("expected resampled packet");
+    let (_, resamp_samples) = pkt_resamp.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert!(
+        (900..=1020).contains(&resamp_samples.len()),
+        "expected ~960 resampled stereo samples, got {}",
+        resamp_samples.len()
+    );
+    assert!((resamp_samples[0] - 0.25).abs() < 0.02);
+    assert!((resamp_samples[1] - 0.25).abs() < 0.02);
+
+    // 6. IMA (DVI) ADPCM stereo wave block encodes & decodes cleanly
+    let mut adpcm_enc = RdpsndAudioEncoder::new(&ima_adpcm_stereo).unwrap();
+    let mut src_adpcm_pcm = Vec::with_capacity(2048);
+    for i in 0..1024 {
+        let v = if (i / 16) % 2 == 0 { 12_000i16 } else { -12_000i16 };
+        src_adpcm_pcm.push(v);
+        src_adpcm_pcm.push(v);
+    }
+    let mut adpcm_bytes = Vec::new();
+    adpcm_enc.encode(&src_adpcm_pcm, &mut adpcm_bytes);
+    assert!(!adpcm_bytes.is_empty());
+    handler.wave(&ima_adpcm_stereo, 115, Cow::Borrowed(&adpcm_bytes));
+    let pkt_adpcm = rx.try_recv().expect("expected decoded IMA ADPCM packet");
+    let (_, adpcm_out) = pkt_adpcm.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert!(!adpcm_out.is_empty());
+    while rx.try_recv().is_ok() {}
+
+    // 7. 32-bit IEEE float PCM decodes cleanly
+    let mut float_bytes = Vec::with_capacity(480 * 8);
+    for _ in 0..480 {
+        float_bytes.extend_from_slice(&0.4f32.to_le_bytes());
+        float_bytes.extend_from_slice(&(-0.3f32).to_le_bytes());
+    }
+    handler.wave(&float48, 120, Cow::Borrowed(&float_bytes));
+    let pkt_f32 = rx.try_recv().expect("expected IEEE float packet");
+    let (_, f32_samples) = pkt_f32.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert_eq!(f32_samples.len(), 480 * 2);
+    assert!((f32_samples[0] - 0.4).abs() < 1e-4);
+    assert!((f32_samples[1] + 0.3).abs() < 1e-4);
+
+    // 8. G.711 mu-law decodes & resamples cleanly from 8 kHz mono -> 48 kHz stereo,
+    // and oversized 8 kHz mu-law (> 1 s = 8000 bytes) is dropped BEFORE resampling!
+    let mulaw_bytes = vec![0x20u8; 80]; // ~10 ms at 8 kHz
+    handler.wave(&mulaw8, 130, Cow::Borrowed(&mulaw_bytes));
+    let pkt_mulaw = rx.try_recv().expect("expected decoded mu-law packet");
+    let (_, mulaw_samples) = pkt_mulaw.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert!(mulaw_samples.len() >= 800);
+    let oversized_mulaw = vec![0x20u8; 16_000]; // 2 seconds > 1s cap
+    handler.wave(&mulaw8, 131, Cow::Owned(oversized_mulaw));
+    assert!(rx.try_recv().is_err(), "oversized 8 kHz mu-law block must be dropped pre-decode");
+
+    // 9. Silent blocks are suppressed (zero noise pushed)
+    let silent_bytes = vec![0u8; 960 * 4];
+    handler.wave(&pcm48, 140, Cow::Borrowed(&silent_bytes));
+    assert!(rx.try_recv().is_err(), "silent wave block should be suppressed");
+
+    // 10. Oversized (> MAX_RDP_AUDIO_WAVE_BYTES), GSM610 bomb, and unsupported formats are rejected
+    let huge = vec![0x10u8; MAX_RDP_AUDIO_WAVE_BYTES + 4];
+    handler.wave(&pcm48, 150, Cow::Owned(huge));
+    assert!(rx.try_recv().is_err(), "oversized wave PDU must be rejected");
+    let gsm_bomb = vec![0xD0u8; 65 * 100]; // 100 blocks = 4 seconds > 1s cap
+    handler.wave(&gsm610_8k, 155, Cow::Owned(gsm_bomb));
+    assert!(rx.try_recv().is_err(), "oversized GSM610 block must be rejected pre-decode");
+    handler.wave(&unsupported_aac, 160, Cow::Borrowed(&wave_bytes));
+    assert!(rx.try_recv().is_err(), "unsupported codec must be rejected");
+
+    // 11. Muted handler drops wave blocks in O(1) and reports zero latency, then recovers cleanly
+    streaming.store(false, Ordering::SeqCst);
+    handler.wave(&pcm48, 170, Cow::Borrowed(&wave_bytes));
+    assert!(handler.playback_latency().is_zero());
+    assert!(rx.try_recv().is_err(), "muted handler must drop wave packets");
+    streaming.store(true, Ordering::SeqCst);
+    handler.wave(&pcm48, 175, Cow::Borrowed(&wave_bytes));
+    assert!(rx.try_recv().is_ok(), "unmuted handler must resume cleanly");
+
+    // 12. Bounded DVC/SVC channel limits, close semantics, standalone Incompatible -> SVC fallback,
+    // and full ironrdp-rdpsnd PDU state machine (Formats -> Training -> Wave2 -> Close)
+    let (mut dvc_chan, dvc_lossy, mut svc_chan, dual_status_rx) =
+        VersyxRdpsndHandler::build_bounded_test_channels(sink.clone(), streaming.clone());
+    assert_eq!(dvc_chan.max_message_size(), Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES));
+    assert_eq!(dvc_lossy.max_message_size(), Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES));
+    assert_eq!(svc_chan.max_message_size(), Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES));
+
+    let encode_server_pdu = |pdu: ServerAudioOutputPdu<'_>| -> Vec<u8> {
+        let mut buf = WriteBuf::new();
+        ironrdp_pdu::ironrdp_core::encode_buf(&pdu, &mut buf).unwrap();
+        buf.into_inner()
+    };
+
+    // Standalone DVC Incompatible reports supported=false without clobbering user streaming intent,
+    // and subsequent static SVC negotiation recovers cleanly to supported=true, allowed=true, active=true!
+    let bad_fmt_pdu = encode_server_pdu(ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+        version: Version::V8,
+        formats: vec![unsupported_aac.clone()],
+    }));
+    dvc_chan.start(1).unwrap();
+    let _ = dvc_chan.process(1, &bad_fmt_pdu).unwrap();
+    assert!(
+        dual_status_rx
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| !s.supported && !s.allowed && !s.active)
+    );
+    assert!(
+        streaming.load(Ordering::Acquire),
+        "transient DVC Incompatible must preserve streaming intent for SVC fallback"
+    );
+
+    let fmt_pdu = encode_server_pdu(ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+        version: Version::V8,
+        formats: vec![unsupported_aac.clone(), pcm48.clone()],
+    }));
+    let svc_replies = svc_chan.process(&fmt_pdu).unwrap();
+    assert_eq!(svc_replies.len(), 2, "expected ClientAudioFormat + QualityMode on SVC fallback");
+    assert!(dual_status_rx.borrow().as_ref().is_some_and(|s| s.supported && s.allowed && s.active));
+
+    // Now test reliable DVC negotiation, Training, Wave2/WaveConfirm, lossy Wave2, SNDC_CLOSE,
+    // lossy close (does not deactivate), and reliable DVC close (returns cleanly to Standby when SVC closed).
+    let (mut dvc_chan2, mut dvc_lossy2, mut svc_chan2, status_rx2) =
+        VersyxRdpsndHandler::build_bounded_test_channels(sink.clone(), streaming.clone());
+    dvc_chan2.start(1).unwrap();
+    let fmt_replies = dvc_chan2.process(1, &fmt_pdu).unwrap();
+    assert_eq!(fmt_replies.len(), 2);
+    assert!(status_rx2.borrow().as_ref().is_some_and(|s| s.supported && s.allowed && s.active));
+
+    let train_pdu = encode_server_pdu(ServerAudioOutputPdu::Training(TrainingPdu {
+        timestamp: 42,
+        data: vec![1, 2, 3, 4],
+    }));
+    let train_replies = dvc_chan2.process(1, &train_pdu).unwrap();
+    assert_eq!(train_replies.len(), 1, "expected TrainingConfirm reply");
+
+    let wave2_pdu = encode_server_pdu(ServerAudioOutputPdu::Wave2(Wave2Pdu {
+        timestamp: 100,
+        format_no: 0,
+        block_no: 1,
+        audio_timestamp: 100,
+        data: Cow::Borrowed(&wave_bytes),
+    }));
+    let wave_replies = dvc_chan2.process(1, &wave2_pdu).unwrap();
+    assert_eq!(wave_replies.len(), 1, "expected WaveConfirm reply on reliable DVC");
+    assert!(rx.try_recv().is_ok());
+
+    let lossy_replies = dvc_lossy2.process(2, &wave2_pdu).unwrap();
+    assert!(lossy_replies.is_empty(), "lossy DVC must not send WaveConfirm");
+    assert!(rx.try_recv().is_ok());
+
+    // Inter-sound SNDC_CLOSE resets decoder cleanly without dropping DVC active status
+    let close_pdu = encode_server_pdu(ServerAudioOutputPdu::Close);
+    let _ = dvc_chan2.process(1, &close_pdu).unwrap();
+    assert!(
+        status_rx2.borrow().as_ref().is_some_and(|s| s.active),
+        "inter-sound SNDC_CLOSE must not flip negotiated RDP audio back to Standby"
+    );
+
+    // Secondary SVC channel receiving only unsupported formats MUST NOT clobber active DVC channel
+    let _ = svc_chan2.process(&bad_fmt_pdu).unwrap();
+    assert!(
+        status_rx2.borrow().as_ref().is_some_and(|s| s.supported && s.allowed && s.active),
+        "inactive SVC negotiation failure must not overwrite live DVC channel"
+    );
+
+    // Closing lossy DVC must NOT drop reliable DVC active state; closing reliable DVC clears it
+    dvc_lossy2.close(2);
+    assert!(status_rx2.borrow().as_ref().is_some_and(|s| s.active));
+    dvc_chan2.close(1);
+    assert!(
+        status_rx2.borrow().as_ref().is_some_and(|s| !s.active),
+        "closing reliable DVC must transition out of active state"
+    );
+
+    // Verify StaticVirtualChannel enforces BoundedRdpsndSvc::max_message_size on oversized wire chunks
+    let mut wrapped_svc = StaticVirtualChannel::new(svc_chan2);
+    let mut oversized_chunk = Vec::with_capacity(8 + 64);
+    let declared_len: u32 = (MAX_RDP_AUDIO_CHANNEL_MSG_BYTES as u32) + 16;
+    oversized_chunk.extend_from_slice(&declared_len.to_le_bytes());
+    oversized_chunk.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // CHANNEL_FLAG_FIRST
+    oversized_chunk.extend_from_slice(&[0u8; 64]);
+    assert!(
+        wrapped_svc.process(&oversized_chunk).is_err(),
+        "StaticVirtualChannel must reject RDPSND chunks exceeding MAX_RDP_AUDIO_CHANNEL_MSG_BYTES"
+    );
+
+    // 13. ConfigStore defaults new RDP hosts to enable_audio=Some(true) while preserving explicit Some(false)
+    let tmp = std::env::temp_dir().join(format!("versyxdesk-m9p1-cfg-{}", uuid::Uuid::new_v4()));
+    let store = ConfigStore::new_at(tmp.clone());
+    let tpl_rdp = store
+        .list_hosts()
+        .into_iter()
+        .find(|h| h.protocol == HostProtocol::Rdp)
+        .expect("default RDP template host");
+    assert_eq!(tpl_rdp.enable_audio, Some(true));
+
+    let rdp_default = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "RDP Default Audio".into(),
+        description: None,
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "198.51.100.10".into(),
+        port: Some(3389),
+        username: Some("demo".into()),
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    assert_eq!(rdp_default.enable_audio, Some(true));
+
+    let rdp_opt_out = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "RDP Audio Off".into(),
+        description: None,
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "198.51.100.11".into(),
+        port: Some(3389),
+        username: Some("demo".into()),
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    assert_eq!(rdp_opt_out.enable_audio, Some(false));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 
 

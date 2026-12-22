@@ -721,7 +721,7 @@ fn protocol_pill(
                     .update(cx, |s, cx| s.set_value(String::new(), window, cx));
             }
             if this.host_modal_edit_id.is_none() && proto_changed {
-                this.host_modal_audio = proto == HostProtocol::Native;
+                this.host_modal_audio = matches!(proto, HostProtocol::Native | HostProtocol::Rdp);
             }
             // Only auto-switch port if blank or still on a standard default
             if cur_port.is_empty() || cur_port == "4685" || cur_port == "3389" || cur_port == "5900"

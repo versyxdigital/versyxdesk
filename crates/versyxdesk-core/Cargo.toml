@@ -30,6 +30,7 @@ ironrdp-dvc.workspace = true
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 ironrdp-pdu.workspace = true
+ironrdp-rdpsnd.workspace = true
 ironrdp-session.workspace = true
 ironrdp-svc.workspace = true
 ironrdp-tls.workspace = true

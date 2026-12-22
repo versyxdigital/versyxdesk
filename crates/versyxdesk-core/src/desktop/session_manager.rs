@@ -1,4 +1,5 @@
 use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
+use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
     connect_direct_native_with_sinks,
@@ -7,12 +8,14 @@ use crate::desktop::native_proto::{
     FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
     FileTransferDirection, FileTransferPhase, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
-    NativeAudioFrame, NativeClipboardImage, PowerActionKind, PowerActionResultPayload,
+    NativeClipboardImage, PowerActionKind, PowerActionResultPayload,
     RemoteCursorShape, cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
-use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
+use crate::desktop::direct_rdp::{
+    DirectRdpEvent, DirectRdpHandle, connect_direct_rdp_with_audio,
+};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::dvr_cache::{
     CachedFrameFile, DVR_HIGH_RES_JPEG_QUALITY, DVR_HIGH_RES_MAX_HEIGHT, DVR_HIGH_RES_MAX_WIDTH,
@@ -283,6 +286,7 @@ impl TransportHandle {
                 h.set_audio_enabled(enabled);
                 true
             }
+            TransportHandle::Rdp(h) => h.set_audio_enabled(enabled),
             _ => false,
         }
     }
@@ -1199,7 +1203,7 @@ impl DesktopSession {
     /// Headless or detached sessions leave the sink empty and keep remote audio off (0% host overhead).
     pub fn attach_audio_sink(
         &self,
-        tx: mpsc::Sender<NativeAudioFrame>,
+        tx: mpsc::Sender<SessionAudioPacket>,
         stream_enabled: bool,
     ) {
         if self.disposed.load(Ordering::Acquire) {
@@ -1217,7 +1221,8 @@ impl DesktopSession {
         self.set_audio_streaming(false);
     }
 
-    /// Enables or disables live remote audio streaming for this session (sends `0x27 SetAudio` on Native).
+    /// Enables or disables live remote audio streaming for this session (sends `0x27 SetAudio` on Native
+    /// or toggles O(1) RDPSND audio consumption on Direct RDP).
     pub fn set_audio_streaming(&self, enabled: bool) {
         if self.disposed.load(Ordering::Acquire) {
             self.audio_sink.detach();
@@ -1226,19 +1231,26 @@ impl DesktopSession {
         }
         let connected_without_audio = {
             let st = self.state.lock().unwrap();
-            st.connected && !st.audio_supported
+            st.connected && (!st.audio_supported || (self.host.protocol == HostProtocol::Rdp && !st.audio_allowed))
         };
-        let effective =
-            enabled && self.host.protocol == HostProtocol::Native && !connected_without_audio;
-        let prev = {
-            // Synchronize with `connect_direct_native_transport` under `transport_handle` so
-            // `initial_audio` and `SetAudio` can never lose an update during connect/reconnect.
+        let protocol_supports_audio =
+            matches!(self.host.protocol, HostProtocol::Native | HostProtocol::Rdp);
+        let effective = enabled && protocol_supports_audio && !connected_without_audio;
+        let (prev, effective) = {
+            // Synchronize with `connect_direct_native_transport` / `connect_direct_rdp_transport`
+            // under `transport_handle` so `initial_audio` and `SetAudio` can never lose an update
+            // during connect/reconnect, and clamp `effective` if an RDP handle disabled RDPSND.
             let th = self.transport_handle.lock().unwrap();
-            let prev = self.audio_streaming.swap(effective, Ordering::SeqCst);
-            if let Some((_, ref handle)) = *th {
-                handle.set_audio_enabled(effective);
-            }
-            prev
+            let applied = match *th {
+                Some((_, ref handle)) if effective => handle.set_audio_enabled(true),
+                Some((_, ref handle)) => {
+                    handle.set_audio_enabled(false);
+                    false
+                }
+                None => effective,
+            };
+            let prev = self.audio_streaming.swap(applied, Ordering::SeqCst);
+            (prev, applied)
         };
         if prev != effective {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
@@ -2281,7 +2293,10 @@ impl DesktopSession {
                 return;
             }
             let prev = th.take();
-            let (handle, ev_rx) = connect_direct_rdp(rdp_host);
+            let initial_audio = self.audio_streaming.load(Ordering::Acquire);
+            let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) =
+                connect_direct_rdp_with_audio(rdp_host, initial_audio, Some(scoped_sink));
             *th = Some((conn_id, TransportHandle::Rdp(handle)));
             (ev_rx, prev)
         };
@@ -2299,7 +2314,13 @@ impl DesktopSession {
                     break;
                 }
                 match ev {
-                    DirectRdpEvent::Ready { width, height, .. } => {
+                    DirectRdpEvent::Ready {
+                        width,
+                        height,
+                        audio_supported,
+                        audio_allowed,
+                        ..
+                    } => {
                         let Some(info) = ({
                             let mut st = sess.state.lock().unwrap();
                             if sess.disposed.load(Ordering::Acquire)
@@ -2316,6 +2337,20 @@ impl DesktopSession {
                                 st.height = height;
                                 st.connected = true;
                                 st.connecting = false;
+                                st.audio_supported = audio_supported;
+                                st.audio_allowed = audio_allowed;
+                                st.audio_active = false;
+                                st.audio_status_message = if !audio_allowed {
+                                    Some(
+                                        "Audio disabled in RDP host settings. Enable Audio in Edit Host and reconnect."
+                                            .into(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                if !audio_allowed {
+                                    sess.audio_streaming.store(false, Ordering::SeqCst);
+                                }
                                 st.last_error = None;
                                 st.reconnect = None;
                                 st.reconnect_attempt = 0;
@@ -2349,6 +2384,48 @@ impl DesktopSession {
                     DirectRdpEvent::Clipboard(text) => {
                         if !sess.ingest_remote_clipboard_text(Some(conn_id), text) {
                             break;
+                        }
+                    }
+                    DirectRdpEvent::AudioStatus {
+                        supported,
+                        allowed,
+                        active,
+                        message,
+                    } => {
+                        // Only force-disable `audio_streaming` when RDP audio is explicitly
+                        // disallowed by config (`supported && !allowed`); keep user streaming
+                        // intent intact across transient dual-channel `Incompatible` so a fallback
+                        // from DVC -> static SVC resumes audio automatically without staying muted.
+                        let disable_audio = supported && !allowed;
+                        let maybe_info = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                st.audio_supported = supported;
+                                st.audio_allowed = allowed;
+                                st.audio_active = active;
+                                st.audio_status_message = message;
+                                if disable_audio {
+                                    sess.audio_streaming.store(false, Ordering::SeqCst);
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if disable_audio {
+                            let th = sess.transport_handle.lock().unwrap();
+                            if let Some((cid, ref handle)) = *th
+                                && cid == conn_id
+                            {
+                                handle.set_audio_enabled(false);
+                            }
+                        }
+                        if let Some(info) = maybe_info {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
                         }
                     }
                     DirectRdpEvent::Error(err) => {

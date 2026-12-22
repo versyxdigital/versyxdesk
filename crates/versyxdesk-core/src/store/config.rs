@@ -553,7 +553,7 @@ fn default_hosts() -> Vec<HostConfig> {
             enable_wallpaper: Some(true),
             enable_font_smoothing: Some(true),
             enable_desktop_composition: Some(true),
-            enable_audio: Some(false),
+            enable_audio: Some(true),
             color_depth: Some(24),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
@@ -1279,7 +1279,11 @@ impl ConfigStore {
             enable_wallpaper: Some(input.enable_wallpaper.unwrap_or(true)),
             enable_font_smoothing: Some(input.enable_font_smoothing.unwrap_or(true)),
             enable_desktop_composition: Some(input.enable_desktop_composition.unwrap_or(true)),
-            enable_audio: Some(input.enable_audio.unwrap_or(proto == HostProtocol::Native)),
+            enable_audio: Some(
+                input
+                    .enable_audio
+                    .unwrap_or(matches!(proto, HostProtocol::Native | HostProtocol::Rdp)),
+            ),
             color_depth: Some(input.color_depth.unwrap_or(24)),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),

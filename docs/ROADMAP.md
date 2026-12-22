@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.14**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.15**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -103,9 +103,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Help, About, Shortcuts & MCP Quick-Setup Drawer** *(Implemented on `develop` for `v0.1.16`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
   - **Scope:** Replaced the reserved `About VersyxDesk` placeholder in the Help menu with an interactive 4-tab slide-over drawer (**About**, **Shortcuts**, **MCP Setup**, **Diagnostics**) featuring live engine/port/auth status, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity) with safe bearer-token placeholders & Verify Engine probe, and a zero-secret sanitized Markdown diagnostics bundle exporter with default-ON hostname/IP masking.
-- `[ ]` **Host Card Connection History & Session Audit Log**
+- `[~]` **Host Card Connection History & Session Audit Log** *(Implemented on `develop` for `v0.1.16`)*
   - **Target crates:** `versyxdesk-host`
-  - **Scope:** Display recent authenticated connections (client name, IP, duration, received files) inside the Host Card so host owners have clear visibility into remote access activity.
+  - **Scope:** Persistent bounded session audit ring (`audit-history.json`, latest 50 entries with owner/SYSTEM+Admins ACLs, atomic writes, crash-recovery orphan cleanup, and brute-force flood coalescing) surfaced inside a dedicated **Activity** tab in the compact `408 × 712` Host Card (showing live & recent client connections, peer IP, elapsed duration, received/sent file tags, executed power actions, rejected auth attempts, sanitized plain-text Copy Summary, and two-click Clear History across standalone & `SYSTEM` service IPC modes).
 
 ---
 

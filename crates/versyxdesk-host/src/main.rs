@@ -2,6 +2,7 @@
 
 mod assets;
 mod audio;
+mod audit;
 mod capture;
 mod clipboard;
 mod desktop_switch;
@@ -15,6 +16,9 @@ mod ui;
 mod ui_automation;
 mod update_ui;
 
+use crate::audit::{
+    AUDIT_HISTORY_FILENAME, AuditLog, SessionAuditEntry, SessionAuditOutcome,
+};
 use crate::capture::{CaptureError, DesktopCapturer, EnumeratedMonitor, enumerate_monitors};
 use crate::clipboard::{HostClipboardChange, HostClipboardSync};
 use crate::desktop_switch::{
@@ -817,6 +821,9 @@ pub struct SharedHostState {
     preauth_sem: Arc<Semaphore>,
     client_sem: Arc<Semaphore>,
     auth_limiter: Mutex<AuthRateLimiter>,
+    audit_log: Mutex<AuditLog>,
+    audit_save_lock: Mutex<u64>,
+    audit_persist_in_flight: AtomicBool,
 
     // Live host-side permissions (toggled instantaneously from the Host Card GUI)
     pub allow_input: AtomicBool,
@@ -916,6 +923,350 @@ impl SharedHostState {
 
     pub fn connected_clients_snapshot(&self) -> Vec<ConnectedClientInfo> {
         self.connected_clients.lock().unwrap().clone()
+    }
+
+    pub fn recent_audit_sessions_snapshot(&self, limit: usize) -> Vec<SessionAuditEntry> {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_recent(limit)
+    }
+
+    /// Serializes and atomically persists `audit-history.json` with strict ACLs.
+    /// Safe to invoke concurrently from background threads: writes are serialized via
+    /// `audit_save_lock` and skip redundant writes when a newer revision is already on disk.
+    pub fn persist_audit_log_sync(&self) -> Result<(), String> {
+        if !self.persist_config {
+            return Ok(());
+        }
+        let mut last_saved_rev = self
+            .audit_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (rev, bytes) = {
+            let log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+            if log.revision() <= *last_saved_rev {
+                return Ok(());
+            }
+            log.serialize_for_disk()?
+        };
+        self.write_audit_bytes_atomic(&bytes)?;
+        *last_saved_rev = rev;
+        Ok(())
+    }
+
+    fn write_audit_bytes_atomic(&self, bytes: &[u8]) -> Result<(), String> {
+        validate_dir_chain_no_disallowed_reparse(&self.data_dir)?;
+        let audit_path = self.data_dir.join(AUDIT_HISTORY_FILENAME);
+        match fs::symlink_metadata(&audit_path) {
+            Ok(meta) => {
+                if is_disallowed_reparse_path(&audit_path).unwrap_or(true) || !meta.is_file() {
+                    return Err(format!(
+                        "Refusing to overwrite non-regular or disallowed reparse path: {}",
+                        audit_path.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed inspecting {}: {err}",
+                    audit_path.display()
+                ));
+            }
+        }
+        if self.running_as_service {
+            versyxdesk_core::store::config::atomic_write_bytes_system_admins(&audit_path, bytes)
+                .map_err(|e| format!("Failed saving service {AUDIT_HISTORY_FILENAME}: {e}"))?;
+        } else {
+            versyxdesk_core::store::config::atomic_write_bytes(&audit_path, bytes)
+                .map_err(|e| format!("Failed saving {AUDIT_HISTORY_FILENAME}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn run_single_flight_audit_persist_loop(&self) {
+        struct ReleaseInFlightGuard<'a> {
+            flag: &'a AtomicBool,
+            armed: bool,
+        }
+        impl Drop for ReleaseInFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut guard = ReleaseInFlightGuard {
+            flag: &self.audit_persist_in_flight,
+            armed: true,
+        };
+        loop {
+            if let Err(err) = self.persist_audit_log_sync() {
+                tracing::warn!("Failed persisting host session audit history: {err}");
+                return;
+            }
+            // Hold `audit_save_lock` (consistent lock order: `audit_save_lock` -> `audit_log`)
+            // to check whether another revision landed while we wrote to disk.
+            let last_saved = self
+                .audit_save_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_rev = self
+                .audit_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revision();
+            if current_rev <= *last_saved {
+                self.audit_persist_in_flight.store(false, Ordering::Release);
+                // Re-check once after releasing the flag so a concurrent mutator that bumped
+                // `revision` while seeing `in_flight == true` can never be stranded.
+                let post_rev = self
+                    .audit_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .revision();
+                if post_rev <= *last_saved {
+                    guard.armed = false;
+                    return;
+                }
+                drop(last_saved);
+                if self
+                    .audit_persist_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    guard.armed = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Schedules a strictly single-flight, coalescing background disk write for `audit-history.json`.
+    /// At most one blocking task is ever queued regardless of incoming event burst rate.
+    fn schedule_audit_persist(self: &Arc<Self>) {
+        if !self.persist_config {
+            return;
+        }
+        if self
+            .audit_persist_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let shared = self.clone();
+            handle.spawn_blocking(move || {
+                shared.run_single_flight_audit_persist_loop();
+            });
+        } else {
+            self.audit_persist_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    async fn flush_audit_persist(self: &Arc<Self>) {
+        if !self.persist_config {
+            return;
+        }
+        {
+            let mut log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+            log.promote_throttled_dirty();
+        }
+        let shared = self.clone();
+        match tokio::task::spawn_blocking(move || shared.persist_audit_log_sync()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!("Failed flushing host session audit history: {err}");
+            }
+            Err(err) => {
+                tracing::warn!("Audit history flush worker panicked: {err}");
+            }
+        }
+    }
+
+    pub fn record_audit_session_start(
+        self: &Arc<Self>,
+        client_name: &str,
+        peer_ip: IpAddr,
+    ) -> u64 {
+        let id = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_session_start(client_name, peer_ip);
+        self.ui_notify.notify_waiters();
+        self.schedule_audit_persist();
+        id
+    }
+
+    pub fn record_audit_file_received(
+        self: &Arc<Self>,
+        session_id: u64,
+        filename: &str,
+        bytes: u64,
+    ) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_file_received(session_id, filename, bytes);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.schedule_audit_persist();
+        }
+    }
+
+    pub fn record_audit_file_sent(
+        self: &Arc<Self>,
+        session_id: u64,
+        filename: &str,
+        bytes: u64,
+    ) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_file_sent(session_id, filename, bytes);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.schedule_audit_persist();
+        }
+    }
+
+    pub fn record_audit_power_action(self: &Arc<Self>, session_id: u64, action_label: &str) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_power_action(session_id, action_label);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.schedule_audit_persist();
+        }
+    }
+
+    pub async fn record_audit_power_action_and_flush(
+        self: &Arc<Self>,
+        session_id: u64,
+        action_label: &str,
+    ) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_power_action(session_id, action_label);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.flush_audit_persist().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn record_audit_session_end(
+        self: &Arc<Self>,
+        session_id: u64,
+        duration_secs: u64,
+        outcome: SessionAuditOutcome,
+    ) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_session_end(session_id, duration_secs, outcome);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.schedule_audit_persist();
+        }
+    }
+
+    pub async fn record_audit_session_end_and_flush(
+        self: &Arc<Self>,
+        session_id: u64,
+        duration_secs: u64,
+        outcome: SessionAuditOutcome,
+    ) {
+        let updated = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_session_end(session_id, duration_secs, outcome);
+        if updated {
+            self.ui_notify.notify_waiters();
+            self.flush_audit_persist().await;
+        }
+    }
+
+    pub fn record_audit_auth_rejected(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        client_name: &str,
+        locked_out: bool,
+    ) {
+        let should_notify = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_auth_rejected(peer_ip, client_name, locked_out);
+        if should_notify {
+            self.ui_notify.notify_waiters();
+            self.schedule_audit_persist();
+        }
+    }
+
+    /// Atomically clears completed audit history using write-before-mutate so disk-write errors
+    /// never clobber concurrent live sessions, file transfers, power actions, or disconnects.
+    pub fn clear_audit_history(&self) -> Result<bool, String> {
+        let mut last_saved_rev = self
+            .audit_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let preview = {
+            let mut log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.persist_config {
+                let cleared = log.clear();
+                drop(log);
+                drop(last_saved_rev);
+                if cleared {
+                    self.ui_notify.notify_waiters();
+                }
+                return Ok(cleared);
+            }
+            match log.serialize_cleared_preview_for_disk()? {
+                Some(preview) => preview,
+                None => return Ok(false),
+            }
+        };
+        // Persist cleared preview BEFORE mutating in-memory `audit_log`; on I/O failure return
+        // immediately without touching any concurrent mutations in memory.
+        self.write_audit_bytes_atomic(&preview.bytes)?;
+
+        let (cleared, follow_up) = {
+            let mut log = self.audit_log.lock().unwrap_or_else(|e| e.into_inner());
+            let pre_clear_rev = log.revision();
+            let (cleared, new_rev, has_throttled_dirty) =
+                log.clear_completed_ids(&preview.cleared_ids);
+            if pre_clear_rev == preview.pre_rev && !has_throttled_dirty {
+                *last_saved_rev = new_rev;
+                (cleared, None)
+            } else {
+                (cleared, log.serialize_for_disk().ok())
+            }
+        };
+        if let Some((follow_rev, follow_bytes)) = follow_up {
+            match self.write_audit_bytes_atomic(&follow_bytes) {
+                Ok(()) => *last_saved_rev = follow_rev,
+                Err(err) => {
+                    tracing::warn!("Failed persisting post-clear concurrent audit updates: {err}");
+                }
+            }
+        }
+        drop(last_saved_rev);
+        if cleared {
+            self.ui_notify.notify_waiters();
+        }
+        Ok(cleared)
     }
 
     pub fn set_allow_input(&self, allow: bool) {
@@ -1154,6 +1505,9 @@ impl SharedHostState {
             preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_CONCURRENT)),
             client_sem: Arc::new(Semaphore::new(MAX_AUTHENTICATED_CLIENTS)),
             auth_limiter: Mutex::new(AuthRateLimiter::default()),
+            audit_log: Mutex::new(AuditLog::default()),
+            audit_save_lock: Mutex::new(0),
+            audit_persist_in_flight: AtomicBool::new(false),
             allow_input: AtomicBool::new(true),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
             allow_files: AtomicBool::new(true),
@@ -1890,6 +2244,9 @@ fn main() -> anyhow::Result<()> {
     let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let initial_audit_log = AuditLog::load_from_dir(&data_dir);
+    let audit_needs_initial_flush = initial_audit_log.revision() > 0;
+
     let shared = Arc::new(SharedHostState {
         host_name,
         connect_ip: RwLock::new(connect_ip),
@@ -1936,6 +2293,9 @@ fn main() -> anyhow::Result<()> {
         preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_CONCURRENT)),
         client_sem: Arc::new(Semaphore::new(MAX_AUTHENTICATED_CLIENTS)),
         auth_limiter: Mutex::new(AuthRateLimiter::default()),
+        audit_log: Mutex::new(initial_audit_log),
+        audit_save_lock: Mutex::new(0),
+        audit_persist_in_flight: AtomicBool::new(false),
         allow_input: AtomicBool::new(true),
         allow_clipboard: Arc::new(AtomicBool::new(true)),
         allow_files: AtomicBool::new(true),
@@ -1956,6 +2316,11 @@ fn main() -> anyhow::Result<()> {
     {
         let sweep_shared = shared.clone();
         rt.spawn_blocking(move || {
+            if audit_needs_initial_flush
+                && let Err(err) = sweep_shared.persist_audit_log_sync()
+            {
+                tracing::warn!("Failed persisting recovered session audit history: {err}");
+            }
             let dir = sweep_shared.current_transfers_dir();
             if let Ok(_imp) = ActiveUserImpersonationGuard::enter_for_transfers_dir(&dir) {
                 let removed = cleanup_stale_part_files(
@@ -2106,7 +2471,8 @@ fn main() -> anyhow::Result<()> {
             }
             // Allow active client tasks to flush `0x19 DisconnectNotice(HostShutdown)` and TLS
             // `close_notify` cleanly before dropping the Tokio runtime.
-            wait_for_clients_drain(&shared, Duration::from_millis(800)).await;
+            wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            shared.flush_audit_persist().await;
         });
     } else {
         ui::run_host_gui_local(shared.clone(), cli.minimized, rt.clone(), launch_ctx);
@@ -2116,7 +2482,8 @@ fn main() -> anyhow::Result<()> {
             if let Some(t) = mdns_task {
                 let _ = tokio::time::timeout(Duration::from_millis(400), t).await;
             }
-            wait_for_clients_drain(&shared, Duration::from_millis(800)).await;
+            wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            shared.flush_audit_persist().await;
         });
     }
 
@@ -3271,6 +3638,7 @@ async fn handle_client(
     preauth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), String> {
     if let Some(remaining) = shared.auth_limiter.lock().unwrap().check_locked(peer.ip()) {
+        shared.record_audit_auth_rejected(peer.ip(), "Locked-out client", true);
         return Err(format!(
             "Rate limited after repeated auth failures ({}s remaining)",
             remaining.as_secs().max(1)
@@ -3321,6 +3689,8 @@ async fn handle_client(
     let safe_client_name = sanitize_client_name(&client_auth.client_name);
 
     if client_auth.client_nonce == [0u8; 32] {
+        let locked = shared.auth_limiter.lock().unwrap().record_failure(peer.ip());
+        shared.record_audit_auth_rejected(peer.ip(), &safe_client_name, locked);
         tracing::warn!(
             "Rejected client {peer} ({safe_client_name}): missing or zero client_nonce (v{NATIVE_PROTOCOL_VERSION} mutual auth required)"
         );
@@ -3371,6 +3741,7 @@ async fn handle_client(
         &client_auth.hmac_sha256,
     ) {
         let locked = shared.auth_limiter.lock().unwrap().record_failure(peer.ip());
+        shared.record_audit_auth_rejected(peer.ip(), &safe_client_name, locked);
         tracing::warn!(
             "Rejected client {peer} ({safe_client_name}): invalid access token{}",
             if locked { " (IP temporarily locked out)" } else { "" }
@@ -3591,15 +3962,17 @@ async fn handle_client(
 
     let quality = client_auth.preferred_quality.clamp(40, 95);
     let client_id = shared.next_client_id.fetch_add(1, Ordering::SeqCst);
+    let session_started_at = Instant::now();
     {
         let mut list = shared.connected_clients.lock().unwrap();
         list.push(ConnectedClientInfo {
             id: client_id,
             peer,
             client_name: safe_client_name.clone(),
-            connected_at: Instant::now(),
+            connected_at: session_started_at,
         });
     }
+    let audit_session_id = shared.record_audit_session_start(&safe_client_name, peer.ip());
     let prev_clients = shared.active_clients.fetch_add(1, Ordering::SeqCst);
     if prev_clients == 0 {
         // Discard items copied locally while idle and wake the parked clipboard watcher thread.
@@ -4068,6 +4441,7 @@ async fn handle_client(
                             .await;
                         continue;
                     }
+                    let upload_bytes = data.len() as u64;
                     let save_shared = reader_shared.clone();
                     let ack = tokio::task::spawn_blocking(move || {
                         let dir = save_shared.current_transfers_dir();
@@ -4080,6 +4454,13 @@ async fn handle_client(
                         saved_path: None,
                         error: Some(format!("File save task failed: {e}")),
                     });
+                    if ack.ok {
+                        reader_shared.record_audit_file_received(
+                            audit_session_id,
+                            &ack.filename,
+                            upload_bytes,
+                        );
+                    }
                     let _ = reader_ctrl_tx.send(NativeMessage::FileTransferAck(ack)).await;
                 }
                 Ok(Some(NativeMessage::Ping(seq))) => {
@@ -4131,6 +4512,7 @@ async fn handle_client(
                         req,
                         client_file_transfer_v2_capable,
                         &reader_shared,
+                        Some(audit_session_id),
                         &reader_transfers,
                         &reader_ctrl_tx,
                         &reader_bulk_tx,
@@ -4157,6 +4539,7 @@ async fn handle_client(
                         req,
                         client_power_actions_capable,
                         &reader_shared,
+                        Some(audit_session_id),
                         &reader_ctrl_tx,
                         &reader_shutdown_rx,
                         &client_power_fast_err_sem,
@@ -4256,6 +4639,23 @@ async fn handle_client(
         t.abort();
     }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
+    // Record & durably flush session termination BEFORE decrementing `active_clients` and
+    // signaling `ui_notify` so graceful host shutdown (`wait_for_clients_drain`) never exits
+    // early and UI snapshots never observe an empty client list paired with a stale `Live` row.
+    let audit_outcome = match (&host_disconnected_kind, &read_err) {
+        (Some(HostDisconnectKind::OwnerKicked), _) => SessionAuditOutcome::HostDisconnected,
+        (Some(HostDisconnectKind::HostShutdown), _) => SessionAuditOutcome::HostShutdown,
+        (Some(HostDisconnectKind::HostPowerSleep), _) => SessionAuditOutcome::HostPowerSleep,
+        (None, None) => SessionAuditOutcome::Closed,
+        (None, Some(_)) => SessionAuditOutcome::Error,
+    };
+    shared
+        .record_audit_session_end_and_flush(
+            audit_session_id,
+            session_started_at.elapsed().as_secs(),
+            audit_outcome,
+        )
+        .await;
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     if remaining == 0 {
         shared.wake_clipboard_watcher();
@@ -4767,6 +5167,7 @@ fn dispatch_client_file_transfer_begin(
     raw_req: FileTransferBeginPayload,
     client_capable: bool,
     shared: &Arc<SharedHostState>,
+    audit_session_id: Option<u64>,
     active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     bulk_tx: &mpsc::Sender<NativeMessage>,
@@ -4863,12 +5264,20 @@ fn dispatch_client_file_transfer_begin(
 
     match req.direction {
         FileTransferDirection::Upload => {
-            start_host_chunked_upload(req, shared, active_transfers, ctrl_tx, shutdown_rx);
+            start_host_chunked_upload(
+                req,
+                shared,
+                audit_session_id,
+                active_transfers,
+                ctrl_tx,
+                shutdown_rx,
+            );
         }
         FileTransferDirection::Download => {
             start_host_chunked_download(
                 req,
                 shared,
+                audit_session_id,
                 active_transfers,
                 ctrl_tx,
                 bulk_tx,
@@ -4881,6 +5290,7 @@ fn dispatch_client_file_transfer_begin(
 fn start_host_chunked_upload(
     req: FileTransferBeginPayload,
     shared: &Arc<SharedHostState>,
+    audit_session_id: Option<u64>,
     active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     shutdown_rx: &watch::Receiver<bool>,
@@ -5149,6 +5559,9 @@ fn start_host_chunked_upload(
                 match commit_res {
                     Ok(()) => {
                         part_guard.disarm();
+                        if let Some(sid) = audit_session_id {
+                            shared_ref.record_audit_file_received(sid, &filename, bytes_written);
+                        }
                         let saved_str = display_target.to_string_lossy().to_string();
                         tracing::info!(
                             "Saved chunked incoming file ({bytes_written} bytes, sha256={}) -> {saved_str}",
@@ -5223,9 +5636,11 @@ fn start_host_chunked_upload(
     let _ = ready_tx.send(());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_host_chunked_download(
     req: FileTransferBeginPayload,
     shared: &Arc<SharedHostState>,
+    audit_session_id: Option<u64>,
     active_transfers: &Arc<Mutex<HashMap<u64, ActiveHostTransfer>>>,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     bulk_tx: &mpsc::Sender<NativeMessage>,
@@ -5426,6 +5841,7 @@ fn start_host_chunked_download(
             &sha256_hex[..12],
             source_path.display()
         );
+        let audit_filename = filename.clone();
         let completed_msg = NativeMessage::FileTransferEvent(FileTransferEventPayload {
             transfer_id,
             direction: FileTransferDirection::Download,
@@ -5437,11 +5853,14 @@ fn start_host_chunked_download(
             saved_path: Some(source_path.to_string_lossy().to_string()),
             error: None,
         });
-        tokio::select! {
+        let sent_completed = tokio::select! {
             biased;
-            _ = sh.changed() => {}
-            _ = cancel_rx.changed() => {}
-            _ = b_tx.send(completed_msg) => {}
+            _ = sh.changed() => false,
+            _ = cancel_rx.changed() => false,
+            res = b_tx.send(completed_msg) => res.is_ok(),
+        };
+        if sent_completed && let Some(sid) = audit_session_id {
+            shared_ref.record_audit_file_sent(sid, &audit_filename, total_bytes);
         }
     });
 
@@ -5513,6 +5932,7 @@ fn dispatch_client_power_action_request(
     req: PowerActionRequestPayload,
     client_capable: bool,
     shared: &Arc<SharedHostState>,
+    audit_session_id: Option<u64>,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     shutdown_rx: &watch::Receiver<bool>,
     fast_err_sem: &Arc<Semaphore>,
@@ -5521,6 +5941,7 @@ fn dispatch_client_power_action_request(
         req,
         client_capable,
         shared,
+        audit_session_id,
         ctrl_tx,
         shutdown_rx,
         fast_err_sem,
@@ -5534,6 +5955,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
     req: PowerActionRequestPayload,
     client_capable: bool,
     shared: &Arc<SharedHostState>,
+    audit_session_id: Option<u64>,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     shutdown_rx: &watch::Receiver<bool>,
     fast_err_sem: &Arc<Semaphore>,
@@ -5626,6 +6048,9 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                     .and_then(|r| r);
                 let reply = match exec_res {
                     Ok(()) => {
+                        if let Some(sid) = audit_session_id {
+                            shared_ref.record_audit_power_action(sid, PowerActionKind::Lock.label());
+                        }
                         tracing::info!("Executed remote power action: Lock");
                         PowerActionResultPayload {
                             request_id: req.request_id,
@@ -5662,6 +6087,14 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                         .and_then(|r| r);
                 match exec_res {
                     Ok(()) => {
+                        if let Some(sid) = audit_session_id {
+                            shared_ref
+                                .record_audit_power_action_and_flush(
+                                    sid,
+                                    PowerActionKind::Restart.label(),
+                                )
+                                .await;
+                        }
                         tracing::info!("Initiated remote power action: Restart (3s grace)");
                         let _ = send_ctrl_or_shutdown(
                             &tx,
@@ -5742,6 +6175,11 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                         "Aborted pending remote Sleep because host owner disabled power actions before suspend"
                     );
                     return;
+                }
+                if let Some(sid) = audit_session_id {
+                    shared_ref
+                        .record_audit_power_action_and_flush(sid, PowerActionKind::Sleep.label())
+                        .await;
                 }
                 let _ = shared_ref
                     .disconnect_tx
@@ -7963,6 +8401,11 @@ mod tests {
         h.update(&payload);
         let expected_sha = h.finalize_hex();
 
+        let audit_sid = shared.record_audit_session_start(
+            "Transfer-Test-Client",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 77)),
+        );
+
         dispatch_client_file_transfer_begin(
             FileTransferBeginPayload {
                 transfer_id: 10,
@@ -7973,6 +8416,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &active_transfers,
             &ctrl_tx,
             &bulk_tx,
@@ -8066,6 +8510,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &active_transfers,
             &ctrl_tx,
             &bulk_tx,
@@ -8119,6 +8564,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &active_transfers,
             &ctrl_tx,
             &bulk_tx,
@@ -8171,6 +8617,14 @@ mod tests {
             .collect();
         assert!(stray_parts.is_empty(), "stray part files left behind: {stray_parts:?}");
 
+        // Audit log must have recorded the completed upload & download, and NOT the cancelled transfer.
+        let audit_snap = shared.recent_audit_sessions_snapshot(5);
+        assert_eq!(audit_snap.len(), 1);
+        assert_eq!(audit_snap[0].files_received, vec!["multi-chunk.bin"]);
+        assert_eq!(audit_snap[0].bytes_received, payload.len() as u64);
+        assert_eq!(audit_snap[0].files_sent, vec!["multi-chunk.bin"]);
+        assert_eq!(audit_snap[0].bytes_sent, payload.len() as u64);
+
         // 6. Concurrency cap rejects (MAX_CONCURRENT_FILE_TRANSFERS + 1)th active upload cleanly
         for i in 0..MAX_CONCURRENT_FILE_TRANSFERS {
             let tid = 20 + i as u64;
@@ -8184,6 +8638,7 @@ mod tests {
                 },
                 true,
                 &shared,
+                Some(audit_sid),
                 &active_transfers,
                 &ctrl_tx,
                 &bulk_tx,
@@ -8203,6 +8658,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &active_transfers,
             &ctrl_tx,
             &bulk_tx,
@@ -8399,6 +8855,7 @@ mod tests {
             },
             true,
             &shared,
+            None,
             &active_transfers,
             &ctrl_tx,
             &bulk_tx,
@@ -8445,6 +8902,7 @@ mod tests {
             },
             true,
             &shared,
+            None,
             &active_transfers,
             &ctrl_tx,
             &bulk_tx,
@@ -8573,6 +9031,10 @@ mod tests {
 
         let fixture = SharedHostState::new_test_fixture();
         let shared = Arc::new(fixture);
+        let audit_sid = shared.record_audit_session_start(
+            "Power-Test-Client",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 40)),
+        );
         let mut disc_rx = shared.disconnect_tx.subscribe();
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(16);
         let (_sh_tx, sh_rx) = watch::channel(false);
@@ -8588,6 +9050,7 @@ mod tests {
             },
             false,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8611,6 +9074,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8647,6 +9111,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8680,6 +9145,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8712,6 +9178,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8751,6 +9218,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8798,6 +9266,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8837,6 +9306,7 @@ mod tests {
             },
             true,
             &shared,
+            Some(audit_sid),
             &ctrl_tx,
             &sh_rx,
             &fast_sem,
@@ -8867,5 +9337,110 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(disc_restart, HostDisconnectKind::HostShutdown);
+
+        // Verify only succeeded power actions (Lock, Sleep, Restart) were logged into the session audit trail.
+        let audit_snap = shared.recent_audit_sessions_snapshot(5);
+        assert_eq!(audit_snap.len(), 1);
+        assert_eq!(audit_snap[0].power_actions, vec!["Lock", "Sleep", "Restart"]);
+    }
+
+    #[tokio::test]
+    async fn m8_p4_shared_audit_persistence_dedup_coalesce_and_write_before_mutate_clear() {
+        use super::SharedHostState;
+        use crate::audit::{AUDIT_HISTORY_FILENAME, AuditLog, SessionAuditOutcome};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m8-p4-audit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp audit dir");
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.data_dir = dir.clone();
+        fixture.persist_config = true;
+        let shared = Arc::new(fixture);
+
+        // 1. Session lifecycle persists atomically and reloads cleanly
+        let sid = shared.record_audit_session_start("Admin-PC", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 15)));
+        shared.record_audit_file_received(sid, "deploy.zip", 4096);
+        shared
+            .record_audit_session_end_and_flush(sid, 90, SessionAuditOutcome::Closed)
+            .await;
+
+        let audit_file = dir.join(AUDIT_HISTORY_FILENAME);
+        assert!(audit_file.is_file(), "audit-history.json must be created on flush");
+        let reloaded = AuditLog::load_from_dir(&dir);
+        let snap = reloaded.snapshot_recent(5);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].id, sid);
+        assert_eq!(snap[0].outcome, SessionAuditOutcome::Closed);
+        assert_eq!(snap[0].duration_secs, 90);
+        assert_eq!(snap[0].files_received, vec!["deploy.zip"]);
+
+        // 2. Redundant persist_audit_log_sync deterministically skips disk I/O when revision is unchanged
+        std::fs::remove_file(&audit_file).expect("remove audit file to verify dedup skips write");
+        shared.persist_audit_log_sync().expect("dedup persist");
+        assert!(
+            !audit_file.exists(),
+            "unchanged revision must skip disk write completely"
+        );
+
+        // 3. Burst of throttled AuthRejected hits never overflows single-flight flag & flushes on shutdown
+        let flood_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
+        for i in 0..25 {
+            shared.record_audit_auth_rejected(flood_ip, "Flooder", i >= 4);
+        }
+        shared.flush_audit_persist().await;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shared.audit_persist_in_flight.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < dl
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!shared.audit_persist_in_flight.load(Ordering::Acquire));
+        let after_flood = AuditLog::load_from_dir(&dir).snapshot_recent(10);
+        assert_eq!(after_flood[0].outcome, SessionAuditOutcome::AuthRejected);
+        assert_eq!(after_flood[0].attempt_count, 25);
+        assert!(after_flood[0].locked_out);
+
+        // 4. Failed clear_audit_history (write-before-mutate) preserves existing history & live sessions
+        let live_sid =
+            shared.record_audit_session_start("Live-PC", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 16)));
+        // Drain background single-flight persist spawned by `record_audit_session_start` before
+        // replacing `audit_file` with a directory so the test never races with disk writes.
+        shared.flush_audit_persist().await;
+        let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shared.audit_persist_in_flight.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < dl2
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!shared.audit_persist_in_flight.load(Ordering::Acquire));
+        let _ = std::fs::remove_file(&audit_file);
+        std::fs::create_dir(&audit_file).expect("replace audit file with directory");
+        let clear_err = shared.clear_audit_history();
+        assert!(clear_err.is_err(), "clearing onto a directory path must fail");
+        let after_failed_clear = shared.recent_audit_sessions_snapshot(10);
+        assert_eq!(
+            after_failed_clear.len(),
+            3,
+            "failed clear_audit_history must leave all existing and live entries untouched"
+        );
+        assert!(after_failed_clear.iter().any(|e| e.id == live_sid && e.outcome == SessionAuditOutcome::Active));
+
+        // 5. Once target path is normal again, clear removes completed history while keeping live session
+        std::fs::remove_dir(&audit_file).unwrap();
+        assert!(shared.clear_audit_history().expect("clear succeeds"));
+        let after_clear = shared.recent_audit_sessions_snapshot(10);
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].id, live_sid);
+        assert_eq!(after_clear[0].outcome, SessionAuditOutcome::Active);
+        assert_eq!(AuditLog::load_from_dir(&dir).snapshot_recent(10).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

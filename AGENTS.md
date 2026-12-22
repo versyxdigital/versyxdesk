@@ -35,11 +35,13 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
-    │   │   │                          # native_proto, ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
-    │   │   │                          # direct_native, direct_rdp, direct_vnc, sandbox, framebuffer, canvas,
-    │   │   │                          # dvr_cache (two-tier 1920px cache), dvr_export (WebP/GIF/MP4/Markdown),
-    │   │   │                          # keysyms, protocol, visual_diff, guardrails, session_manager
+    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ui_tree (UIA/redaction),
+    │   │   │                          # ocr (WinRT Windows.Media.Ocr), direct_native, direct_rdp, direct_vnc, sandbox,
+    │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
+    │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), keysyms, protocol, visual_diff,
+    │   │   │                          # guardrails, session_manager
     │   │   ├── agent/                 # runner, tools, providers/{anthropic,openai_sub,ollama,harness}
+    │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows, {{param}} interpolation, built-ins
     │   │   ├── mcp/                   # mod.rs (20 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
     │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/playbooks, /mcp) + security_guard_middleware
@@ -48,14 +50,14 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
-    │   └── src/                       # main, assets, audio (WASAPI loopback), capture (DXGI+GDI),
-    │                                  # discovery (IOCP mDNS responder), input (SendInput),
+    │   └── src/                       # main, assets, audio (WASAPI loopback), audit (session audit ring),
+    │                                  # capture (DXGI+GDI), discovery (IOCP mDNS responder), input (SendInput),
     │                                  # ui_automation (COM MTA IUIAutomation), clipboard (text+PNG),
     │                                  # telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
                                        # keyboard_grab (WH_KEYBOARD_LL), monitor_window (pop-out GPUI windows),
-                                       # state, theme, topbar, viewport, launcher, host_modal,
+                                       # state, theme, topbar, viewport, launcher, host_modal, help_drawer,
                                        # update_modal, color_picker, markdown, mermaid,
                                        # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
 ```

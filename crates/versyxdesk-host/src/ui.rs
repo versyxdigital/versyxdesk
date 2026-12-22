@@ -1,4 +1,5 @@
 use crate::assets::{HostAssets, HostIcon};
+use crate::audit::{self, SessionAuditEntry, SessionAuditOutcome};
 use crate::ipc::{self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PermissionKind};
 use crate::service::{self, ServiceState};
 use crate::tray::{self, TrayAction, TrayHandle};
@@ -387,6 +388,13 @@ enum CopiedField {
     Token,
     Fingerprint,
     PairingLink,
+    AuditSummary,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostCardTab {
+    Overview,
+    Activity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -505,6 +513,8 @@ pub(crate) struct HostCardView {
     prefs_save_lock: Arc<Mutex<u64>>,
 
     show_token: bool,
+    active_tab: HostCardTab,
+    clear_audit_armed_until: Option<Instant>,
     open_menu: Option<FooterMenu>,
     copied: Option<(CopiedField, Instant)>,
     toast: Option<ToastMsg>,
@@ -652,6 +662,8 @@ impl HostCardView {
             prefs_save_gen: 0,
             prefs_save_lock: Arc::new(Mutex::new(0)),
             show_token: false,
+            active_tab: HostCardTab::Overview,
+            clear_audit_armed_until: None,
             open_menu: None,
             copied: None,
             toast: if is_post_update {
@@ -776,6 +788,126 @@ impl HostCardView {
         }
     }
 
+    fn set_active_tab(&mut self, tab: HostCardTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.clear_audit_armed_until = None;
+            self.open_menu = None;
+            cx.notify();
+        }
+    }
+
+    fn has_clearable_audit_entries(&self) -> bool {
+        self.snapshot
+            .recent_sessions
+            .iter()
+            .any(|e| e.outcome != SessionAuditOutcome::Active)
+    }
+
+    fn copy_audit_summary(&mut self, cx: &mut Context<Self>) {
+        let entries = match &self.backend {
+            HostBackend::Local(shared) => {
+                shared.recent_audit_sessions_snapshot(crate::audit::MAX_SNAPSHOT_AUDIT_ENTRIES)
+            }
+            HostBackend::RemoteIpc { unreachable } => {
+                let delta_secs = if *unreachable {
+                    0
+                } else {
+                    self.snapshot_at.elapsed().as_secs()
+                };
+                self.snapshot
+                    .recent_sessions
+                    .iter()
+                    .cloned()
+                    .map(|mut entry| {
+                        if entry.outcome == SessionAuditOutcome::Active {
+                            entry.duration_secs = entry.duration_secs.saturating_add(delta_secs);
+                        }
+                        entry
+                    })
+                    .collect()
+            }
+        };
+        let summary = audit::format_plain_audit_summary(&self.snapshot.host_name, &entries);
+        self.copy_field(CopiedField::AuditSummary, summary, "audit summary", cx);
+    }
+
+    fn handle_clear_audit_click(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_unreachable() {
+            self.clear_audit_armed_until = None;
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        if self.service_lacks_m8_audit_ipc() {
+            self.clear_audit_armed_until = None;
+            self.show_toast(
+                "Update the SYSTEM service to manage connection history",
+                true,
+                cx,
+            );
+            return;
+        }
+        if !self.has_clearable_audit_entries() {
+            self.clear_audit_armed_until = None;
+            self.show_toast("No completed history to clear", false, cx);
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .clear_audit_armed_until
+            .is_some_and(|expires_at| now < expires_at)
+        {
+            self.clear_audit_armed_until = None;
+            match &self.backend {
+                HostBackend::Local(shared) => {
+                    let shared_bg = shared.clone();
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move { shared_bg.clear_audit_history() })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| match res {
+                            Ok(cleared) => {
+                                this.sync_local_state(cx);
+                                this.show_toast(
+                                    if cleared {
+                                        "Cleared connection history"
+                                    } else {
+                                        "No completed history to clear"
+                                    },
+                                    false,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!("Failed clearing audit history: {err}");
+                                this.sync_local_state(cx);
+                                this.show_toast(
+                                    format!("Failed clearing history: {err}"),
+                                    true,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                HostBackend::RemoteIpc { .. } => {
+                    self.dispatch_remote_mutation(
+                        IpcRequest::ClearAuditHistory,
+                        None,
+                        false,
+                        cx,
+                    );
+                }
+            }
+        } else {
+            self.clear_audit_armed_until = Some(now + Duration::from_secs(4));
+            cx.notify();
+        }
+    }
+
     fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.hidden_in_tray.store(true, Ordering::SeqCst);
@@ -818,6 +950,10 @@ impl HostCardView {
             return true;
         }
         if self.open_menu.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.clear_audit_armed_until.take().is_some() {
             cx.notify();
             return true;
         }
@@ -1787,6 +1923,15 @@ impl HostCardView {
         )
     }
 
+    pub(crate) fn service_lacks_m8_audit_ipc(&self) -> bool {
+        update_ui::service_lacks_m8_audit_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
     pub(crate) fn effective_version(&self) -> String {
         update_ui::effective_current_version(
             self.backend.is_remote(),
@@ -2721,8 +2866,21 @@ impl HostCardView {
             self.toast = None;
             need_repaint = true;
         }
+        if let Some(exp) = self.clear_audit_armed_until
+            && now >= exp
+        {
+            self.clear_audit_armed_until = None;
+            need_repaint = true;
+        }
+        let has_live_activity = self.active_tab == HostCardTab::Activity
+            && !self.backend.is_unreachable()
+            && self
+                .snapshot
+                .recent_sessions
+                .iter()
+                .any(|e| e.outcome == SessionAuditOutcome::Active);
         if !self.hidden_in_tray.load(Ordering::Relaxed)
-            && (need_repaint || !self.snapshot.clients.is_empty())
+            && (need_repaint || !self.snapshot.clients.is_empty() || has_live_activity)
         {
             cx.notify();
         }
@@ -2769,9 +2927,15 @@ impl Render for HostCardView {
         let display_summary = format_display_summary(&self.snapshot.monitors);
         let inline_banner = update_ui::render_inline_banner(self, cx);
         let compact_y = inline_banner.is_some();
-        let sec_py = if compact_y { px(6.) } else { px(8.) };
+        let sec_py = if compact_y { px(5.) } else { px(6.5) };
         let settings_open = self.open_menu == Some(FooterMenu::Settings);
         let help_open = self.open_menu == Some(FooterMenu::Help);
+        let activity_count = self.snapshot.recent_sessions.len();
+        let has_active_audit = self
+            .snapshot
+            .recent_sessions
+            .iter()
+            .any(|e| e.outcome == SessionAuditOutcome::Active);
 
         div()
             .relative()
@@ -2892,9 +3056,136 @@ impl Render for HostCardView {
                             ),
                     ),
             )
+            // ==================== 1B. COMPACT OVERVIEW / ACTIVITY TAB STRIP ====================
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .bg(bg_topbar())
+                    .border_b_1()
+                    .border_color(border_subtle())
+                    .px(px(16.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(24.))
+                            .p(px(2.))
+                            .rounded(px(RADIUS_SM))
+                            .bg(bg_field())
+                            .border_1()
+                            .border_color(border_subtle())
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child({
+                                let active = self.active_tab == HostCardTab::Overview;
+                                div()
+                                    .id("host-tab-overview")
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(if active {
+                                        bg_elevated()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .when(active, |el| el.border_1().border_color(border_hairline()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        text_white()
+                                    } else {
+                                        text_muted()
+                                    })
+                                    .hover(|s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(bg_hover()).text_color(text_primary())
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_active_tab(HostCardTab::Overview, cx);
+                                    }))
+                                    .child("Overview")
+                            })
+                            .child({
+                                let active = self.active_tab == HostCardTab::Activity;
+                                div()
+                                    .id("host-tab-activity")
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(if active {
+                                        bg_elevated()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .when(active, |el| el.border_1().border_color(border_hairline()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        text_white()
+                                    } else {
+                                        text_muted()
+                                    })
+                                    .hover(|s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(bg_hover()).text_color(text_primary())
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_active_tab(HostCardTab::Activity, cx);
+                                    }))
+                                    .when(has_active_audit && !unreachable, |el| {
+                                        el.child(div().size(px(5.)).rounded_full().bg(live_dot()))
+                                    })
+                                    .child("Activity")
+                                    .when(activity_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(RADIUS_XS))
+                                                .bg(if active { bg_card() } else { bg_elevated() })
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(if active {
+                                                    text_secondary()
+                                                } else {
+                                                    text_dim()
+                                                })
+                                                .child(activity_count.to_string()),
+                                        )
+                                    })
+                            }),
+                    ),
+            )
             // ==================== 2. SCROLL-SAFE FLAT BODY ====================
             // CRITICAL GPUI/Taffy invariant: `.flex().flex_col().overflow_hidden()` around `.overflow_y_scrollbar()`.
-            .child(
+            .child(if self.active_tab == HostCardTab::Activity {
+                self.render_activity_view(delta_secs, unreachable, cx)
+                    .into_any_element()
+            } else {
                 div()
                     .flex_1()
                     .min_h(px(0.))
@@ -3519,8 +3810,9 @@ impl Render for HostCardView {
                                             ),
                                     ),
                             ),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            })
             // ==================== 3. FULL-WIDTH BOTTOM ACTION & FOOTER DOCK ====================
             .child(
                 div()
@@ -3748,6 +4040,360 @@ impl Render for HostCardView {
 }
 
 impl HostCardView {
+    fn render_activity_view(
+        &self,
+        delta_secs: u64,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entries = &self.snapshot.recent_sessions;
+        let lacks_audit_ipc = self.service_lacks_m8_audit_ipc();
+        let can_copy = !lacks_audit_ipc && !entries.is_empty();
+        let can_clear = !unreachable && !lacks_audit_ipc && self.has_clearable_audit_entries();
+        let clear_armed = can_clear
+            && self
+                .clear_audit_armed_until
+                .is_some_and(|exp| Instant::now() < exp);
+        let copied_audit = matches!(self.copied, Some((CopiedField::AuditSummary, _)));
+
+        let subtitle = if lacks_audit_ipc {
+            "Requires SYSTEM service v0.1.16+".to_string()
+        } else if unreachable {
+            "Service offline · last snapshot".to_string()
+        } else if entries.is_empty() {
+            "Persisted locally · latest 50 sessions".to_string()
+        } else {
+            let n = entries.len();
+            format!(
+                "Showing {n} recent {} · persisted locally",
+                if n == 1 { "event" } else { "events" }
+            )
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Fixed Activity header + Copy / Clear controls
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(section_eyebrow("SESSION ACTIVITY"))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(if lacks_audit_ipc || unreachable {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            // Copy sanitized plain-text audit summary
+                            .child(
+                                div()
+                                    .id("host-audit-copy-btn")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if copied_audit { live_bg() } else { bg_card() })
+                                    .border_1()
+                                    .border_color(if copied_audit {
+                                        live_border()
+                                    } else {
+                                        border_hairline()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(can_copy, |btn| {
+                                        btn.cursor_pointer()
+                                            .hover(|s| {
+                                                if copied_audit {
+                                                    s
+                                                } else {
+                                                    s.bg(bg_card_hover())
+                                                        .border_color(border_strong())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.copy_audit_summary(cx);
+                                            }))
+                                    })
+                                    .child(
+                                        Icon::new(if copied_audit {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        })
+                                        .size(px(11.5))
+                                        .text_color(if copied_audit {
+                                            live_text()
+                                        } else if can_copy {
+                                            text_secondary()
+                                        } else {
+                                            text_dim()
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if copied_audit {
+                                                live_text()
+                                            } else if can_copy {
+                                                text_primary()
+                                            } else {
+                                                text_dim()
+                                            })
+                                            .child(if copied_audit { "Copied" } else { "Copy" }),
+                                    ),
+                            )
+                            // Two-click Clear History button
+                            .child(
+                                div()
+                                    .id("host-audit-clear-btn")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(if clear_armed { rose_bg() } else { bg_card() })
+                                    .border_1()
+                                    .border_color(if clear_armed {
+                                        rose_border()
+                                    } else {
+                                        border_hairline()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(can_clear, |btn| {
+                                        btn.cursor_pointer()
+                                            .hover(|s| {
+                                                if clear_armed {
+                                                    s.bg(rose_bg_hover())
+                                                } else {
+                                                    s.bg(bg_card_hover())
+                                                        .border_color(border_strong())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.handle_clear_audit_click(cx);
+                                            }))
+                                    })
+                                    .child(
+                                        Icon::new(HostIcon::Trash2)
+                                            .size(px(11.5))
+                                            .text_color(if clear_armed {
+                                                rose_text()
+                                            } else if can_clear {
+                                                text_secondary()
+                                            } else {
+                                                text_dim()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if clear_armed {
+                                                rose_text()
+                                            } else if can_clear {
+                                                text_primary()
+                                            } else {
+                                                text_dim()
+                                            })
+                                            .child(if clear_armed {
+                                                "Confirm?"
+                                            } else {
+                                                "Clear"
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            // Scrollable session audit list (Flex wrapper + padding on inner child)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("host-activity-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(16.))
+                                    .py(px(10.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .when(lacks_audit_ipc, |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(12.))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(amber_bg())
+                                                .border_1()
+                                                .border_color(amber_border())
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(amber_text())
+                                                        .child("Service update required"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(text_secondary())
+                                                        .child("The running SYSTEM service predates v0.1.16 and does not expose session history yet."),
+                                                )
+                                                .child({
+                                                    let has_mismatch =
+                                                        self.service_version_mismatch().is_some();
+                                                    let busy_disabled = has_mismatch
+                                                        && (self.service_busy.is_some()
+                                                            || self.is_installing_update());
+                                                    let cta_label = if has_mismatch {
+                                                        if self.service_busy
+                                                            == Some(ServiceBusyOp::Upgrading)
+                                                        {
+                                                            "Upgrading…"
+                                                        } else {
+                                                            "Upgrade service"
+                                                        }
+                                                    } else {
+                                                        "Open updates"
+                                                    };
+                                                    div()
+                                                        .mt(px(2.))
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .id("host-audit-open-updates")
+                                                                .h(px(24.))
+                                                                .px(px(9.))
+                                                                .rounded(px(RADIUS_SM))
+                                                                .bg(bg_card())
+                                                                .border_1()
+                                                                .border_color(border_hairline())
+                                                                .flex()
+                                                                .items_center()
+                                                                .when(!busy_disabled, |btn| {
+                                                                    btn.cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(bg_card_hover())
+                                                                                .border_color(
+                                                                                    border_strong(),
+                                                                                )
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if has_mismatch {
+                                                                                    this.trigger_install_service(cx);
+                                                                                } else {
+                                                                                    this.open_update_overlay(cx);
+                                                                                }
+                                                                            },
+                                                                        ))
+                                                                })
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if busy_disabled {
+                                                                    text_dim()
+                                                                } else {
+                                                                    text_white()
+                                                                })
+                                                                .child(cta_label),
+                                                        )
+                                                }),
+                                        )
+                                    })
+                                    .when(!lacks_audit_ipc && entries.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(14.))
+                                                .py(px(22.))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(bg_card())
+                                                .border_1()
+                                                .border_color(border_subtle())
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    Icon::new(HostIcon::FileText)
+                                                        .size(px(18.))
+                                                        .text_color(text_dim()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(text_primary())
+                                                        .child("No recent remote sessions yet"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(text_muted())
+                                                        .text_center()
+                                                        .child("Connections, file transfers, remote power actions, and failed login attempts will appear here."),
+                                                ),
+                                        )
+                                    })
+                                    .when(!lacks_audit_ipc && !entries.is_empty(), |col| {
+                                        col.children(entries.iter().map(|entry| {
+                                            render_audit_entry_card(entry, delta_secs, unreachable)
+                                        }))
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
     fn render_hero_section(
         &self,
         primary_client: Option<&ConnectedClientDto>,
@@ -3757,7 +4403,7 @@ impl HostCardView {
         on_secure_desktop: bool,
         compact_y: bool,
     ) -> impl IntoElement {
-        let hero_py = if compact_y { px(7.) } else { px(9.) };
+        let hero_py = if compact_y { px(6.) } else { px(8.) };
 
         if let Some(client) = primary_client {
             let initial = client
@@ -4864,6 +5510,314 @@ impl HostCardView {
                     ),
             )
     }
+}
+
+fn audit_tag_pill(
+    text: String,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+) -> impl IntoElement {
+    div()
+        .min_w_0()
+        .max_w(px(164.))
+        .truncate()
+        .px(px(5.5))
+        .py(px(1.5))
+        .rounded(px(RADIUS_XS))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .font_family(MONO_FONT)
+        .text_size(px(10.))
+        .text_color(fg)
+        .child(text)
+}
+
+fn render_audit_entry_card(
+    entry: &SessionAuditEntry,
+    delta_secs: u64,
+    unreachable: bool,
+) -> impl IntoElement {
+    let is_live = entry.outcome == SessionAuditOutcome::Active && !unreachable;
+    let (dot_color, card_border, badge_bg, badge_border, badge_fg) = match entry.outcome {
+        SessionAuditOutcome::Active if !unreachable => (
+            live_dot(),
+            live_border(),
+            live_bg(),
+            live_border(),
+            live_text(),
+        ),
+        SessionAuditOutcome::Active => (
+            text_dim(),
+            border_subtle(),
+            bg_elevated(),
+            border_hairline(),
+            text_muted(),
+        ),
+        SessionAuditOutcome::HostDisconnected => (
+            amber_text(),
+            border_subtle(),
+            amber_bg(),
+            amber_border(),
+            amber_text(),
+        ),
+        SessionAuditOutcome::AuthRejected | SessionAuditOutcome::Error => (
+            rose_text(),
+            if entry.outcome == SessionAuditOutcome::AuthRejected {
+                rose_border()
+            } else {
+                border_subtle()
+            },
+            rose_bg(),
+            rose_border(),
+            rose_text(),
+        ),
+        SessionAuditOutcome::Closed
+        | SessionAuditOutcome::HostShutdown
+        | SessionAuditOutcome::HostPowerSleep => (
+            text_dim(),
+            border_subtle(),
+            bg_elevated(),
+            border_hairline(),
+            text_secondary(),
+        ),
+    };
+
+    let outcome_label = if entry.outcome == SessionAuditOutcome::Active && unreachable {
+        "Offline"
+    } else {
+        entry.outcome.label(entry.locked_out)
+    };
+
+    let right_metric = if entry.outcome == SessionAuditOutcome::AuthRejected {
+        let attempts = entry.attempt_count.max(1);
+        format!("{attempts} attempt{}", if attempts == 1 { "" } else { "s" })
+    } else if is_live {
+        format_elapsed_secs(entry.duration_secs.saturating_add(delta_secs))
+    } else {
+        format_elapsed_secs(entry.duration_secs)
+    };
+
+    let right_metric_color = if entry.outcome == SessionAuditOutcome::AuthRejected {
+        rose_text()
+    } else if is_live {
+        live_text()
+    } else {
+        text_secondary()
+    };
+
+    let ts_label = audit::format_audit_timestamp(entry.display_timestamp_iso());
+    let has_tags = !entry.files_received.is_empty()
+        || entry.extra_files_received > 0
+        || !entry.files_sent.is_empty()
+        || entry.extra_files_sent > 0
+        || !entry.power_actions.is_empty()
+        || entry.extra_power_actions > 0;
+
+    let mut tags: Vec<AnyElement> = Vec::new();
+    if has_tags {
+        const MAX_INLINE_FILES: usize = 3;
+        const MAX_INLINE_POWER: usize = 4;
+
+        for name in entry.files_received.iter().take(MAX_INLINE_FILES) {
+            tags.push(
+                audit_tag_pill(
+                    format!("↓ {name}"),
+                    bg_field(),
+                    border_subtle(),
+                    text_secondary(),
+                )
+                .into_any_element(),
+            );
+        }
+        let hidden_recv = entry
+            .files_received
+            .len()
+            .saturating_sub(MAX_INLINE_FILES)
+            .saturating_add(entry.extra_files_received as usize);
+        if hidden_recv > 0 {
+            tags.push(
+                audit_tag_pill(
+                    format!("↓ +{hidden_recv} more"),
+                    bg_field(),
+                    border_subtle(),
+                    text_muted(),
+                )
+                .into_any_element(),
+            );
+        }
+        if entry.bytes_received > 0 {
+            tags.push(
+                audit_tag_pill(
+                    format!("↓ {}", audit::format_audit_bytes(entry.bytes_received)),
+                    bg_elevated(),
+                    border_subtle(),
+                    text_dim(),
+                )
+                .into_any_element(),
+            );
+        }
+
+        for name in entry.files_sent.iter().take(MAX_INLINE_FILES) {
+            tags.push(
+                audit_tag_pill(
+                    format!("↑ {name}"),
+                    bg_field(),
+                    border_subtle(),
+                    text_secondary(),
+                )
+                .into_any_element(),
+            );
+        }
+        let hidden_sent = entry
+            .files_sent
+            .len()
+            .saturating_sub(MAX_INLINE_FILES)
+            .saturating_add(entry.extra_files_sent as usize);
+        if hidden_sent > 0 {
+            tags.push(
+                audit_tag_pill(
+                    format!("↑ +{hidden_sent} more"),
+                    bg_field(),
+                    border_subtle(),
+                    text_muted(),
+                )
+                .into_any_element(),
+            );
+        }
+        if entry.bytes_sent > 0 {
+            tags.push(
+                audit_tag_pill(
+                    format!("↑ {}", audit::format_audit_bytes(entry.bytes_sent)),
+                    bg_elevated(),
+                    border_subtle(),
+                    text_dim(),
+                )
+                .into_any_element(),
+            );
+        }
+
+        for act in entry.power_actions.iter().take(MAX_INLINE_POWER) {
+            tags.push(
+                audit_tag_pill(
+                    format!("⚡ {act}"),
+                    amber_bg(),
+                    amber_border(),
+                    amber_text(),
+                )
+                .into_any_element(),
+            );
+        }
+        let hidden_power = entry
+            .power_actions
+            .len()
+            .saturating_sub(MAX_INLINE_POWER)
+            .saturating_add(entry.extra_power_actions as usize);
+        if hidden_power > 0 {
+            tags.push(
+                audit_tag_pill(
+                    format!("⚡ +{hidden_power} more"),
+                    amber_bg(),
+                    amber_border(),
+                    amber_text(),
+                )
+                .into_any_element(),
+            );
+        }
+    }
+
+    div()
+        .w_full()
+        .p(px(10.))
+        .rounded(px(RADIUS_MD))
+        .bg(bg_card())
+        .border_1()
+        .border_color(card_border)
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        // Row 1: Status dot + client name + outcome badge
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(div().size(px(6.5)).flex_none().rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_white())
+                                .child(entry.client_name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(px(RADIUS_XS))
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(badge_fg)
+                        .child(outcome_label),
+                ),
+        )
+        // Row 2: Peer IP · timestamp + elapsed duration / attempts
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(text_muted())
+                        .child(format!("{} · {ts_label}", entry.peer_ip)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(right_metric_color)
+                        .child(right_metric),
+                ),
+        )
+        // Row 3 (optional): File transfer & power action tags
+        .when(!tags.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .pt(px(5.))
+                    .border_t_1()
+                    .border_color(border_subtle())
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(tags),
+            )
+        })
 }
 
 fn format_display_summary(monitors: &[versyxdesk_core::types::MonitorInfo]) -> String {

@@ -512,6 +512,37 @@ impl Drop for MfRuntimeGuard {
     }
 }
 
+/// Computes a fast, allocation-free mean perceptual luma (`0.0..=255.0`) across a 16×16 grid
+/// of pixels in an RGBA8888 framebuffer (256 samples, used solely for client Video vs Lossless
+/// brightness-shift diagnostics).
+pub fn sample_mean_luma_rgba(rgba: &[u8], width: u32, height: u32) -> Option<f32> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    for gy in 0..16usize {
+        let y = (gy * 2 + 1) * h / 32;
+        let row_off = y.min(h - 1) * w * 4;
+        for gx in 0..16usize {
+            let x = (gx * 2 + 1) * w / 32;
+            let o = row_off + x.min(w - 1) * 4;
+            let r = rgba[o] as f32;
+            let g = rgba[o + 1] as f32;
+            let b = rgba[o + 2] as f32;
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f32)
+}
+
 /// Decoded RGBA output produced by [`MfVideoDecoder::decode_access_unit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodedVideoFrameMeta {
@@ -557,6 +588,20 @@ impl MfVideoDecoder {
         #[cfg(not(target_os = "windows"))]
         {
             self.codec
+        }
+    }
+
+    /// Returns updated human-readable decoder diagnostics only when the MFT initializes or its
+    /// output stream format changes (`MF_E_TRANSFORM_STREAM_CHANGE`), avoiding per-frame
+    /// allocations at 60 FPS.
+    pub fn take_diag_if_changed(&mut self) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.take_diag_if_changed()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
         }
     }
 
@@ -758,6 +803,7 @@ mod win_mf {
 
     pub struct WinMfVideoDecoder {
         pub codec: ActiveVideoCodec,
+        decoder_name: String,
         transform: IMFTransform,
         event_gen: Option<IMFMediaEventGenerator>,
         pending_need_input: u32,
@@ -765,6 +811,9 @@ mod win_mf {
         coded_h: u32,
         default_stride: usize,
         color_format: Nv12ColorFormat,
+        raw_yuv_matrix: Option<u32>,
+        raw_nominal_range: Option<u32>,
+        diag_dirty: bool,
         provides_samples: bool,
         output_buf_size: u32,
         frame_index: i64,
@@ -837,11 +886,13 @@ mod win_mf {
                             coded_h,
                             default_stride,
                             color_format,
+                            raw_yuv_matrix,
+                            raw_nominal_range,
                             provides_samples,
                             output_buf_size,
                         )) => {
                             tracing::info!(
-                                "Initialized Media Foundation {:?} decoder '{}' ({}×{}, coded={}×{}, stride={}, matrix={:?}, full_range={})",
+                                "Initialized Media Foundation {:?} decoder '{}' ({}×{}, coded={}×{}, stride={}, matrix={:?}, full_range={}, raw_m={:?}, raw_r={:?})",
                                 codec,
                                 dec_name,
                                 width,
@@ -851,10 +902,12 @@ mod win_mf {
                                 default_stride,
                                 color_format.matrix,
                                 color_format.full_range,
+                                raw_yuv_matrix,
+                                raw_nominal_range,
                             );
                             return Ok(Self {
                                 codec,
-                                _mf: mf,
+                                decoder_name: dec_name,
                                 transform,
                                 event_gen,
                                 pending_need_input: 0,
@@ -862,9 +915,13 @@ mod win_mf {
                                 coded_h,
                                 default_stride,
                                 color_format,
+                                raw_yuv_matrix,
+                                raw_nominal_range,
+                                diag_dirty: true,
                                 provides_samples,
                                 output_buf_size,
                                 frame_index: 0,
+                                _mf: mf,
                             });
                         }
                         Err(err) => last_err = err,
@@ -890,6 +947,8 @@ mod win_mf {
                 u32,
                 usize,
                 Nv12ColorFormat,
+                Option<u32>,
+                Option<u32>,
                 bool,
                 u32,
             ),
@@ -956,8 +1015,16 @@ mod win_mf {
                     .map_err(|e| format!("Decoder SetInputType({codec:?}) failed: {e}"))?;
             }
 
-            let (coded_w, coded_h, default_stride, color_format, provides_samples, output_buf_size) =
-                Self::select_nv12_output_type(&transform, width, height)?;
+            let (
+                coded_w,
+                coded_h,
+                default_stride,
+                color_format,
+                raw_yuv_matrix,
+                raw_nominal_range,
+                provides_samples,
+                output_buf_size,
+            ) = Self::select_nv12_output_type(&transform, width, height)?;
 
             unsafe {
                 let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -971,22 +1038,61 @@ mod win_mf {
                 coded_h,
                 default_stride,
                 color_format,
+                raw_yuv_matrix,
+                raw_nominal_range,
                 provides_samples,
                 output_buf_size,
             ))
         }
 
-        fn read_nv12_color_format(cur_out: &IMFMediaType) -> Nv12ColorFormat {
-            let yuv_matrix = unsafe { cur_out.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
-            let nominal_range = unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
-            nv12_color_format_from_mf_values(yuv_matrix, nominal_range)
+        pub fn take_diag_if_changed(&mut self) -> Option<String> {
+            if !self.diag_dirty {
+                return None;
+            }
+            self.diag_dirty = false;
+            Some(self.diag_summary())
         }
 
+        pub fn diag_summary(&self) -> String {
+            let mat = match self.color_format.matrix {
+                super::YuvMatrix::Bt709 => "709",
+                super::YuvMatrix::Bt601 => "601",
+            };
+            let rng = if self.color_format.full_range {
+                "full"
+            } else {
+                "studio"
+            };
+            let rm = self
+                .raw_yuv_matrix
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            let rr = self
+                .raw_nominal_range
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            format!(
+                "{} · {mat}/{rng} (m={rm},r={rr}) · {}×{} s={}",
+                self.decoder_name, self.coded_w, self.coded_h, self.default_stride
+            )
+        }
+
+        fn read_nv12_color_format(cur_out: &IMFMediaType) -> (Nv12ColorFormat, Option<u32>, Option<u32>) {
+            let yuv_matrix = unsafe { cur_out.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+            let nominal_range = unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+            (
+                nv12_color_format_from_mf_values(yuv_matrix, nominal_range),
+                yuv_matrix,
+                nominal_range,
+            )
+        }
+
+        #[allow(clippy::type_complexity)]
         fn select_nv12_output_type(
             transform: &IMFTransform,
             fallback_w: u32,
             fallback_h: u32,
-        ) -> Result<(u32, u32, usize, Nv12ColorFormat, bool, u32), String> {
+        ) -> Result<(u32, u32, usize, Nv12ColorFormat, Option<u32>, Option<u32>, bool, u32), String> {
             let mut chosen: Option<IMFMediaType> = None;
             for idx in 0..32u32 {
                 let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, idx) }) else {
@@ -1028,7 +1134,8 @@ mod win_mf {
                 .unwrap_or(coded_w as usize);
             let default_stride = raw_stride.max(coded_w as usize);
 
-            let color_format = Self::read_nv12_color_format(&cur_out);
+            let (color_format, raw_yuv_matrix, raw_nominal_range) =
+                Self::read_nv12_color_format(&cur_out);
             let info = unsafe { transform.GetOutputStreamInfo(0) }
                 .map_err(|e| format!("Decoder GetOutputStreamInfo failed: {e}"))?;
             let provides_samples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
@@ -1040,6 +1147,8 @@ mod win_mf {
                 coded_h,
                 default_stride,
                 color_format,
+                raw_yuv_matrix,
+                raw_nominal_range,
                 provides_samples,
                 output_buf_size,
             ))
@@ -1243,22 +1352,35 @@ mod win_mf {
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        let (cw, ch, stride, color_format, provides, buf_sz) =
-                            Self::select_nv12_output_type(&self.transform, display_w, display_h)?;
+                        let (
+                            cw,
+                            ch,
+                            stride,
+                            color_format,
+                            raw_yuv_matrix,
+                            raw_nominal_range,
+                            provides,
+                            buf_sz,
+                        ) = Self::select_nv12_output_type(&self.transform, display_w, display_h)?;
                         self.coded_w = cw;
                         self.coded_h = ch;
                         self.default_stride = stride;
                         self.color_format = color_format;
+                        self.raw_yuv_matrix = raw_yuv_matrix;
+                        self.raw_nominal_range = raw_nominal_range;
+                        self.diag_dirty = true;
                         self.provides_samples = provides;
                         self.output_buf_size = buf_sz;
                         tracing::info!(
-                            "Media Foundation {:?} decoder stream changed (coded={}×{}, stride={}, matrix={:?}, full_range={})",
+                            "Media Foundation {:?} decoder stream changed (coded={}×{}, stride={}, matrix={:?}, full_range={}, raw_m={:?}, raw_r={:?})",
                             self.codec,
                             cw,
                             ch,
                             stride,
                             color_format.matrix,
                             color_format.full_range,
+                            raw_yuv_matrix,
+                            raw_nominal_range,
                         );
                         continue;
                     }
@@ -1625,5 +1747,22 @@ mod tests {
             negotiate_video_codec_plan(VideoCodecMode::Auto, &full_host, false, false),
             vec![VideoEncoderCandidate::Tiles]
         );
+    }
+
+    #[test]
+    fn sample_mean_luma_rgba_measures_uniform_and_rejects_short_buffers() {
+        let w = 64u32;
+        let h = 64u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 30;
+            px[1] = 30;
+            px[2] = 30;
+            px[3] = 255;
+        }
+        let luma = sample_mean_luma_rgba(&rgba, w, h).expect("valid uniform buffer");
+        assert!((luma - 30.0).abs() < 0.01, "expected ~30.0, got {luma}");
+        assert!(sample_mean_luma_rgba(&rgba[..16], w, h).is_none());
+        assert!(sample_mean_luma_rgba(&rgba, 0, h).is_none());
     }
 }

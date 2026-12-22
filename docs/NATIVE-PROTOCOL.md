@@ -9,7 +9,7 @@ This specification documents the **Versyx Native v2** streaming protocol (`crate
 - **Zero external server dependencies:** Works on Windows 10/11 Home and Pro without installing TightVNC/UltraVNC or requiring Windows Pro RDP.
 - **Zero-config MITM resistance:** No manual certificate copying or CA setup, yet an active man-in-the-middle proxy cannot intercept traffic or spoof a host.
 - **0.0% idle host CPU:** The host sleeps cleanly in the Windows system tray and activates DXGI screen capture only while at least one client is authenticated.
-- **Razor-sharp text + smooth 60 FPS motion:** Adaptive Windows Media Foundation video streaming (`HEVC HW → H.264 HW → H.264 SW`) with ~180 ms lossless LZ4 RGB444 text polish after motion stops, seamlessly falling back to GPU `MoveRect` scrolling hints plus hybrid lossless LZ4 (small text/UI tiles) and fast JPEG (large motion regions).
+- **Razor-sharp text + smooth 60 FPS motion:** Adaptive Windows Media Foundation video streaming (`HEVC HW → H.264 HW → H.264 SW`) with ~750 ms lossless LZ4 RGB444 text polish after motion stops, seamlessly falling back to GPU `MoveRect` scrolling hints plus hybrid lossless LZ4 (small text/UI tiles) and fast JPEG (large motion regions).
 
 ---
 
@@ -152,7 +152,7 @@ Using built-in Windows Media Foundation (`Win32_Media_MediaFoundation`, zero bun
 - **Automatic fallback chain:** `HEVC HW → H.264 HW → H.264 SW → Hybrid LZ4/JPEG Tiles`. HEVC is strictly **hardware-only** (never falls back to slow software HEVC), while H.264 supports NVENC / QuickSync / AMF hardware MFTs plus Windows' built-in software H.264 MFT.
 - **Studio-range BT.709 NV12 color pipeline:** Captures BGRA directly from DXGI/GDI without intermediate tile splitting (`capture_for_video`), converts `BGRA ↔ NV12` in exact studio-range BT.709 (with odd-dimension replication and macroblock-aligned `1088 → 1080` cropping), and configures low-latency `ICodecAPI` (`0` B-frames, dynamic average bitrate, IDR keyframe on demand).
 - **Adaptive Bitrate (ABR):** Tracks EWMA encode/flush latency (500 ms window) and bounded queue backpressure (`1.5–50 Mbps`, default Auto ceiling `15 Mbps`) without ever silently dropping H.264/HEVC P-frames.
-- **Lossless LZ4 RGB444 Text Refinement:** When `losslessTextRefinement: true` (default) and desktop motion pauses for `~180 ms`, the host automatically emits a 100% lossless LZ4 RGBA tile strip pass (`0x10 FrameUpdate`, capped at `18 MiB`) to eliminate YUV 4:2:0 chroma subsampling blur on IDE code and UI text.
+- **Lossless LZ4 RGB444 Text Refinement:** When `losslessTextRefinement: true` (default) and desktop motion pauses for `~750 ms`, the host automatically emits a 100% lossless LZ4 RGBA tile strip pass (`0x10 FrameUpdate`, capped at `18 MiB`) to eliminate YUV 4:2:0 chroma subsampling blur on IDE code and UI text.
 
 ### 5.2 Hybrid Dirty-Tile Compression (`0x10 FrameUpdate`)
 

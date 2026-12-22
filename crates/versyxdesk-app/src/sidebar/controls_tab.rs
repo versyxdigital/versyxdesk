@@ -17,7 +17,7 @@ use gpui::{
 use gpui_component::checkbox::Checkbox;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Icon, IconName};
+use gpui_component::{Icon, IconName, Sizable as _};
 
 const GUARDRAIL_HOTKEY_PRESETS: [(&str, &str); 3] = [
     ("win+l", "Win+L (Lock)"),
@@ -2181,6 +2181,8 @@ pub fn render_controls_tab(
                     let hevc_avail = vstat.is_some_and(|v| v.hevc_supported);
                     let target_kbps = vstat.map(|v| v.target_bitrate_kbps).unwrap_or(0);
                     let encoder_name = vstat.and_then(|v| v.encoder_name.clone());
+                    let decoder_diag = active_info.and_then(|i| i.video_decoder_diag.clone());
+                    let dec_diag_open = wb.show_video_decoder_diag;
                     let vcfg = wb.active_video_codec_config();
                     let cur_mode = vcfg.mode;
                     let cur_ceil = vcfg.max_bitrate_kbps;
@@ -2447,6 +2449,54 @@ pub fn render_controls_tab(
                                                 _ => "Windows Media Foundation adaptive video active."
                                                     .to_string(),
                                             }),
+                                    )
+                                    .when_some(
+                                        decoder_diag.filter(|_| active_codec != ActiveVideoCodec::Tiles),
+                                        |inner, diag| {
+                                            inner.child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .id("ctrl-vcodec-dec-toggle")
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(theme::text_dim())
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.text_color(theme::text_muted()))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.show_video_decoder_diag =
+                                                                    !this.show_video_decoder_diag;
+                                                                cx.notify();
+                                                            }))
+                                                            .child(
+                                                                Icon::new(if dec_diag_open {
+                                                                    IconName::ChevronDown
+                                                                } else {
+                                                                    IconName::ChevronRight
+                                                                })
+                                                                .with_size(px(11.)),
+                                                            )
+                                                            .child("Decoder details"),
+                                                    )
+                                                    .when(dec_diag_open, |box_el| {
+                                                        box_el.child(
+                                                            div()
+                                                                .w_full()
+                                                                .pl(px(15.))
+                                                                .font_family(theme::MONO_FONT)
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(theme::text_dim())
+                                                                .child(format!("Dec: {diag}")),
+                                                        )
+                                                    }),
+                                            )
+                                        },
                                     )
                             }),
                     ))
@@ -4414,6 +4464,7 @@ mod tests {
             approval_pending: None,
             video_codec_supported: false,
             video_codec: None,
+            video_decoder_diag: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4779,6 +4830,7 @@ mod tests {
             approval_pending: None,
             video_codec_supported: false,
             video_codec: None,
+            video_decoder_diag: None,
             remote_update: None,
             reconnect: None,
         };
@@ -5087,6 +5139,7 @@ mod tests {
             approval_pending: None,
             video_codec_supported: false,
             video_codec: None,
+            video_decoder_diag: None,
             remote_update: None,
             reconnect: None,
         };
@@ -5217,6 +5270,7 @@ mod tests {
             approval_pending: None,
             video_codec_supported: false,
             video_codec: None,
+            video_decoder_diag: None,
             remote_update: None,
             reconnect: None,
         };
@@ -5305,6 +5359,7 @@ mod tests {
             approval_pending: None,
             video_codec_supported: false,
             video_codec: None,
+            video_decoder_diag: None,
             remote_update: None,
             reconnect: None,
         };

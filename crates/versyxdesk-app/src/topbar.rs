@@ -5006,6 +5006,7 @@ mod tests {
             approval_pending: None,
             video_codec_supported: false,
             video_codec: None,
+            video_decoder_diag: None,
             remote_update: None,
             reconnect: None,
         }

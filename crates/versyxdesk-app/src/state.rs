@@ -1261,6 +1261,7 @@ pub struct VersyxDeskWorkbench {
     // Controls tab state
     pub control_submit_enter: bool,
     pub control_restore_clipboard: bool,
+    pub show_video_decoder_diag: bool,
     pub replaying_actions: bool,
     pub control_inputs: ControlInputs,
 
@@ -1787,6 +1788,7 @@ impl VersyxDeskWorkbench {
             dvr_ffmpeg_select_mp4_pending: false,
             control_submit_enter: true,
             control_restore_clipboard: true,
+            show_video_decoder_diag: false,
             replaying_actions: false,
             control_inputs,
             provider_inputs,

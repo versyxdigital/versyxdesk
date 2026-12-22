@@ -2280,6 +2280,7 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::PrivacyCurtainStatus(_)
             | DirectNativeEvent::VideoCodecStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
+            DirectNativeEvent::DecoderDiag(_) => {}
             DirectNativeEvent::Closed => break,
         }
         if got_ready && got_frame && got_clip && got_mon && got_file_ack {
@@ -4595,6 +4596,7 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         approval_pending: None,
         video_codec_supported: false,
         video_codec: None,
+        video_decoder_diag: None,
         remote_update: None,
         reconnect: None,
     };
@@ -6834,6 +6836,7 @@ fn milestone2_json_camel_case_wire_contract() {
         approval_pending: None,
         video_codec_supported: false,
         video_codec: None,
+        video_decoder_diag: None,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -8347,6 +8350,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
     while let Some(ev) = rx_bad.recv().await {
         match ev {
             DirectNativeEvent::Error(e) => bad_err = Some(e),
+            DirectNativeEvent::DecoderDiag(_) => {}
             DirectNativeEvent::Closed => break,
             DirectNativeEvent::Ready { .. } => panic!("Must NOT succeed with mismatched TLS pin"),
             _ => {}
@@ -8363,6 +8367,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
     while let Some(ev) = rx_mal.recv().await {
         match ev {
             DirectNativeEvent::Error(e) => mal_err = Some(e),
+            DirectNativeEvent::DecoderDiag(_) => {}
             DirectNativeEvent::Closed => break,
             DirectNativeEvent::Ready { .. } => panic!("Must NOT succeed with malformed TLS pin"),
             _ => {}
@@ -8390,6 +8395,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                 break;
             }
             DirectNativeEvent::Error(e) => panic!("Unexpected error with valid pin: {e}"),
+            DirectNativeEvent::DecoderDiag(_) => {}
             DirectNativeEvent::Closed => break,
             _ => {}
         }

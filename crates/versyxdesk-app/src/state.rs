@@ -1175,6 +1175,8 @@ pub struct VersyxDeskWorkbench {
     pub pending_display_confirm: Option<PendingDisplayConfirm>,
     /// Whether enabling Privacy Curtain also locks physical local mouse & keyboard input.
     pub privacy_curtain_lock_local_input: bool,
+    /// Per-session adaptive video codec preferences (`Auto`, `Tiles`, `H264`, `Hevc`, bitrate, polish).
+    pub session_video_configs: HashMap<String, versyxdesk_core::types::VideoCodecConfigPayload>,
     /// Per-host 2-second UI cooldown for Wake-on-LAN Magic Packet triggers.
     wol_last_sent: HashMap<String, Instant>,
 
@@ -1723,6 +1725,7 @@ impl VersyxDeskWorkbench {
             display_mode_req_gen: 0,
             pending_display_confirm: None,
             privacy_curtain_lock_local_input: true,
+            session_video_configs: HashMap::new(),
             wol_last_sent: HashMap::new(),
             clipboard_input,
             resize_w_input,
@@ -3559,6 +3562,8 @@ impl VersyxDeskWorkbench {
                             || a.privacy_curtain_local_input_locked
                                 != b.privacy_curtain_local_input_locked
                             || a.approval_pending != b.approval_pending
+                            || a.video_codec_supported != b.video_codec_supported
+                            || a.video_codec != b.video_codec
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -3927,6 +3932,22 @@ impl VersyxDeskWorkbench {
                             expires_at: Instant::now() + Duration::from_millis(4500),
                         });
                     } else if let Some(msg) = status.message {
+                        self.hud_toast = Some(HudToast {
+                            text: msg,
+                            kind: "info".into(),
+                            expires_at: Instant::now() + Duration::from_millis(3600),
+                        });
+                    }
+                }
+                SessionStreamEvent::VideoCodecStatus { status } => {
+                    if let Some(ref sid) = self.active_session_id {
+                        if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid) {
+                            existing.video_codec = Some(status.clone());
+                        }
+                        let entry = self.session_video_configs.entry(sid.clone()).or_default();
+                        entry.lossless_text_refinement = status.lossless_text_refinement;
+                    }
+                    if let Some(msg) = status.message {
                         self.hud_toast = Some(HudToast {
                             text: msg,
                             kind: "info".into(),
@@ -4992,6 +5013,7 @@ impl VersyxDeskWorkbench {
         self.dismissed_remote_update_status.remove(session_id);
         self.power_actions_in_flight.remove(session_id);
         self.display_mode_in_flight.remove(session_id);
+        self.session_video_configs.remove(session_id);
         self.display_modes_cache
             .retain(|(sid, _), _| sid != session_id);
         self.display_modes_loading
@@ -8833,6 +8855,52 @@ impl VersyxDeskWorkbench {
             self.end_session(&sid, window, cx);
             self.show_toast("Cancelled connection approval request", "info", cx);
         }
+    }
+
+    pub fn active_video_codec_config(&self) -> versyxdesk_core::types::VideoCodecConfigPayload {
+        self.active_session_id
+            .as_deref()
+            .and_then(|sid| self.session_video_configs.get(sid).copied())
+            .unwrap_or_default()
+    }
+
+    fn update_active_video_codec_config(
+        &mut self,
+        mutate: impl FnOnce(&mut versyxdesk_core::types::VideoCodecConfigPayload),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        let entry = self.session_video_configs.entry(sid).or_default();
+        mutate(entry);
+        let cfg = *entry;
+        if let Some(ref s) = self.active_session {
+            let info = s.get_info();
+            if info.connected
+                && info.video_codec_supported
+                && let Err(err) = s.set_video_codec_config(cfg)
+            {
+                self.show_toast(err, "warning", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_video_codec_mode(
+        &mut self,
+        mode: versyxdesk_core::types::VideoCodecMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_active_video_codec_config(|c| c.mode = mode, cx);
+    }
+
+    pub fn set_video_max_bitrate_kbps(&mut self, kbps: u32, cx: &mut Context<Self>) {
+        self.update_active_video_codec_config(|c| c.max_bitrate_kbps = kbps, cx);
+    }
+
+    pub fn set_video_lossless_polish(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_active_video_codec_config(|c| c.lossless_text_refinement = enabled, cx);
     }
 
     pub fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {

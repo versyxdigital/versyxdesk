@@ -1,0 +1,1302 @@
+//! Pure Windows Media Foundation video codec probing, BT.709 color conversion, fallback
+//! negotiation, and client H.264 / optional HEVC decoder (`0x44 VideoFrame`).
+//!
+//! Design invariants:
+//! - **Zero third-party DLLs or FFmpeg linking:** uses built-in Windows Media Foundation MFTs.
+//! - **Zero idle overhead:** MFT probing runs lazily on first video-capable session via `OnceLock`.
+//! - **Hardware-only HEVC encode:** host HEVC probing strictly requires `MFT_ENUM_FLAG_HARDWARE`
+//!   so hosts never fall back to sluggish software HEVC encoding.
+//! - **Studio-range BT.709 (`16..=235` Y, `16..=240` UV):** matched integer fixed-point conversion
+//!   for both `BGRA → NV12` and `NV12 → RGBA` with zero per-frame heap allocations.
+//! - **Exact display aperture cropping:** decoder reads `MF_MT_FRAME_SIZE` (coded stride/height,
+//!   e.g. `1920×1088` macroblock alignment for `1080p`) for UV plane addressing while writing exact
+//!   `(display_w × display_h)` RGBA into the session framebuffer.
+
+use crate::desktop::native_proto::{
+    ActiveVideoCodec, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, VideoCodecMode,
+};
+use std::sync::OnceLock;
+
+/// Rounds `dim` up to the nearest even integer >= 2 (clamped to `[2..=max_dim]`) for NV12 4:2:0.
+#[inline]
+pub fn align_even_dim(dim: u32, max_dim: u32) -> u32 {
+    let clamped = dim.clamp(2, max_dim);
+    let even = (clamped + 1) & !1;
+    even.min(max_dim & !1).max(2)
+}
+
+/// Required byte size of a tightly-packed NV12 frame (`enc_w * enc_h * 3 / 2`).
+#[inline]
+pub fn nv12_buffer_len(enc_w: u32, enc_h: u32) -> Option<usize> {
+    let y_bytes = (enc_w as usize).checked_mul(enc_h as usize)?;
+    let uv_bytes = y_bytes / 2;
+    y_bytes.checked_add(uv_bytes)
+}
+
+/// Converts a DXGI/GDI BGRA8888 surface (arbitrary `row_pitch`) into tightly-packed studio-range
+/// BT.709 NV12 (`enc_w = align_even_dim(width)`, `enc_h = align_even_dim(height)`), reusing
+/// `nv12_out` with zero per-frame allocations after initial sizing.
+///
+/// Odd input widths/heights cleanly replicate the last visible column/row into the padded even
+/// edge so Media Foundation MFTs never fail on non-even dimensions.
+pub fn bgra_to_nv12_bt709(
+    bgra: &[u8],
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    if width == 0 || height == 0 || width > MAX_NATIVE_FB_WIDTH || height > MAX_NATIVE_FB_HEIGHT {
+        return Err(format!("Invalid BGRA frame dimensions {width}×{height}"));
+    }
+    let min_pitch = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "BGRA stride overflow".to_string())?;
+    if row_pitch < min_pitch {
+        return Err(format!(
+            "BGRA row_pitch ({row_pitch}) smaller than width*4 ({min_pitch})"
+        ));
+    }
+    let required_bgra = (height as usize - 1)
+        .checked_mul(row_pitch)
+        .and_then(|v| v.checked_add(min_pitch))
+        .ok_or_else(|| "BGRA buffer size overflow".to_string())?;
+    if bgra.len() < required_bgra {
+        return Err(format!(
+            "BGRA buffer too small ({} < {required_bgra})",
+            bgra.len()
+        ));
+    }
+
+    let enc_w = align_even_dim(width, MAX_NATIVE_FB_WIDTH) as usize;
+    let enc_h = align_even_dim(height, MAX_NATIVE_FB_HEIGHT) as usize;
+    let total_nv12 = nv12_buffer_len(enc_w as u32, enc_h as u32)
+        .ok_or_else(|| "NV12 size overflow".to_string())?;
+    nv12_out.resize(total_nv12, 0);
+
+    let y_plane_len = enc_w * enc_h;
+    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_plane_len);
+    let src_w = width as usize;
+    let src_h = height as usize;
+
+    // Process 2 rows × 2 columns at a time so Y and 2×2-averaged UV read each BGRA pixel once.
+    for by in (0..enc_h).step_by(2) {
+        let sy0 = by.min(src_h - 1);
+        let sy1 = (by + 1).min(src_h - 1);
+        let row0 = &bgra[sy0 * row_pitch..sy0 * row_pitch + min_pitch];
+        let row1 = &bgra[sy1 * row_pitch..sy1 * row_pitch + min_pitch];
+        let (y_row0, y_row1) = y_plane[by * enc_w..(by + 2) * enc_w].split_at_mut(enc_w);
+        let uv_row = &mut uv_plane[(by / 2) * enc_w..(by / 2 + 1) * enc_w];
+
+        let mut bx = 0usize;
+        while bx < enc_w {
+            let sx0 = bx.min(src_w - 1) * 4;
+            let sx1 = (bx + 1).min(src_w - 1) * 4;
+
+            // BGRA memory order: [0]=B, [1]=G, [2]=R, [3]=A
+            let b00 = row0[sx0] as i32;
+            let g00 = row0[sx0 + 1] as i32;
+            let r00 = row0[sx0 + 2] as i32;
+
+            let b01 = row0[sx1] as i32;
+            let g01 = row0[sx1 + 1] as i32;
+            let r01 = row0[sx1 + 2] as i32;
+
+            let b10 = row1[sx0] as i32;
+            let g10 = row1[sx0 + 1] as i32;
+            let r10 = row1[sx0 + 2] as i32;
+
+            let b11 = row1[sx1] as i32;
+            let g11 = row1[sx1 + 1] as i32;
+            let r11 = row1[sx1 + 2] as i32;
+
+            y_row0[bx] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row0[bx + 1] =
+                (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[bx] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[bx + 1] =
+                (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            // 2×2 box-averaged RGB for smooth 4:2:0 chroma
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+            let u = (((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240);
+            let v = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240);
+
+            uv_row[bx] = u as u8;
+            uv_row[bx + 1] = v as u8;
+            bx += 2;
+        }
+    }
+
+    Ok((enc_w as u32, enc_h as u32))
+}
+
+/// Converts a studio-range BT.709 NV12 frame (with explicit `y_stride`, `uv_offset`, and
+/// `uv_stride` so 1080p macroblock-aligned `1920×1088` surfaces decode with exact chroma alignment!)
+/// into tightly-packed RGBA8888 cropped to `(display_w × display_h)`.
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_rgba_bt709(
+    nv12: &[u8],
+    y_stride: usize,
+    uv_offset: usize,
+    uv_stride: usize,
+    display_w: u32,
+    display_h: u32,
+    rgba_out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if display_w == 0
+        || display_h == 0
+        || display_w > MAX_NATIVE_FB_WIDTH
+        || display_h > MAX_NATIVE_FB_HEIGHT
+    {
+        return Err(format!(
+            "Invalid display dimensions for NV12 decode: {display_w}×{display_h}"
+        ));
+    }
+    let dw = display_w as usize;
+    let dh = display_h as usize;
+    let uv_rows = dh.div_ceil(2);
+    let uv_row_bytes = (dw + 1) & !1;
+    if y_stride < dw || uv_stride < uv_row_bytes {
+        return Err(format!(
+            "NV12 stride too small (y_stride={y_stride}, uv_stride={uv_stride}, display={dw}×{dh})"
+        ));
+    }
+    let y_need = (dh - 1)
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(dw))
+        .ok_or_else(|| "NV12 Y plane size overflow".to_string())?;
+    let uv_need = uv_offset
+        .checked_add((uv_rows - 1).saturating_mul(uv_stride))
+        .and_then(|v| v.checked_add(uv_row_bytes))
+        .ok_or_else(|| "NV12 UV plane size overflow".to_string())?;
+    if nv12.len() < y_need || nv12.len() < uv_need {
+        return Err(format!(
+            "NV12 buffer too small (len={}, y_need={y_need}, uv_need={uv_need})",
+            nv12.len()
+        ));
+    }
+
+    let out_bytes = dw
+        .checked_mul(dh)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "RGBA output size overflow".to_string())?;
+    rgba_out.resize(out_bytes, 255);
+
+    for y in 0..dh {
+        let y_row = &nv12[y * y_stride..y * y_stride + dw];
+        let uv_base = uv_offset + (y / 2) * uv_stride;
+        let uv_row = &nv12[uv_base..uv_base + uv_row_bytes];
+        let dst_row = &mut rgba_out[y * dw * 4..(y + 1) * dw * 4];
+
+        for (x, &y_val) in y_row.iter().enumerate() {
+            let c = (y_val as i32 - 16).max(0);
+            let uv_idx = x & !1;
+            let d = uv_row[uv_idx] as i32 - 128;
+            let e = uv_row[uv_idx + 1] as i32 - 128;
+
+            let y298 = 298 * c;
+            let r = ((y298 + 459 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((y298 - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((y298 + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+
+            let o = x * 4;
+            dst_row[o] = r;
+            dst_row[o + 1] = g;
+            dst_row[o + 2] = b;
+            dst_row[o + 3] = 255;
+        }
+    }
+
+    Ok(())
+}
+
+/// Client-side Windows Media Foundation decoder capabilities (lazily probed once per process).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientVideoCapabilities {
+    pub h264_decoder: bool,
+    pub hevc_decoder: bool,
+    pub h264_decoder_name: Option<String>,
+    pub hevc_decoder_name: Option<String>,
+}
+
+/// Host-side Windows Media Foundation encoder capabilities (lazily probed once per process).
+/// HEVC is strictly hardware-only (`hevc_hw`); H.264 supports hardware + built-in OS SW fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostVideoCapabilities {
+    pub h264_hw: bool,
+    pub h264_sw: bool,
+    pub hevc_hw: bool,
+    pub h264_hw_name: Option<String>,
+    pub h264_sw_name: Option<String>,
+    pub hevc_hw_name: Option<String>,
+}
+
+impl HostVideoCapabilities {
+    pub fn h264_supported(&self) -> bool {
+        self.h264_hw || self.h264_sw
+    }
+
+    pub fn hevc_supported(&self) -> bool {
+        self.hevc_hw
+    }
+
+    /// Preferred human-readable encoder name advertised post-auth in `AuthResultPayload`.
+    pub fn preferred_encoder_name(&self) -> Option<String> {
+        self.hevc_hw_name
+            .clone()
+            .or_else(|| self.h264_hw_name.clone())
+            .or_else(|| self.h264_sw_name.clone())
+    }
+}
+
+/// Single ordered codec candidate in the host fallback chain (`HEVC HW → H.264 HW → H.264 SW → Tiles`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEncoderCandidate {
+    HevcHw,
+    H264Hw,
+    H264Sw,
+    Tiles,
+}
+
+impl VideoEncoderCandidate {
+    pub fn active_codec(self) -> ActiveVideoCodec {
+        match self {
+            Self::HevcHw => ActiveVideoCodec::Hevc,
+            Self::H264Hw | Self::H264Sw => ActiveVideoCodec::H264,
+            Self::Tiles => ActiveVideoCodec::Tiles,
+        }
+    }
+
+    pub fn is_hardware(self) -> bool {
+        matches!(self, Self::HevcHw | Self::H264Hw)
+    }
+}
+
+/// Computes the deterministic ordered encoder fallback chain for a given client request, host
+/// encoder capabilities, and client decoder capabilities. Always ends with `Tiles`.
+pub fn negotiate_video_codec_plan(
+    requested: VideoCodecMode,
+    host: &HostVideoCapabilities,
+    client_h264_capable: bool,
+    client_hevc_capable: bool,
+) -> Vec<VideoEncoderCandidate> {
+    let mut plan = Vec::with_capacity(4);
+    let can_hevc_hw = host.hevc_hw && client_hevc_capable;
+    let can_h264_hw = host.h264_hw && client_h264_capable;
+    let can_h264_sw = host.h264_sw && client_h264_capable;
+
+    match requested {
+        VideoCodecMode::Tiles => {}
+        VideoCodecMode::Auto => {
+            if can_hevc_hw {
+                plan.push(VideoEncoderCandidate::HevcHw);
+            }
+            if can_h264_hw {
+                plan.push(VideoEncoderCandidate::H264Hw);
+            }
+            if can_h264_sw {
+                plan.push(VideoEncoderCandidate::H264Sw);
+            }
+        }
+        VideoCodecMode::H264 => {
+            if can_h264_hw {
+                plan.push(VideoEncoderCandidate::H264Hw);
+            }
+            if can_h264_sw {
+                plan.push(VideoEncoderCandidate::H264Sw);
+            }
+        }
+        VideoCodecMode::Hevc => {
+            if can_hevc_hw {
+                plan.push(VideoEncoderCandidate::HevcHw);
+            }
+            if can_h264_hw {
+                plan.push(VideoEncoderCandidate::H264Hw);
+            }
+            if can_h264_sw {
+                plan.push(VideoEncoderCandidate::H264Sw);
+            }
+        }
+    }
+    plan.push(VideoEncoderCandidate::Tiles);
+    plan
+}
+
+/// Packs two `u32` values into a Media Foundation `u64` attribute (frame size or ratio).
+#[inline]
+pub fn pack_u64_u32_pair(hi: u32, lo: u32) -> u64 {
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Unpacks a Media Foundation `u64` attribute into `(hi, lo)`.
+#[inline]
+pub fn unpack_u64_u32_pair(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+}
+
+static CLIENT_VIDEO_CAPS: OnceLock<ClientVideoCapabilities> = OnceLock::new();
+static HOST_VIDEO_CAPS: OnceLock<HostVideoCapabilities> = OnceLock::new();
+
+/// Lazily probes Windows Media Foundation H.264 & HEVC decoder MFT availability (cached per process).
+pub fn probe_client_video_capabilities() -> &'static ClientVideoCapabilities {
+    CLIENT_VIDEO_CAPS.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            win_mf::probe_client_decoders()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ClientVideoCapabilities::default()
+        }
+    })
+}
+
+/// Lazily probes Windows Media Foundation H.264 (HW + SW) and hardware-only HEVC encoder MFTs
+/// (cached per process; never runs at host idle).
+pub fn probe_host_video_capabilities() -> &'static HostVideoCapabilities {
+    HOST_VIDEO_CAPS.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            win_mf::probe_host_encoders()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            HostVideoCapabilities::default()
+        }
+    })
+}
+
+/// RAII Media Foundation + COM initializer for worker threads (`MFStartup` + `MFShutdown`).
+#[cfg(target_os = "windows")]
+pub struct MfRuntimeGuard {
+    com_inited: bool,
+    mf_started: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl MfRuntimeGuard {
+    pub fn init() -> Result<Self, String> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFStartup};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let com_inited = if com_hr.is_ok() {
+            true
+        } else if com_hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(format!("CoInitializeEx(MTA) failed: {com_hr}"));
+        };
+
+        if let Err(err) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) } {
+            if com_inited {
+                unsafe { CoUninitialize() };
+            }
+            return Err(format!("MFStartup failed: {err}"));
+        }
+
+        Ok(Self {
+            com_inited,
+            mf_started: true,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for MfRuntimeGuard {
+    fn drop(&mut self) {
+        if self.mf_started {
+            unsafe {
+                let _ = windows::Win32::Media::MediaFoundation::MFShutdown();
+            }
+        }
+        if self.com_inited {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Decoded RGBA output produced by [`MfVideoDecoder::decode_access_unit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedVideoFrameMeta {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Pure Windows Media Foundation H.264 / HEVC client decoder outputting straight into an RGBA8888
+/// framebuffer (`&mut Vec<u8>`). Handles both Sync MFTs (Windows built-in H.264) and Async MFTs
+/// (`MF_TRANSFORM_ASYNC_UNLOCK` + `IMFMediaEventGenerator`) as well as resolution changes.
+pub struct MfVideoDecoder {
+    #[cfg(target_os = "windows")]
+    inner: win_mf::WinMfVideoDecoder,
+    #[cfg(not(target_os = "windows"))]
+    codec: ActiveVideoCodec,
+}
+
+impl MfVideoDecoder {
+    pub fn new(codec: ActiveVideoCodec, width: u32, height: u32) -> Result<Self, String> {
+        if !matches!(codec, ActiveVideoCodec::H264 | ActiveVideoCodec::Hevc) {
+            return Err("MfVideoDecoder requires H.264 or HEVC codec".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let inner = win_mf::WinMfVideoDecoder::new(codec, width, height)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (width, height);
+            Err(format!(
+                "Media Foundation {:?} decoder is only supported on Windows",
+                codec
+            ))
+        }
+    }
+
+    pub fn codec(&self) -> ActiveVideoCodec {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.codec
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.codec
+        }
+    }
+
+    /// Feeds one Annex-B H.264/HEVC access unit and writes the decoded RGBA frame (if immediately
+    /// produced) into `rgba_out`. Returns `Ok(Some(meta))` when a frame was decoded or `Ok(None)`
+    /// when the MFT requires additional input (e.g. SPS/PPS priming).
+    pub fn decode_access_unit(
+        &mut self,
+        annex_b: &[u8],
+        display_w: u32,
+        display_h: u32,
+        rgba_out: &mut Vec<u8>,
+    ) -> Result<Option<DecodedVideoFrameMeta>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner
+                .decode_access_unit(annex_b, display_w, display_h, rgba_out)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (annex_b, display_w, display_h, rgba_out);
+            Err("Media Foundation decoder unavailable on non-Windows".into())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_mf {
+    use super::{
+        ClientVideoCapabilities, DecodedVideoFrameMeta, HostVideoCapabilities, MfRuntimeGuard,
+        nv12_to_rgba_bt709, pack_u64_u32_pair, unpack_u64_u32_pair,
+    };
+    use crate::desktop::native_proto::{
+        ActiveVideoCodec, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
+    };
+    use windows::Win32::Foundation::E_NOTIMPL;
+    use windows::Win32::Media::MediaFoundation::{
+        IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+        IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    };
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::core::{GUID, Interface, PWSTR};
+
+    /// Cleanly reads `MFT_FRIENDLY_NAME_Attribute` from an `IMFActivate` and sanitizes control chars.
+    pub fn read_activate_friendly_name(act: &IMFActivate) -> Option<String> {
+        let mut ptr = PWSTR::null();
+        let mut len = 0u32;
+        if unsafe {
+            act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut ptr, &mut len)
+        }
+        .is_ok()
+            && !ptr.is_null()
+        {
+            let slice = unsafe { std::slice::from_raw_parts(ptr.0, len as usize) };
+            let raw = String::from_utf16_lossy(slice);
+            unsafe { CoTaskMemFree(Some(ptr.0.cast())) };
+            let clean: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+        None
+    }
+
+    fn enum_first_mft_name(
+        category: GUID,
+        flags: MFT_ENUM_FLAG,
+        input_subtype: Option<GUID>,
+        output_subtype: Option<GUID>,
+    ) -> Option<String> {
+        let in_info = input_subtype.map(|sub| MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: sub,
+        });
+        let out_info = output_subtype.map(|sub| MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: sub,
+        });
+
+        let mut raw_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let hr = unsafe {
+            MFTEnumEx(
+                category,
+                flags,
+                in_info.as_ref().map(|r| r as *const _),
+                out_info.as_ref().map(|r| r as *const _),
+                &mut raw_ptr,
+                &mut count,
+            )
+        };
+        if hr.is_err() || raw_ptr.is_null() || count == 0 {
+            if !raw_ptr.is_null() {
+                unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
+            }
+            return None;
+        }
+
+        let mut first_name: Option<String> = None;
+        let slice = unsafe { std::slice::from_raw_parts_mut(raw_ptr, count as usize) };
+        for slot in slice.iter_mut() {
+            if let Some(act) = slot.take() {
+                if first_name.is_none() {
+                    first_name = read_activate_friendly_name(&act)
+                        .or_else(|| Some("Media Foundation MFT".into()));
+                }
+                drop(act);
+            }
+        }
+        unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
+        first_name
+    }
+
+    pub fn probe_client_decoders() -> ClientVideoCapabilities {
+        let Ok(_mf) = MfRuntimeGuard::init() else {
+            return ClientVideoCapabilities::default();
+        };
+        let dec_flags = MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER;
+
+        let h264_name = enum_first_mft_name(
+            MFT_CATEGORY_VIDEO_DECODER,
+            dec_flags,
+            Some(MFVideoFormat_H264),
+            None,
+        );
+        let hevc_name = enum_first_mft_name(
+            MFT_CATEGORY_VIDEO_DECODER,
+            dec_flags,
+            Some(MFVideoFormat_HEVC),
+            None,
+        );
+
+        ClientVideoCapabilities {
+            h264_decoder: h264_name.is_some(),
+            hevc_decoder: hevc_name.is_some(),
+            h264_decoder_name: h264_name,
+            hevc_decoder_name: hevc_name,
+        }
+    }
+
+    pub fn probe_host_encoders() -> HostVideoCapabilities {
+        let Ok(_mf) = MfRuntimeGuard::init() else {
+            return HostVideoCapabilities::default();
+        };
+        let hw_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        let sw_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+
+        let h264_hw_name = enum_first_mft_name(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            hw_flags,
+            None,
+            Some(MFVideoFormat_H264),
+        );
+        let h264_sw_name = enum_first_mft_name(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            sw_flags,
+            None,
+            Some(MFVideoFormat_H264),
+        );
+        // Strictly hardware-only HEVC encoder probe (never software HEVC encode).
+        let hevc_hw_name = enum_first_mft_name(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            hw_flags,
+            None,
+            Some(MFVideoFormat_HEVC),
+        );
+
+        HostVideoCapabilities {
+            h264_hw: h264_hw_name.is_some(),
+            h264_sw: h264_sw_name.is_some(),
+            hevc_hw: hevc_hw_name.is_some(),
+            h264_hw_name,
+            h264_sw_name,
+            hevc_hw_name,
+        }
+    }
+
+    pub struct WinMfVideoDecoder {
+        pub codec: ActiveVideoCodec,
+        transform: IMFTransform,
+        event_gen: Option<IMFMediaEventGenerator>,
+        coded_w: u32,
+        coded_h: u32,
+        default_stride: usize,
+        provides_samples: bool,
+        output_buf_size: u32,
+        frame_index: i64,
+        // CRITICAL: MUST remain the LAST field so COM/MF interfaces (`transform`, `event_gen`)
+        // call `IUnknown::Release()` BEFORE `MFShutdown()` / `CoUninitialize()` runs!
+        _mf: MfRuntimeGuard,
+    }
+
+    impl WinMfVideoDecoder {
+        pub fn new(codec: ActiveVideoCodec, width: u32, height: u32) -> Result<Self, String> {
+            let mf = MfRuntimeGuard::init()?;
+            let in_subtype = match codec {
+                ActiveVideoCodec::H264 => MFVideoFormat_H264,
+                ActiveVideoCodec::Hevc => MFVideoFormat_HEVC,
+                ActiveVideoCodec::Tiles => return Err("Tiles is not a video codec".into()),
+            };
+
+            let in_info = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: in_subtype,
+            };
+            // Prefer Sync/SW or HW decoders that accept system-memory NV12 buffers cleanly without
+            // requiring a dedicated D3D11 DXGI device manager on the client reader thread.
+            let flag_attempts = [
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            ];
+
+            let mut last_err = format!("No Media Foundation decoder MFT found for {codec:?}");
+            for flags in flag_attempts {
+                let mut raw_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+                let mut count: u32 = 0;
+                if unsafe {
+                    MFTEnumEx(
+                        MFT_CATEGORY_VIDEO_DECODER,
+                        flags,
+                        Some(&in_info),
+                        None,
+                        &mut raw_ptr,
+                        &mut count,
+                    )
+                }
+                .is_err()
+                    || raw_ptr.is_null()
+                    || count == 0
+                {
+                    if !raw_ptr.is_null() {
+                        unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
+                    }
+                    continue;
+                }
+
+                let mut activates = Vec::with_capacity(count as usize);
+                let slice = unsafe { std::slice::from_raw_parts_mut(raw_ptr, count as usize) };
+                for slot in slice.iter_mut() {
+                    if let Some(a) = slot.take() {
+                        activates.push(a);
+                    }
+                }
+                unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
+
+                for act in activates {
+                    match Self::activate_and_configure(act, codec, in_subtype, width, height) {
+                        Ok((
+                            transform,
+                            event_gen,
+                            coded_w,
+                            coded_h,
+                            default_stride,
+                            provides_samples,
+                            output_buf_size,
+                        )) => {
+                            return Ok(Self {
+                                codec,
+                                _mf: mf,
+                                transform,
+                                event_gen,
+                                coded_w,
+                                coded_h,
+                                default_stride,
+                                provides_samples,
+                                output_buf_size,
+                                frame_index: 0,
+                            });
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
+            }
+
+            Err(last_err)
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn activate_and_configure(
+            act: IMFActivate,
+            codec: ActiveVideoCodec,
+            in_subtype: GUID,
+            width: u32,
+            height: u32,
+        ) -> Result<
+            (
+                IMFTransform,
+                Option<IMFMediaEventGenerator>,
+                u32,
+                u32,
+                usize,
+                bool,
+                u32,
+            ),
+            String,
+        > {
+            let transform: IMFTransform = unsafe { act.ActivateObject() }
+                .map_err(|e| format!("ActivateObject({codec:?} decoder) failed: {e}"))?;
+
+            let mut is_async = false;
+            if let Ok(attrs) = unsafe { transform.GetAttributes() } {
+                if unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0 {
+                    is_async = true;
+                    unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }
+                        .map_err(|e| format!("Failed unlocking async decoder MFT: {e}"))?;
+                }
+                // Request low-latency decode where supported (e.g. Microsoft H.264 decoder).
+                // CODECAPI_AVLowLatencyMode = {9c27891a-ed7a-40e1-88e8-b22727a024ee}
+                let low_latency_guid = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+                let _ = unsafe { attrs.SetUINT32(&low_latency_guid, 1) };
+            }
+
+            let event_gen = if is_async {
+                Some(
+                    transform
+                        .cast::<IMFMediaEventGenerator>()
+                        .map_err(|e| format!("Async decoder missing IMFMediaEventGenerator: {e}"))?,
+                )
+            } else {
+                None
+            };
+
+            let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
+                .map_err(|e| format!("MFCreateMediaType(in) failed: {e}"))?;
+            unsafe {
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| format!("SetGUID(major) failed: {e}"))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &in_subtype)
+                    .map_err(|e| format!("SetGUID(subtype) failed: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_u32_pair(width.max(2), height.max(2)))
+                    .map_err(|e| format!("SetUINT64(frame_size) failed: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64_u32_pair(60, 1))
+                    .map_err(|e| format!("SetUINT64(frame_rate) failed: {e}"))?;
+                in_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .map_err(|e| format!("SetUINT32(interlace) failed: {e}"))?;
+                transform
+                    .SetInputType(0, &in_type, 0)
+                    .map_err(|e| format!("Decoder SetInputType({codec:?}) failed: {e}"))?;
+            }
+
+            let (coded_w, coded_h, default_stride, provides_samples, output_buf_size) =
+                Self::select_nv12_output_type(&transform, width, height)?;
+
+            unsafe {
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+
+            Ok((
+                transform,
+                event_gen,
+                coded_w,
+                coded_h,
+                default_stride,
+                provides_samples,
+                output_buf_size,
+            ))
+        }
+
+        fn select_nv12_output_type(
+            transform: &IMFTransform,
+            fallback_w: u32,
+            fallback_h: u32,
+        ) -> Result<(u32, u32, usize, bool, u32), String> {
+            let mut chosen: Option<IMFMediaType> = None;
+            for idx in 0..32u32 {
+                let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, idx) }) else {
+                    break;
+                };
+                if unsafe { candidate.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(MFVideoFormat_NV12) {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let out_type = match chosen {
+                Some(t) => t,
+                None => {
+                    let t: IMFMediaType = unsafe { MFCreateMediaType() }
+                        .map_err(|e| format!("MFCreateMediaType(out) failed: {e}"))?;
+                    unsafe {
+                        let _ = t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+                        let _ = t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+                    }
+                    t
+                }
+            };
+
+            unsafe {
+                transform
+                    .SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("Decoder SetOutputType(NV12) failed: {e}"))?;
+            }
+
+            let cur_out = unsafe { transform.GetOutputCurrentType(0) }.unwrap_or(out_type);
+            let (coded_w, coded_h) = unsafe { cur_out.GetUINT64(&MF_MT_FRAME_SIZE) }
+                .map(unpack_u64_u32_pair)
+                .unwrap_or((fallback_w.max(2), fallback_h.max(2)));
+            let coded_w = coded_w.clamp(2, MAX_NATIVE_FB_WIDTH + 64);
+            let coded_h = coded_h.clamp(2, MAX_NATIVE_FB_HEIGHT + 64);
+
+            let raw_stride = unsafe { cur_out.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+                .map(|v| (v as i32).unsigned_abs() as usize)
+                .unwrap_or(coded_w as usize);
+            let default_stride = raw_stride.max(coded_w as usize);
+
+            let info = unsafe { transform.GetOutputStreamInfo(0) }
+                .map_err(|e| format!("Decoder GetOutputStreamInfo failed: {e}"))?;
+            let provides_samples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+            let fallback_buf = (default_stride * (coded_h as usize) * 3 / 2) as u32;
+            let output_buf_size = info.cbSize.max(fallback_buf).max(4096);
+
+            Ok((
+                coded_w,
+                coded_h,
+                default_stride,
+                provides_samples,
+                output_buf_size,
+            ))
+        }
+
+        pub fn decode_access_unit(
+            &mut self,
+            annex_b: &[u8],
+            display_w: u32,
+            display_h: u32,
+            rgba_out: &mut Vec<u8>,
+        ) -> Result<Option<DecodedVideoFrameMeta>, String> {
+            if annex_b.is_empty() {
+                return Ok(None);
+            }
+
+            // For Async MFTs, drain pending NeedInput / HaveOutput events before feeding input.
+            let mut pre_have_output = false;
+            if let Some(ref eg) = self.event_gen {
+                let mut need_input = false;
+                for _ in 0..32 {
+                    match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                        Ok(ev) => {
+                            let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                            if ev_type == METransformNeedInput.0 as u32 {
+                                need_input = true;
+                                break;
+                            } else if ev_type == METransformHaveOutput.0 as u32 {
+                                pre_have_output = true;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                        Err(_) => break,
+                    }
+                }
+                if !need_input && !pre_have_output {
+                    // Bounded non-blocking poll (max 50ms) so quirky async GPU MFTs can never hang
+                    // the decoder thread indefinitely.
+                    for _ in 0..50 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                            Ok(ev) => {
+                                let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                                if ev_type == METransformNeedInput.0 as u32 {
+                                    need_input = true;
+                                    break;
+                                } else if ev_type == METransformHaveOutput.0 as u32 {
+                                    pre_have_output = true;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => continue,
+                            Err(e) => {
+                                return Err(format!("Async decoder GetEvent failed: {e}"));
+                            }
+                        }
+                    }
+                    if !need_input && !pre_have_output {
+                        return Err("Async decoder MFT timed out waiting for input event".into());
+                    }
+                }
+            }
+
+            let sample = self.build_input_sample(annex_b)?;
+            self.frame_index = self.frame_index.saturating_add(1);
+            unsafe {
+                self.transform
+                    .ProcessInput(0, &sample, 0)
+                    .map_err(|e| format!("Decoder ProcessInput({:?}) failed: {e}", self.codec))?;
+            }
+
+            let mut decoded_any: Option<DecodedVideoFrameMeta> = None;
+
+            if self.event_gen.is_some() {
+                if pre_have_output
+                    && let Some(meta) = self.pull_one_output(display_w, display_h, rgba_out)?
+                {
+                    decoded_any = Some(meta);
+                }
+                for _ in 0..16 {
+                    let ev = {
+                        let Some(ref eg) = self.event_gen else {
+                            break;
+                        };
+                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                            Ok(ev) => ev,
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                            Err(_) => break,
+                        }
+                    };
+                    let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                    if ev_type == METransformHaveOutput.0 as u32
+                        && let Some(meta) =
+                            self.pull_one_output(display_w, display_h, rgba_out)?
+                    {
+                        decoded_any = Some(meta);
+                    }
+                }
+                return Ok(decoded_any);
+            }
+
+            // Sync MFT drain loop (handles MF_E_TRANSFORM_STREAM_CHANGE automatically).
+            for _ in 0..8 {
+                match self.pull_one_output(display_w, display_h, rgba_out) {
+                    Ok(Some(meta)) => {
+                        decoded_any = Some(meta);
+                    }
+                    Ok(None) => break,
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Ok(decoded_any)
+        }
+
+        fn build_input_sample(&self, data: &[u8]) -> Result<IMFSample, String> {
+            let sample: IMFSample = unsafe { MFCreateSample() }
+                .map_err(|e| format!("MFCreateSample failed: {e}"))?;
+            let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(data.len() as u32) }
+                .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            unsafe {
+                buf.Lock(&mut ptr, None, None)
+                    .map_err(|e| format!("Input buffer Lock failed: {e}"))?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                let _ = buf.Unlock();
+                buf.SetCurrentLength(data.len() as u32)
+                    .map_err(|e| format!("Input SetCurrentLength failed: {e}"))?;
+                sample
+                    .AddBuffer(&buf)
+                    .map_err(|e| format!("Input AddBuffer failed: {e}"))?;
+                // 60 fps synthetic timestamp (166,667 × 100ns units)
+                let _ = sample.SetSampleTime(self.frame_index * 166_667);
+                let _ = sample.SetSampleDuration(166_667);
+            }
+            Ok(sample)
+        }
+
+        fn pull_one_output(
+            &mut self,
+            display_w: u32,
+            display_h: u32,
+            rgba_out: &mut Vec<u8>,
+        ) -> Result<Option<DecodedVideoFrameMeta>, String> {
+            let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
+                None
+            } else {
+                let s: IMFSample = unsafe { MFCreateSample() }
+                    .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
+                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
+                    .map_err(|e| format!("MFCreateMemoryBuffer(out) failed: {e}"))?;
+                unsafe {
+                    s.AddBuffer(&b)
+                        .map_err(|e| format!("Output AddBuffer failed: {e}"))?;
+                }
+                Some(s)
+            };
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+
+            let out_sample = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pSample) };
+            let _out_events = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents) };
+
+            match res {
+                Ok(()) => {
+                    let Some(sample) = out_sample else {
+                        return Ok(None);
+                    };
+                    self.extract_nv12_sample_to_rgba(&sample, display_w, display_h, rgba_out)?;
+                    Ok(Some(DecodedVideoFrameMeta {
+                        width: display_w,
+                        height: display_h,
+                    }))
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let (cw, ch, stride, provides, buf_sz) =
+                        Self::select_nv12_output_type(&self.transform, display_w, display_h)?;
+                    self.coded_w = cw;
+                    self.coded_h = ch;
+                    self.default_stride = stride;
+                    self.provides_samples = provides;
+                    self.output_buf_size = buf_sz;
+                    self.pull_one_output(display_w, display_h, rgba_out)
+                }
+                Err(e) => Err(format!("Decoder ProcessOutput({:?}) failed: {e}", self.codec)),
+            }
+        }
+
+        fn extract_nv12_sample_to_rgba(
+            &self,
+            sample: &IMFSample,
+            display_w: u32,
+            display_h: u32,
+            rgba_out: &mut Vec<u8>,
+        ) -> Result<(), String> {
+            let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }
+                .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?;
+            let dw = display_w.min(self.coded_w);
+            let dh = display_h.min(self.coded_h);
+
+            // Prefer `IMF2DBuffer::Lock2D` when supported so exact GPU/MFT row pitch is honored.
+            if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+                let mut scan0: *mut u8 = std::ptr::null_mut();
+                let mut pitch: i32 = 0;
+                match unsafe { buf2d.Lock2D(&mut scan0, &mut pitch) } {
+                    Ok(()) if !scan0.is_null() && pitch > 0 => {
+                        let stride = pitch as usize;
+                        let uv_offset = stride * (self.coded_h as usize);
+                        let uv_rows = (self.coded_h as usize).div_ceil(2);
+                        let total = uv_offset + stride * uv_rows;
+                        let slice = unsafe { std::slice::from_raw_parts(scan0, total) };
+                        let conv_res = nv12_to_rgba_bt709(
+                            slice, stride, uv_offset, stride, dw, dh, rgba_out,
+                        );
+                        unsafe {
+                            let _ = buf2d.Unlock2D();
+                        }
+                        return conv_res;
+                    }
+                    Ok(()) => {
+                        unsafe {
+                            let _ = buf2d.Unlock2D();
+                        }
+                    }
+                    Err(e) if e.code() == E_NOTIMPL => {}
+                    Err(_) => {}
+                }
+            }
+
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len: u32 = 0;
+            unsafe {
+                buf.Lock(&mut ptr, None, Some(&mut cur_len))
+                    .map_err(|e| format!("Output buffer Lock failed: {e}"))?;
+            }
+            if ptr.is_null() || cur_len == 0 {
+                unsafe {
+                    let _ = buf.Unlock();
+                }
+                return Err("Decoder returned empty NV12 buffer".into());
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+            let stride = self.default_stride.max(self.coded_w as usize);
+            let uv_offset = stride * (self.coded_h as usize);
+            let conv_res = nv12_to_rgba_bt709(slice, stride, uv_offset, stride, dw, dh, rgba_out);
+            unsafe {
+                let _ = buf.Unlock();
+            }
+            conv_res
+        }
+    }
+
+    impl Drop for WinMfVideoDecoder {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt709_bgra_nv12_rgba_roundtrip_preserves_colors_and_odd_dimensions() {
+        // Test odd dimensions (17×15) to verify edge-replication padding & exact crop!
+        let w = 17u32;
+        let h = 15u32;
+        let stride = (w as usize) * 4 + 8; // non-zero extra row pitch!
+        let mut bgra = vec![0u8; stride * (h as usize)];
+
+        // Fill solid color quadrants: Red, Green, Blue, White
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                let (r, g, b) = match (x < 8, y < 8) {
+                    (true, true) => (255u8, 0u8, 0u8),
+                    (false, true) => (0u8, 255u8, 0u8),
+                    (true, false) => (0u8, 0u8, 255u8),
+                    (false, false) => (240u8, 240u8, 240u8),
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let mut nv12 = Vec::new();
+        let (enc_w, enc_h) = bgra_to_nv12_bt709(&bgra, stride, w, h, &mut nv12).expect("encode nv12");
+        assert_eq!((enc_w, enc_h), (18, 16));
+        assert_eq!(nv12.len(), nv12_buffer_len(18, 16).unwrap());
+
+        let mut rgba = Vec::new();
+        nv12_to_rgba_bt709(
+            &nv12,
+            enc_w as usize,
+            (enc_w as usize) * (enc_h as usize),
+            enc_w as usize,
+            w,
+            h,
+            &mut rgba,
+        )
+        .expect("decode rgba");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        // Verify interior pixel of each quadrant stays within ±3 of original RGB (studio BT.709)
+        let check_px = |x: usize, y: usize, er: u8, eg: u8, eb: u8| {
+            let o = (y * (w as usize) + x) * 4;
+            assert!(
+                rgba[o].abs_diff(er) <= 3
+                    && rgba[o + 1].abs_diff(eg) <= 3
+                    && rgba[o + 2].abs_diff(eb) <= 3
+                    && rgba[o + 3] == 255,
+                "pixel ({x},{y}) got ({},{},{},{}) expected ({er},{eg},{eb},255)",
+                rgba[o],
+                rgba[o + 1],
+                rgba[o + 2],
+                rgba[o + 3]
+            );
+        };
+        check_px(2, 2, 255, 0, 0);
+        check_px(12, 2, 0, 255, 0);
+        check_px(2, 12, 0, 0, 255);
+        check_px(12, 12, 240, 240, 240);
+        // Bottom-right odd edge pixel (16, 14) must also decode cleanly without black border!
+        check_px(16, 14, 240, 240, 240);
+    }
+
+    #[test]
+    fn negotiate_video_codec_plan_obeys_fallback_order_and_never_uses_sw_hevc() {
+        let full_host = HostVideoCapabilities {
+            h264_hw: true,
+            h264_sw: true,
+            hevc_hw: true,
+            h264_hw_name: Some("NVIDIA H.264".into()),
+            h264_sw_name: Some("MS H.264".into()),
+            hevc_hw_name: Some("NVIDIA HEVC".into()),
+        };
+
+        // Auto with full client -> HEVC HW -> H264 HW -> H264 SW -> Tiles
+        assert_eq!(
+            negotiate_video_codec_plan(VideoCodecMode::Auto, &full_host, true, true),
+            vec![
+                VideoEncoderCandidate::HevcHw,
+                VideoEncoderCandidate::H264Hw,
+                VideoEncoderCandidate::H264Sw,
+                VideoEncoderCandidate::Tiles,
+            ]
+        );
+        // Auto when client lacks HEVC -> skips HEVC directly to H264 HW
+        assert_eq!(
+            negotiate_video_codec_plan(VideoCodecMode::Auto, &full_host, true, false),
+            vec![
+                VideoEncoderCandidate::H264Hw,
+                VideoEncoderCandidate::H264Sw,
+                VideoEncoderCandidate::Tiles,
+            ]
+        );
+        // Explicit H264 skips HEVC even if both support HEVC
+        assert_eq!(
+            negotiate_video_codec_plan(VideoCodecMode::H264, &full_host, true, true),
+            vec![
+                VideoEncoderCandidate::H264Hw,
+                VideoEncoderCandidate::H264Sw,
+                VideoEncoderCandidate::Tiles,
+            ]
+        );
+        // Explicit Tiles skips all video codecs
+        assert_eq!(
+            negotiate_video_codec_plan(VideoCodecMode::Tiles, &full_host, true, true),
+            vec![VideoEncoderCandidate::Tiles]
+        );
+        // Legacy client (neither h264 nor hevc) -> strictly Tiles
+        assert_eq!(
+            negotiate_video_codec_plan(VideoCodecMode::Auto, &full_host, false, false),
+            vec![VideoEncoderCandidate::Tiles]
+        );
+    }
+}

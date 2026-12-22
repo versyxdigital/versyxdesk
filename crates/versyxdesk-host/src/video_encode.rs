@@ -1,0 +1,1281 @@
+//! Host-side Windows Media Foundation hardware/OS-fallback video encoder (H.264 & HW-only HEVC),
+//! Adaptive Bitrate (ABR) controller, and Lossless LZ4 Text Refinement tracker.
+//!
+//! Fallback chain: `HEVC (HW) → H.264 (HW) → H.264 (OS SW) → LZ4/JPEG Tiles`.
+//! Zero third-party DLLs, zero idle CPU overhead, zero B-frames for ultra-low interactive latency.
+
+use std::time::{Duration, Instant};
+use versyxdesk_core::desktop::native_proto::{
+    ActiveVideoCodec, VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS,
+    VIDEO_MIN_BITRATE_KBPS, VideoCodecConfigPayload, VideoCodecStatusPayload,
+};
+use versyxdesk_core::desktop::video_codec::{
+    HostVideoCapabilities, VideoEncoderCandidate, negotiate_video_codec_plan,
+};
+
+/// Motion-idle debounce window before emitting a 100% lossless LZ4 RGB444 text polish frame.
+pub const LOSSLESS_REFINEMENT_DEBOUNCE: Duration = Duration::from_millis(180);
+
+/// Interval between Adaptive Bitrate (ABR) target evaluations.
+pub const ABR_EVAL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Pure-Rust Adaptive Bitrate controller responding smoothly to flush/network RTT EWMA and
+/// outbound queue drops without recreating the active Media Foundation encoder.
+#[derive(Debug, Clone)]
+pub struct AbrController {
+    current_kbps: u32,
+    ewma_latency_ms: f32,
+    last_eval_at: Option<Instant>,
+}
+
+impl AbrController {
+    pub fn new(initial_ceiling_kbps: u32) -> Self {
+        let ceiling = clamp_ceiling(initial_ceiling_kbps);
+        // Start slightly conservative (~70% of ceiling, min 4 Mbps if ceiling permits) so initial
+        // WAN IDR frames never saturate the link, then ramp quickly on clean LAN/Tailscale.
+        let initial = ((ceiling * 7) / 10).clamp(VIDEO_MIN_BITRATE_KBPS, ceiling);
+        Self {
+            current_kbps: initial,
+            ewma_latency_ms: 15.0,
+            last_eval_at: None,
+        }
+    }
+
+    pub fn current_kbps(&self) -> u32 {
+        self.current_kbps
+    }
+
+    /// Evaluates congestion signals. Returns `Some(new_kbps)` when the encoder bitrate should be
+    /// updated dynamically via `CODECAPI_AVEncCommonMeanBitRate`.
+    pub fn evaluate(
+        &mut self,
+        now: Instant,
+        latency_ms: u32,
+        dropped_frames: u32,
+        ceiling_kbps: u32,
+    ) -> Option<u32> {
+        let ceiling = clamp_ceiling(ceiling_kbps);
+        // Immediate clamp if user lowered the ceiling in Controls.
+        if self.current_kbps > ceiling {
+            self.current_kbps = ceiling;
+            self.last_eval_at = Some(now);
+            return Some(ceiling);
+        }
+
+        if let Some(prev) = self.last_eval_at
+            && now.saturating_duration_since(prev) < ABR_EVAL_INTERVAL
+            && dropped_frames == 0
+        {
+            return None;
+        }
+        self.last_eval_at = Some(now);
+
+        let sample = (latency_ms as f32).min(2_000.0);
+        self.ewma_latency_ms = self.ewma_latency_ms * 0.75 + sample * 0.25;
+
+        let next = if dropped_frames > 0 || self.ewma_latency_ms >= 120.0 {
+            // Multiplicative backoff on congestion / queue drops.
+            ((self.current_kbps as u64 * 72) / 100) as u32
+        } else if self.ewma_latency_ms >= 60.0 {
+            ((self.current_kbps as u64 * 85) / 100) as u32
+        } else if self.ewma_latency_ms <= 35.0 {
+            // Smooth additive increase when network is healthy.
+            let step = (self.current_kbps / 12).max(500);
+            self.current_kbps.saturating_add(step)
+        } else {
+            self.current_kbps
+        }
+        .clamp(VIDEO_MIN_BITRATE_KBPS, ceiling);
+
+        if next.abs_diff(self.current_kbps) >= 250
+            || (next == ceiling && self.current_kbps != ceiling)
+            || (next == VIDEO_MIN_BITRATE_KBPS && self.current_kbps != VIDEO_MIN_BITRATE_KBPS)
+        {
+            self.current_kbps = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
+}
+
+fn clamp_ceiling(raw: u32) -> u32 {
+    if raw == 0 {
+        VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
+    } else {
+        raw.clamp(VIDEO_MIN_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS)
+    }
+}
+
+/// Pure-Rust debounce tracker that schedules exactly one lossless LZ4 RGB444 refresh ~180 ms
+/// after motion pauses in H.264/HEVC mode, keeping code & UI text 100% pixel-exact while emitting
+/// zero idle traffic once refined.
+#[derive(Debug, Default, Clone)]
+pub struct LosslessRefinementTracker {
+    last_motion_at: Option<Instant>,
+    pending_polish: bool,
+}
+
+impl LosslessRefinementTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_video_frame_sent(&mut self, now: Instant) {
+        self.last_motion_at = Some(now);
+        self.pending_polish = true;
+    }
+
+    pub fn should_emit_polish(&self, now: Instant, enabled: bool) -> bool {
+        if !enabled || !self.pending_polish {
+            return false;
+        }
+        let Some(last) = self.last_motion_at else {
+            return false;
+        };
+        now.saturating_duration_since(last) >= LOSSLESS_REFINEMENT_DEBOUNCE
+    }
+
+    pub fn on_polish_sent(&mut self) {
+        self.pending_polish = false;
+    }
+
+    pub fn reset(&mut self) {
+        self.last_motion_at = None;
+        self.pending_polish = false;
+    }
+}
+
+/// Encoded H.264 or HEVC Annex-B access unit emitted by [`MfVideoEncoder`].
+#[derive(Debug, Clone)]
+pub struct EncodedVideoUnit {
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
+/// Low-latency Windows Media Foundation H.264 / HW-HEVC encoder.
+pub struct MfVideoEncoder {
+    #[cfg(target_os = "windows")]
+    inner: win_mf_enc::WinMfVideoEncoder,
+    #[cfg(not(target_os = "windows"))]
+    _dummy: (),
+}
+
+impl MfVideoEncoder {
+    pub fn new(
+        candidate: VideoEncoderCandidate,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> Result<Self, String> {
+        if candidate == VideoEncoderCandidate::Tiles {
+            return Err("Tiles does not use MfVideoEncoder".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let inner =
+                win_mf_enc::WinMfVideoEncoder::new(candidate, width, height, fps, bitrate_kbps)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (candidate, width, height, fps, bitrate_kbps);
+            Err("Media Foundation encoder is only supported on Windows".into())
+        }
+    }
+
+    pub fn encoder_name(&self) -> &str {
+        #[cfg(target_os = "windows")]
+        {
+            &self.inner.encoder_name
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ""
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        #[cfg(target_os = "windows")]
+        {
+            (self.inner.display_w, self.inner.display_h)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (0, 0)
+        }
+    }
+
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.set_bitrate_kbps(bitrate_kbps);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = bitrate_kbps;
+        }
+    }
+
+    pub fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        row_pitch: usize,
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedVideoUnit>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner
+                .encode_bgra(bgra, row_pitch, width, height, force_keyframe)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (bgra, row_pitch, width, height, force_keyframe);
+            Err("Media Foundation encoder unavailable".into())
+        }
+    }
+}
+
+/// Manages one per-client adaptive video streaming session on the capture thread, including
+/// automatic fallback `HEVC HW → H.264 HW → H.264 SW → Tiles`, dynamic ABR, and lossless polish.
+pub struct HostVideoSession {
+    host_caps: HostVideoCapabilities,
+    client_h264_capable: bool,
+    client_hevc_capable: bool,
+    config: VideoCodecConfigPayload,
+    plan: Vec<VideoEncoderCandidate>,
+    plan_idx: usize,
+    encoder: Option<MfVideoEncoder>,
+    abr: AbrController,
+    pub lossless_tracker: LosslessRefinementTracker,
+    fps: u32,
+    status_dirty: bool,
+    last_fallback_note: Option<String>,
+}
+
+impl HostVideoSession {
+    pub fn new(
+        host_caps: HostVideoCapabilities,
+        client_h264_capable: bool,
+        client_hevc_capable: bool,
+        fps: u32,
+    ) -> Self {
+        let config = VideoCodecConfigPayload::default();
+        let plan = negotiate_video_codec_plan(
+            config.mode,
+            &host_caps,
+            client_h264_capable,
+            client_hevc_capable,
+        );
+        let abr = AbrController::new(config.effective_max_bitrate_kbps());
+        Self {
+            host_caps,
+            client_h264_capable,
+            client_hevc_capable,
+            config,
+            plan,
+            plan_idx: 0,
+            encoder: None,
+            abr,
+            lossless_tracker: LosslessRefinementTracker::new(),
+            fps: fps.clamp(5, 120),
+            status_dirty: true,
+            last_fallback_note: None,
+        }
+    }
+
+    pub fn client_supports_video(&self) -> bool {
+        (self.host_caps.h264_supported() && self.client_h264_capable)
+            || (self.host_caps.hevc_supported() && self.client_hevc_capable)
+    }
+
+    pub fn current_candidate(&self) -> VideoEncoderCandidate {
+        self.plan
+            .get(self.plan_idx)
+            .copied()
+            .unwrap_or(VideoEncoderCandidate::Tiles)
+    }
+
+    pub fn is_video_active(&self) -> bool {
+        self.current_candidate() != VideoEncoderCandidate::Tiles
+    }
+
+    pub fn lossless_text_refinement_enabled(&self) -> bool {
+        self.config.lossless_text_refinement
+    }
+
+    pub fn target_bitrate_kbps(&self) -> u32 {
+        if self.is_video_active() {
+            self.abr.current_kbps()
+        } else {
+            0
+        }
+    }
+
+    /// Applies a new client `0x34 VideoCodecConfig`. Returns `true` if the active codec or
+    /// geometry needs a fresh keyframe.
+    pub fn reconfigure(&mut self, cfg: VideoCodecConfigPayload) -> bool {
+        let clean = cfg.sanitized();
+        let mode_changed = clean.mode != self.config.mode;
+        let bitrate_changed = clean.max_bitrate_kbps != self.config.max_bitrate_kbps;
+        self.config = clean;
+        self.status_dirty = true;
+        if mode_changed {
+            self.encoder = None;
+            self.lossless_tracker.reset();
+            self.last_fallback_note = None;
+            self.plan = negotiate_video_codec_plan(
+                self.config.mode,
+                &self.host_caps,
+                self.client_h264_capable,
+                self.client_hevc_capable,
+            );
+            self.plan_idx = 0;
+            return true;
+        }
+        if bitrate_changed
+            && let Some(new_kbps) = self.abr.evaluate(
+                Instant::now(),
+                15,
+                0,
+                self.config.effective_max_bitrate_kbps(),
+            )
+            && let Some(ref mut enc) = self.encoder
+        {
+            enc.set_bitrate_kbps(new_kbps);
+        }
+        false
+    }
+
+    pub fn tick_abr(&mut self, now: Instant, latency_ms: u32, dropped_frames: u32) {
+        if !self.is_video_active() {
+            return;
+        }
+        if let Some(new_kbps) = self.abr.evaluate(
+            now,
+            latency_ms,
+            dropped_frames,
+            self.config.effective_max_bitrate_kbps(),
+        ) {
+            if let Some(ref mut enc) = self.encoder {
+                enc.set_bitrate_kbps(new_kbps);
+            }
+            self.status_dirty = true;
+        }
+    }
+
+    /// Drops the current encoder (e.g. on monitor switch or desktop switch) so the next frame
+    /// initializes cleanly at the new resolution with an IDR keyframe.
+    pub fn reset_encoder(&mut self) {
+        self.encoder = None;
+        self.lossless_tracker.reset();
+    }
+
+    /// Attempts to encode one captured BGRA frame using the active video candidate. Automatically
+    /// walks the fallback chain `HEVC HW → H.264 HW → H.264 SW → Tiles` on init/encode failure!
+    /// Returns `Some((codec, EncodedVideoUnit))` when video produced a frame, or `None` when the
+    /// session degraded to `Tiles` (caller should fall back to standard tile frame encoding) or
+    /// the encoder is priming.
+    pub fn encode_frame_with_fallback(
+        &mut self,
+        bgra: &[u8],
+        row_pitch: usize,
+        width: u32,
+        height: u32,
+        force_keyframe: bool,
+    ) -> Option<(ActiveVideoCodec, EncodedVideoUnit)> {
+        loop {
+            let candidate = self.current_candidate();
+            if candidate == VideoEncoderCandidate::Tiles {
+                self.encoder = None;
+                return None;
+            }
+
+            let need_init = match self.encoder.as_ref() {
+                Some(e) => e.dimensions() != (width, height),
+                None => true,
+            };
+            let mut want_kf = force_keyframe;
+            if need_init {
+                self.encoder = None;
+                match MfVideoEncoder::new(
+                    candidate,
+                    width,
+                    height,
+                    self.fps,
+                    self.abr.current_kbps(),
+                ) {
+                    Ok(enc) => {
+                        tracing::info!(
+                            "Initialized Media Foundation {:?} encoder '{}' ({}×{} @ {} kbps)",
+                            candidate,
+                            enc.encoder_name(),
+                            width,
+                            height,
+                            self.abr.current_kbps()
+                        );
+                        self.encoder = Some(enc);
+                        self.status_dirty = true;
+                        want_kf = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Media Foundation {:?} encoder init failed ({err}); stepping down fallback chain",
+                            candidate
+                        );
+                        self.step_down_fallback(format!(
+                            "{} unavailable — fell back automatically.",
+                            candidate.active_codec().badge_label(candidate.is_hardware())
+                        ));
+                        continue;
+                    }
+                }
+            }
+
+            let encode_res = if let Some(ref mut enc) = self.encoder {
+                enc.encode_bgra(bgra, row_pitch, width, height, want_kf)
+            } else {
+                Err("Encoder missing".into())
+            };
+
+            match encode_res {
+                Ok(Some(unit)) => {
+                    self.lossless_tracker.on_video_frame_sent(Instant::now());
+                    return Some((candidate.active_codec(), unit));
+                }
+                Ok(None) => return None,
+                Err(err) => {
+                    tracing::warn!(
+                        "Media Foundation {:?} runtime encode failed ({err}); stepping down fallback chain",
+                        candidate
+                    );
+                    self.encoder = None;
+                    self.step_down_fallback(format!(
+                        "{} runtime error — fell back automatically.",
+                        candidate.active_codec().badge_label(candidate.is_hardware())
+                    ));
+                }
+            }
+        }
+    }
+
+    fn step_down_fallback(&mut self, note: String) {
+        self.encoder = None;
+        self.lossless_tracker.reset();
+        if self.plan_idx + 1 < self.plan.len() {
+            self.plan_idx += 1;
+        }
+        self.last_fallback_note = Some(note);
+        self.status_dirty = true;
+    }
+
+    /// Takes a fresh `0x45 VideoCodecStatus` payload whenever active codec, bitrate, or fallback
+    /// state changed since the previous emission.
+    pub fn take_status_if_dirty(&mut self) -> Option<VideoCodecStatusPayload> {
+        if !self.status_dirty {
+            return None;
+        }
+        self.status_dirty = false;
+        let cand = self.current_candidate();
+        let active_codec = cand.active_codec();
+        let encoder_name = self
+            .encoder
+            .as_ref()
+            .map(|e| e.encoder_name().to_string())
+            .or_else(|| match cand {
+                VideoEncoderCandidate::HevcHw => self.host_caps.hevc_hw_name.clone(),
+                VideoEncoderCandidate::H264Hw => self.host_caps.h264_hw_name.clone(),
+                VideoEncoderCandidate::H264Sw => self.host_caps.h264_sw_name.clone(),
+                VideoEncoderCandidate::Tiles => Some("LZ4/JPEG Adaptive Tiles".into()),
+            });
+        Some(
+            VideoCodecStatusPayload {
+                active_codec,
+                hardware_accelerated: cand.is_hardware(),
+                encoder_name,
+                target_bitrate_kbps: self.target_bitrate_kbps(),
+                lossless_text_refinement: self.config.lossless_text_refinement,
+                h264_supported: self.host_caps.h264_supported() && self.client_h264_capable,
+                hevc_supported: self.host_caps.hevc_supported() && self.client_hevc_capable,
+                message: self.last_fallback_note.take(),
+            }
+            .sanitized(),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_mf_enc {
+    use super::EncodedVideoUnit;
+    use versyxdesk_core::desktop::native_proto::{
+        MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_VIDEO_FRAME_BYTES,
+    };
+    use versyxdesk_core::desktop::video_codec::{
+        MfRuntimeGuard, VideoEncoderCandidate, align_even_dim, bgra_to_nv12_bt709,
+        pack_u64_u32_pair,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+        IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
+        MFSampleExtension_CleanPoint, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        MFVideoTransferMatrix_BT709, eAVEncH264VProfile_Main,
+    };
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::{GUID, Interface, PWSTR};
+
+    // Standard Windows CodecAPI GUIDs (mfapi.h / codecapi.h)
+    const CODECAPI_AV_LOW_LATENCY_MODE: GUID =
+        GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+    const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID =
+        GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+    const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
+        GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+    const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
+        GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
+    const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID =
+        GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+    const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
+        GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+
+    fn read_friendly_name(act: &IMFActivate) -> String {
+        let mut ptr = PWSTR::null();
+        let mut len = 0u32;
+        if unsafe {
+            act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut ptr, &mut len)
+        }
+        .is_ok()
+            && !ptr.is_null()
+        {
+            let slice = unsafe { std::slice::from_raw_parts(ptr.0, len as usize) };
+            let raw = String::from_utf16_lossy(slice);
+            unsafe { CoTaskMemFree(Some(ptr.0.cast())) };
+            let clean: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+        "Media Foundation Encoder".into()
+    }
+
+    pub struct WinMfVideoEncoder {
+        pub encoder_name: String,
+        pub display_w: u32,
+        pub display_h: u32,
+        enc_w: u32,
+        enc_h: u32,
+        fps: u32,
+        transform: IMFTransform,
+        codec_api: Option<ICodecAPI>,
+        event_gen: Option<IMFMediaEventGenerator>,
+        provides_samples: bool,
+        output_buf_size: u32,
+        nv12_scratch: Vec<u8>,
+        frame_index: i64,
+        // CRITICAL: MUST remain the LAST field so COM/MF interfaces (`transform`, `codec_api`,
+        // `event_gen`) call `IUnknown::Release()` BEFORE `MFShutdown()` / `CoUninitialize()` runs!
+        _mf: MfRuntimeGuard,
+    }
+
+    impl WinMfVideoEncoder {
+        pub fn new(
+            candidate: VideoEncoderCandidate,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+        ) -> Result<Self, String> {
+            let mf = MfRuntimeGuard::init()?;
+            let enc_w = align_even_dim(width, MAX_NATIVE_FB_WIDTH);
+            let enc_h = align_even_dim(height, MAX_NATIVE_FB_HEIGHT);
+            let fps = fps.clamp(5, 120);
+
+            let (out_subtype, enum_flags) = match candidate {
+                VideoEncoderCandidate::HevcHw => (
+                    MFVideoFormat_HEVC,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                ),
+                VideoEncoderCandidate::H264Hw => (
+                    MFVideoFormat_H264,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                ),
+                VideoEncoderCandidate::H264Sw => (
+                    MFVideoFormat_H264,
+                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                ),
+                VideoEncoderCandidate::Tiles => return Err("Tiles is not an MF encoder".into()),
+            };
+
+            let out_info = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: out_subtype,
+            };
+            let mut raw_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    enum_flags,
+                    None,
+                    Some(&out_info),
+                    &mut raw_ptr,
+                    &mut count,
+                )
+            }
+            .map_err(|e| format!("MFTEnumEx({candidate:?}) failed: {e}"))?;
+
+            if raw_ptr.is_null() || count == 0 {
+                if !raw_ptr.is_null() {
+                    unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
+                }
+                return Err(format!("No Media Foundation MFT available for {candidate:?}"));
+            }
+
+            let mut activates = Vec::with_capacity(count as usize);
+            let slice = unsafe { std::slice::from_raw_parts_mut(raw_ptr, count as usize) };
+            for slot in slice.iter_mut() {
+                if let Some(a) = slot.take() {
+                    activates.push(a);
+                }
+            }
+            unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
+
+            let mut last_err = format!("Failed activating {candidate:?} encoder MFT");
+            for act in activates {
+                let name = read_friendly_name(&act);
+                match Self::activate_and_configure(
+                    act,
+                    candidate,
+                    out_subtype,
+                    enc_w,
+                    enc_h,
+                    fps,
+                    bitrate_kbps,
+                ) {
+                    Ok((transform, codec_api, event_gen, provides_samples, output_buf_size)) => {
+                        return Ok(Self {
+                            _mf: mf,
+                            encoder_name: name,
+                            display_w: width,
+                            display_h: height,
+                            enc_w,
+                            enc_h,
+                            fps,
+                            transform,
+                            codec_api,
+                            event_gen,
+                            provides_samples,
+                            output_buf_size,
+                            nv12_scratch: Vec::new(),
+                            frame_index: 0,
+                        });
+                    }
+                    Err(err) => {
+                        last_err = format!("{name}: {err}");
+                    }
+                }
+            }
+            Err(last_err)
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn activate_and_configure(
+            act: IMFActivate,
+            candidate: VideoEncoderCandidate,
+            out_subtype: GUID,
+            enc_w: u32,
+            enc_h: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+        ) -> Result<
+            (
+                IMFTransform,
+                Option<ICodecAPI>,
+                Option<IMFMediaEventGenerator>,
+                bool,
+                u32,
+            ),
+            String,
+        > {
+            let transform: IMFTransform = unsafe { act.ActivateObject() }
+                .map_err(|e| format!("ActivateObject failed: {e}"))?;
+
+            let mut is_async = false;
+            if let Ok(attrs) = unsafe { transform.GetAttributes() }
+                && unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0
+            {
+                is_async = true;
+                unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }
+                    .map_err(|e| format!("Failed unlocking async encoder MFT: {e}"))?;
+            }
+            let event_gen = if is_async {
+                Some(
+                    transform
+                        .cast::<IMFMediaEventGenerator>()
+                        .map_err(|e| format!("Async encoder missing IMFMediaEventGenerator: {e}"))?,
+                )
+            } else {
+                None
+            };
+
+            let codec_api = transform.cast::<ICodecAPI>().ok();
+            let bitrate_bps = bitrate_kbps.saturating_mul(1_000).max(500_000);
+
+            if let Some(ref api) = codec_api {
+                // Best-effort low-latency real-time tuning (zero B-frames, unconstrained VBR).
+                let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true)) };
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                        &VARIANT::from(2u32), // eAVEncCommonRateControlMode_UnconstrainedVBR
+                    )
+                };
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                        &VARIANT::from(bitrate_bps),
+                    )
+                };
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+                        &VARIANT::from(0u32),
+                    )
+                };
+                let _ = unsafe {
+                    api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps.saturating_mul(2)))
+                };
+            }
+
+            let out_type: IMFMediaType = unsafe { MFCreateMediaType() }
+                .map_err(|e| format!("MFCreateMediaType(out) failed: {e}"))?;
+            unsafe {
+                out_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| format!("out SetGUID(major) failed: {e}"))?;
+                out_type
+                    .SetGUID(&MF_MT_SUBTYPE, &out_subtype)
+                    .map_err(|e| format!("out SetGUID(subtype) failed: {e}"))?;
+                out_type
+                    .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
+                    .map_err(|e| format!("out SetUINT32(bitrate) failed: {e}"))?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_u32_pair(enc_w, enc_h))
+                    .map_err(|e| format!("out SetUINT64(size) failed: {e}"))?;
+                out_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64_u32_pair(fps, 1))
+                    .map_err(|e| format!("out SetUINT64(fps) failed: {e}"))?;
+                out_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .map_err(|e| format!("out SetUINT32(interlace) failed: {e}"))?;
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                if matches!(
+                    candidate,
+                    VideoEncoderCandidate::H264Hw | VideoEncoderCandidate::H264Sw
+                ) {
+                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+                }
+                transform
+                    .SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("Encoder SetOutputType failed: {e}"))?;
+            }
+
+            let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
+                .map_err(|e| format!("MFCreateMediaType(in) failed: {e}"))?;
+            unsafe {
+                in_type
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                    .map_err(|e| format!("in SetGUID(major) failed: {e}"))?;
+                in_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                    .map_err(|e| format!("in SetGUID(NV12) failed: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_u32_pair(enc_w, enc_h))
+                    .map_err(|e| format!("in SetUINT64(size) failed: {e}"))?;
+                in_type
+                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64_u32_pair(fps, 1))
+                    .map_err(|e| format!("in SetUINT64(fps) failed: {e}"))?;
+                in_type
+                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                    .map_err(|e| format!("in SetUINT32(interlace) failed: {e}"))?;
+                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                transform
+                    .SetInputType(0, &in_type, 0)
+                    .map_err(|e| format!("Encoder SetInputType(NV12) failed: {e}"))?;
+            }
+
+            // Re-assert target bitrate & zero B-frames AFTER SetOutputType/SetInputType so MFTs
+            // that reset CodecAPI defaults upon type negotiation honor our low-latency config.
+            if let Some(ref api) = codec_api {
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                        &VARIANT::from(bitrate_bps),
+                    )
+                };
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+                        &VARIANT::from(0u32),
+                    )
+                };
+            }
+
+            let out_stream_info = unsafe { transform.GetOutputStreamInfo(0) }
+                .map_err(|e| format!("Encoder GetOutputStreamInfo failed: {e}"))?;
+            let provides_samples =
+                (out_stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+            let output_buf_size = out_stream_info
+                .cbSize
+                .max((enc_w * enc_h).min(MAX_VIDEO_FRAME_BYTES as u32))
+                .max(256 * 1024);
+
+            unsafe {
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+
+            Ok((
+                transform,
+                codec_api,
+                event_gen,
+                provides_samples,
+                output_buf_size,
+            ))
+        }
+
+        pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+            if let Some(ref api) = self.codec_api {
+                let bps = bitrate_kbps.saturating_mul(1_000).max(500_000);
+                let _ = unsafe {
+                    api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(bps))
+                };
+            }
+        }
+
+        pub fn encode_bgra(
+            &mut self,
+            bgra: &[u8],
+            row_pitch: usize,
+            width: u32,
+            height: u32,
+            force_keyframe: bool,
+        ) -> Result<Option<EncodedVideoUnit>, String> {
+            let (ew, eh) = bgra_to_nv12_bt709(bgra, row_pitch, width, height, &mut self.nv12_scratch)?;
+            if ew != self.enc_w || eh != self.enc_h {
+                return Err(format!(
+                    "Encoder dimension mismatch ({ew}×{eh} != {}×{})",
+                    self.enc_w, self.enc_h
+                ));
+            }
+
+            if force_keyframe && let Some(ref api) = self.codec_api {
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+                        &VARIANT::from(1u32),
+                    )
+                };
+            }
+
+            let mut pre_have_output = false;
+            if let Some(ref eg) = self.event_gen {
+                let mut got_need_input = false;
+                for _ in 0..32 {
+                    match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                        Ok(ev) => {
+                            let ty = unsafe { ev.GetType() }.unwrap_or(0);
+                            if ty == METransformNeedInput.0 as u32 {
+                                got_need_input = true;
+                                break;
+                            } else if ty == METransformHaveOutput.0 as u32 {
+                                pre_have_output = true;
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                        Err(e) => return Err(format!("Async encoder GetEvent failed: {e}")),
+                    }
+                }
+                if !got_need_input && !pre_have_output {
+                    // Bounded non-blocking poll (max 50ms) so a stalled async HW encoder can never
+                    // hang the capture thread and cleanly triggers fallback down the codec chain.
+                    for _ in 0..50 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                            Ok(ev) => {
+                                let ty = unsafe { ev.GetType() }.unwrap_or(0);
+                                if ty == METransformNeedInput.0 as u32 {
+                                    got_need_input = true;
+                                    break;
+                                } else if ty == METransformHaveOutput.0 as u32 {
+                                    pre_have_output = true;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => continue,
+                            Err(e) => return Err(format!("Async encoder GetEvent failed: {e}")),
+                        }
+                    }
+                    if !got_need_input && !pre_have_output {
+                        return Err("Async encoder MFT timed out waiting for NeedInput".into());
+                    }
+                }
+            }
+
+            let frame_dur_100ns = (10_000_000i64 / i64::from(self.fps.max(1))).max(1);
+            let sample: IMFSample = unsafe { MFCreateSample() }
+                .map_err(|e| format!("MFCreateSample(enc in) failed: {e}"))?;
+            let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.nv12_scratch.len() as u32) }
+                .map_err(|e| format!("MFCreateMemoryBuffer(enc in) failed: {e}"))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            unsafe {
+                buf.Lock(&mut ptr, None, None)
+                    .map_err(|e| format!("Enc input Lock failed: {e}"))?;
+                std::ptr::copy_nonoverlapping(
+                    self.nv12_scratch.as_ptr(),
+                    ptr,
+                    self.nv12_scratch.len(),
+                );
+                let _ = buf.Unlock();
+                buf.SetCurrentLength(self.nv12_scratch.len() as u32)
+                    .map_err(|e| format!("Enc input SetCurrentLength failed: {e}"))?;
+                sample
+                    .AddBuffer(&buf)
+                    .map_err(|e| format!("Enc input AddBuffer failed: {e}"))?;
+                let _ = sample.SetSampleTime(self.frame_index * frame_dur_100ns);
+                let _ = sample.SetSampleDuration(frame_dur_100ns);
+            }
+            self.frame_index = self.frame_index.saturating_add(1);
+
+            unsafe {
+                self.transform
+                    .ProcessInput(0, &sample, 0)
+                    .map_err(|e| format!("Encoder ProcessInput failed: {e}"))?;
+            }
+
+            if self.event_gen.is_some() {
+                let mut latest: Option<EncodedVideoUnit> = None;
+                if pre_have_output
+                    && let Some(u) = self.pull_one_output()?
+                {
+                    latest = Some(u);
+                }
+                for _ in 0..16 {
+                    let ev = {
+                        let Some(ref eg) = self.event_gen else {
+                            break;
+                        };
+                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                            Ok(ev) => ev,
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                            Err(e) => return Err(format!("Async encoder output GetEvent failed: {e}")),
+                        }
+                    };
+                    let ty = unsafe { ev.GetType() }.unwrap_or(0);
+                    if ty == METransformHaveOutput.0 as u32
+                        && let Some(u) = self.pull_one_output()?
+                    {
+                        latest = Some(u);
+                    }
+                }
+                return Ok(latest);
+            }
+
+            // Sync MFT drain (usually produces 1 packet per input in low-latency zero-B mode)
+            let mut latest: Option<EncodedVideoUnit> = None;
+            for _ in 0..4 {
+                match self.pull_one_output()? {
+                    Some(u) => latest = Some(u),
+                    None => break,
+                }
+            }
+            Ok(latest)
+        }
+
+        fn pull_one_output(&mut self) -> Result<Option<EncodedVideoUnit>, String> {
+            let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
+                None
+            } else {
+                let s: IMFSample = unsafe { MFCreateSample() }
+                    .map_err(|e| format!("MFCreateSample(enc out) failed: {e}"))?;
+                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
+                    .map_err(|e| format!("MFCreateMemoryBuffer(enc out) failed: {e}"))?;
+                unsafe {
+                    s.AddBuffer(&b)
+                        .map_err(|e| format!("Enc output AddBuffer failed: {e}"))?;
+                }
+                Some(s)
+            };
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let res = unsafe { self.transform.ProcessOutput(0, &mut out_buf, &mut status) };
+
+            let out_sample = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pSample) };
+            let _out_events = unsafe { std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents) };
+
+            match res {
+                Ok(()) => {
+                    let Some(sample) = out_sample else {
+                        return Ok(None);
+                    };
+                    let is_keyframe =
+                        unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+                    let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }
+                        .map_err(|e| format!("Enc ConvertToContiguousBuffer failed: {e}"))?;
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    let mut cur_len: u32 = 0;
+                    unsafe {
+                        buf.Lock(&mut ptr, None, Some(&mut cur_len))
+                            .map_err(|e| format!("Enc output Lock failed: {e}"))?;
+                    }
+                    let data = if !ptr.is_null() && cur_len > 0 {
+                        let len = (cur_len as usize).min(MAX_VIDEO_FRAME_BYTES);
+                        let v = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                        unsafe {
+                            let _ = buf.Unlock();
+                        }
+                        if cur_len as usize > MAX_VIDEO_FRAME_BYTES {
+                            return Err(format!(
+                                "Encoded video frame ({cur_len} B) exceeded {MAX_VIDEO_FRAME_BYTES} B cap"
+                            ));
+                        }
+                        v
+                    } else {
+                        unsafe {
+                            let _ = buf.Unlock();
+                        }
+                        return Ok(None);
+                    };
+                    Ok(Some(EncodedVideoUnit { data, is_keyframe }))
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(0) } {
+                        self.provides_samples =
+                            (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+                        if info.cbSize > 0 {
+                            self.output_buf_size = self.output_buf_size.max(info.cbSize);
+                        }
+                    }
+                    self.pull_one_output()
+                }
+                Err(e) => Err(format!("Encoder ProcessOutput failed: {e}")),
+            }
+        }
+    }
+
+    impl Drop for WinMfVideoEncoder {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use versyxdesk_core::desktop::video_codec::{
+        MfVideoDecoder, probe_client_video_capabilities, probe_host_video_capabilities,
+    };
+
+    #[test]
+    fn abr_controller_scales_down_on_congestion_and_ramps_up_smoothly() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(15_000);
+        let initial = abr.current_kbps();
+        assert!((VIDEO_MIN_BITRATE_KBPS..=15_000).contains(&initial));
+
+        // Healthy LAN latency ramps bitrate smoothly toward ceiling
+        let mut t = t0 + Duration::from_millis(600);
+        let up = abr.evaluate(t, 12, 0, 15_000).expect("should ramp up");
+        assert!(up > initial);
+
+        // Queue drop triggers immediate multiplicative backoff without waiting 500ms
+        t += Duration::from_millis(100);
+        let down = abr.evaluate(t, 40, 1, 15_000).expect("should back off");
+        assert!(down < up);
+        assert!(down >= VIDEO_MIN_BITRATE_KBPS);
+
+        // User lowering ceiling to 3 Mbps clamps immediately
+        t += Duration::from_millis(50);
+        let clamped = abr.evaluate(t, 10, 0, 3_000).expect("should clamp");
+        assert_eq!(clamped, 3_000);
+
+        // Extreme congestion never drops below VIDEO_MIN_BITRATE_KBPS (1.5 Mbps)
+        for _ in 0..10 {
+            t += Duration::from_millis(600);
+            let _ = abr.evaluate(t, 500, 3, 3_000);
+        }
+        assert_eq!(abr.current_kbps(), VIDEO_MIN_BITRATE_KBPS);
+    }
+
+    #[test]
+    fn lossless_refinement_tracker_debounces_180ms_and_fires_once_per_motion_burst() {
+        let mut tracker = LosslessRefinementTracker::new();
+        let t0 = Instant::now();
+        assert!(!tracker.should_emit_polish(t0, true));
+
+        tracker.on_video_frame_sent(t0);
+        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(100), true));
+        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(200), false));
+        assert!(tracker.should_emit_polish(t0 + Duration::from_millis(185), true));
+
+        tracker.on_polish_sent();
+        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(500), true));
+    }
+
+    #[test]
+    fn host_video_session_reconfigure_and_status_transitions() {
+        use versyxdesk_core::desktop::native_proto::VideoCodecMode;
+
+        let caps = HostVideoCapabilities {
+            h264_hw: true,
+            h264_sw: true,
+            hevc_hw: true,
+            h264_hw_name: Some("Mock H.264 HW".into()),
+            h264_sw_name: Some("Mock H.264 SW".into()),
+            hevc_hw_name: Some("Mock HEVC HW".into()),
+        };
+        let mut sess = HostVideoSession::new(caps, true, true, 60);
+        assert!(sess.client_supports_video());
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::HevcHw);
+        let st0 = sess.take_status_if_dirty().expect("initial dirty status");
+        assert_eq!(st0.active_codec, ActiveVideoCodec::Hevc);
+        assert!(st0.hardware_accelerated);
+        assert!(st0.hevc_supported);
+        assert!(sess.take_status_if_dirty().is_none());
+
+        // Switching to Tiles immediately drops active codec to Tiles and sets bitrate 0
+        assert!(sess.reconfigure(VideoCodecConfigPayload {
+            mode: VideoCodecMode::Tiles,
+            max_bitrate_kbps: 0,
+            lossless_text_refinement: true,
+        }));
+        assert!(!sess.is_video_active());
+        let st_tiles = sess.take_status_if_dirty().expect("tiles status");
+        assert_eq!(st_tiles.active_codec, ActiveVideoCodec::Tiles);
+        assert!(!st_tiles.hardware_accelerated);
+        assert_eq!(st_tiles.target_bitrate_kbps, 0);
+
+        // Switching to explicit H.264 selects H264Hw (skipping HevcHw) and clamps bitrate ceiling
+        assert!(sess.reconfigure(VideoCodecConfigPayload {
+            mode: VideoCodecMode::H264,
+            max_bitrate_kbps: 3_000,
+            lossless_text_refinement: false,
+        }));
+        assert_eq!(sess.current_candidate(), VideoEncoderCandidate::H264Hw);
+        assert!(!sess.lossless_text_refinement_enabled());
+        let st_h264 = sess.take_status_if_dirty().expect("h264 status");
+        assert_eq!(st_h264.active_codec, ActiveVideoCodec::H264);
+        assert!(!st_h264.lossless_text_refinement);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_mf_h264_encode_decode_loopback_verifies_pixel_fidelity() {
+        let host_caps = probe_host_video_capabilities();
+        let client_caps = probe_client_video_capabilities();
+        if !host_caps.h264_supported() || !client_caps.h264_decoder {
+            // Minimal headless Windows Server Core images without MF H.264 MFTs skip cleanly.
+            return;
+        }
+
+        let w = 320u32;
+        let h = 180u32;
+        let stride = (w as usize) * 4;
+        // Solid teal desktop BGRA (#20B0D0 -> B=0xD0, G=0xB0, R=0x20)
+        let mut bgra = vec![0u8; stride * (h as usize)];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[0] = 0xD0;
+            px[1] = 0xB0;
+            px[2] = 0x20;
+            px[3] = 0xFF;
+        }
+
+        // Prefer built-in SW H.264 if available for deterministic headless CI execution, else HW.
+        let candidate = if host_caps.h264_sw {
+            VideoEncoderCandidate::H264Sw
+        } else {
+            VideoEncoderCandidate::H264Hw
+        };
+        let mut enc = match MfVideoEncoder::new(candidate, w, h, 30, 4_000) {
+            Ok(e) => e,
+            Err(_) if candidate == VideoEncoderCandidate::H264Sw && host_caps.h264_hw => {
+                MfVideoEncoder::new(VideoEncoderCandidate::H264Hw, w, h, 30, 4_000)
+                    .expect("H264 HW fallback encoder")
+            }
+            Err(err) => panic!("Failed initializing Media Foundation H.264 encoder: {err}"),
+        };
+        let mut dec = MfVideoDecoder::new(ActiveVideoCodec::H264, w, h)
+            .expect("Media Foundation H.264 decoder");
+
+        let mut decoded_rgba = Vec::new();
+        let mut got_decoded = false;
+        for i in 0..12 {
+            if let Some(unit) = enc
+                .encode_bgra(&bgra, stride, w, h, i == 0)
+                .expect("encode H.264 frame")
+            {
+                assert!(!unit.data.is_empty());
+                if let Some(meta) = dec
+                    .decode_access_unit(&unit.data, w, h, &mut decoded_rgba)
+                    .expect("decode H.264 frame")
+                {
+                    assert_eq!((meta.width, meta.height), (w, h));
+                    got_decoded = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_decoded, "H.264 loopback should decode at least one frame within 12 inputs");
+        assert_eq!(decoded_rgba.len(), (w * h * 4) as usize);
+
+        // Verify center pixel matches target teal (#20, #B0, #D0) within lossy H.264 quantization tolerance
+        let center = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
+        let (r, g, b, a) = (
+            decoded_rgba[center],
+            decoded_rgba[center + 1],
+            decoded_rgba[center + 2],
+            decoded_rgba[center + 3],
+        );
+        assert!(
+            r.abs_diff(0x20) <= 18
+                && g.abs_diff(0xB0) <= 18
+                && b.abs_diff(0xD0) <= 18
+                && a == 0xFF,
+            "decoded center pixel ({r},{g},{b},{a}) drifted too far from expected (32,176,208,255)"
+        );
+    }
+}

@@ -37,6 +37,27 @@ const REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE: &str =
     "Disabled on host. Enable \"Privacy Curtain\" in the remote Host Card Settings (⚙) menu to blank physical host displays during remote sessions.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodecUiState {
+    Disconnected,
+    LegacyHost,
+    Ready,
+}
+
+pub fn video_codec_ui_state(info: Option<&SessionInfo>) -> Option<VideoCodecUiState> {
+    let info = info?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+    if !info.connected {
+        return Some(VideoCodecUiState::Disconnected);
+    }
+    if !info.video_codec_supported {
+        return Some(VideoCodecUiState::LegacyHost);
+    }
+    Some(VideoCodecUiState::Ready)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivacyCurtainUiState {
     Disconnected,
     LegacyHost,
@@ -2147,6 +2168,275 @@ pub fn render_controls_tab(
                             }),
                     ))
                 })
+                // ---------------- 3a3. ADAPTIVE VIDEO CODEC (NATIVE ONLY) ----------------
+                .when_some(video_codec_ui_state(active_info), |col, codec_state| {
+                    use versyxdesk_core::types::{ActiveVideoCodec, VideoCodecMode};
+
+                    let vstat = active_info.and_then(|i| i.video_codec.as_ref());
+                    let active_codec = vstat
+                        .map(|v| v.active_codec)
+                        .unwrap_or(ActiveVideoCodec::Tiles);
+                    let hw_accel = vstat.is_some_and(|v| v.hardware_accelerated);
+                    let hevc_avail = vstat.is_some_and(|v| v.hevc_supported);
+                    let target_kbps = vstat.map(|v| v.target_bitrate_kbps).unwrap_or(0);
+                    let encoder_name = vstat.and_then(|v| v.encoder_name.clone());
+                    let vcfg = wb.active_video_codec_config();
+                    let cur_mode = vcfg.mode;
+                    let cur_ceil = vcfg.max_bitrate_kbps;
+                    let polish_checked = vstat
+                        .map(|v| v.lossless_text_refinement)
+                        .unwrap_or(vcfg.lossless_text_refinement);
+
+                    let (badge_label, badge_bg, badge_fg) = match codec_state {
+                        VideoCodecUiState::Ready => {
+                            let lbl = active_codec.badge_label(hw_accel);
+                            if hw_accel {
+                                (lbl, theme::signal_live_bg(), theme::signal_live_text())
+                            } else {
+                                (lbl, theme::bg_pill(), theme::text_primary())
+                            }
+                        }
+                        VideoCodecUiState::LegacyHost => {
+                            ("LZ4 Tiles", theme::bg_pill(), theme::text_muted())
+                        }
+                        VideoCodecUiState::Disconnected => {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        }
+                    };
+
+                    col.child(section_card(
+                        "Video Codec",
+                        Some(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(badge_fg)
+                                .child(badge_label)
+                                .into_any_element(),
+                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(codec_state == VideoCodecUiState::Disconnected, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Connect to configure adaptive H.264 / HEVC hardware streaming & lossless text polish."),
+                                )
+                            })
+                            .when(codec_state == VideoCodecUiState::LegacyHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Streaming lossless LZ4/JPEG tiles. Upgrade VersyxDesk Host to v0.1.17+ for Media Foundation H.264 / HW HEVC."),
+                                )
+                            })
+                            .when(codec_state == VideoCodecUiState::Ready, |inner| {
+                                let mode_options: [(&str, VideoCodecMode, bool); 4] = [
+                                    ("Auto", VideoCodecMode::Auto, true),
+                                    ("Tiles", VideoCodecMode::Tiles, true),
+                                    ("H.264", VideoCodecMode::H264, true),
+                                    ("HEVC HW", VideoCodecMode::Hevc, hevc_avail),
+                                ];
+                                let bitrate_options: [(&str, u32); 4] = [
+                                    ("Auto", 0),
+                                    ("3M", 3_000),
+                                    ("10M", 10_000),
+                                    ("25M", 25_000),
+                                ];
+                                inner
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .children(mode_options.into_iter().enumerate().map(
+                                                |(idx, (lbl, mode_val, enabled))| {
+                                                    let selected = cur_mode == mode_val;
+                                                    div()
+                                                        .id(("ctrl-vcodec-mode", idx))
+                                                        .flex_1()
+                                                        .h(px(26.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(if selected {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_pill()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            theme::border_strong()
+                                                        } else {
+                                                            theme::border_subtle()
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .font_weight(if selected {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if !enabled {
+                                                            theme::text_dim()
+                                                        } else if selected {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        })
+                                                        .when(enabled, |btn| {
+                                                            btn.cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(theme::text_white())
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.set_video_codec_mode(
+                                                                            mode_val, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .when(!enabled, |btn| {
+                                                            btn.tooltip(|window, cx| {
+                                                                Tooltip::new("Requires hardware HEVC encoder on host and HEVC decoder on client")
+                                                                    .build(window, cx)
+                                                            })
+                                                        })
+                                                        .child(lbl)
+                                                },
+                                            )),
+                                    )
+                                    .when(cur_mode != VideoCodecMode::Tiles, |inner2| {
+                                        inner2
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(theme::text_muted())
+                                                            .child("Max Bitrate"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .children(bitrate_options.into_iter().map(
+                                                                |(lbl, kbps)| {
+                                                                    let selected = cur_ceil == kbps;
+                                                                    div()
+                                                                        .id(("ctrl-vcodec-br", kbps as usize))
+                                                                        .flex_1()
+                                                                        .h(px(22.))
+                                                                        .rounded(px(theme::RADIUS_XS))
+                                                                        .bg(if selected {
+                                                                            theme::bg_selected()
+                                                                        } else {
+                                                                            theme::bg_pill()
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if selected {
+                                                                            theme::border_strong()
+                                                                        } else {
+                                                                            theme::border_subtle()
+                                                                        })
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .font_family(theme::MONO_FONT)
+                                                                        .text_size(px(theme::TEXT_2XS))
+                                                                        .text_color(if selected {
+                                                                            theme::text_white()
+                                                                        } else {
+                                                                            theme::text_muted()
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(theme::bg_pill_hover())
+                                                                                .text_color(theme::text_white())
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.set_video_max_bitrate_kbps(
+                                                                                    kbps, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(lbl)
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        Checkbox::new("ctrl-vcodec-lossless-polish")
+                                                            .label("Lossless LZ4 text polish after motion")
+                                                            .checked(polish_checked)
+                                                            .on_click(cx.listener(
+                                                                |this, checked: &bool, _, cx| {
+                                                                    this.set_video_lossless_polish(
+                                                                        *checked, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child(match (active_codec, encoder_name, target_kbps) {
+                                                (ActiveVideoCodec::Tiles, _, _) => {
+                                                    "Adaptive lossless LZ4 / JPEG dirty tiles active.".to_string()
+                                                }
+                                                (_, Some(name), kbps) if kbps > 0 => {
+                                                    format!(
+                                                        "{name} · {:.1} Mbps target",
+                                                        kbps as f32 / 1000.0
+                                                    )
+                                                }
+                                                (_, Some(name), _) => name,
+                                                (_, None, kbps) if kbps > 0 => {
+                                                    format!(
+                                                        "Adaptive video · {:.1} Mbps target",
+                                                        kbps as f32 / 1000.0
+                                                    )
+                                                }
+                                                _ => "Windows Media Foundation adaptive video active."
+                                                    .to_string(),
+                                            }),
+                                    )
+                            }),
+                    ))
+                })
                 // ---------------- 3b. REMOTE POWER (NATIVE ONLY) ----------------
                 .when_some(remote_power_ui_state(active_info), |col, power_state| {
                     let host_name = active_info
@@ -4108,6 +4398,8 @@ mod tests {
             privacy_curtain_active: false,
             privacy_curtain_local_input_locked: false,
             approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4471,6 +4763,8 @@ mod tests {
             privacy_curtain_active: false,
             privacy_curtain_local_input_locked: false,
             approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4777,6 +5071,8 @@ mod tests {
             privacy_curtain_active: false,
             privacy_curtain_local_input_locked: false,
             approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4905,6 +5201,8 @@ mod tests {
             privacy_curtain_active: false,
             privacy_curtain_local_input_locked: false,
             approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4932,6 +5230,89 @@ mod tests {
         for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
             info.protocol = proto;
             assert_eq!(privacy_curtain_ui_state(Some(&info)), None);
+        }
+    }
+
+    #[test]
+    fn video_codec_ui_state_maps_native_states_and_hides_non_native_protocols() {
+        use super::{VideoCodecUiState, video_codec_ui_state};
+
+        let mut info = SessionInfo {
+            id: "sess-vc".into(),
+            host_id: "host-vc".into(),
+            host_name: "GPU-Rig".into(),
+            host_version: Some("0.1.17".into()),
+            protocol: HostProtocol::Native,
+            width: 2560,
+            height: 1440,
+            connected: false,
+            browser_attached: false,
+            headless_ready: false,
+            control_mode: versyxdesk_core::types::ControlMode::Human,
+            mcp_approval_mode: versyxdesk_core::types::McpApprovalMode::Auto,
+            monitor_preset: versyxdesk_core::types::MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            remote_update_supported: true,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            cursor_shape_supported: true,
+            multi_monitor_supported: true,
+            subscribed_monitors: vec![0],
+            file_transfer_v2_supported: true,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: true,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: true,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: true,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
+            remote_update: None,
+            reconnect: None,
+        };
+
+        assert_eq!(video_codec_ui_state(None), None);
+        assert_eq!(
+            video_codec_ui_state(Some(&info)),
+            Some(VideoCodecUiState::Disconnected)
+        );
+        info.connected = true;
+        assert_eq!(
+            video_codec_ui_state(Some(&info)),
+            Some(VideoCodecUiState::LegacyHost)
+        );
+        info.video_codec_supported = true;
+        assert_eq!(
+            video_codec_ui_state(Some(&info)),
+            Some(VideoCodecUiState::Ready)
+        );
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
+            info.protocol = proto;
+            assert_eq!(video_codec_ui_state(Some(&info)), None);
         }
     }
 }

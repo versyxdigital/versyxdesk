@@ -49,7 +49,8 @@ use crate::types::{
     McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton, NewlineMode,
     ReconnectStatus, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
     SessionStreamEvent, SessionTelemetry, TimelineActionHighlight, TimelineFrame,
-    TransferredFileInfo, TypeMethod, VisualWaitMode, VisualWaitOptions, VisualWaitResult,
+    TransferredFileInfo, TypeMethod, VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions,
+    VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -555,6 +556,8 @@ struct SessionMutableState {
     pub privacy_curtain_active: bool,
     pub privacy_curtain_local_input_locked: bool,
     pub approval_pending: Option<ApprovalPendingStatus>,
+    pub video_codec_supported: bool,
+    pub video_codec: Option<VideoCodecStatusPayload>,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -659,6 +662,8 @@ impl DesktopSession {
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
                 approval_pending: None,
+                video_codec_supported: false,
+                video_codec: None,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -888,6 +893,8 @@ impl DesktopSession {
             privacy_curtain_active: st.privacy_curtain_active,
             privacy_curtain_local_input_locked: st.privacy_curtain_local_input_locked,
             approval_pending: st.approval_pending.clone(),
+            video_codec_supported: st.video_codec_supported,
+            video_codec: st.video_codec.clone(),
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
@@ -1092,6 +1099,8 @@ impl DesktopSession {
             st.privacy_curtain_active = false;
             st.privacy_curtain_local_input_locked = false;
             st.approval_pending = None;
+            st.video_codec_supported = false;
+            st.video_codec = None;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1164,6 +1173,8 @@ impl DesktopSession {
                 st.privacy_curtain_active = false;
                 st.privacy_curtain_local_input_locked = false;
                 st.approval_pending = None;
+                st.video_codec_supported = false;
+                st.video_codec = None;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1858,6 +1869,9 @@ impl DesktopSession {
                         privacy_curtain_allowed,
                         privacy_curtain_active,
                         privacy_curtain_local_input_locked,
+                        video_h264_supported,
+                        video_hevc_supported,
+                        video_encoder_name,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1917,6 +1931,22 @@ impl DesktopSession {
                                 st.privacy_curtain_local_input_locked =
                                     st.privacy_curtain_active && privacy_curtain_local_input_locked;
                                 st.approval_pending = None;
+                                st.video_codec_supported =
+                                    video_h264_supported || video_hevc_supported;
+                                st.video_codec = if st.video_codec_supported {
+                                    Some(VideoCodecStatusPayload {
+                                        active_codec: crate::desktop::native_proto::ActiveVideoCodec::Tiles,
+                                        hardware_accelerated: false,
+                                        encoder_name: video_encoder_name,
+                                        target_bitrate_kbps: 0,
+                                        lossless_text_refinement: true,
+                                        h264_supported: video_h264_supported,
+                                        hevc_supported: video_hevc_supported,
+                                        message: None,
+                                    })
+                                } else {
+                                    None
+                                };
                                 if !multi_monitor_supported {
                                     st.subscribed_monitors.clear();
                                 }
@@ -2222,6 +2252,26 @@ impl DesktopSession {
                             sess.broadcast_event(SessionStreamEvent::PrivacyCurtainStatus {
                                 status,
                             });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::VideoCodecStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.video_codec_supported
+                            {
+                                None
+                            } else {
+                                st.video_codec = Some(status.clone());
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::VideoCodecStatus { status });
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                                 session: Box::new(info),
                             });
@@ -5232,6 +5282,46 @@ impl DesktopSession {
         handle.set_privacy_curtain(enabled, lock_local_input)
     }
 
+    /// Updates adaptive video codec mode, bitrate ceiling, and lossless text polish (`0x34`).
+    pub fn set_video_codec_config(
+        &self,
+        config: crate::desktop::native_proto::VideoCodecConfigPayload,
+    ) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(
+                "Adaptive video codec selection is only supported for Versyx Native sessions."
+                    .into(),
+            );
+        }
+        // Lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err("Session is not currently connected to a remote host.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected to a remote host.".into());
+            }
+            if !st.video_codec_supported {
+                return Err(
+                    "Remote host does not support adaptive H.264/HEVC video streaming (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                );
+            }
+        }
+        handle.set_video_codec_config(config)
+    }
+
     /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let signalled = {
@@ -6486,6 +6576,8 @@ impl DesktopSession {
             st.privacy_curtain_active = false;
             st.privacy_curtain_local_input_locked = false;
             st.approval_pending = None;
+            st.video_codec_supported = false;
+            st.video_codec = None;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;

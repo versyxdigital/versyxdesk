@@ -1,9 +1,10 @@
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
 pub use crate::desktop::native_proto::{
-    AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
+    ActiveVideoCodec, AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
     DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
-    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
-    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativeVideoFrame,
+    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, VideoCodecConfigPayload,
+    VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
@@ -1434,6 +1435,10 @@ pub struct SessionInfo {
     pub privacy_curtain_local_input_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_pending: Option<ApprovalPendingStatus>,
+    #[serde(default)]
+    pub video_codec_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<VideoCodecStatusPayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1510,6 +1515,10 @@ pub enum SessionStreamEvent {
     #[serde(rename = "privacy_curtain_status")]
     PrivacyCurtainStatus {
         status: PrivacyCurtainStatusPayload,
+    },
+    #[serde(rename = "video_codec_status")]
+    VideoCodecStatus {
+        status: VideoCodecStatusPayload,
     },
 }
 

@@ -17,4 +17,5 @@ pub mod protocol;
 pub mod sandbox;
 pub mod session_manager;
 pub mod ui_tree;
+pub mod video_codec;
 pub mod visual_diff;

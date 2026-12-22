@@ -2012,6 +2012,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                         privacy_curtain_allowed: false,
                         privacy_curtain_active: false,
                         privacy_curtain_local_input_locked: false,
+                        video_h264_supported: false,
+                        video_hevc_supported: false,
+                        video_encoder_name: None,
                     }),
                 )
                 .await
@@ -2063,6 +2066,9 @@ async fn direct_native_tls_end_to_end_live_session() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -2271,7 +2277,8 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::DisplayModeUpdate { .. }
             | DirectNativeEvent::MonitorFrame { .. }
             | DirectNativeEvent::ApprovalPending { .. }
-            | DirectNativeEvent::PrivacyCurtainStatus(_) => {}
+            | DirectNativeEvent::PrivacyCurtainStatus(_)
+            | DirectNativeEvent::VideoCodecStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
         }
@@ -2443,6 +2450,9 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -4500,6 +4510,9 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         privacy_curtain_allowed: false,
         privacy_curtain_active: false,
         privacy_curtain_local_input_locked: false,
+        video_h264_supported: false,
+        video_hevc_supported: false,
+        video_encoder_name: None,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4580,6 +4593,8 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         privacy_curtain_active: false,
         privacy_curtain_local_input_locked: false,
         approval_pending: None,
+        video_codec_supported: false,
+        video_codec: None,
         remote_update: None,
         reconnect: None,
     };
@@ -4715,6 +4730,9 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -5207,6 +5225,9 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -5518,6 +5539,9 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -6064,6 +6088,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         privacy_curtain_allowed: false,
                         privacy_curtain_active: false,
                         privacy_curtain_local_input_locked: false,
+                        video_h264_supported: false,
+                        video_hevc_supported: false,
+                        video_encoder_name: None,
                     }),
                 )
                 .await
@@ -6120,6 +6147,9 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -6552,6 +6582,9 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -6799,6 +6832,8 @@ fn milestone2_json_camel_case_wire_contract() {
         privacy_curtain_active: false,
         privacy_curtain_local_input_locked: false,
         approval_pending: None,
+        video_codec_supported: false,
+        video_codec: None,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -7127,6 +7162,9 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -7722,6 +7760,9 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -8257,6 +8298,9 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await;
@@ -8464,6 +8508,9 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -8737,6 +8784,9 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -9934,6 +9984,9 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10218,6 +10271,9 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10302,6 +10358,9 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10736,6 +10795,9 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -11023,6 +11085,9 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
                     privacy_curtain_allowed: false,
                     privacy_curtain_active: false,
                     privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -11376,6 +11441,9 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -13464,6 +13532,9 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -13987,6 +14058,9 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -14397,6 +14471,9 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -15273,6 +15350,9 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                         privacy_curtain_allowed: false,
                         privacy_curtain_active: false,
                         privacy_curtain_local_input_locked: false,
+                        video_h264_supported: false,
+                        video_hevc_supported: false,
+                        video_encoder_name: None,
                     }),
                 )
                 .await
@@ -16323,6 +16403,9 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -16850,6 +16933,9 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
                 privacy_curtain_allowed: true,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -17017,6 +17103,9 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
                 privacy_curtain_allowed: false,
                 privacy_curtain_active: false,
                 privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -17120,6 +17209,410 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
             "MCP must never expose {forbidden_substr}"
         );
     }
+}
+
+#[tokio::test]
+async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, ClientAuthPayload, MAX_VIDEO_CODEC_CONFIG_BYTES,
+        MAX_VIDEO_CODEC_STATUS_BYTES, MAX_VIDEO_FRAME_BYTES, NativeMessage, NativeVideoFrame,
+        VIDEO_MAX_BITRATE_KBPS, VIDEO_MIN_BITRATE_KBPS, VideoCodecConfigPayload, VideoCodecMode,
+        VideoCodecStatusPayload, encode_native_payload, read_native_message, write_native_message,
+    };
+
+    // 1. VideoCodecConfig (0x34) roundtrip + sanitization
+    let cfg = VideoCodecConfigPayload {
+        mode: VideoCodecMode::H264,
+        max_bitrate_kbps: 10_000,
+        lossless_text_refinement: true,
+    };
+    let mut cfg_wire = Vec::new();
+    write_native_message(&mut cfg_wire, &NativeMessage::VideoCodecConfig(cfg))
+        .await
+        .expect("write VideoCodecConfig");
+    assert_eq!(cfg_wire[4], 0x34);
+    let mut cursor = std::io::Cursor::new(cfg_wire);
+    match read_native_message(&mut cursor).await.expect("read config") {
+        NativeMessage::VideoCodecConfig(decoded) => assert_eq!(decoded, cfg),
+        other => panic!("expected VideoCodecConfig, got {other:?}"),
+    }
+
+    assert_eq!(
+        VideoCodecConfigPayload {
+            mode: VideoCodecMode::Auto,
+            max_bitrate_kbps: 100,
+            lossless_text_refinement: false,
+        }
+        .sanitized()
+        .max_bitrate_kbps,
+        VIDEO_MIN_BITRATE_KBPS
+    );
+    assert_eq!(
+        VideoCodecConfigPayload {
+            mode: VideoCodecMode::Auto,
+            max_bitrate_kbps: 999_999,
+            lossless_text_refinement: true,
+        }
+        .sanitized()
+        .max_bitrate_kbps,
+        VIDEO_MAX_BITRATE_KBPS
+    );
+
+    // 2. VideoFrame (0x44) binary roundtrip for H264 & HEVC + bounds rejections
+    let vf = NativeVideoFrame {
+        seq: 42,
+        monitor_index: 0,
+        width: 1920,
+        height: 1080,
+        codec: ActiveVideoCodec::Hevc,
+        is_keyframe: true,
+        bitrate_kbps: 12_000,
+        data: vec![0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C],
+    };
+    let mut vf_wire = Vec::new();
+    write_native_message(&mut vf_wire, &NativeMessage::VideoFrame(vf.clone()))
+        .await
+        .expect("write VideoFrame");
+    assert_eq!(vf_wire[4], 0x44);
+    let mut cursor = std::io::Cursor::new(vf_wire);
+    match read_native_message(&mut cursor).await.expect("read vf") {
+        NativeMessage::VideoFrame(decoded) => assert_eq!(decoded, vf),
+        other => panic!("expected VideoFrame, got {other:?}"),
+    }
+
+    // Reject Tiles codec, empty payload, oversized payload, and zero dimensions
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            codec: ActiveVideoCodec::Tiles,
+            ..vf.clone()
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            data: Vec::new(),
+            ..vf.clone()
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            width: 0,
+            ..vf.clone()
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            data: vec![0u8; MAX_VIDEO_FRAME_BYTES + 1],
+            ..vf
+        }))
+        .is_err()
+    );
+
+    // 3. VideoCodecStatus (0x45) roundtrip + sanitization + badge labels
+    assert_eq!(ActiveVideoCodec::Hevc.badge_label(true), "HEVC HW");
+    assert_eq!(ActiveVideoCodec::H264.badge_label(true), "H.264 HW");
+    assert_eq!(ActiveVideoCodec::H264.badge_label(false), "H.264");
+    assert_eq!(ActiveVideoCodec::Tiles.badge_label(true), "LZ4");
+
+    let status = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::H264,
+        hardware_accelerated: true,
+        encoder_name: Some("NVIDIA H.264 Encoder MFT".into()),
+        target_bitrate_kbps: 10_500,
+        lossless_text_refinement: true,
+        h264_supported: true,
+        hevc_supported: false,
+        message: Some("Switched to H.264 HW".into()),
+    };
+    let mut st_wire = Vec::new();
+    write_native_message(&mut st_wire, &NativeMessage::VideoCodecStatus(status.clone()))
+        .await
+        .expect("write VideoCodecStatus");
+    assert_eq!(st_wire[4], 0x45);
+    let mut cursor = std::io::Cursor::new(st_wire);
+    match read_native_message(&mut cursor).await.expect("read status") {
+        NativeMessage::VideoCodecStatus(decoded) => assert_eq!(decoded, status),
+        other => panic!("expected VideoCodecStatus, got {other:?}"),
+    }
+
+    let clean_tiles = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::Tiles,
+        hardware_accelerated: true,
+        encoder_name: Some("Bad\r\nName\u{202E}".into()),
+        target_bitrate_kbps: 999_999,
+        lossless_text_refinement: true,
+        h264_supported: false,
+        hevc_supported: false,
+        message: None,
+    }
+    .sanitized();
+    assert!(!clean_tiles.hardware_accelerated);
+    assert_eq!(clean_tiles.target_bitrate_kbps, VIDEO_MAX_BITRATE_KBPS);
+    assert!(!clean_tiles.encoder_name.unwrap().contains('\r'));
+
+    // 4. Oversized JSON frames rejected for 0x34 and 0x45
+    for (tag, limit) in [
+        (0x34u8, MAX_VIDEO_CODEC_CONFIG_BYTES),
+        (0x45u8, MAX_VIDEO_CODEC_STATUS_BYTES),
+    ] {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&((limit + 2) as u32).to_be_bytes());
+        bad.push(tag);
+        bad.resize(5 + limit + 1, b' ');
+        let mut cursor = std::io::Cursor::new(bad);
+        assert!(read_native_message(&mut cursor).await.is_err());
+    }
+
+    // 5. Legacy v0.1.16 ClientAuth & AuthResult deserialize safely without M9 Phase 4 fields
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "Legacy",
+        "preferredQuality": 80
+    }))
+    .unwrap();
+    assert!(!legacy_auth.video_h264_capable);
+    assert!(!legacy_auth.video_hevc_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Legacy",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080
+    }))
+    .unwrap();
+    assert!(!legacy_res.video_h264_supported);
+    assert!(!legacy_res.video_hevc_supported);
+    assert!(legacy_res.video_encoder_name.is_none());
+}
+
+#[tokio::test]
+async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m9-p4-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-VIDEO-CODEC-TEST";
+
+    let acc_srv = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_srv.accept(tcp).await.unwrap();
+        let nonce = [0x71u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac = compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Media-Host".into(),
+                host_version: "0.1.17".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1920,
+                height: 1080,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: true,
+                video_hevc_supported: false,
+                video_encoder_name: Some("Mock H.264 HW MFT".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        loop {
+            let Ok(msg) = read_native_message(&mut tls).await else {
+                break;
+            };
+            match msg {
+                NativeMessage::Ping(ts) => {
+                    let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                }
+                NativeMessage::VideoCodecConfig(cfg) => {
+                    let active_codec = match cfg.mode {
+                        VideoCodecMode::Tiles => ActiveVideoCodec::Tiles,
+                        _ => ActiveVideoCodec::H264,
+                    };
+                    let _ = write_native_message(
+                        &mut tls,
+                        &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                            active_codec,
+                            hardware_accelerated: active_codec != ActiveVideoCodec::Tiles,
+                            encoder_name: Some("Mock H.264 HW MFT".into()),
+                            target_bitrate_kbps: if active_codec == ActiveVideoCodec::Tiles {
+                                0
+                            } else {
+                                cfg.effective_max_bitrate_kbps()
+                            },
+                            lossless_text_refinement: cfg.lossless_text_refinement,
+                            h264_supported: true,
+                            hevc_supported: false,
+                            message: None,
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let host_cfg = HostConfig {
+        id: "host-video-e2e".into(),
+        name: "Media-Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let sess = DesktopSession::new(host_cfg, None, None);
+    let mut ev_rx = sess.subscribe_events();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !sess.get_info().connected && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let info = sess.get_info();
+    assert!(info.connected);
+
+    if info.video_codec_supported {
+        sess.set_video_codec_config(VideoCodecConfigPayload {
+            mode: VideoCodecMode::H264,
+            max_bitrate_kbps: 10_000,
+            lossless_text_refinement: true,
+        })
+        .expect("send VideoCodecConfig");
+
+        let mut saw_h264 = false;
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl2 {
+            if let Ok(Ok(SessionStreamEvent::VideoCodecStatus { status })) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+                && status.active_codec == ActiveVideoCodec::H264
+                && status.target_bitrate_kbps == 10_000
+            {
+                saw_h264 = true;
+                break;
+            }
+        }
+        assert!(saw_h264, "client should receive updated H.264 VideoCodecStatus");
+        assert_eq!(
+            sess.get_info()
+                .video_codec
+                .as_ref()
+                .map(|v| (v.active_codec, v.target_bitrate_kbps)),
+            Some((ActiveVideoCodec::H264, 10_000))
+        );
+    }
+
+    sess.dispose();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&cert_dir);
 }
 
 

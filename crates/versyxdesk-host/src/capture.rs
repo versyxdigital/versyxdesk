@@ -263,6 +263,40 @@ impl DesktopCapturer {
             }
         }
     }
+
+    /// Captures the next changed desktop frame as raw BGRA8888 for Media Foundation H.264/HEVC
+    /// encoding without intermediate full-frame heap copies. Skips `on_bgra` when no desktop
+    /// pixels changed (preserving zero-overhead idle ticks and triggering 180ms lossless polish).
+    pub fn capture_for_video<F>(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+        want_cursor: bool,
+        on_bgra: F,
+    ) -> Result<Option<NativeCursorShapeUpdate>, CaptureError>
+    where
+        F: FnMut(&[u8], usize, u32, u32, bool),
+    {
+        match self {
+            #[cfg(target_os = "windows")]
+            DesktopCapturer::Dxgi(d) => {
+                d.capture_for_video(timeout_ms, force_keyframe, want_cursor, on_bgra)
+            }
+            DesktopCapturer::Gdi(g) => {
+                g.capture_for_video(timeout_ms, force_keyframe, want_cursor, on_bgra)
+            }
+        }
+    }
+
+    /// Encodes the most recently captured full BGRA frame as a 100% lossless LZ4 RGB444
+    /// `NativeFrameUpdate` (`jpeg_quality = 100`) for post-motion lossless text refinement.
+    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+        match self {
+            #[cfg(target_os = "windows")]
+            DesktopCapturer::Dxgi(d) => d.encode_last_frame_lossless_lz4(seq),
+            DesktopCapturer::Gdi(g) => g.encode_last_frame_lossless_lz4(seq),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -908,6 +942,8 @@ pub struct DxgiCapturer {
     cursor_tracker: CursorShapeTracker,
     last_cursor_fallback_poll: Instant,
     has_captured_once: bool,
+    has_full_staging: bool,
+    last_gdi_bootstrap_bgra: Option<Vec<u8>>,
     need_keyframe: bool,
     empty_present_skips: u32,
 }
@@ -986,6 +1022,8 @@ impl DxgiCapturer {
                 cursor_tracker: CursorShapeTracker::new(),
                 last_cursor_fallback_poll: Instant::now(),
                 has_captured_once: false,
+                has_full_staging: false,
+                last_gdi_bootstrap_bgra: None,
                 need_keyframe: true,
                 empty_present_skips: 0,
             })
@@ -1356,6 +1394,7 @@ impl DxgiCapturer {
                 }
             } else {
                 self.context.CopyResource(&self.staging, &desktop_tex);
+                self.has_full_staging = true;
             }
         }
 
@@ -1461,6 +1500,212 @@ impl DxgiCapturer {
             )),
             cursor,
         })
+    }
+
+    pub fn capture_for_video<F>(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+        want_cursor: bool,
+        mut on_bgra: F,
+    ) -> Result<Option<NativeCursorShapeUpdate>, CaptureError>
+    where
+        F: FnMut(&[u8], usize, u32, u32, bool),
+    {
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_resource: Option<IDXGIResource> = None;
+
+        let acq = unsafe {
+            self.duplication
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource)
+        };
+        if let Err(e) = acq {
+            if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                let cursor = if want_cursor {
+                    self.cursor_tracker.poll_cursor_win32(
+                        &self.monitor,
+                        None,
+                        !self.cursor_tracker.has_sent_once() || force_keyframe,
+                    )
+                } else {
+                    None
+                };
+                if !self.has_captured_once || force_keyframe {
+                    let w = self.monitor.width;
+                    let h = self.monitor.height;
+                    if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
+                        self.has_captured_once = true;
+                        on_bgra(&bgra, (w as usize) * 4, w, h, true);
+                        if !self.has_full_staging {
+                            self.last_gdi_bootstrap_bgra = Some(bgra);
+                        }
+                    }
+                }
+                return Ok(cursor);
+            }
+            if e.code() == DXGI_ERROR_ACCESS_LOST {
+                return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
+            }
+            return Err(CaptureError::ReinitRequired(format!("AcquireNextFrame: {e}")));
+        }
+
+        let _release_guard = FrameReleaseGuard(&self.duplication);
+        let fallback_poll_due =
+            self.last_cursor_fallback_poll.elapsed() >= Duration::from_millis(80);
+        let cursor = if want_cursor
+            && (frame_info.PointerShapeBufferSize > 0
+                || frame_info.LastMouseUpdateTime != 0
+                || !self.cursor_tracker.has_sent_once()
+                || force_keyframe
+                || fallback_poll_due)
+        {
+            self.last_cursor_fallback_poll = Instant::now();
+            self.cursor_tracker.poll_cursor_win32(
+                &self.monitor,
+                Some((&self.duplication, &frame_info)),
+                !self.cursor_tracker.has_sent_once() || force_keyframe,
+            )
+        } else {
+            None
+        };
+
+        let Some(resource) = desktop_resource else {
+            return Ok(cursor);
+        };
+
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        let send_keyframe = force_keyframe || self.need_keyframe || !self.has_captured_once;
+
+        if !send_keyframe
+            && (frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0)
+        {
+            return Ok(cursor);
+        }
+
+        if frame_info.LastPresentTime == 0 && !self.has_captured_once {
+            drop(_release_guard);
+            self.empty_present_skips = self.empty_present_skips.saturating_add(1);
+            if self.empty_present_skips >= 3
+                && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
+            {
+                self.has_captured_once = true;
+                on_bgra(&bgra, (w as usize) * 4, w, h, true);
+                if !self.has_full_staging {
+                    self.last_gdi_bootstrap_bgra = Some(bgra);
+                }
+            }
+            return Ok(cursor);
+        }
+
+        let desktop_tex: ID3D11Texture2D = resource
+            .cast()
+            .map_err(|e| CaptureError::ReinitRequired(format!("Cast ID3D11Texture2D failed: {e}")))?;
+
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            desktop_tex.GetDesc(&mut tex_desc);
+        }
+        if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(CaptureError::FallbackToGdi(format!(
+                "DXGI output surface format {:?} is non-BGRA8 (e.g. HDR); using tone-mapped GDI capture",
+                tex_desc.Format
+            )));
+        }
+        if tex_desc.Width != w || tex_desc.Height != h {
+            return Err(CaptureError::ReinitRequired(format!(
+                "DXGI desktop size changed ({}×{} -> {}×{})",
+                w, h, tex_desc.Width, tex_desc.Height
+            )));
+        }
+
+        unsafe {
+            self.context.CopyResource(&self.staging, &desktop_tex);
+        }
+        self.has_full_staging = true;
+        self.last_gdi_bootstrap_bgra = None;
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| CaptureError::ReinitRequired(format!("Staging Map failed: {e}")))?;
+        }
+        let _unmap_guard = StagingUnmapGuard {
+            ctx: &self.context,
+            tex: &self.staging,
+        };
+
+        let row_pitch = mapped.RowPitch as usize;
+        let compact_stride = (w as usize) * 4;
+        if mapped.pData.is_null() || row_pitch < compact_stride {
+            return Err(CaptureError::ReinitRequired(format!(
+                "Invalid DXGI staging map (null={}, pitch={}, stride={})",
+                mapped.pData.is_null(),
+                row_pitch,
+                compact_stride
+            )));
+        }
+        let Some(total_mapped) = row_pitch.checked_mul(h as usize) else {
+            return Err(CaptureError::ReinitRequired(
+                "DXGI mapped buffer size overflow".into(),
+            ));
+        };
+        let bgra_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+
+        self.has_captured_once = true;
+        self.need_keyframe = false;
+        on_bgra(bgra_slice, row_pitch, w, h, send_keyframe);
+        Ok(cursor)
+    }
+
+    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        if !self.has_full_staging {
+            let bgra = self.last_gdi_bootstrap_bgra.as_ref()?;
+            let stride = (w as usize) * 4;
+            if bgra.len() < stride.saturating_mul(h as usize) {
+                return None;
+            }
+            return encode_lossless_lz4_strips(
+                seq,
+                self.monitor.index,
+                bgra,
+                stride,
+                w,
+                h,
+                &mut self.encode_scratch,
+            );
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .ok()?;
+        }
+        let _unmap_guard = StagingUnmapGuard {
+            ctx: &self.context,
+            tex: &self.staging,
+        };
+        let row_pitch = mapped.RowPitch as usize;
+        let compact_stride = (w as usize) * 4;
+        if mapped.pData.is_null() || row_pitch < compact_stride {
+            return None;
+        }
+        let total_mapped = row_pitch.checked_mul(h as usize)?;
+        let bgra_slice =
+            unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+        encode_lossless_lz4_strips(
+            seq,
+            self.monitor.index,
+            bgra_slice,
+            row_pitch,
+            w,
+            h,
+            &mut self.encode_scratch,
+        )
     }
 }
 
@@ -1807,6 +2052,142 @@ impl GdiCapturer {
             cursor,
         })
     }
+
+    pub fn capture_for_video<F>(
+        &mut self,
+        timeout_ms: u32,
+        force_keyframe: bool,
+        want_cursor: bool,
+        mut on_bgra: F,
+    ) -> Result<Option<NativeCursorShapeUpdate>, CaptureError>
+    where
+        F: FnMut(&[u8], usize, u32, u32, bool),
+    {
+        let min_interval = std::time::Duration::from_millis(timeout_ms.clamp(16, 100) as u64);
+        if let Some(prev) = self.last_capture {
+            let elapsed = prev.elapsed();
+            if elapsed < min_interval && !force_keyframe {
+                std::thread::sleep(min_interval - elapsed);
+            }
+        }
+        self.last_capture = Some(Instant::now());
+
+        let cursor = if want_cursor {
+            self.cursor_tracker.poll_cursor_win32(
+                &self.monitor,
+                None,
+                !self.cursor_tracker.has_sent_once() || force_keyframe,
+            )
+        } else {
+            None
+        };
+
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        let stride = (w as usize) * 4;
+
+        #[cfg(target_os = "windows")]
+        let bgra_guard_slice: &[u8] = {
+            let need_init = self
+                .surface
+                .as_ref()
+                .map(|s| s.width != w || s.height != h)
+                .unwrap_or(true);
+            if need_init {
+                self.surface = Some(
+                    PersistentGdiSurface::new(w, h).map_err(CaptureError::ReinitRequired)?,
+                );
+            }
+            self.surface
+                .as_mut()
+                .unwrap()
+                .capture(self.monitor.x, self.monitor.y)
+                .map_err(CaptureError::ReinitRequired)?
+        };
+        #[cfg(not(target_os = "windows"))]
+        let owned_fallback = capture_gdi_bgra(&self.monitor).map_err(CaptureError::ReinitRequired)?;
+        #[cfg(not(target_os = "windows"))]
+        let bgra_guard_slice: &[u8] = &owned_fallback;
+
+        let changed = force_keyframe
+            || self.prev_bgra.len() != bgra_guard_slice.len()
+            || self.prev_bgra.as_slice() != bgra_guard_slice;
+        if !changed {
+            return Ok(cursor);
+        }
+        self.prev_bgra.resize(bgra_guard_slice.len(), 0);
+        self.prev_bgra.copy_from_slice(bgra_guard_slice);
+        on_bgra(bgra_guard_slice, stride, w, h, force_keyframe);
+        Ok(cursor)
+    }
+
+    pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
+        let w = self.monitor.width;
+        let h = self.monitor.height;
+        let stride = (w as usize) * 4;
+        if self.prev_bgra.len() < stride.saturating_mul(h as usize) || self.prev_bgra.is_empty() {
+            return None;
+        }
+        encode_lossless_lz4_strips(
+            seq,
+            self.monitor.index,
+            &self.prev_bgra,
+            stride,
+            w,
+            h,
+            &mut self.encode_scratch,
+        )
+    }
+}
+
+/// Encodes a full BGRA surface as 100% lossless LZ4 RGBA strips (`quality = 100`) capped safely
+/// below `MAX_NATIVE_PACKET_BYTES` so post-motion text polish never triggers wire-limit errors.
+fn encode_lossless_lz4_strips(
+    seq: u64,
+    monitor_index: u32,
+    bgra: &[u8],
+    row_pitch: usize,
+    w: u32,
+    h: u32,
+    scratch: &mut TileEncodeScratch,
+) -> Option<NativeFrameUpdate> {
+    const STRIP_H: u32 = 256;
+    const MAX_POLISH_WIRE_BYTES: usize = 18 * 1024 * 1024;
+    let mut tiles = Vec::with_capacity((h.div_ceil(STRIP_H)) as usize);
+    let mut total_bytes = 0usize;
+    let mut y = 0u32;
+    while y < h {
+        let sh = STRIP_H.min(h - y);
+        let tile = encode_dirty_tile_from_bgra_with_scratch(
+            bgra,
+            row_pitch,
+            w,
+            h,
+            0,
+            y,
+            w,
+            sh,
+            100, // 100 = strictly lossless LZ4 RGBA (never JPEG!)
+            scratch,
+        )?;
+        total_bytes = total_bytes.saturating_add(tile.payload.len() + 32);
+        if total_bytes > MAX_POLISH_WIRE_BYTES {
+            return None;
+        }
+        tiles.push(tile);
+        y += sh;
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    Some(NativeFrameUpdate {
+        seq,
+        width: w,
+        height: h,
+        monitor_index,
+        moves: Vec::new(),
+        tiles,
+    })
 }
 
 fn push_or_extend_vertical(

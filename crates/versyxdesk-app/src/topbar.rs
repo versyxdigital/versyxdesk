@@ -956,6 +956,36 @@ pub fn render_topbar(
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(text_col)
                                     .child(label),
+                            )
+                            .when_some(
+                                (!ultra_tight_bar
+                                    && active_info
+                                        .is_some_and(|i| i.connected && i.video_codec_supported))
+                                .then(|| active_info.and_then(|i| i.video_codec.as_ref()))
+                                .flatten(),
+                                |pill, vc| {
+                                    let badge = vc.active_codec.badge_label(vc.hardware_accelerated);
+                                    pill.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(4.5))
+                                            .py(px(1.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(if vc.hardware_accelerated {
+                                                theme::signal_live_bg()
+                                            } else {
+                                                theme::bg_pill()
+                                            })
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(if vc.hardware_accelerated {
+                                                theme::signal_live_text()
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .child(badge),
+                                    )
+                                },
                             ),
                     )
                 })
@@ -2675,7 +2705,72 @@ pub fn render_topbar_popovers(
                                     ))
                                 },
                             )
-                            .when(
+                    .when_some(
+                        info.video_codec.as_ref().filter(|_| info.video_codec_supported),
+                        |sec, vc| {
+                            let codec_lbl = vc.active_codec.badge_label(vc.hardware_accelerated);
+                            let br_lbl = if vc.target_bitrate_kbps > 0 {
+                                format!("{:.1} Mbps", vc.target_bitrate_kbps as f32 / 1000.0)
+                            } else {
+                                "Lossless".to_string()
+                            };
+                            let enc_sub = vc
+                                .encoder_name
+                                .clone()
+                                .unwrap_or_else(|| "Windows Media Foundation".to_string());
+                            sec.child(
+                                div()
+                                    .pt(px(4.))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_muted())
+                                                    .child("VIDEO CODEC"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(if vc.hardware_accelerated {
+                                                        theme::signal_live_text()
+                                                    } else {
+                                                        theme::text_primary()
+                                                    })
+                                                    .child(format!("{codec_lbl} · {br_lbl}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child(if vc.lossless_text_refinement
+                                                && vc.active_codec
+                                                    != versyxdesk_core::types::ActiveVideoCodec::Tiles
+                                            {
+                                                format!("{enc_sub} · Lossless text polish on")
+                                            } else {
+                                                enc_sub
+                                            }),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(
                                 info.connected
                                     && tel.host_cpu_percent.is_none()
                                     && info.telemetry_supported,
@@ -4909,6 +5004,8 @@ mod tests {
             privacy_curtain_active: false,
             privacy_curtain_local_input_locked: false,
             approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         }

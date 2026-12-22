@@ -17,6 +17,7 @@ mod tray;
 mod ui;
 mod ui_automation;
 mod update_ui;
+mod video_encode;
 
 use crate::audit::{
     AUDIT_HISTORY_FILENAME, AuditLog, SessionAuditEntry, SessionAuditOutcome,
@@ -59,11 +60,12 @@ use versyxdesk_core::desktop::native_proto::{
     KNOCK_APPROVAL_TIMEOUT_SECS, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
     MAX_FILE_CHUNK_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES,
     MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeClipboardImage, NativeFrameUpdate, NativeMessage, PowerActionKind,
+    NativeClipboardImage, NativeFrameUpdate, NativeMessage, NativeVideoFrame, PowerActionKind,
     PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
     PrivacyCurtainStatusPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
-    build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
-    cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
+    TileEncodeScratch, VideoCodecConfigPayload, build_server_tls_config,
+    build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
+    compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch,
     encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
     read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
@@ -4130,6 +4132,9 @@ fn rejected_auth_result(message: String) -> AuthResultPayload {
         privacy_curtain_allowed: false,
         privacy_curtain_active: false,
         privacy_curtain_local_input_locked: false,
+        video_h264_supported: false,
+        video_hevc_supported: false,
+        video_encoder_name: None,
     }
 }
 
@@ -4455,17 +4460,22 @@ async fn handle_client(
     let host_display_resize_supported = cfg!(target_os = "windows");
     let host_privacy_curtain_supported = cfg!(target_os = "windows");
     let curtain_snap = shared.curtain_manager.snapshot();
-    // Detect live primary LAN MAC and headless/VDD display status strictly post-auth off the async
-    // runtime so pre-auth handshakes never leak host topology or stall Tokio.
-    let (live_host_mac, live_headless_display) = tokio::task::spawn_blocking(|| {
+    // Detect live primary LAN MAC, headless/VDD status, and Media Foundation encoder MFTs
+    // strictly post-auth off the async runtime so pre-auth handshakes never leak host topology
+    // or stall Tokio (MFTEnumEx result is cached lazily per process — 0% idle overhead).
+    let (live_host_mac, live_headless_display, host_video_caps) = tokio::task::spawn_blocking(|| {
         (
             versyxdesk_core::desktop::power::detect_primary_lan_mac(),
             display::detect_headless_display_status(),
+            versyxdesk_core::desktop::video_codec::probe_host_video_capabilities().clone(),
         )
     })
     .await
     .ok()
-    .unwrap_or_else(|| (None, HeadlessDisplayStatus::default()));
+    .unwrap_or_else(|| (None, HeadlessDisplayStatus::default(), Default::default()));
+    let host_video_h264_supported = host_video_caps.h264_supported();
+    let host_video_hevc_supported = host_video_caps.hevc_supported();
+    let host_video_encoder_name = host_video_caps.preferred_encoder_name();
     shared.update_headless_display_status(live_headless_display.clone());
     write_native_message(
         &mut writer,
@@ -4517,6 +4527,9 @@ async fn handle_client(
                 && shared.allow_privacy_curtain.load(Ordering::Acquire),
             privacy_curtain_active: curtain_snap.active,
             privacy_curtain_local_input_locked: curtain_snap.local_input_locked,
+            video_h264_supported: host_video_h264_supported,
+            video_hevc_supported: host_video_hevc_supported,
+            video_encoder_name: host_video_encoder_name,
         }),
     )
     .await?;
@@ -4537,6 +4550,9 @@ async fn handle_client(
         negotiate_client_display_mode(&client_auth, host_display_resize_supported);
     let client_privacy_curtain_capable =
         negotiate_client_privacy_curtain(&client_auth, host_privacy_curtain_supported);
+    let client_video_h264_capable = client_auth.video_h264_capable && host_video_h264_supported;
+    let client_video_hevc_capable = client_auth.video_hevc_capable && host_video_hevc_supported;
+    let client_video_capable = client_video_h264_capable || client_video_hevc_capable;
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
     let client_display_mode_rx = client_display_mode_capable
@@ -4638,9 +4654,12 @@ async fn handle_client(
     let reconcile_lock = Arc::new(tokio::sync::Mutex::new(()));
     let last_reconciled_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
+    let (video_config_tx, video_config_rx) = watch::channel::<Option<VideoCodecConfigPayload>>(None);
+    let writer_flush_ms = Arc::new(AtomicU32::new(0));
 
     // Task A: Outbound TLS writer (disconnect notice > control > audio > clipboard image > video > bulk)
     let writer_shutdown = shutdown_tx.clone();
+    let writer_flush_metric = writer_flush_ms.clone();
     let writer_task = tokio::spawn(async move {
         let mut bulk_closed = false;
         loop {
@@ -4680,9 +4699,15 @@ async fn handle_client(
                     }
                 },
             };
+            let is_video_pkt = matches!(msg, NativeMessage::VideoFrame(_));
+            let t_write = is_video_pkt.then(Instant::now);
             if let Err(err) = write_native_message(&mut writer, &msg).await {
                 tracing::debug!("Write error to {peer}: {err}");
                 break;
+            }
+            if let Some(t0) = t_write {
+                let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                writer_flush_metric.store(ms, Ordering::Relaxed);
             }
         }
         let _ = tokio::time::timeout(Duration::from_millis(250), writer.shutdown()).await;
@@ -4699,6 +4724,7 @@ async fn handle_client(
     let cap_known_monitors = known_monitors.clone();
     let cap_secondary_captures = secondary_captures.clone();
     let cap_keyframe = keyframe_flag.clone();
+    let cap_writer_flush_ms = writer_flush_ms.clone();
     let target_fps = shared.fps.clamp(5, 120);
     let capture_task = tokio::task::spawn_blocking(move || {
         run_capture_thread(
@@ -4715,6 +4741,11 @@ async fn handle_client(
             target_fps,
             quality,
             client_cursor_shape_capable,
+            host_video_caps,
+            client_video_h264_capable,
+            client_video_hevc_capable,
+            video_config_rx,
+            cap_writer_flush_ms,
         );
     });
 
@@ -5217,6 +5248,12 @@ async fn handle_client(
                         &client_curtain_sem,
                         &client_curtain_fast_err_sem,
                     );
+                }
+                Ok(Some(NativeMessage::VideoCodecConfig(cfg))) => {
+                    if client_video_capable {
+                        let _ = video_config_tx.send(Some(cfg.sanitized()));
+                        reader_keyframe.store(true, Ordering::SeqCst);
+                    }
                 }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
@@ -7814,11 +7851,23 @@ fn run_capture_thread(
     fps: u32,
     quality: u8,
     cursor_shape_capable: bool,
+    host_video_caps: versyxdesk_core::desktop::video_codec::HostVideoCapabilities,
+    client_video_h264_capable: bool,
+    client_video_hevc_capable: bool,
+    mut video_config_rx: watch::Receiver<Option<VideoCodecConfigPayload>>,
+    writer_flush_ms: Arc<AtomicU32>,
 ) {
     let mut primary_switch_gen: u64 = 0;
     let target_fps = fps.clamp(5, 120);
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
     let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+    let mut video_session = video_encode::HostVideoSession::new(
+        host_video_caps,
+        client_video_h264_capable,
+        client_video_hevc_capable,
+        target_fps,
+    );
+    let mut fallback_tile_scratch = TileEncodeScratch::default();
 
     // Attach this dedicated capture thread to the active Windows input desktop (`Default` or
     // `Winlogon` for UAC / Lock Screen) before initializing DXGI / GDI.
@@ -7847,9 +7896,26 @@ fn run_capture_thread(
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() {
+        // Apply any live client `0x34 VideoCodecConfig` changes (mode, bitrate ceiling, lossless polish)
+        if video_config_rx.has_changed().unwrap_or(false)
+            && let Some(new_cfg) = *video_config_rx.borrow_and_update()
+            && video_session.reconfigure(new_cfg)
+        {
+            keyframe_flag.store(true, Ordering::SeqCst);
+        }
+        if video_session.client_supports_video()
+            && let Some(status) = video_session.take_status_if_dirty()
+            && ctrl_tx
+                .blocking_send(NativeMessage::VideoCodecStatus(status))
+                .is_err()
+        {
+            break;
+        }
+
         let cur_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
         if cur_display_gen != seen_display_gen {
             seen_display_gen = cur_display_gen;
+            video_session.reset_encoder();
             drop(capturer);
             monitors = enumerate_monitors();
             let mons_info: Vec<MonitorInfo> = monitors.iter().map(|m| m.info.clone()).collect();
@@ -7887,6 +7953,7 @@ fn run_capture_thread(
                 shared.set_active_desktop_name(&dname);
                 tracing::info!("Capture thread switched to Windows input desktop '{dname}'");
                 // Drop previous DXGI duplication BEFORE opening on the new desktop.
+                video_session.reset_encoder();
                 drop(capturer);
                 monitors = enumerate_monitors();
                 *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
@@ -7911,6 +7978,7 @@ fn run_capture_thread(
         if wanted_idx != current_idx {
             // Explicitly drop the previous DXGI OutputDuplication BEFORE opening the new monitor
             // and BEFORE waking `reader_task` to spawn a companion thread on the old primary!
+            video_session.reset_encoder();
             drop(capturer);
             monitors = enumerate_monitors();
             *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
@@ -7968,6 +8036,7 @@ fn run_capture_thread(
             continue;
         } else if user_paused_notice_sent {
             user_paused_notice_sent = false;
+            video_session.reset_encoder();
             keyframe_flag.store(true, Ordering::SeqCst);
         }
 
@@ -8005,54 +8074,186 @@ fn run_capture_thread(
         let force_kf = keyframe_flag.swap(false, Ordering::SeqCst);
         let next_seq = frame_seq.wrapping_add(1);
 
-        match capturer.capture_frame(
-            next_seq,
-            frame_timeout_ms,
-            quality,
-            force_kf,
-            cursor_shape_capable,
-        ) {
-            Ok(out) => {
-                if let Some(cursor_upd) = out.cursor
-                    && cursor_shape_capable
-                {
-                    match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Never stall capture on a momentarily full control queue; invalidate
-                            // cache so the next tick retries cleanly.
-                            capturer.invalidate_cursor_cache();
+        let capture_step_err: Option<CaptureError> = if video_session.is_video_active() {
+            let mut produced_video: Option<(
+                versyxdesk_core::desktop::native_proto::ActiveVideoCodec,
+                u32,
+                u32,
+                video_encode::EncodedVideoUnit,
+            )> = None;
+            let mut degraded_tile_frame: Option<NativeFrameUpdate> = None;
+            let mon_index = current_mon.info.index;
+
+            match capturer.capture_for_video(
+                frame_timeout_ms,
+                force_kf,
+                cursor_shape_capable,
+                |bgra, row_pitch, w, h, is_kf| {
+                    if let Some((codec, unit)) =
+                        video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
+                    {
+                        produced_video = Some((codec, w, h, unit));
+                    } else if !video_session.is_video_active()
+                        && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                            bgra,
+                            row_pitch,
+                            w,
+                            h,
+                            0,
+                            0,
+                            w,
+                            h,
+                            quality,
+                            &mut fallback_tile_scratch,
+                        )
+                    {
+                        degraded_tile_frame = Some(NativeFrameUpdate {
+                            seq: next_seq,
+                            width: w,
+                            height: h,
+                            monitor_index: mon_index,
+                            moves: Vec::new(),
+                            tiles: vec![tile],
+                        });
+                    }
+                },
+            ) {
+                Ok(cursor_opt) => {
+                    if let Some(cursor_upd) = cursor_opt
+                        && cursor_shape_capable
+                    {
+                        match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                capturer.invalidate_cursor_cache();
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
-                }
-                if let Some((payload, _is_keyframe)) = out.frame {
-                    consecutive_secure_reinits = 0;
-                    if paused_notice_sent {
-                        tracing::info!(
-                            "Desktop capture resumed ({} {}×{})",
-                            capturer.backend_name(),
-                            current_mon.info.width,
-                            current_mon.info.height
-                        );
-                        paused_notice_sent = false;
-                    }
-                    frame_seq = next_seq;
-                    // Natural DXGI backpressure via bounded capacity-4 `frame_tx`: if the network is
-                    // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
-                    // waits — zero dropped deltas and zero congestion keyframe storms!
-                    if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
+                    if let Some(status) = video_session.take_status_if_dirty()
+                        && ctrl_tx
+                            .blocking_send(NativeMessage::VideoCodecStatus(status))
+                            .is_err()
+                    {
                         break;
                     }
+                    if let Some((codec, w, h, unit)) = produced_video {
+                        consecutive_secure_reinits = 0;
+                        if paused_notice_sent {
+                            tracing::info!(
+                                "Desktop capture resumed ({} {}×{})",
+                                capturer.backend_name(),
+                                current_mon.info.width,
+                                current_mon.info.height
+                            );
+                            paused_notice_sent = false;
+                        }
+                        frame_seq = next_seq;
+                        let vf = NativeVideoFrame {
+                            seq: frame_seq,
+                            monitor_index: mon_index,
+                            width: w,
+                            height: h,
+                            codec,
+                            is_keyframe: unit.is_keyframe,
+                            bitrate_kbps: video_session.target_bitrate_kbps(),
+                            data: unit.data,
+                        };
+                        let send_t0 = Instant::now();
+                        if frame_tx.blocking_send(NativeMessage::VideoFrame(vf)).is_err() {
+                            break;
+                        }
+                        let wait_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        let flush_ms = writer_flush_ms.load(Ordering::Relaxed);
+                        let latency_ms = wait_ms.max(flush_ms);
+                        let congested_drop_signal = u32::from(wait_ms >= 80);
+                        video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
+                    } else if let Some(tile_payload) = degraded_tile_frame {
+                        consecutive_secure_reinits = 0;
+                        paused_notice_sent = false;
+                        frame_seq = next_seq;
+                        if frame_tx
+                            .blocking_send(NativeMessage::FrameUpdate(tile_payload))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if video_session.lossless_tracker.should_emit_polish(
+                        Instant::now(),
+                        video_session.lossless_text_refinement_enabled(),
+                    ) {
+                        video_session.lossless_tracker.on_polish_sent();
+                        if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
+                            frame_seq = next_seq;
+                            if frame_tx
+                                .blocking_send(NativeMessage::FrameUpdate(polish))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    None
                 }
+                Err(err) => Some(err),
             }
-            Err(CaptureError::FallbackToGdi(reason)) => {
-                tracing::warn!("{reason}");
-                dxgi_disabled_for_format = true;
-                capturer = DesktopCapturer::open_gdi(&current_mon);
-                keyframe_flag.store(true, Ordering::SeqCst);
+        } else {
+            match capturer.capture_frame(
+                next_seq,
+                frame_timeout_ms,
+                quality,
+                force_kf,
+                cursor_shape_capable,
+            ) {
+                Ok(out) => {
+                    if let Some(cursor_upd) = out.cursor
+                        && cursor_shape_capable
+                    {
+                        match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                // Never stall capture on a momentarily full control queue; invalidate
+                                // cache so the next tick retries cleanly.
+                                capturer.invalidate_cursor_cache();
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    if let Some((payload, _is_keyframe)) = out.frame {
+                        consecutive_secure_reinits = 0;
+                        if paused_notice_sent {
+                            tracing::info!(
+                                "Desktop capture resumed ({} {}×{})",
+                                capturer.backend_name(),
+                                current_mon.info.width,
+                                current_mon.info.height
+                            );
+                            paused_notice_sent = false;
+                        }
+                        frame_seq = next_seq;
+                        // Natural DXGI backpressure via bounded capacity-4 `frame_tx`: if the network is
+                        // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
+                        // waits — zero dropped deltas and zero congestion keyframe storms!
+                        if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
+                            break;
+                        }
+                    }
+                    None
+                }
+                Err(err) => Some(err),
             }
-            Err(CaptureError::ReinitRequired(reason)) => {
+        };
+
+        if let Some(err) = capture_step_err {
+            video_session.reset_encoder();
+            match err {
+                CaptureError::FallbackToGdi(reason) => {
+                    tracing::warn!("{reason}");
+                    dxgi_disabled_for_format = true;
+                    capturer = DesktopCapturer::open_gdi(&current_mon);
+                    keyframe_flag.store(true, Ordering::SeqCst);
+                }
+                CaptureError::ReinitRequired(reason) => {
                 // First attempt immediate desktop reattachment: when running as SYSTEM, Windows
                 // triggers DXGI_ERROR_ACCESS_LOST at the exact instant UAC or Lock Screen opens.
                 // Switching this thread onto Winlogon and re-opening capture streams UAC seamlessly!
@@ -8181,6 +8382,7 @@ fn run_capture_thread(
                         },
                     ));
                 }
+            }
             }
         }
     }

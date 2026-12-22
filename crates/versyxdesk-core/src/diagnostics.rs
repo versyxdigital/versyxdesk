@@ -1064,6 +1064,8 @@ mod tests {
             privacy_curtain_active: false,
             privacy_curtain_local_input_locked: false,
             approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         }]

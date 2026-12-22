@@ -174,6 +174,39 @@ pub fn hide_window_async(hwnd: isize) {
     }
 }
 
+/// Asynchronously restores the Host Card window from the tray and flashes its taskbar/caption
+/// to draw the owner's attention to an incoming "Knock to Connect" request without synchronously
+/// re-entering GPUI's WndProc (`RefCell` safe).
+pub fn restore_and_flash_window_async(hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, SW_RESTORE, SW_SHOW,
+            ShowWindowAsync,
+        };
+        if hwnd != 0 {
+            let target = HWND(hwnd as *mut core::ffi::c_void);
+            unsafe {
+                let _ = ShowWindowAsync(target, SW_SHOW);
+                let _ = ShowWindowAsync(target, SW_RESTORE);
+                let info = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd: target,
+                    dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                    uCount: 4,
+                    dwTimeout: 0,
+                };
+                let _ = FlashWindowEx(&info);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+    }
+}
+
 /// Executes a Windows Shell verb on a dedicated STA-initialized thread using `ShellExecuteExW`
 /// (`SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI`) so COM `DelegateExecute` handlers (such as Windows 11
 /// Packaged Notepad) initialize cleanly, finish before the thread exits, and never re-enter GPUI's

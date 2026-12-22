@@ -65,6 +65,14 @@ pub const MAX_POWER_ACTION_RESULT_BYTES: usize = 1024;
 pub const MAX_DISPLAY_MODE_REQUEST_BYTES: usize = 512;
 /// Maximum JSON bytes permitted in a single `0x42 DisplayModeResponse` packet.
 pub const MAX_DISPLAY_MODE_RESPONSE_BYTES: usize = 8 * 1024;
+/// Maximum JSON bytes permitted in a single `0x33 PrivacyCurtainRequest` packet.
+pub const MAX_PRIVACY_CURTAIN_REQUEST_BYTES: usize = 128;
+/// Maximum JSON bytes permitted in a single `0x41 AuthPending` packet.
+pub const MAX_AUTH_PENDING_BYTES: usize = 256;
+/// Maximum JSON bytes permitted in a single `0x43 PrivacyCurtainStatus` packet.
+pub const MAX_PRIVACY_CURTAIN_STATUS_BYTES: usize = 512;
+/// Default Attended "Knock to Connect" approval timeout in seconds.
+pub const KNOCK_APPROVAL_TIMEOUT_SECS: u32 = 30;
 /// Maximum discrete supported display modes returned in one `0x42 DisplayModeResponse`.
 pub const MAX_DISPLAY_MODES_PER_RESPONSE: usize = 32;
 /// Minimum safe resolution width/height allowed for dynamic display resizing.
@@ -141,9 +149,12 @@ const TAG_FILE_CHUNK_UPLOAD: u8 = 0x2F;
 const TAG_FILE_TRANSFER_CANCEL: u8 = 0x30;
 const TAG_POWER_ACTION_REQUEST: u8 = 0x31;
 const TAG_DISPLAY_MODE_REQUEST: u8 = 0x32;
+const TAG_PRIVACY_CURTAIN_REQUEST: u8 = 0x33;
 // Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
+const TAG_AUTH_PENDING: u8 = 0x41;
 const TAG_DISPLAY_MODE_RESPONSE: u8 = 0x42;
+const TAG_PRIVACY_CURTAIN_STATUS: u8 = 0x43;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -998,6 +1009,14 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
     #[serde(default)]
     pub display_mode_capable: bool,
+    /// True on clients that understand `0x33 PrivacyCurtainRequest` and `0x43 PrivacyCurtainStatus`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub privacy_curtain_capable: bool,
+    /// True on clients that understand `0x41 AuthPending` during Attended "Knock to Connect".
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub auth_pending_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1081,6 +1100,18 @@ pub struct AuthResultPayload {
     /// Optional post-auth headless / Virtual Display Driver (VDD) status. Strictly post-auth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headless_display: Option<HeadlessDisplayStatus>,
+    /// Post-auth Privacy Curtain capability (`0x33`/`0x43`, defaults to false on `<= v0.1.16` hosts).
+    #[serde(default)]
+    pub privacy_curtain_supported: bool,
+    /// Whether the host owner has opted into Privacy Curtain Mode (`allowPrivacyCurtain`, default false).
+    #[serde(default)]
+    pub privacy_curtain_allowed: bool,
+    /// Whether Privacy Curtain blackout overlay is currently active on the host.
+    #[serde(default)]
+    pub privacy_curtain_active: bool,
+    /// Whether physical local mouse/keyboard suppression is currently active alongside the curtain.
+    #[serde(default)]
+    pub privacy_curtain_local_input_locked: bool,
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
@@ -1640,10 +1671,70 @@ pub fn pick_closest_display_mode(
         })
 }
 
+/// Post-HMAC Attended "Knock to Connect" pending approval notice (`0x41`).
+/// Strictly carries ZERO host metadata (no host name, monitors, resolutions, or MAC) until the
+/// host owner clicks Approve and `0x03 AuthResult { ok: true, ... }` is transmitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthPendingPayload {
+    pub timeout_secs: u32,
+    #[serde(default)]
+    pub pending_id: u64,
+}
+
+impl AuthPendingPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            timeout_secs: self.timeout_secs.clamp(5, 120),
+            pending_id: self.pending_id,
+        }
+    }
+}
+
+/// Human-only Privacy Curtain toggle request (`0x33`).
+/// Strictly excluded from MCP tools and autonomous AI Co-Pilot runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyCurtainRequestPayload {
+    pub enabled: bool,
+    /// When true, also suppresses physical non-injected local mouse & keyboard input while
+    /// permitting remote injected `SendInput` (Ctrl+Alt+Del and Ctrl+Alt+Esc always escape).
+    #[serde(default)]
+    pub lock_local_input: bool,
+}
+
+/// Authoritative host Privacy Curtain status update (`0x43`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyCurtainStatusPayload {
+    pub active: bool,
+    #[serde(default)]
+    pub local_input_locked: bool,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PrivacyCurtainStatusPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            active: self.active,
+            local_input_locked: self.active && self.local_input_locked,
+            allowed: self.allowed,
+            message: sanitize_update_text(self.message, 200),
+            error: sanitize_update_text(self.error, 240),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum NativeMessage {
     ServerHello(ServerHelloPayload),
     ClientAuth(ClientAuthPayload),
+    AuthPending(AuthPendingPayload),
     AuthResult(AuthResultPayload),
     FrameUpdate(NativeFrameUpdate),
     MonitorsChanged(MonitorsChangedPayload),
@@ -1663,6 +1754,7 @@ pub enum NativeMessage {
     FileTransferEvent(FileTransferEventPayload),
     PowerActionResult(PowerActionResultPayload),
     DisplayModeResponse(DisplayModeResponsePayload),
+    PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -1701,6 +1793,7 @@ pub enum NativeMessage {
     FileTransferCancel(FileTransferCancelPayload),
     PowerActionRequest(PowerActionRequestPayload),
     DisplayModeRequest(DisplayModeRequestPayload),
+    PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -2399,6 +2492,29 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_DISPLAY_MODE_RESPONSE, bytes))
         }
+        NativeMessage::AuthPending(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_AUTH_PENDING_BYTES {
+                return Err("AuthPending exceeds 256 B limit".into());
+            }
+            Ok((TAG_AUTH_PENDING, bytes))
+        }
+        NativeMessage::PrivacyCurtainRequest(p) => {
+            let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_PRIVACY_CURTAIN_REQUEST_BYTES {
+                return Err("PrivacyCurtainRequest exceeds 128 B limit".into());
+            }
+            Ok((TAG_PRIVACY_CURTAIN_REQUEST, bytes))
+        }
+        NativeMessage::PrivacyCurtainStatus(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_PRIVACY_CURTAIN_STATUS_BYTES {
+                return Err("PrivacyCurtainStatus exceeds 512 B limit".into());
+            }
+            Ok((TAG_PRIVACY_CURTAIN_STATUS, bytes))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::UiTreeRequest(p) => {
@@ -3031,6 +3147,30 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: DisplayModeResponsePayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid DisplayModeResponse: {e}"))?;
             Ok(NativeMessage::DisplayModeResponse(payload.sanitized()))
+        }
+        TAG_AUTH_PENDING => {
+            if data.len() > MAX_AUTH_PENDING_BYTES {
+                return Err("AuthPending exceeds 256 B limit".into());
+            }
+            let payload: AuthPendingPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid AuthPending: {e}"))?;
+            Ok(NativeMessage::AuthPending(payload.sanitized()))
+        }
+        TAG_PRIVACY_CURTAIN_REQUEST => {
+            if data.len() > MAX_PRIVACY_CURTAIN_REQUEST_BYTES {
+                return Err("PrivacyCurtainRequest exceeds 128 B limit".into());
+            }
+            let payload: PrivacyCurtainRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid PrivacyCurtainRequest: {e}"))?;
+            Ok(NativeMessage::PrivacyCurtainRequest(payload))
+        }
+        TAG_PRIVACY_CURTAIN_STATUS => {
+            if data.len() > MAX_PRIVACY_CURTAIN_STATUS_BYTES {
+                return Err("PrivacyCurtainStatus exceeds 512 B limit".into());
+            }
+            let payload: PrivacyCurtainStatusPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid PrivacyCurtainStatus: {e}"))?;
+            Ok(NativeMessage::PrivacyCurtainStatus(payload.sanitized()))
         }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }

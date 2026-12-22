@@ -8,7 +8,8 @@ use crate::desktop::native_proto::{
     MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
     MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage,
     NativeMessage, PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
-    RemoteCursorShape, SubscribeMonitorsPayload, apply_frame_update_to_rgba_with_scratch,
+    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RemoteCursorShape,
+    SubscribeMonitorsPayload, apply_frame_update_to_rgba_with_scratch,
     build_client_tls_config, cert_sha256_bytes, compute_client_auth_hmac,
     decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
@@ -163,6 +164,9 @@ fn normalize_host_install_mode(raw: Option<&str>) -> Option<HostInstallMode> {
 
 #[derive(Debug, Clone)]
 pub enum DirectNativeEvent {
+    ApprovalPending {
+        timeout_secs: u32,
+    },
     Ready {
         width: u32,
         height: u32,
@@ -189,6 +193,10 @@ pub enum DirectNativeEvent {
         display_resize_supported: bool,
         display_resize_allowed: bool,
         headless_display: Option<HeadlessDisplayStatus>,
+        privacy_curtain_supported: bool,
+        privacy_curtain_allowed: bool,
+        privacy_curtain_active: bool,
+        privacy_curtain_local_input_locked: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -220,6 +228,7 @@ pub enum DirectNativeEvent {
         seq: u64,
         response: DisplayModeResponsePayload,
     },
+    PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
     Error(String),
     Closed,
 }
@@ -262,6 +271,7 @@ enum NativeOutbound {
     FileTransferCancel(FileTransferCancelPayload),
     PowerActionRequest(PowerActionRequestPayload),
     DisplayModeRequest(DisplayModeRequestPayload),
+    PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
     Close,
 }
 
@@ -368,6 +378,7 @@ pub struct DirectNativeHandle {
     max_chunked_file_bytes: Arc<AtomicU64>,
     power_actions_supported: Arc<AtomicBool>,
     display_resize_supported: Arc<AtomicBool>,
+    privacy_curtain_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_file_list_req_id: Arc<AtomicU64>,
@@ -720,6 +731,29 @@ impl DirectNativeHandle {
         }
     }
 
+    /// Toggles Privacy Curtain Mode (`0x33`) on a `v0.1.17+` Versyx Native host.
+    /// Legacy hosts (`<= v0.1.16`) never receive `0x33`.
+    pub fn set_privacy_curtain(
+        &self,
+        enabled: bool,
+        lock_local_input: bool,
+    ) -> Result<(), String> {
+        if !self.privacy_curtain_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support Privacy Curtain Mode (upgrade VersyxDesk Host to v0.1.17+)."
+                    .into(),
+            );
+        }
+        self.tx
+            .send(NativeOutbound::PrivacyCurtainRequest(
+                PrivacyCurtainRequestPayload {
+                    enabled,
+                    lock_local_input: enabled && lock_local_input,
+                },
+            ))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -757,6 +791,7 @@ pub fn connect_direct_native_with_sinks(
     let max_chunked_file_bytes = Arc::new(AtomicU64::new(0));
     let power_actions_supported = Arc::new(AtomicBool::new(false));
     let display_resize_supported = Arc::new(AtomicBool::new(false));
+    let privacy_curtain_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_file_list_req_id = Arc::new(AtomicU64::new(1));
@@ -773,6 +808,7 @@ pub fn connect_direct_native_with_sinks(
     let loop_max_chunked = max_chunked_file_bytes.clone();
     let loop_power_supported = power_actions_supported.clone();
     let loop_display_supported = display_resize_supported.clone();
+    let loop_curtain_supported = privacy_curtain_supported.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_file_list = pending_file_list_reqs.clone();
     let loop_pending_power = pending_power_reqs.clone();
@@ -794,6 +830,7 @@ pub fn connect_direct_native_with_sinks(
             loop_max_chunked.clone(),
             loop_power_supported.clone(),
             loop_display_supported.clone(),
+            loop_curtain_supported.clone(),
             loop_pending_ui.clone(),
             loop_pending_file_list.clone(),
             loop_pending_power.clone(),
@@ -811,6 +848,7 @@ pub fn connect_direct_native_with_sinks(
         loop_max_chunked.store(0, Ordering::Release);
         loop_power_supported.store(false, Ordering::Release);
         loop_display_supported.store(false, Ordering::Release);
+        loop_curtain_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -845,6 +883,7 @@ pub fn connect_direct_native_with_sinks(
             max_chunked_file_bytes,
             power_actions_supported,
             display_resize_supported,
+            privacy_curtain_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_file_list_req_id,
@@ -875,6 +914,7 @@ async fn run_direct_native_loop(
     max_chunked_file_bytes_slot: Arc<AtomicU64>,
     power_actions_supported_flag: Arc<AtomicBool>,
     display_resize_supported_flag: Arc<AtomicBool>,
+    privacy_curtain_supported_flag: Arc<AtomicBool>,
     pending_ui_reqs: PendingUiReqMap,
     pending_file_list_reqs: PendingFileListReqMap,
     pending_power_reqs: PendingPowerReqMap,
@@ -990,20 +1030,56 @@ async fn run_direct_native_loop(
             file_transfer_v2_capable: true,
             power_actions_capable: true,
             display_mode_capable: true,
+            privacy_curtain_capable: true,
+            auth_pending_capable: true,
         }),
     )
     .await?;
 
-    // 3. Read AuthResult & verify mutual server proof (post-auth host metadata lives here)
-    let auth = match tokio::time::timeout(
-        Duration::from_secs(10),
-        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
-    )
-    .await
-    .map_err(|_| "Timed out waiting for authentication response".to_string())??
-    {
-        NativeMessage::AuthResult(r) => r,
-        other => return Err(format!("Expected AuthResult, got {other:?}")),
+    // 3. Read optional single `0x41 AuthPending` (Attended Knock-to-Connect) then `0x03 AuthResult`
+    //    & verify mutual server proof (post-auth host metadata lives strictly in AuthResult).
+    let mut saw_auth_pending = false;
+    let mut auth_read_timeout = Duration::from_secs(10);
+    let auth = loop {
+        let next_msg = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                    return Ok(());
+                }
+                continue;
+            }
+            res = tokio::time::timeout(
+                auth_read_timeout,
+                read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
+            ) => {
+                res.map_err(|_| {
+                    if saw_auth_pending {
+                        "Connection approval timed out on remote host.".to_string()
+                    } else {
+                        "Timed out waiting for authentication response".to_string()
+                    }
+                })??
+            }
+        };
+        match next_msg {
+            NativeMessage::AuthPending(pending) if !saw_auth_pending => {
+                saw_auth_pending = true;
+                let clean = pending.sanitized();
+                auth_read_timeout = Duration::from_secs(u64::from(clean.timeout_secs) + 10);
+                let _ = ev_tx
+                    .send(DirectNativeEvent::ApprovalPending {
+                        timeout_secs: clean.timeout_secs,
+                    })
+                    .await;
+            }
+            NativeMessage::AuthPending(_) => {
+                return Err("Host sent unexpected duplicate AuthPending packet.".into());
+            }
+            NativeMessage::AuthResult(r) => break r,
+            other => return Err(format!("Expected AuthResult, got {other:?}")),
+        }
     };
     if !auth.ok {
         let msg = auth.message.trim();
@@ -1060,12 +1136,20 @@ async fn run_direct_native_loop(
     let host_display_resize_supported = auth.display_resize_supported;
     let host_display_resize_allowed = auth.display_resize_supported && auth.display_resize_allowed;
     let host_headless_display = auth.headless_display.map(HeadlessDisplayStatus::sanitized);
+    let host_privacy_curtain_supported = auth.privacy_curtain_supported;
+    let host_privacy_curtain_allowed =
+        auth.privacy_curtain_supported && auth.privacy_curtain_allowed;
+    let host_privacy_curtain_active =
+        auth.privacy_curtain_supported && auth.privacy_curtain_active;
+    let host_privacy_curtain_local_input_locked =
+        host_privacy_curtain_active && auth.privacy_curtain_local_input_locked;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
     max_chunked_file_bytes_slot.store(host_max_chunked_file_bytes, Ordering::Release);
     power_actions_supported_flag.store(host_power_actions_supported, Ordering::Release);
     display_resize_supported_flag.store(host_display_resize_supported, Ordering::Release);
+    privacy_curtain_supported_flag.store(host_privacy_curtain_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1136,6 +1220,10 @@ async fn run_direct_native_loop(
             display_resize_supported: host_display_resize_supported,
             display_resize_allowed: host_display_resize_allowed,
             headless_display: host_headless_display,
+            privacy_curtain_supported: host_privacy_curtain_supported,
+            privacy_curtain_allowed: host_privacy_curtain_allowed,
+            privacy_curtain_active: host_privacy_curtain_active,
+            privacy_curtain_local_input_locked: host_privacy_curtain_local_input_locked,
         })
         .await;
 
@@ -1321,6 +1409,12 @@ async fn run_direct_native_loop(
                                     continue;
                                 }
                                 NativeMessage::DisplayModeRequest(req)
+                            }
+                            NativeOutbound::PrivacyCurtainRequest(req) => {
+                                if !host_privacy_curtain_supported {
+                                    continue;
+                                }
+                                NativeMessage::PrivacyCurtainRequest(req)
                             }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
@@ -1672,6 +1766,13 @@ async fn run_direct_native_loop(
                                 })
                                 .await;
                         }
+                    }
+                }
+                NativeMessage::PrivacyCurtainStatus(status) => {
+                    if host_privacy_curtain_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::PrivacyCurtainStatus(status.sanitized()))
+                            .await;
                     }
                 }
                 NativeMessage::Pong(echo_us) => {

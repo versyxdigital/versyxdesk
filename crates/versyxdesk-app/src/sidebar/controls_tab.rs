@@ -33,6 +33,33 @@ const REMOTE_POWER_OPT_IN_GUIDANCE: &str =
     "Disabled on host. Enable \"Remote power actions\" in the remote Host Card Settings (⚙) menu to allow Lock, Sleep, or Restart.";
 const REMOTE_DISPLAY_OPT_IN_GUIDANCE: &str =
     "Disabled on host. Enable \"Dynamic display resize\" in the remote Host Card Settings (⚙) menu to match resolution or DPI.";
+const REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE: &str =
+    "Disabled on host. Enable \"Privacy Curtain\" in the remote Host Card Settings (⚙) menu to blank physical host displays during remote sessions.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyCurtainUiState {
+    Disconnected,
+    LegacyHost,
+    DisabledOnHost,
+    Ready,
+}
+
+pub fn privacy_curtain_ui_state(info: Option<&SessionInfo>) -> Option<PrivacyCurtainUiState> {
+    let info = info?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+    if !info.connected {
+        return Some(PrivacyCurtainUiState::Disconnected);
+    }
+    if !info.privacy_curtain_supported {
+        return Some(PrivacyCurtainUiState::LegacyHost);
+    }
+    if !info.privacy_curtain_allowed {
+        return Some(PrivacyCurtainUiState::DisabledOnHost);
+    }
+    Some(PrivacyCurtainUiState::Ready)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayResizeUiState {
@@ -1961,6 +1988,161 @@ pub fn render_controls_tab(
                                             .text_size(px(theme::TEXT_2XS))
                                             .text_color(theme::text_dim())
                                             .child("Dynamic non-registry apply · 15s Keep/Revert · Auto-restores on disconnect."),
+                                    )
+                            }),
+                    ))
+                })
+                // ---------------- 3a2. PRIVACY CURTAIN (NATIVE ONLY) ----------------
+                .when_some(privacy_curtain_ui_state(active_info), |col, curtain_state| {
+                    let is_active = active_info.is_some_and(|i| i.privacy_curtain_active);
+                    let local_locked =
+                        active_info.is_some_and(|i| i.privacy_curtain_local_input_locked);
+                    let lock_checked = if is_active {
+                        local_locked
+                    } else {
+                        wb.privacy_curtain_lock_local_input
+                    };
+                    let (badge_label, badge_bg, badge_fg) = match curtain_state {
+                        PrivacyCurtainUiState::Ready if is_active => {
+                            ("Active", theme::amber_bg(), theme::amber_300())
+                        }
+                        PrivacyCurtainUiState::Ready => {
+                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
+                        }
+                        PrivacyCurtainUiState::DisabledOnHost => {
+                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
+                        }
+                        PrivacyCurtainUiState::LegacyHost => {
+                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
+                        }
+                        PrivacyCurtainUiState::Disconnected => {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        }
+                    };
+                    col.child(section_card(
+                        "Privacy Curtain",
+                        Some(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(badge_fg)
+                                .child(badge_label)
+                                .into_any_element(),
+                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(curtain_state == PrivacyCurtainUiState::Disconnected, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Connect to blank remote physical monitor(s) during your session."),
+                                )
+                            })
+                            .when(curtain_state == PrivacyCurtainUiState::LegacyHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Upgrade VersyxDesk Host to v0.1.17+ for Privacy Curtain Mode."),
+                                )
+                            })
+                            .when(curtain_state == PrivacyCurtainUiState::DisabledOnHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::amber_bg())
+                                        .border_1()
+                                        .border_color(theme::amber_border())
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::amber_300())
+                                        .child(REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE),
+                                )
+                            })
+                            .when(curtain_state == PrivacyCurtainUiState::Ready, |inner| {
+                                inner
+                                    .child(
+                                        div()
+                                            .id("ctrl-curtain-toggle")
+                                            .w_full()
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if is_active {
+                                                theme::amber_bg()
+                                            } else {
+                                                theme::btn_elevated_bg()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                theme::amber_border()
+                                            } else {
+                                                theme::border_strong()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if is_active {
+                                                theme::amber_300()
+                                            } else {
+                                                theme::text_white()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if is_active {
+                                                    s.bg(rgba(0xf59e0b36))
+                                                        .text_color(theme::amber_200())
+                                                } else {
+                                                    s.bg(theme::btn_elevated_hover())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_privacy_curtain(cx);
+                                            }))
+                                            .child(if is_active {
+                                                "Disable Privacy Curtain"
+                                            } else {
+                                                "Enable Privacy Curtain"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Checkbox::new("ctrl-curtain-lock-input")
+                                                    .label("Also lock local keyboard & mouse")
+                                                    .checked(lock_checked)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.set_privacy_curtain_lock_local_input(
+                                                                *checked, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child("Blanks physical host monitor(s) while streaming at 60 FPS · Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks locally · Human-only."),
                                     )
                             }),
                     ))
@@ -3921,6 +4103,11 @@ mod tests {
             display_resize_allowed: false,
             headless_display: None,
             display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4279,6 +4466,11 @@ mod tests {
             display_resize_allowed: false,
             headless_display: None,
             display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4580,6 +4772,11 @@ mod tests {
             display_resize_allowed: false,
             headless_display: None,
             display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4650,5 +4847,91 @@ mod tests {
         assert!(selected.iter().any(|m| m.width == 1280 && m.height == 720));
         modes.truncate(4);
         assert_eq!(select_display_mode_presets(&modes, None, 8).len(), 4);
+    }
+
+    #[test]
+    fn privacy_curtain_ui_state_maps_native_states_and_hides_non_native_protocols() {
+        use super::{PrivacyCurtainUiState, privacy_curtain_ui_state};
+
+        let mut info = SessionInfo {
+            id: "sess-curtain".into(),
+            host_id: "host-curtain".into(),
+            host_name: "Office-PC".into(),
+            host_version: Some("0.1.17".into()),
+            protocol: HostProtocol::Native,
+            width: 1920,
+            height: 1080,
+            connected: false,
+            browser_attached: false,
+            headless_ready: false,
+            control_mode: versyxdesk_core::types::ControlMode::Human,
+            mcp_approval_mode: versyxdesk_core::types::McpApprovalMode::Auto,
+            monitor_preset: versyxdesk_core::types::MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            remote_update_supported: true,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            cursor_shape_supported: true,
+            multi_monitor_supported: true,
+            subscribed_monitors: vec![0],
+            file_transfer_v2_supported: true,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: true,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            remote_update: None,
+            reconnect: None,
+        };
+
+        assert_eq!(privacy_curtain_ui_state(None), None);
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::Disconnected)
+        );
+        info.connected = true;
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::LegacyHost)
+        );
+        info.privacy_curtain_supported = true;
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::DisabledOnHost)
+        );
+        info.privacy_curtain_allowed = true;
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::Ready)
+        );
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
+            info.protocol = proto;
+            assert_eq!(privacy_curtain_ui_state(Some(&info)), None);
+        }
     }
 }

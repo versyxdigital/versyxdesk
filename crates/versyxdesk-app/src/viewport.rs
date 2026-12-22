@@ -2461,7 +2461,9 @@ pub fn render_viewport(
         })
         // ---------------- AUTO-RECONNECT HUD OVERLAY ----------------
         .when_some(
-            (!info.connected).then_some(info.reconnect.as_ref()).flatten(),
+            (!info.connected && info.approval_pending.is_none())
+                .then_some(info.reconnect.as_ref())
+                .flatten(),
             |stage, rec| {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let countdown =
@@ -2613,8 +2615,17 @@ pub fn render_viewport(
                     ),
             )
         })
-        // ---------------- CONNECTING OVERLAY ----------------
-        .when(is_connecting && !info.connected && info.reconnect.is_none(), |stage| {
+        // ---------------- CONNECTING / KNOCK-TO-CONNECT APPROVAL OVERLAY ----------------
+        .when(
+            !info.connected
+                && (info.approval_pending.is_some()
+                    || (is_connecting && info.reconnect.is_none())),
+            |stage| {
+            let approval = info.approval_pending.as_ref();
+            let rem_secs = approval.map(|p| {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                ((p.expires_at_ms - now_ms).max(0) as u64).div_ceil(1000).max(1)
+            });
             stage.child(
                 div()
                     .absolute()
@@ -2625,21 +2636,33 @@ pub fn render_viewport(
                     .justify_center()
                     .child(
                         div()
-                            .w(px(360.))
+                            .w(px(380.))
                             .max_w_full()
                             .rounded(px(theme::RADIUS_MD))
                             .bg(theme::bg_topbar())
                             .border_1()
-                            .border_color(theme::border_hairline())
+                            .border_color(if approval.is_some() {
+                                theme::amber_border()
+                            } else {
+                                theme::border_hairline()
+                            })
                             .p_6()
                             .flex()
                             .flex_col()
                             .items_center()
                             .gap_3()
                             .child(
-                                Icon::new(IconName::LoaderCircle)
-                                    .size(px(26.))
-                                    .text_color(theme::text_primary()),
+                                Icon::new(if approval.is_some() {
+                                    IconName::Bell
+                                } else {
+                                    IconName::LoaderCircle
+                                })
+                                .size(px(26.))
+                                .text_color(if approval.is_some() {
+                                    theme::amber_400()
+                                } else {
+                                    theme::text_primary()
+                                }),
                             )
                             .child(
                                 div()
@@ -2649,25 +2672,78 @@ pub fn render_viewport(
                                     .text_size(px(theme::TEXT_BASE))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme::text_white())
-                                    .child(format!("Connecting to {}…", info.host_name)),
+                                    .child(if approval.is_some() {
+                                        format!("Waiting for approval on {}…", info.host_name)
+                                    } else {
+                                        format!("Connecting to {}…", info.host_name)
+                                    }),
                             )
                             .child(
                                 div()
+                                    .text_center()
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(theme::text_muted())
-                                    .child(match info.protocol {
-                                        HostProtocol::Native => {
-                                            "Establishing encrypted VersyxDesk Native (TLS 1.3) stream"
-                                        }
-                                        HostProtocol::Vnc => "Negotiating direct RFB/VNC handshake",
-                                        HostProtocol::Rdp => {
-                                            "Negotiating direct RDP (TLS / CredSSP) handshake"
-                                        }
-                                        HostProtocol::Sandbox => {
-                                            "Initialising built-in Windows 11 Sandbox"
+                                    .child(if approval.is_some() {
+                                        "Approve or deny this connection in VersyxDesk Host on the remote PC."
+                                    } else {
+                                        match info.protocol {
+                                            HostProtocol::Native => {
+                                                "Establishing encrypted VersyxDesk Native (TLS 1.3) stream"
+                                            }
+                                            HostProtocol::Vnc => "Negotiating direct RFB/VNC handshake",
+                                            HostProtocol::Rdp => {
+                                                "Negotiating direct RDP (TLS / CredSSP) handshake"
+                                            }
+                                            HostProtocol::Sandbox => {
+                                                "Initialising built-in Windows 11 Sandbox"
+                                            }
                                         }
                                     }),
-                            ),
+                            )
+                            .when_some(rem_secs, |card, secs| {
+                                card.child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::amber_bg())
+                                        .border_1()
+                                        .border_color(theme::amber_border())
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::amber_300())
+                                        .child(format!("{secs}s remaining")),
+                                )
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .id("vp-cancel-approval")
+                                                .h(px(30.))
+                                                .px(px(14.))
+                                                .rounded(px(theme::RADIUS_SM))
+                                                .bg(theme::rose_bg())
+                                                .border_1()
+                                                .border_color(theme::rose_border())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(theme::TEXT_XS))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::rose_300())
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(rgba(0xef444438))
+                                                        .text_color(theme::rose_200())
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.cancel_pending_approval_session(window, cx);
+                                                }))
+                                                .child("Cancel"),
+                                        ),
+                                )
+                            }),
                     ),
             )
         })

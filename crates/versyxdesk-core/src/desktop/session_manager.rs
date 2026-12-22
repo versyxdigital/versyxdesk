@@ -43,7 +43,8 @@ use crate::store::config::CONFIG_STORE;
 use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
-    ActionSource, CapturedScreenshot, ClipboardImageMeta, ControlMode, DesktopAction,
+    ActionSource, ApprovalPendingStatus, CapturedScreenshot, ClipboardImageMeta, ControlMode,
+    DesktopAction,
     FileTransferProgressInfo, FileTransferState, HostConfig, HostProtocol, McpActivityRecord,
     McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton, NewlineMode,
     ReconnectStatus, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
@@ -160,6 +161,11 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
         "reached maximum of",
         "max authenticated clients",
         "disconnected by host",
+        "connection denied by host",
+        "approval timed out",
+        "requires interactive approval",
+        "approval queue is full",
+        "already pending approval",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -544,6 +550,11 @@ struct SessionMutableState {
     pub headless_display: Option<HeadlessDisplayStatus>,
     pub display_mode_modified: bool,
     pub display_mode_state_seq: u64,
+    pub privacy_curtain_supported: bool,
+    pub privacy_curtain_allowed: bool,
+    pub privacy_curtain_active: bool,
+    pub privacy_curtain_local_input_locked: bool,
+    pub approval_pending: Option<ApprovalPendingStatus>,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -643,6 +654,11 @@ impl DesktopSession {
                 headless_display: None,
                 display_mode_modified: false,
                 display_mode_state_seq: 0,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                approval_pending: None,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -867,6 +883,11 @@ impl DesktopSession {
             display_resize_allowed: st.display_resize_allowed,
             headless_display: st.headless_display.clone(),
             display_mode_modified: st.display_mode_modified,
+            privacy_curtain_supported: st.privacy_curtain_supported,
+            privacy_curtain_allowed: st.privacy_curtain_allowed,
+            privacy_curtain_active: st.privacy_curtain_active,
+            privacy_curtain_local_input_locked: st.privacy_curtain_local_input_locked,
+            approval_pending: st.approval_pending.clone(),
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
@@ -1066,6 +1087,11 @@ impl DesktopSession {
             st.headless_display = None;
             st.display_mode_modified = false;
             st.display_mode_state_seq = 0;
+            st.privacy_curtain_supported = false;
+            st.privacy_curtain_allowed = false;
+            st.privacy_curtain_active = false;
+            st.privacy_curtain_local_input_locked = false;
+            st.approval_pending = None;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1133,6 +1159,11 @@ impl DesktopSession {
                 st.headless_display = None;
                 st.display_mode_modified = false;
                 st.display_mode_state_seq = 0;
+                st.privacy_curtain_supported = false;
+                st.privacy_curtain_allowed = false;
+                st.privacy_curtain_active = false;
+                st.privacy_curtain_local_input_locked = false;
+                st.approval_pending = None;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1774,6 +1805,30 @@ impl DesktopSession {
                     break;
                 }
                 match ev {
+                    DirectNativeEvent::ApprovalPending { timeout_secs } => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                let clamped = timeout_secs.clamp(5, 120);
+                                let expires_at_ms = Utc::now().timestamp_millis()
+                                    + i64::from(clamped) * 1000;
+                                st.approval_pending = Some(ApprovalPendingStatus {
+                                    timeout_secs: clamped,
+                                    expires_at_ms,
+                                });
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::Ready {
                         width,
                         height,
@@ -1799,6 +1854,10 @@ impl DesktopSession {
                         display_resize_supported,
                         display_resize_allowed,
                         headless_display,
+                        privacy_curtain_supported,
+                        privacy_curtain_allowed,
+                        privacy_curtain_active,
+                        privacy_curtain_local_input_locked,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1850,6 +1909,14 @@ impl DesktopSession {
                                 st.headless_display = headless_display;
                                 st.display_mode_modified = false;
                                 st.display_mode_state_seq = 0;
+                                st.privacy_curtain_supported = privacy_curtain_supported;
+                                st.privacy_curtain_allowed =
+                                    privacy_curtain_supported && privacy_curtain_allowed;
+                                st.privacy_curtain_active =
+                                    privacy_curtain_supported && privacy_curtain_active;
+                                st.privacy_curtain_local_input_locked =
+                                    st.privacy_curtain_active && privacy_curtain_local_input_locked;
+                                st.approval_pending = None;
                                 if !multi_monitor_supported {
                                     st.subscribed_monitors.clear();
                                 }
@@ -2135,6 +2202,31 @@ impl DesktopSession {
                             });
                         }
                     }
+                    DirectNativeEvent::PrivacyCurtainStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.privacy_curtain_supported
+                            {
+                                None
+                            } else {
+                                st.privacy_curtain_allowed = status.allowed;
+                                st.privacy_curtain_active = status.active;
+                                st.privacy_curtain_local_input_locked =
+                                    status.active && status.local_input_locked;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::PrivacyCurtainStatus {
+                                status,
+                            });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
                         let maybe_info = {
@@ -2146,6 +2238,7 @@ impl DesktopSession {
                             }
                             st.connected = false;
                             st.connecting = false;
+                            st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
                                 && !sess.reconnect_cancelled.load(Ordering::Acquire)
@@ -2328,6 +2421,7 @@ impl DesktopSession {
                             }
                             st.connected = false;
                             st.connecting = false;
+                            st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
                                 && !sess.reconnect_cancelled.load(Ordering::Acquire)
@@ -2516,6 +2610,7 @@ impl DesktopSession {
                             }
                             st.connected = false;
                             st.connecting = false;
+                            st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
                                 && !sess.reconnect_cancelled.load(Ordering::Acquire)
@@ -5090,6 +5185,53 @@ impl DesktopSession {
         .await
     }
 
+    /// Toggles Privacy Curtain Mode (`0x33`) on a connected Versyx Native `v0.1.17+` host.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub fn set_privacy_curtain(
+        &self,
+        enabled: bool,
+        lock_local_input: bool,
+    ) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(
+                "Privacy Curtain Mode is only supported for Versyx Native sessions.".into(),
+            );
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err("Session is not currently connected to a remote host.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected to a remote host.".into());
+            }
+            if !st.privacy_curtain_supported {
+                return Err(
+                    "Remote host does not support Privacy Curtain Mode (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                );
+            }
+            if enabled && !st.privacy_curtain_allowed {
+                return Err(
+                    "Privacy Curtain is disabled on this host. Enable \"Privacy Curtain\" in Host Card Settings."
+                        .into(),
+                );
+            }
+        }
+        handle.set_privacy_curtain(enabled, lock_local_input)
+    }
+
     /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let signalled = {
@@ -6339,6 +6481,11 @@ impl DesktopSession {
             st.headless_display = None;
             st.display_mode_modified = false;
             st.display_mode_state_seq = 0;
+            st.privacy_curtain_supported = false;
+            st.privacy_curtain_allowed = false;
+            st.privacy_curtain_active = false;
+            st.privacy_curtain_local_input_locked = false;
+            st.approval_pending = None;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;

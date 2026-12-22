@@ -1059,6 +1059,11 @@ mod tests {
             display_resize_allowed: false,
             headless_display: None,
             display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
             remote_update: None,
             reconnect: None,
         }]

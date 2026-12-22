@@ -5,6 +5,7 @@ mod audio;
 mod audit;
 mod capture;
 mod clipboard;
+mod curtain;
 mod desktop_switch;
 mod discovery;
 mod display;
@@ -48,22 +49,23 @@ use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
-    DisconnectNoticePayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
-    DisplayModeResponsePayload, FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload,
-    FileListResponsePayload, FileTransferAckPayload, FileTransferBeginPayload,
-    FileTransferCancelPayload, FileTransferDirection, FileTransferEventPayload, FileTransferPhase,
-    HeadlessDisplayStatus, HostTelemetryPayload, HostUpdatePhase, HostUpdateRequestPayload,
-    HostUpdateStatusPayload, IncrementalSha256, MAX_CHUNKED_FILE_BYTES,
-    MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES, MAX_PREAUTH_PACKET_BYTES,
-    MAX_REMOTE_FILE_LIST_ENTRIES, MonitorsChangedPayload, NATIVE_DEFAULT_PORT,
-    NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage, NativeFrameUpdate,
-    NativeMessage, PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
-    RemoteFileEntry, ServerHelloPayload, StandardCursorKind, build_server_tls_config,
-    build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
-    compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_rgba,
-    is_disallowed_reparse_path, load_or_generate_host_cert, read_native_message_or_eof,
-    read_native_message_with_limit, sanitize_native_filename,
+    AudioStatusPayload, AuthPendingPayload, AuthResultPayload, ClientAuthPayload,
+    DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, DisconnectNoticePayload, DisplayModeErrorCode,
+    DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
+    FileChunkPayload, FileListRequestPayload, FileListResponsePayload, FileTransferAckPayload,
+    FileTransferBeginPayload, FileTransferCancelPayload, FileTransferDirection,
+    FileTransferEventPayload, FileTransferPhase, HeadlessDisplayStatus, HostTelemetryPayload,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, IncrementalSha256,
+    KNOCK_APPROVAL_TIMEOUT_SECS, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
+    MAX_FILE_CHUNK_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES,
+    MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    NativeClipboardImage, NativeFrameUpdate, NativeMessage, PowerActionKind,
+    PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
+    PrivacyCurtainStatusPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
+    build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
+    cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
+    encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
+    read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
     verify_client_auth_hmac, write_native_message,
 };
@@ -115,6 +117,14 @@ struct HostAgentConfig {
     /// resolution & DPI scaling (`0x32 DisplayModeRequest`). Defaults to `false`.
     #[serde(default)]
     allow_display_resize: bool,
+    /// Opt-in policy permitting authenticated human operators to blank physical monitor(s) via
+    /// `WDA_EXCLUDEFROMCAPTURE` Privacy Curtain Mode (`0x33 PrivacyCurtainRequest`). Defaults to `false`.
+    #[serde(default)]
+    allow_privacy_curtain: bool,
+    /// Opt-in Attended "Knock to Connect" policy requiring local Approve/Deny after valid HMAC-SHA256
+    /// (`0x41 AuthPending`). Defaults to `false`.
+    #[serde(default)]
+    require_approval_to_connect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +157,10 @@ struct CliArgs {
     no_power_actions: bool,
     allow_display_resize: bool,
     no_display_resize: bool,
+    allow_privacy_curtain: bool,
+    no_privacy_curtain: bool,
+    require_approval: bool,
+    no_require_approval: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -191,6 +205,10 @@ where
         no_power_actions: false,
         allow_display_resize: false,
         no_display_resize: false,
+        allow_privacy_curtain: false,
+        no_privacy_curtain: false,
+        require_approval: false,
+        no_require_approval: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -277,6 +295,22 @@ where
             "--no-display-resize" => {
                 out.no_display_resize = true;
                 out.allow_display_resize = false;
+            }
+            "--allow-privacy-curtain" => {
+                out.allow_privacy_curtain = true;
+                out.no_privacy_curtain = false;
+            }
+            "--no-privacy-curtain" => {
+                out.no_privacy_curtain = true;
+                out.allow_privacy_curtain = false;
+            }
+            "--require-approval" => {
+                out.require_approval = true;
+                out.no_require_approval = false;
+            }
+            "--no-require-approval" => {
+                out.no_require_approval = true;
+                out.require_approval = false;
             }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
@@ -423,6 +457,10 @@ OPTIONS:
   --no-power-actions      Block remote Lock / Sleep / Restart actions (default)
   --allow-display-resize  Allow authenticated human operators to change display resolution & DPI
   --no-display-resize     Block remote display resolution & DPI changes (default)
+  --allow-privacy-curtain Allow authenticated human operators to enable Privacy Curtain blackout mode
+  --no-privacy-curtain    Block Privacy Curtain blackout mode (default)
+  --require-approval      Require local Host Card Approve/Deny (Knock to Connect) after HMAC auth
+  --no-require-approval   Allow unattended connections with valid Access Token (default)
   --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
   --no-discovery          Disable LAN mDNS discovery broadcasts
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
@@ -564,6 +602,8 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_discovery: true,
                 allow_power_actions: false,
                 allow_display_resize: false,
+                allow_privacy_curtain: false,
+                require_approval_to_connect: false,
             })
     } else {
         HostAgentConfig {
@@ -579,6 +619,8 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_discovery: true,
             allow_power_actions: false,
             allow_display_resize: false,
+            allow_privacy_curtain: false,
+            require_approval_to_connect: false,
         }
     };
 
@@ -654,6 +696,24 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.allow_display_resize && !cfg.allow_display_resize {
         cfg.allow_display_resize = true;
+        dirty = true;
+    }
+    if cli.no_privacy_curtain {
+        if cfg.allow_privacy_curtain {
+            cfg.allow_privacy_curtain = false;
+            dirty = true;
+        }
+    } else if cli.allow_privacy_curtain && !cfg.allow_privacy_curtain {
+        cfg.allow_privacy_curtain = true;
+        dirty = true;
+    }
+    if cli.no_require_approval {
+        if cfg.require_approval_to_connect {
+            cfg.require_approval_to_connect = false;
+            dirty = true;
+        }
+    } else if cli.require_approval && !cfg.require_approval_to_connect {
+        cfg.require_approval_to_connect = true;
         dirty = true;
     }
 
@@ -801,6 +861,133 @@ pub enum HostDisconnectKind {
     HostPowerSleep,
 }
 
+const MAX_PENDING_KNOCKS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKnockEnqueueError {
+    QueueFull,
+    AlreadyPendingForIp,
+}
+
+struct PendingKnockEntry {
+    knock_id: u64,
+    peer_ip: IpAddr,
+    peer: SocketAddr,
+    client_name: String,
+    expires_at: Instant,
+    decision_tx: oneshot::Sender<bool>,
+}
+
+struct PendingKnockManager {
+    next_id: u64,
+    entries: Vec<PendingKnockEntry>,
+}
+
+impl Default for PendingKnockManager {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl PendingKnockManager {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|e| e.expires_at > now);
+    }
+
+    fn enqueue(
+        &mut self,
+        peer: SocketAddr,
+        client_name: String,
+        timeout: Duration,
+    ) -> Result<(u64, oneshot::Receiver<bool>), PendingKnockEnqueueError> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if self.entries.iter().any(|e| e.peer_ip == peer.ip()) {
+            return Err(PendingKnockEnqueueError::AlreadyPendingForIp);
+        }
+        if self.entries.len() >= MAX_PENDING_KNOCKS {
+            return Err(PendingKnockEnqueueError::QueueFull);
+        }
+        let knock_id = self.next_id.max(1);
+        self.next_id = knock_id.saturating_add(1);
+        let (decision_tx, decision_rx) = oneshot::channel();
+        self.entries.push(PendingKnockEntry {
+            knock_id,
+            peer_ip: peer.ip(),
+            peer,
+            client_name,
+            expires_at: now + timeout,
+            decision_tx,
+        });
+        Ok((knock_id, decision_rx))
+    }
+
+    fn respond(&mut self, knock_id: u64, approve: bool) -> bool {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|e| e.knock_id == knock_id) {
+            let entry = self.entries.remove(pos);
+            let _ = entry.decision_tx.send(approve);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self, knock_id: u64) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| e.knock_id == knock_id) {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn deny_all(&mut self) {
+        for entry in self.entries.drain(..) {
+            let _ = entry.decision_tx.send(false);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ipc::PendingKnockDto> {
+        let now = Instant::now();
+        self.entries
+            .iter()
+            .filter(|e| e.expires_at > now)
+            .map(|e| ipc::PendingKnockDto {
+                knock_id: e.knock_id,
+                client_name: e.client_name.clone(),
+                peer: e.peer.to_string(),
+                remaining_secs: e.expires_at.saturating_duration_since(now).as_secs().max(1),
+            })
+            .collect()
+    }
+}
+
+struct PendingKnockGuard {
+    shared: Arc<SharedHostState>,
+    knock_id: Option<u64>,
+}
+
+impl Drop for PendingKnockGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.knock_id.take() {
+            let removed = self
+                .shared
+                .pending_knocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(id);
+            if removed {
+                self.shared.ui_notify.notify_waiters();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedClientInfo {
     pub id: u64,
@@ -830,6 +1017,9 @@ pub struct SharedHostState {
     pub display_manager: Arc<display::HostDisplayManager>,
     pub display_mode_event_tx: broadcast::Sender<DisplayModeResponsePayload>,
     pub display_reinit_gen: Arc<AtomicU64>,
+    pub curtain_manager: Arc<curtain::HostCurtainManager>,
+    pub privacy_curtain_status_tx: broadcast::Sender<PrivacyCurtainStatusPayload>,
+    pending_knocks: Mutex<PendingKnockManager>,
 
     access_token: RwLock<String>,
     config_snapshot: Mutex<HostAgentConfig>,
@@ -875,6 +1065,8 @@ pub struct SharedHostState {
     pub allow_discovery: Arc<AtomicBool>,
     pub allow_power_actions: Arc<AtomicBool>,
     pub allow_display_resize: Arc<AtomicBool>,
+    pub allow_privacy_curtain: Arc<AtomicBool>,
+    pub require_approval_to_connect: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<HostDisconnectKind>,
@@ -1255,6 +1447,39 @@ impl SharedHostState {
         }
     }
 
+    pub fn record_audit_knock_rejected(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        client_name: &str,
+        timed_out: bool,
+    ) {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_knock_rejected(peer_ip, client_name, timed_out);
+        self.ui_notify.notify_waiters();
+        self.schedule_audit_persist();
+    }
+
+    pub fn pending_knocks_snapshot(&self) -> Vec<ipc::PendingKnockDto> {
+        self.pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub fn respond_to_pending_knock(&self, knock_id: u64, approve: bool) -> bool {
+        let handled = self
+            .pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .respond(knock_id, approve);
+        if handled {
+            self.ui_notify.notify_waiters();
+        }
+        handled
+    }
+
     /// Atomically clears completed audit history using write-before-mutate so disk-write errors
     /// never clobber concurrent live sessions, file transfers, power actions, or disconnects.
     pub fn clear_audit_history(&self) -> Result<bool, String> {
@@ -1433,6 +1658,8 @@ impl SharedHostState {
         let allow_discovery = self.allow_discovery.load(Ordering::Acquire);
         let allow_power_actions = self.allow_power_actions.load(Ordering::Acquire);
         let allow_display_resize = self.allow_display_resize.load(Ordering::Acquire);
+        let allow_privacy_curtain = self.allow_privacy_curtain.load(Ordering::Acquire);
+        let require_approval_to_connect = self.require_approval_to_connect.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
             .lock()
@@ -1441,6 +1668,8 @@ impl SharedHostState {
         cfg.allow_discovery = allow_discovery;
         cfg.allow_power_actions = allow_power_actions;
         cfg.allow_display_resize = allow_display_resize;
+        cfg.allow_privacy_curtain = allow_privacy_curtain;
+        cfg.require_approval_to_connect = require_approval_to_connect;
         let json =
             serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?;
         self.persist_config_json(json.as_bytes())
@@ -1481,6 +1710,60 @@ impl SharedHostState {
         tracing::info!("Remote display resize policy set to {allow}");
     }
 
+    pub fn apply_privacy_curtain_policy(&self, allow: bool) -> Result<(), String> {
+        self.allow_privacy_curtain.store(allow, Ordering::SeqCst);
+        let persist_res = self.persist_policy_from_atomics();
+        let disabled = if !allow {
+            self.curtain_manager.disable()
+        } else {
+            false
+        };
+        let status = self.curtain_manager.build_status_payload(
+            allow,
+            if disabled {
+                Some("Privacy Curtain disabled by host policy.".into())
+            } else {
+                None
+            },
+            None,
+        );
+        let _ = self.privacy_curtain_status_tx.send(status);
+        self.ui_notify.notify_waiters();
+        tracing::info!("Privacy Curtain policy set to {allow}");
+        persist_res
+    }
+
+    pub fn set_allow_privacy_curtain(&self, allow: bool) {
+        if let Err(err) = self.apply_privacy_curtain_policy(allow) {
+            tracing::warn!("Failed persisting allowPrivacyCurtain={allow}: {err}");
+        }
+    }
+
+    pub fn set_require_approval_to_connect(&self, require: bool) {
+        self.require_approval_to_connect
+            .store(require, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting requireApprovalToConnect={require}: {err}");
+        }
+        self.ui_notify.notify_waiters();
+        tracing::info!("Attended Knock-to-Connect policy set to {require}");
+    }
+
+    pub fn disable_privacy_curtain_now(&self, reason: &str) -> bool {
+        let was_active = self.curtain_manager.disable();
+        let allow = self.allow_privacy_curtain.load(Ordering::Acquire);
+        if was_active {
+            let status = self.curtain_manager.build_status_payload(
+                allow,
+                Some(reason.to_string()),
+                None,
+            );
+            let _ = self.privacy_curtain_status_tx.send(status);
+            self.ui_notify.notify_waiters();
+        }
+        was_active
+    }
+
     pub fn update_headless_display_status(&self, status: HeadlessDisplayStatus) {
         let clean = status.sanitized();
         let mut changed = false;
@@ -1512,6 +1795,7 @@ impl SharedHostState {
         let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
         let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
         let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
+        let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
         let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
         let (shutdown_tx, _) = watch::channel(false);
         Self {
@@ -1535,6 +1819,9 @@ impl SharedHostState {
             display_manager: Arc::new(display::HostDisplayManager::new()),
             display_mode_event_tx,
             display_reinit_gen: Arc::new(AtomicU64::new(0)),
+            curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
+            privacy_curtain_status_tx,
+            pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             config_snapshot: Mutex::new(HostAgentConfig {
                 bind: "127.0.0.1".into(),
@@ -1549,6 +1836,8 @@ impl SharedHostState {
                 allow_discovery: true,
                 allow_power_actions: false,
                 allow_display_resize: false,
+                allow_privacy_curtain: false,
+                require_approval_to_connect: false,
             }),
             persist_config: false,
             cert_sha256: [0u8; 32],
@@ -1590,6 +1879,8 @@ impl SharedHostState {
             allow_discovery: Arc::new(AtomicBool::new(true)),
             allow_power_actions: Arc::new(AtomicBool::new(false)),
             allow_display_resize: Arc::new(AtomicBool::new(false)),
+            allow_privacy_curtain: Arc::new(AtomicBool::new(false)),
+            require_approval_to_connect: Arc::new(AtomicBool::new(false)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
@@ -1623,6 +1914,11 @@ impl SharedHostState {
             }
         }
         *self.access_token.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        // Immediately deny any pending Knock-to-Connect requests authenticated with the revoked token.
+        self.pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deny_all();
         self.ui_notify.notify_waiters();
         tracing::info!("Regenerated host access token via Host UI");
         Ok(next)
@@ -1634,11 +1930,17 @@ impl SharedHostState {
             tracing::info!("Disconnecting {count} active client(s) via Host UI");
         }
         let _ = self.disconnect_tx.send(HostDisconnectKind::OwnerKicked);
+        let _ = self.disable_privacy_curtain_now("Privacy Curtain disabled on Disconnect All.");
         self.input.release_all();
     }
 
     pub fn request_shutdown(&self) {
         tracing::info!("Shutting down VersyxDesk Native Host...");
+        self.pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deny_all();
+        let _ = self.curtain_manager.disable();
         let _ = self.disconnect_tx.send(HostDisconnectKind::HostShutdown);
         let _ = self.shutdown_tx.send(true);
         self.discovery_notify.notify_waiters();
@@ -2228,6 +2530,20 @@ fn main() -> anyhow::Result<()> {
         } else {
             cfg.allow_display_resize
         };
+        let banner_privacy_curtain = if cli.no_privacy_curtain {
+            false
+        } else if cli.allow_privacy_curtain {
+            true
+        } else {
+            cfg.allow_privacy_curtain
+        };
+        let banner_require_approval = if cli.no_require_approval {
+            false
+        } else if cli.require_approval {
+            true
+        } else {
+            cfg.require_approval_to_connect
+        };
         println!(
             "  Remote Updates : {}",
             if banner_remote_update {
@@ -2250,6 +2566,22 @@ fn main() -> anyhow::Result<()> {
                 "Allowed (dynamic non-registry resolution & DPI, auto-restore on disconnect)"
             } else {
                 "Disabled (opt-in via Settings or --allow-display-resize)"
+            }
+        );
+        println!(
+            "  Privacy Curtain: {}",
+            if banner_privacy_curtain {
+                "Allowed (WDA_EXCLUDEFROMCAPTURE blackout + optional local input lock)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-privacy-curtain)"
+            }
+        );
+        println!(
+            "  Knock Approval : {}",
+            if banner_require_approval {
+                "Required (post-HMAC interactive Approve/Deny, 30s timeout)"
+            } else {
+                "Off (unattended Access Token access; opt-in via --require-approval)"
             }
         );
         println!(
@@ -2321,6 +2653,20 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.allow_display_resize
     };
+    let initial_allow_privacy_curtain = if cli.no_privacy_curtain {
+        false
+    } else if cli.allow_privacy_curtain {
+        true
+    } else {
+        cfg.allow_privacy_curtain
+    };
+    let initial_require_approval = if cli.no_require_approval {
+        false
+    } else if cli.require_approval {
+        true
+    } else {
+        cfg.require_approval_to_connect
+    };
     let initial_headless_display = display::detect_headless_display_status();
     let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
@@ -2338,6 +2684,7 @@ fn main() -> anyhow::Result<()> {
     let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
     let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
     let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
+    let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
     let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -2365,6 +2712,9 @@ fn main() -> anyhow::Result<()> {
         display_manager: Arc::new(display::HostDisplayManager::new()),
         display_mode_event_tx,
         display_reinit_gen: Arc::new(AtomicU64::new(0)),
+        curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
+        privacy_curtain_status_tx,
+        pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
         config_snapshot: Mutex::new(cfg),
         persist_config: true,
@@ -2407,6 +2757,8 @@ fn main() -> anyhow::Result<()> {
         allow_discovery: Arc::new(AtomicBool::new(initial_allow_discovery)),
         allow_power_actions: Arc::new(AtomicBool::new(initial_allow_power_actions)),
         allow_display_resize: Arc::new(AtomicBool::new(initial_allow_display_resize)),
+        allow_privacy_curtain: Arc::new(AtomicBool::new(initial_allow_privacy_curtain)),
+        require_approval_to_connect: Arc::new(AtomicBool::new(initial_require_approval)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
@@ -2574,8 +2926,13 @@ fn main() -> anyhow::Result<()> {
             // Allow active client tasks to flush `0x19 DisconnectNotice(HostShutdown)` and TLS
             // `close_notify` cleanly before dropping the Tokio runtime.
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            let cm = shared.curtain_manager.clone();
             let dm = shared.display_manager.clone();
-            let _ = tokio::task::spawn_blocking(move || dm.restore_on_disconnect_or_shutdown(true)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cm.disable();
+                dm.restore_on_disconnect_or_shutdown(true)
+            })
+            .await;
             shared.flush_audit_persist().await;
         });
     } else {
@@ -2587,8 +2944,13 @@ fn main() -> anyhow::Result<()> {
                 let _ = tokio::time::timeout(Duration::from_millis(400), t).await;
             }
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            let cm = shared.curtain_manager.clone();
             let dm = shared.display_manager.clone();
-            let _ = tokio::task::spawn_blocking(move || dm.restore_on_disconnect_or_shutdown(true)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cm.disable();
+                dm.restore_on_disconnect_or_shutdown(true)
+            })
+            .await;
             shared.flush_audit_persist().await;
         });
     }
@@ -3721,6 +4083,56 @@ fn negotiate_client_display_mode(
     client_auth.display_mode_capable && host_display_resize_supported
 }
 
+/// Negotiates Privacy Curtain Mode (`0x33`/`0x43`) from `ClientAuth`.
+/// Legacy clients (`<= v0.1.16`) omit `privacyCurtainCapable` (defaults to `false`) so the host
+/// never emits unknown tag `0x43` on legacy connections.
+fn negotiate_client_privacy_curtain(
+    client_auth: &ClientAuthPayload,
+    host_privacy_curtain_supported: bool,
+) -> bool {
+    client_auth.privacy_curtain_capable && host_privacy_curtain_supported
+}
+
+/// Builds a sanitized rejected `AuthResultPayload` guaranteed to leak ZERO post-auth metadata.
+fn rejected_auth_result(message: String) -> AuthResultPayload {
+    AuthResultPayload {
+        ok: false,
+        message,
+        server_hmac: [0u8; 32],
+        host_name: String::new(),
+        host_version: String::new(),
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+        audio_supported: false,
+        audio_allowed: false,
+        audio_sample_rate: 0,
+        audio_channels: 0,
+        clipboard_image_supported: false,
+        telemetry_supported: false,
+        ui_automation_supported: false,
+        ui_automation_allowed: false,
+        remote_update_supported: false,
+        remote_update_allowed: false,
+        host_install_mode: None,
+        cursor_shape_supported: false,
+        multi_monitor_supported: false,
+        file_transfer_v2_supported: false,
+        max_chunked_file_bytes: 0,
+        power_actions_supported: false,
+        power_actions_allowed: false,
+        host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        privacy_curtain_supported: false,
+        privacy_curtain_allowed: false,
+        privacy_curtain_active: false,
+        privacy_curtain_local_input_locked: false,
+    }
+}
+
 /// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
 /// backward compatibility with legacy `<= v0.1.6` clients (`audio_capable == false`):
 /// - Legacy clients NEVER subscribe to `audio_tx` / `audio_status_tx` and NEVER wake WASAPI.
@@ -3812,40 +4224,9 @@ async fn handle_client(
         );
         let _ = write_native_message(
             &mut writer,
-            &NativeMessage::AuthResult(AuthResultPayload {
-                ok: false,
-                message: format!(
-                    "VersyxDesk Native v{NATIVE_PROTOCOL_VERSION} mutual auth required. Update your VersyxDesk client."
-                ),
-                server_hmac: [0u8; 32],
-                host_name: String::new(),
-                host_version: String::new(),
-                monitors: Vec::new(),
-                active_monitor: 0,
-                width: 0,
-                height: 0,
-                audio_supported: false,
-                audio_allowed: false,
-                audio_sample_rate: 0,
-                audio_channels: 0,
-                clipboard_image_supported: false,
-                telemetry_supported: false,
-                ui_automation_supported: false,
-                ui_automation_allowed: false,
-                remote_update_supported: false,
-                remote_update_allowed: false,
-                host_install_mode: None,
-                cursor_shape_supported: false,
-                multi_monitor_supported: false,
-                file_transfer_v2_supported: false,
-                max_chunked_file_bytes: 0,
-                power_actions_supported: false,
-                power_actions_allowed: false,
-                host_mac_address: None,
-                display_resize_supported: false,
-                display_resize_allowed: false,
-                headless_display: None,
-            }),
+            &NativeMessage::AuthResult(rejected_auth_result(format!(
+                "VersyxDesk Native v{NATIVE_PROTOCOL_VERSION} mutual auth required. Update your VersyxDesk client."
+            ))),
         )
         .await;
         return Err("Missing or invalid client nonce".into());
@@ -3868,38 +4249,9 @@ async fn handle_client(
         tokio::time::sleep(Duration::from_millis(350)).await;
         let _ = write_native_message(
             &mut writer,
-            &NativeMessage::AuthResult(AuthResultPayload {
-                ok: false,
-                message: "Invalid VersyxDesk host access token/password.".into(),
-                server_hmac: [0u8; 32],
-                host_name: String::new(),
-                host_version: String::new(),
-                monitors: Vec::new(),
-                active_monitor: 0,
-                width: 0,
-                height: 0,
-                audio_supported: false,
-                audio_allowed: false,
-                audio_sample_rate: 0,
-                audio_channels: 0,
-                clipboard_image_supported: false,
-                telemetry_supported: false,
-                ui_automation_supported: false,
-                ui_automation_allowed: false,
-                remote_update_supported: false,
-                remote_update_allowed: false,
-                host_install_mode: None,
-                cursor_shape_supported: false,
-                multi_monitor_supported: false,
-                file_transfer_v2_supported: false,
-                max_chunked_file_bytes: 0,
-                power_actions_supported: false,
-                power_actions_allowed: false,
-                host_mac_address: None,
-                display_resize_supported: false,
-                display_resize_allowed: false,
-                headless_display: None,
-            }),
+            &NativeMessage::AuthResult(rejected_auth_result(
+                "Invalid VersyxDesk host access token/password.".into(),
+            )),
         )
         .await;
         return Err("Authentication failed".into());
@@ -3907,46 +4259,172 @@ async fn handle_client(
 
     shared.auth_limiter.lock().unwrap().record_success(peer.ip());
 
+    // Early capacity check BEFORE prompting the host owner with a Knock popup if already full.
+    if shared.client_sem.available_permits() == 0 {
+        let _ = write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(rejected_auth_result(format!(
+                "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
+            ))),
+        )
+        .await;
+        return Err("Max authenticated clients reached".into());
+    }
+
+    // 3. Post-HMAC Attended "Knock to Connect" gate (when enabled by host owner).
+    // Strictly runs AFTER valid HMAC-SHA256 verification so unauthenticated LAN scanners can NEVER
+    // spam approval cards, and `0x41 AuthPending` carries ZERO host metadata until approved!
+    if shared.require_approval_to_connect.load(Ordering::Acquire) {
+        if !client_auth.auth_pending_capable {
+            let _ = write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(rejected_auth_result(
+                    "Host requires interactive approval (Knock to Connect). Upgrade VersyxDesk client to v0.1.17+."
+                        .into(),
+                )),
+            )
+            .await;
+            return Err("Legacy client lacks Knock-to-Connect approval support".into());
+        }
+
+        let knock_timeout = Duration::from_secs(u64::from(KNOCK_APPROVAL_TIMEOUT_SECS));
+        let enqueue_res = shared
+            .pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue(peer, safe_client_name.clone(), knock_timeout);
+        let (knock_id, mut decision_rx) = match enqueue_res {
+            Ok(pair) => pair,
+            Err(PendingKnockEnqueueError::QueueFull) => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Host approval queue is full. Try again shortly.".into(),
+                    )),
+                )
+                .await;
+                return Err("Host approval queue is full".into());
+            }
+            Err(PendingKnockEnqueueError::AlreadyPendingForIp) => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "A connection from this address is already pending approval on the host."
+                            .into(),
+                    )),
+                )
+                .await;
+                return Err("Connection already pending approval from this IP".into());
+            }
+        };
+
+        let _knock_guard = PendingKnockGuard {
+            shared: shared.clone(),
+            knock_id: Some(knock_id),
+        };
+        shared.ui_notify.notify_waiters();
+        tracing::info!(
+            "Pending Knock-to-Connect approval #{knock_id} for {peer} ({safe_client_name}) [timeout: {KNOCK_APPROVAL_TIMEOUT_SECS}s]"
+        );
+
+        write_native_message(
+            &mut writer,
+            &NativeMessage::AuthPending(AuthPendingPayload {
+                timeout_secs: KNOCK_APPROVAL_TIMEOUT_SECS,
+                pending_id: knock_id,
+            }),
+        )
+        .await?;
+
+        let mut host_shutdown_rx = shared.shutdown_tx.subscribe();
+        enum KnockOutcome {
+            Approved,
+            Denied,
+            TimedOut,
+            ClientCancelled,
+            HostShutdown,
+        }
+
+        let outcome = tokio::select! {
+            res = &mut decision_rx => match res {
+                Ok(true) => KnockOutcome::Approved,
+                Ok(false) | Err(_) => KnockOutcome::Denied,
+            },
+            _ = tokio::time::sleep(knock_timeout) => KnockOutcome::TimedOut,
+            _ = read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES) => {
+                KnockOutcome::ClientCancelled
+            }
+            _ = async {
+                loop {
+                    if *host_shutdown_rx.borrow() {
+                        break;
+                    }
+                    if host_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => KnockOutcome::HostShutdown,
+        };
+
+        drop(_knock_guard);
+        match outcome {
+            KnockOutcome::Approved => {
+                tracing::info!("Approved Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
+            }
+            KnockOutcome::Denied => {
+                shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, false);
+                tracing::info!("Denied Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Connection denied by host owner.".into(),
+                    )),
+                )
+                .await;
+                return Err("Connection denied by host owner".into());
+            }
+            KnockOutcome::TimedOut => {
+                shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, true);
+                tracing::info!(
+                    "Knock-to-Connect #{knock_id} timed out for {peer} ({safe_client_name})"
+                );
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Connection approval timed out on host.".into(),
+                    )),
+                )
+                .await;
+                return Err("Connection approval timed out".into());
+            }
+            KnockOutcome::ClientCancelled => {
+                tracing::info!(
+                    "Client {peer} ({safe_client_name}) cancelled while waiting for Knock #{knock_id}"
+                );
+                return Err("Client cancelled while waiting for approval".into());
+            }
+            KnockOutcome::HostShutdown => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Host is shutting down.".into(),
+                    )),
+                )
+                .await;
+                return Err("Host shutting down during approval wait".into());
+            }
+        }
+    }
+
     // Acquire authenticated client slot before completing handshake
     let _client_permit = match shared.client_sem.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             let _ = write_native_message(
                 &mut writer,
-                &NativeMessage::AuthResult(AuthResultPayload {
-                    ok: false,
-                    message: format!(
-                        "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
-                    ),
-                    server_hmac: [0u8; 32],
-                    host_name: String::new(),
-                    host_version: String::new(),
-                    monitors: Vec::new(),
-                    active_monitor: 0,
-                    width: 0,
-                    height: 0,
-                    audio_supported: false,
-                    audio_allowed: false,
-                    audio_sample_rate: 0,
-                    audio_channels: 0,
-                    clipboard_image_supported: false,
-                    telemetry_supported: false,
-                    ui_automation_supported: false,
-                    ui_automation_allowed: false,
-                    remote_update_supported: false,
-                    remote_update_allowed: false,
-                    host_install_mode: None,
-                    cursor_shape_supported: false,
-                    multi_monitor_supported: false,
-                    file_transfer_v2_supported: false,
-                    max_chunked_file_bytes: 0,
-                    power_actions_supported: false,
-                    power_actions_allowed: false,
-                    host_mac_address: None,
-                    display_resize_supported: false,
-                    display_resize_allowed: false,
-                    headless_display: None,
-                }),
+                &NativeMessage::AuthResult(rejected_auth_result(format!(
+                    "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
+                ))),
             )
             .await;
             return Err("Max authenticated clients reached".into());
@@ -3975,6 +4453,8 @@ async fn handle_client(
     let host_file_transfer_v2_supported = true;
     let host_power_actions_supported = cfg!(target_os = "windows");
     let host_display_resize_supported = cfg!(target_os = "windows");
+    let host_privacy_curtain_supported = cfg!(target_os = "windows");
+    let curtain_snap = shared.curtain_manager.snapshot();
     // Detect live primary LAN MAC and headless/VDD display status strictly post-auth off the async
     // runtime so pre-auth handshakes never leak host topology or stall Tokio.
     let (live_host_mac, live_headless_display) = tokio::task::spawn_blocking(|| {
@@ -4032,6 +4512,11 @@ async fn handle_client(
             display_resize_allowed: host_display_resize_supported
                 && shared.allow_display_resize.load(Ordering::Acquire),
             headless_display: Some(live_headless_display),
+            privacy_curtain_supported: host_privacy_curtain_supported,
+            privacy_curtain_allowed: host_privacy_curtain_supported
+                && shared.allow_privacy_curtain.load(Ordering::Acquire),
+            privacy_curtain_active: curtain_snap.active,
+            privacy_curtain_local_input_locked: curtain_snap.local_input_locked,
         }),
     )
     .await?;
@@ -4050,10 +4535,14 @@ async fn handle_client(
         negotiate_client_power_actions(&client_auth, host_power_actions_supported);
     let client_display_mode_capable =
         negotiate_client_display_mode(&client_auth, host_display_resize_supported);
+    let client_privacy_curtain_capable =
+        negotiate_client_privacy_curtain(&client_auth, host_privacy_curtain_supported);
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
     let client_display_mode_rx = client_display_mode_capable
         .then(|| shared.display_mode_event_tx.subscribe());
+    let client_privacy_curtain_rx = client_privacy_curtain_capable
+        .then(|| shared.privacy_curtain_status_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -4288,6 +4777,16 @@ async fn handle_client(
         ))
     });
 
+    // Task C4c: Per-client subscriber to host-wide `0x43 PrivacyCurtainStatus` broadcasts
+    // (local Ctrl+Alt+Esc exit, Secure Desktop teardown, policy toggle). Legacy-gated.
+    let privacy_curtain_event_task = client_privacy_curtain_rx.map(|p_rx| {
+        tokio::spawn(run_client_privacy_curtain_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            p_rx,
+        ))
+    });
+
     // Task C5: Autonomous secondary-capture topology reconciler (wakes when `run_capture_thread`
     // detects monitor hot-unplug/replug or primary fallback without placing the inbound TCP reader
     // inside `tokio::select!`). Serialized with `reader_task` via `reconcile_lock`.
@@ -4377,6 +4876,8 @@ async fn handle_client(
     let client_power_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_display_mode_sem = Arc::new(Semaphore::new(2));
     let client_display_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_curtain_sem = Arc::new(Semaphore::new(1));
+    let client_curtain_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_file_list_sem = Arc::new(Semaphore::new(2));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
@@ -4706,6 +5207,17 @@ async fn handle_client(
                         &client_display_fast_err_sem,
                     );
                 }
+                Ok(Some(NativeMessage::PrivacyCurtainRequest(req))) => {
+                    dispatch_client_privacy_curtain_request(
+                        req,
+                        client_privacy_curtain_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                        &client_curtain_sem,
+                        &client_curtain_fast_err_sem,
+                    );
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -4802,6 +5314,9 @@ async fn handle_client(
     if let Some(t) = display_mode_event_task {
         t.abort();
     }
+    if let Some(t) = privacy_curtain_event_task {
+        t.abort();
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     // Record & durably flush session termination BEFORE decrementing `active_clients` and
     // signaling `ui_notify` so graceful host shutdown (`wait_for_clients_drain`) never exits
@@ -4823,12 +5338,17 @@ async fn handle_client(
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     if remaining == 0 {
         shared.wake_clipboard_watcher();
-        // Auto-restore any dynamically resized displays when the last authenticated client disconnects.
+        // Auto-disable Privacy Curtain & auto-restore any dynamically resized displays when the
+        // last authenticated client disconnects.
+        let dc_shared = shared.clone();
         let dm = shared.display_manager.clone();
         let reinit_gen = shared.display_reinit_gen.clone();
-        let restored = tokio::task::spawn_blocking(move || dm.restore_on_disconnect_or_shutdown(false))
-            .await
-            .unwrap_or(0);
+        let restored = tokio::task::spawn_blocking(move || {
+            let _ = dc_shared.disable_privacy_curtain_now("Privacy Curtain disabled on disconnect.");
+            dm.restore_on_disconnect_or_shutdown(false)
+        })
+        .await
+        .unwrap_or(0);
         if restored > 0 {
             reinit_gen.fetch_add(1, Ordering::SeqCst);
         }
@@ -6640,6 +7160,7 @@ fn dispatch_client_display_mode_request(
         }
         if changed_os {
             shared_ref.display_reinit_gen.fetch_add(1, Ordering::SeqCst);
+            shared_ref.curtain_manager.sync_geometry();
         }
         let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::DisplayModeResponse(resp)).await;
 
@@ -6672,12 +7193,204 @@ fn dispatch_client_display_mode_request(
                     rollback_shared
                         .display_reinit_gen
                         .fetch_add(1, Ordering::SeqCst);
+                    rollback_shared.curtain_manager.sync_geometry();
                     if let Some(ref headless) = reverted_resp.headless_status {
                         rollback_shared.update_headless_display_status(headless.clone());
                     }
                     let _ = rollback_shared.display_mode_event_tx.send(reverted_resp);
                 }
             });
+        }
+    });
+}
+
+async fn run_client_privacy_curtain_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut status_rx: broadcast::Receiver<PrivacyCurtainStatusPayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = status_rx.recv() => {
+                match res {
+                    Ok(status) => {
+                        if ctrl_tx
+                            .send(NativeMessage::PrivacyCurtainStatus(status.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_client_privacy_curtain_request(
+    req: PrivacyCurtainRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    curtain_sem: &Arc<Semaphore>,
+    fast_err_sem: &Arc<Semaphore>,
+) {
+    if !client_capable {
+        return;
+    }
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+
+    if req.enabled && !shared.allow_privacy_curtain.load(Ordering::Acquire) {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let status = shared.curtain_manager.build_status_payload(
+                false,
+                None,
+                Some(
+                    "Privacy Curtain Mode is disabled on this host. Enable \"Privacy Curtain\" in Host Card Settings."
+                        .into(),
+                ),
+            );
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PrivacyCurtainStatus(status),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+
+    let Ok(permit) = curtain_sem.clone().try_acquire_owned() else {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let allow = shared.allow_privacy_curtain.load(Ordering::Acquire);
+            let status = shared.curtain_manager.build_status_payload(
+                allow,
+                None,
+                Some("Another Privacy Curtain request is already in progress.".into()),
+            );
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PrivacyCurtainStatus(status),
+                )
+                .await;
+            });
+        }
+        return;
+    };
+
+    let shared_ref = shared.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        if req.enabled {
+            let enable_shared = shared_ref.clone();
+            let auto_exit_shared = shared_ref.clone();
+            let lock_local = req.lock_local_input;
+            let res = tokio::task::spawn_blocking(move || {
+                let on_exit = Arc::new(move |reason: String| {
+                    let allow_now = auto_exit_shared
+                        .allow_privacy_curtain
+                        .load(Ordering::Acquire);
+                    let status = PrivacyCurtainStatusPayload {
+                        active: false,
+                        local_input_locked: false,
+                        allowed: allow_now,
+                        message: Some(reason),
+                        error: None,
+                    }
+                    .sanitized();
+                    let _ = auto_exit_shared.privacy_curtain_status_tx.send(status);
+                    auto_exit_shared.ui_notify.notify_waiters();
+                });
+                enable_shared.curtain_manager.enable(lock_local, on_exit)
+            })
+            .await
+            .map_err(|e| format!("Privacy Curtain worker failed: {e}"))
+            .and_then(|r| r);
+
+            match res {
+                Ok(snap) => {
+                    // Anti-TOCTOU: if host policy was disabled or host/last client disconnected
+                    // concurrently while enabling, tear down immediately off the async executor.
+                    if !shared_ref.allow_privacy_curtain.load(Ordering::Acquire)
+                        || *sh.borrow()
+                        || shared_ref.active_clients.load(Ordering::Acquire) == 0
+                    {
+                        let td_shared = shared_ref.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            td_shared.disable_privacy_curtain_now("Privacy Curtain disabled.")
+                        })
+                        .await;
+                        return;
+                    }
+                    let msg = if snap.local_input_locked {
+                        "Privacy Curtain active · local keyboard & mouse locked (Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks)."
+                    } else {
+                        "Privacy Curtain active (Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks)."
+                    };
+                    let status = PrivacyCurtainStatusPayload {
+                        active: snap.active,
+                        local_input_locked: snap.local_input_locked,
+                        allowed: true,
+                        message: Some(msg.into()),
+                        error: None,
+                    }
+                    .sanitized();
+                    let _ = shared_ref.privacy_curtain_status_tx.send(status);
+                    shared_ref.ui_notify.notify_waiters();
+                }
+                Err(err) => {
+                    tracing::warn!("Failed enabling Privacy Curtain: {err}");
+                    let allow = shared_ref.allow_privacy_curtain.load(Ordering::Acquire);
+                    let status = shared_ref.curtain_manager.build_status_payload(
+                        allow,
+                        None,
+                        Some(err),
+                    );
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::PrivacyCurtainStatus(status),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let disable_shared = shared_ref.clone();
+            let was_active = tokio::task::spawn_blocking(move || {
+                disable_shared.disable_privacy_curtain_now("Privacy Curtain disabled.")
+            })
+            .await
+            .unwrap_or(false);
+            if !was_active {
+                let allow = shared_ref.allow_privacy_curtain.load(Ordering::Acquire);
+                let status = shared_ref.curtain_manager.build_status_payload(
+                    allow,
+                    Some("Privacy Curtain is off.".into()),
+                    None,
+                );
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PrivacyCurtainStatus(status),
+                )
+                .await;
+            }
         }
     });
 }
@@ -10140,6 +10853,160 @@ mod tests {
                 assert!(!resp.ok);
                 assert_eq!(resp.code, Some(DisplayModeErrorCode::PolicyDisabled));
                 assert_eq!(resp.resize_allowed, Some(false));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn privacy_curtain_and_knock_policy_queue_and_dispatch_rules() {
+        use super::{
+            HostAgentConfig, PendingKnockEnqueueError, PendingKnockManager, SharedHostState,
+            build_safe_relaunch_args, dispatch_client_privacy_curtain_request,
+            negotiate_client_privacy_curtain, parse_cli_args_from, rejected_auth_result,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, NativeMessage, PrivacyCurtainRequestPayload,
+        };
+
+        // 1. HostAgentConfig defaults off + CLI flags parsed & omitted from safe relaunch args
+        let legacy_cfg: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"127.0.0.1","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60}"#,
+        )
+        .expect("legacy host.json");
+        assert!(!legacy_cfg.allow_privacy_curtain);
+        assert!(!legacy_cfg.require_approval_to_connect);
+
+        let cli_on = parse_cli_args_from(["--allow-privacy-curtain", "--require-approval"]);
+        assert!(cli_on.allow_privacy_curtain);
+        assert!(cli_on.require_approval);
+        let relaunch = build_safe_relaunch_args(&cli_on);
+        assert!(!relaunch.iter().any(|a| a == "--allow-privacy-curtain"));
+        assert!(!relaunch.iter().any(|a| a == "--require-approval"));
+
+        let cli_off = parse_cli_args_from(["--no-privacy-curtain", "--no-require-approval"]);
+        assert!(cli_off.no_privacy_curtain);
+        assert!(cli_off.no_require_approval);
+
+        // 2. rejected_auth_result leaks ZERO post-auth host metadata
+        let rej = rejected_auth_result("Denied".into());
+        assert!(!rej.ok);
+        assert_eq!(rej.server_hmac, [0u8; 32]);
+        assert!(rej.host_name.is_empty());
+        assert!(rej.host_version.is_empty());
+        assert!(rej.monitors.is_empty());
+        assert_eq!((rej.width, rej.height), (0, 0));
+        assert!(!rej.privacy_curtain_supported);
+
+        // 3. PendingKnockManager enforces per-IP dedup, max queue cap (3), respond, cancel & deny_all
+        let mut mgr = PendingKnockManager::default();
+        let p1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40001);
+        let p1b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40002);
+        let p2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 40003);
+        let p3 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)), 40004);
+        let p4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)), 40005);
+
+        let (id1, mut rx1) = mgr.enqueue(p1, "C1".into(), Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            mgr.enqueue(p1b, "C1-dup".into(), Duration::from_secs(30)).unwrap_err(),
+            PendingKnockEnqueueError::AlreadyPendingForIp
+        );
+        let (id2, mut rx2) = mgr.enqueue(p2, "C2".into(), Duration::from_secs(30)).unwrap();
+        let (_id3, mut rx3) = mgr.enqueue(p3, "C3".into(), Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            mgr.enqueue(p4, "C4".into(), Duration::from_secs(30)).unwrap_err(),
+            PendingKnockEnqueueError::QueueFull
+        );
+        assert_eq!(mgr.snapshot().len(), 3);
+
+        assert!(mgr.respond(id1, true));
+        assert_eq!(rx1.try_recv(), Ok(true));
+        assert!(!mgr.respond(id1, false));
+
+        assert!(mgr.cancel(id2));
+        assert!(rx2.try_recv().is_err());
+
+        mgr.deny_all();
+        assert_eq!(rx3.try_recv(), Ok(false));
+        assert!(mgr.snapshot().is_empty());
+
+        // 3b. Rotating the host access token immediately denies pending knocks from the revoked token
+        let tok_shared = Arc::new(SharedHostState::new_test_fixture());
+        let (_kid_rot, mut rx_rot) = tok_shared
+            .pending_knocks
+            .lock()
+            .unwrap()
+            .enqueue(p1, "OldTokenClient".into(), Duration::from_secs(30))
+            .unwrap();
+        let _ = tok_shared.rotate_access_token().expect("rotate token");
+        assert_eq!(rx_rot.try_recv(), Ok(false));
+        assert!(tok_shared.pending_knocks_snapshot().is_empty());
+
+        // 4. Privacy curtain capability negotiation & dispatch_client_privacy_curtain_request
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "Legacy",
+            "preferredQuality": 80
+        }))
+        .unwrap();
+        assert!(!negotiate_client_privacy_curtain(&legacy_auth, true));
+        let modern_auth = ClientAuthPayload {
+            privacy_curtain_capable: true,
+            ..legacy_auth
+        };
+        assert!(negotiate_client_privacy_curtain(&modern_auth, true));
+        assert!(!negotiate_client_privacy_curtain(&modern_auth, false));
+
+        let shared = Arc::new(SharedHostState::new_test_fixture());
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (_sh_tx, sh_rx) = watch::channel(false);
+        let curtain_sem = Arc::new(Semaphore::new(1));
+        let fast_sem = Arc::new(Semaphore::new(4));
+
+        // Legacy client gets zero 0x43 replies
+        dispatch_client_privacy_curtain_request(
+            PrivacyCurtainRequestPayload {
+                enabled: true,
+                lock_local_input: true,
+            },
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &curtain_sem,
+            &fast_sem,
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(ctrl_rx.try_recv().is_err());
+
+        // Capable client when allow_privacy_curtain == false receives policy rejection status
+        dispatch_client_privacy_curtain_request(
+            PrivacyCurtainRequestPayload {
+                enabled: true,
+                lock_local_input: true,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &curtain_sem,
+            &fast_sem,
+        );
+        match tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("status")
+        {
+            NativeMessage::PrivacyCurtainStatus(st) => {
+                assert!(!st.allowed);
+                assert!(!st.active);
+                assert!(!st.local_input_locked);
+                assert!(st.error.as_deref().unwrap_or("").contains("disabled"));
             }
             other => panic!("unexpected message: {other:?}"),
         }

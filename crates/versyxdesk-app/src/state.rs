@@ -1173,6 +1173,8 @@ pub struct VersyxDeskWorkbench {
     display_mode_req_gen: u64,
     /// Active 15-second Keep / Revert countdown banner state after a dynamic display change.
     pub pending_display_confirm: Option<PendingDisplayConfirm>,
+    /// Whether enabling Privacy Curtain also locks physical local mouse & keyboard input.
+    pub privacy_curtain_lock_local_input: bool,
     /// Per-host 2-second UI cooldown for Wake-on-LAN Magic Packet triggers.
     wol_last_sent: HashMap<String, Instant>,
 
@@ -1720,6 +1722,7 @@ impl VersyxDeskWorkbench {
             display_mode_in_flight: HashMap::new(),
             display_mode_req_gen: 0,
             pending_display_confirm: None,
+            privacy_curtain_lock_local_input: true,
             wol_last_sent: HashMap::new(),
             clipboard_input,
             resize_w_input,
@@ -3550,6 +3553,12 @@ impl VersyxDeskWorkbench {
                             || a.display_resize_allowed != b.display_resize_allowed
                             || a.headless_display != b.headless_display
                             || a.display_mode_modified != b.display_mode_modified
+                            || a.privacy_curtain_supported != b.privacy_curtain_supported
+                            || a.privacy_curtain_allowed != b.privacy_curtain_allowed
+                            || a.privacy_curtain_active != b.privacy_curtain_active
+                            || a.privacy_curtain_local_input_locked
+                                != b.privacy_curtain_local_input_locked
+                            || a.approval_pending != b.approval_pending
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -3899,6 +3908,32 @@ impl VersyxDeskWorkbench {
                         self.apply_display_mode_response_to_ui(&sid, &response);
                     }
                 }
+                SessionStreamEvent::PrivacyCurtainStatus { status } => {
+                    if let Some(ref sid) = self.active_session_id
+                        && let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid)
+                    {
+                        existing.privacy_curtain_allowed = status.allowed;
+                        existing.privacy_curtain_active = status.active;
+                        existing.privacy_curtain_local_input_locked =
+                            status.active && status.local_input_locked;
+                    }
+                    if status.active {
+                        self.privacy_curtain_lock_local_input = status.local_input_locked;
+                    }
+                    if let Some(err) = status.error {
+                        self.hud_toast = Some(HudToast {
+                            text: err,
+                            kind: "warning".into(),
+                            expires_at: Instant::now() + Duration::from_millis(4500),
+                        });
+                    } else if let Some(msg) = status.message {
+                        self.hud_toast = Some(HudToast {
+                            text: msg,
+                            kind: "info".into(),
+                            expires_at: Instant::now() + Duration::from_millis(3600),
+                        });
+                    }
+                }
             }
         }
         // Fallback reconciliation AFTER draining `collected` (handles broadcast `Lagged(_)` without
@@ -4093,12 +4128,12 @@ impl VersyxDeskWorkbench {
             }
         }
 
-        // Tick live auto-reconnect countdown ~4 Hz ONLY while a reconnect timer is active.
+        // Tick live auto-reconnect or Knock-to-Connect approval countdown ~4 Hz ONLY while active.
         if self.tick_counter.is_multiple_of(5)
-            && self
-                .active_session
-                .as_ref()
-                .is_some_and(|s| s.get_info().reconnect.is_some())
+            && self.active_session.as_ref().is_some_and(|s| {
+                let i = s.get_info();
+                i.reconnect.is_some() || i.approval_pending.is_some()
+            })
         {
             changed = true;
         }
@@ -8747,6 +8782,56 @@ impl VersyxDeskWorkbench {
         if sess.cancel_transfer(transfer_id) {
             self.active_transfers = sess.list_transfers();
             cx.notify();
+        }
+    }
+
+    pub fn set_privacy_curtain_lock_local_input(
+        &mut self,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.privacy_curtain_lock_local_input = locked;
+        if let Some(ref s) = self.active_session {
+            let info = s.get_info();
+            if info.connected
+                && info.privacy_curtain_active
+                && let Err(err) = s.set_privacy_curtain(true, locked)
+            {
+                self.show_toast(err, "warning", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_privacy_curtain_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(ref s) = self.active_session else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let lock_local = self.privacy_curtain_lock_local_input;
+        if let Err(err) = s.set_privacy_curtain(enabled, lock_local) {
+            self.show_toast(err, "warning", cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_privacy_curtain(&mut self, cx: &mut Context<Self>) {
+        let currently_active = self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.get_info().privacy_curtain_active);
+        self.set_privacy_curtain_enabled(!currently_active, cx);
+    }
+
+    pub fn cancel_pending_approval_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = self.active_session_id.clone() {
+            self.end_session(&sid, window, cx);
+            self.show_toast("Cancelled connection approval request", "info", cx);
         }
     }
 

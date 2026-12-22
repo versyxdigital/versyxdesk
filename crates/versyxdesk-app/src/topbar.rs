@@ -535,7 +535,7 @@ pub fn render_session_tabbar(
                     let sid_close = sess.id.clone();
                     let dot_color = if sess.connected {
                         theme::signal_live()
-                    } else if sess.reconnect.is_some() {
+                    } else if sess.reconnect.is_some() || sess.approval_pending.is_some() {
                         theme::amber_400()
                     } else {
                         theme::rose_400()
@@ -958,7 +958,57 @@ pub fn render_topbar(
                                     .child(label),
                             ),
                     )
-                }),
+                })
+                // Subtle Privacy Curtain Active indicator pill (click to disable)
+                .when(
+                    active_info.is_some_and(|i| i.connected && i.privacy_curtain_active),
+                    |left| {
+                        let locked = active_info
+                            .is_some_and(|i| i.privacy_curtain_local_input_locked);
+                        left.child(toolbar_sep(ultra_tight_bar)).child(
+                            div()
+                                .id("tb-privacy-curtain")
+                                .flex_none()
+                                .h(px(CTRL_HEIGHT))
+                                .px(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::amber_bg())
+                                .border_1()
+                                .border_color(theme::amber_border())
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xf59e0b36)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(if locked {
+                                        "Privacy Curtain active (local input locked) · Click to disable"
+                                    } else {
+                                        "Privacy Curtain active · Click to disable"
+                                    })
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_privacy_curtain_enabled(false, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(theme::amber_400()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::amber_300())
+                                        .child("Curtain"),
+                                ),
+                        )
+                    },
+                ),
         )
         // ---------------- DRAG SPACER #1 (Native Windows Title Bar Drag & Snap) ----------------
         .child(
@@ -4854,6 +4904,11 @@ mod tests {
             display_resize_allowed: false,
             headless_display: None,
             display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
             remote_update: None,
             reconnect: None,
         }

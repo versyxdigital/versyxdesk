@@ -520,25 +520,25 @@ mod win_mf_enc {
         MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_VIDEO_FRAME_BYTES,
     };
     use versyxdesk_core::desktop::video_codec::{
-        MfRuntimeGuard, VideoEncoderCandidate, align_even_dim, bgra_to_nv12_bt709,
-        pack_u64_u32_pair,
+        MfRuntimeGuard, VideoEncoderCandidate, align_even_dim, apply_bt709_studio_color_attrs,
+        bgra_to_nv12_bt709, pack_u64_u32_pair,
     };
     use windows::Win32::Media::MediaFoundation::{
         ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
         IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
         MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
-        MFSampleExtension_CleanPoint, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        MFVideoTransferMatrix_BT709, eAVEncH264VProfile_Main,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
+        MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        eAVEncH264VProfile_Main,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Variant::VARIANT;
@@ -797,8 +797,7 @@ mod win_mf_enc {
                 out_type
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| format!("out SetUINT32(interlace) failed: {e}"))?;
-                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-                let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                apply_bt709_studio_color_attrs(&out_type);
                 if matches!(
                     candidate,
                     VideoEncoderCandidate::H264Hw | VideoEncoderCandidate::H264Sw
@@ -828,8 +827,7 @@ mod win_mf_enc {
                 in_type
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| format!("in SetUINT32(interlace) failed: {e}"))?;
-                let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-                let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                apply_bt709_studio_color_attrs(&in_type);
                 transform
                     .SetInputType(0, &in_type, 0)
                     .map_err(|e| format!("Encoder SetInputType(NV12) failed: {e}"))?;
@@ -852,6 +850,8 @@ mod win_mf_enc {
                 };
             }
 
+            Self::log_output_color_attrs(&transform, "negotiated");
+
             let out_stream_info = unsafe { transform.GetOutputStreamInfo(0) }
                 .map_err(|e| format!("Encoder GetOutputStreamInfo failed: {e}"))?;
             let provides_samples =
@@ -873,6 +873,19 @@ mod win_mf_enc {
                 provides_samples,
                 output_buf_size,
             ))
+        }
+
+        fn log_output_color_attrs(transform: &IMFTransform, context: &str) {
+            if let Ok(cur_out) = unsafe { transform.GetOutputCurrentType(0) } {
+                tracing::info!(
+                    "Encoder {context} OUT color: matrix={:?} range={:?} primaries={:?} transfer={:?} chroma={:?}",
+                    unsafe { cur_out.GetUINT32(&MF_MT_YUV_MATRIX) }.ok(),
+                    unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok(),
+                    unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_PRIMARIES) }.ok(),
+                    unsafe { cur_out.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.ok(),
+                    unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_CHROMA_SITING) }.ok(),
+                );
+            }
         }
 
         pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
@@ -1113,9 +1126,11 @@ mod win_mf_enc {
                             .map_err(|e2| {
                                 format!("Encoder stream-change GetOutputAvailableType failed: {e2}")
                             })?;
+                        apply_bt709_studio_color_attrs(&new_out);
                         unsafe { self.transform.SetOutputType(0, &new_out, 0) }.map_err(|e2| {
                             format!("Encoder stream-change SetOutputType failed: {e2}")
                         })?;
+                        Self::log_output_color_attrs(&self.transform, "stream-change");
                         if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(0) } {
                             self.provides_samples = (info.dwFlags
                                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32))

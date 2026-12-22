@@ -122,7 +122,7 @@ pub fn bgra_to_nv12_bt709(
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            let u = (((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240);
+            let u = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240);
             let v = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240);
 
             uv_row[bx] = u as u8;
@@ -134,17 +134,73 @@ pub fn bgra_to_nv12_bt709(
     Ok((enc_w as u32, enc_h as u32))
 }
 
-/// Converts a studio-range BT.709 NV12 frame (with explicit `y_stride`, `uv_offset`, and
-/// `uv_stride` so 1080p macroblock-aligned `1920×1088` surfaces decode with exact chroma alignment!)
-/// into tightly-packed RGBA8888 cropped to `(display_w × display_h)`.
+/// YUV transfer matrix advertised by a Media Foundation decoder's output media type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum YuvMatrix {
+    #[default]
+    Bt709,
+    Bt601,
+}
+
+/// Color matrix + nominal range negotiated by a Media Foundation NV12 decoder output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Nv12ColorFormat {
+    pub matrix: YuvMatrix,
+    pub full_range: bool,
+}
+
+/// Pure mapping from Media Foundation `MF_MT_YUV_MATRIX` / `MF_MT_VIDEO_NOMINAL_RANGE` values
+/// (`MFVideoTransferMatrix_BT601 = 2`, `MFNominalRange_0_255 = 1`) into `Nv12ColorFormat`.
+pub fn nv12_color_format_from_mf_values(
+    yuv_matrix: Option<u32>,
+    nominal_range: Option<u32>,
+) -> Nv12ColorFormat {
+    let matrix = match yuv_matrix {
+        Some(2) => YuvMatrix::Bt601,
+        _ => YuvMatrix::Bt709,
+    };
+    let full_range = nominal_range == Some(1);
+    Nv12ColorFormat { matrix, full_range }
+}
+
+/// Best-effort helper applying studio-range BT.709 color metadata (`matrix`, `nominal range`,
+/// `primaries`, `transfer`, and center-sited `MPEG1` chroma matching our 2×2 box average) to a
+/// Media Foundation `IMFMediaType`.
+#[cfg(target_os = "windows")]
+pub fn apply_bt709_studio_color_attrs(
+    media_type: &windows::Win32::Media::MediaFoundation::IMFMediaType,
+) {
+    use windows::Win32::Media::MediaFoundation::{
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MFNominalRange_16_235,
+        MFVideoChromaSubsampling_MPEG1, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+        MFVideoTransferMatrix_BT709,
+    };
+    unsafe {
+        let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ =
+            media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = media_type.SetUINT32(
+            &MF_MT_VIDEO_CHROMA_SITING,
+            MFVideoChromaSubsampling_MPEG1.0 as u32,
+        );
+    }
+}
+
+/// Converts an NV12 frame using the exact negotiated `Nv12ColorFormat` (BT.709 / BT.601 ×
+/// studio-range `16..=235` or full-range `0..=255`) into tightly-packed RGBA8888 cropped to
+/// `(display_w × display_h)`.
 #[allow(clippy::too_many_arguments)]
-pub fn nv12_to_rgba_bt709(
+pub fn nv12_to_rgba_with_color(
     nv12: &[u8],
     y_stride: usize,
     uv_offset: usize,
     uv_stride: usize,
     display_w: u32,
     display_h: u32,
+    color: Nv12ColorFormat,
     rgba_out: &mut Vec<u8>,
 ) -> Result<(), String> {
     if display_w == 0
@@ -186,6 +242,14 @@ pub fn nv12_to_rgba_bt709(
         .ok_or_else(|| "RGBA output size overflow".to_string())?;
     rgba_out.resize(out_bytes, 255);
 
+    // Fixed-point (Q8) matrix coefficients matching encoder and decoder nominal range.
+    let (y_bias, y_scale, cr_r, cb_g, cr_g, cb_b) = match (color.matrix, color.full_range) {
+        (YuvMatrix::Bt709, false) => (16, 298, 459, 55, 136, 541),
+        (YuvMatrix::Bt709, true) => (0, 256, 403, 48, 120, 475),
+        (YuvMatrix::Bt601, false) => (16, 298, 409, 100, 208, 516),
+        (YuvMatrix::Bt601, true) => (0, 256, 359, 88, 183, 454),
+    };
+
     for y in 0..dh {
         let y_row = &nv12[y * y_stride..y * y_stride + dw];
         let uv_base = uv_offset + (y / 2) * uv_stride;
@@ -193,15 +257,15 @@ pub fn nv12_to_rgba_bt709(
         let dst_row = &mut rgba_out[y * dw * 4..(y + 1) * dw * 4];
 
         for (x, &y_val) in y_row.iter().enumerate() {
-            let c = (y_val as i32 - 16).max(0);
+            let c = (y_val as i32 - y_bias).max(0);
             let uv_idx = x & !1;
             let d = uv_row[uv_idx] as i32 - 128;
             let e = uv_row[uv_idx + 1] as i32 - 128;
 
-            let y298 = 298 * c;
-            let r = ((y298 + 459 * e + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((y298 - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((y298 + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+            let y_scaled = y_scale * c;
+            let r = ((y_scaled + cr_r * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((y_scaled - cb_g * d - cr_g * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((y_scaled + cb_b * d + 128) >> 8).clamp(0, 255) as u8;
 
             let o = x * 4;
             dst_row[o] = r;
@@ -212,6 +276,31 @@ pub fn nv12_to_rgba_bt709(
     }
 
     Ok(())
+}
+
+/// Converts a studio-range BT.709 NV12 frame (with explicit `y_stride`, `uv_offset`, and
+/// `uv_stride` so 1080p macroblock-aligned `1920×1088` surfaces decode with exact chroma alignment!)
+/// into tightly-packed RGBA8888 cropped to `(display_w × display_h)`.
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_rgba_bt709(
+    nv12: &[u8],
+    y_stride: usize,
+    uv_offset: usize,
+    uv_stride: usize,
+    display_w: u32,
+    display_h: u32,
+    rgba_out: &mut Vec<u8>,
+) -> Result<(), String> {
+    nv12_to_rgba_with_color(
+        nv12,
+        y_stride,
+        uv_offset,
+        uv_stride,
+        display_w,
+        display_h,
+        Nv12ColorFormat::default(),
+        rgba_out,
+    )
 }
 
 /// Client-side Windows Media Foundation decoder capabilities (lazily probed once per process).
@@ -498,7 +587,8 @@ impl MfVideoDecoder {
 mod win_mf {
     use super::{
         ClientVideoCapabilities, DecodedVideoFrameMeta, HostVideoCapabilities, MfRuntimeGuard,
-        nv12_to_rgba_bt709, pack_u64_u32_pair, unpack_u64_u32_pair,
+        Nv12ColorFormat, apply_bt709_studio_color_attrs, nv12_color_format_from_mf_values,
+        nv12_to_rgba_with_color, pack_u64_u32_pair, unpack_u64_u32_pair,
     };
     use crate::desktop::native_proto::{
         ActiveVideoCodec, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
@@ -509,15 +599,15 @@ mod win_mf {
         IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
         MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
-        MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateMediaType, MFCreateMemoryBuffer,
+        MFCreateSample, MFMediaType_Video, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::core::{GUID, Interface, PWSTR};
@@ -674,6 +764,7 @@ mod win_mf {
         coded_w: u32,
         coded_h: u32,
         default_stride: usize,
+        color_format: Nv12ColorFormat,
         provides_samples: bool,
         output_buf_size: u32,
         frame_index: i64,
@@ -736,6 +827,8 @@ mod win_mf {
                 unsafe { CoTaskMemFree(Some(raw_ptr.cast())) };
 
                 for act in activates {
+                    let dec_name =
+                        read_activate_friendly_name(&act).unwrap_or_else(|| "MF Decoder".into());
                     match Self::activate_and_configure(act, codec, in_subtype, width, height) {
                         Ok((
                             transform,
@@ -743,9 +836,22 @@ mod win_mf {
                             coded_w,
                             coded_h,
                             default_stride,
+                            color_format,
                             provides_samples,
                             output_buf_size,
                         )) => {
+                            tracing::info!(
+                                "Initialized Media Foundation {:?} decoder '{}' ({}×{}, coded={}×{}, stride={}, matrix={:?}, full_range={})",
+                                codec,
+                                dec_name,
+                                width,
+                                height,
+                                coded_w,
+                                coded_h,
+                                default_stride,
+                                color_format.matrix,
+                                color_format.full_range,
+                            );
                             return Ok(Self {
                                 codec,
                                 _mf: mf,
@@ -755,6 +861,7 @@ mod win_mf {
                                 coded_w,
                                 coded_h,
                                 default_stride,
+                                color_format,
                                 provides_samples,
                                 output_buf_size,
                                 frame_index: 0,
@@ -782,6 +889,7 @@ mod win_mf {
                 u32,
                 u32,
                 usize,
+                Nv12ColorFormat,
                 bool,
                 u32,
             ),
@@ -813,30 +921,42 @@ mod win_mf {
                 None
             };
 
-            let in_type: IMFMediaType = unsafe { MFCreateMediaType() }
-                .map_err(|e| format!("MFCreateMediaType(in) failed: {e}"))?;
-            unsafe {
-                in_type
-                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                    .map_err(|e| format!("SetGUID(major) failed: {e}"))?;
-                in_type
-                    .SetGUID(&MF_MT_SUBTYPE, &in_subtype)
-                    .map_err(|e| format!("SetGUID(subtype) failed: {e}"))?;
-                in_type
-                    .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64_u32_pair(width.max(2), height.max(2)))
+            let make_base_in_type = || -> Result<IMFMediaType, String> {
+                let t: IMFMediaType = unsafe { MFCreateMediaType() }
+                    .map_err(|e| format!("MFCreateMediaType(in) failed: {e}"))?;
+                unsafe {
+                    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                        .map_err(|e| format!("SetGUID(major) failed: {e}"))?;
+                    t.SetGUID(&MF_MT_SUBTYPE, &in_subtype)
+                        .map_err(|e| format!("SetGUID(subtype) failed: {e}"))?;
+                    t.SetUINT64(
+                        &MF_MT_FRAME_SIZE,
+                        pack_u64_u32_pair(width.max(2), height.max(2)),
+                    )
                     .map_err(|e| format!("SetUINT64(frame_size) failed: {e}"))?;
-                in_type
-                    .SetUINT64(&MF_MT_FRAME_RATE, pack_u64_u32_pair(60, 1))
-                    .map_err(|e| format!("SetUINT64(frame_rate) failed: {e}"))?;
-                in_type
-                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                    .map_err(|e| format!("SetUINT32(interlace) failed: {e}"))?;
-                transform
-                    .SetInputType(0, &in_type, 0)
+                    t.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_u32_pair(60, 1))
+                        .map_err(|e| format!("SetUINT64(frame_rate) failed: {e}"))?;
+                    t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                        .map_err(|e| format!("SetUINT32(interlace) failed: {e}"))?;
+                }
+                Ok(t)
+            };
+
+            let in_type = make_base_in_type()?;
+            // Hint matched BT.709 limited-range color space so decoders lacking VUI bits
+            // (e.g. Microsoft H.264 SW encoder output) match our encoder cleanly; if a strict
+            // decoder MFT rejects the extra attributes, retry once with a minimal input type.
+            apply_bt709_studio_color_attrs(&in_type);
+            if let Err(first_err) = unsafe { transform.SetInputType(0, &in_type, 0) } {
+                tracing::debug!(
+                    "Decoder SetInputType({codec:?}) rejected color hints ({first_err}); retrying minimal input type"
+                );
+                let minimal_in = make_base_in_type()?;
+                unsafe { transform.SetInputType(0, &minimal_in, 0) }
                     .map_err(|e| format!("Decoder SetInputType({codec:?}) failed: {e}"))?;
             }
 
-            let (coded_w, coded_h, default_stride, provides_samples, output_buf_size) =
+            let (coded_w, coded_h, default_stride, color_format, provides_samples, output_buf_size) =
                 Self::select_nv12_output_type(&transform, width, height)?;
 
             unsafe {
@@ -850,16 +970,23 @@ mod win_mf {
                 coded_w,
                 coded_h,
                 default_stride,
+                color_format,
                 provides_samples,
                 output_buf_size,
             ))
+        }
+
+        fn read_nv12_color_format(cur_out: &IMFMediaType) -> Nv12ColorFormat {
+            let yuv_matrix = unsafe { cur_out.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+            let nominal_range = unsafe { cur_out.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+            nv12_color_format_from_mf_values(yuv_matrix, nominal_range)
         }
 
         fn select_nv12_output_type(
             transform: &IMFTransform,
             fallback_w: u32,
             fallback_h: u32,
-        ) -> Result<(u32, u32, usize, bool, u32), String> {
+        ) -> Result<(u32, u32, usize, Nv12ColorFormat, bool, u32), String> {
             let mut chosen: Option<IMFMediaType> = None;
             for idx in 0..32u32 {
                 let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, idx) }) else {
@@ -901,6 +1028,7 @@ mod win_mf {
                 .unwrap_or(coded_w as usize);
             let default_stride = raw_stride.max(coded_w as usize);
 
+            let color_format = Self::read_nv12_color_format(&cur_out);
             let info = unsafe { transform.GetOutputStreamInfo(0) }
                 .map_err(|e| format!("Decoder GetOutputStreamInfo failed: {e}"))?;
             let provides_samples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
@@ -911,6 +1039,7 @@ mod win_mf {
                 coded_w,
                 coded_h,
                 default_stride,
+                color_format,
                 provides_samples,
                 output_buf_size,
             ))
@@ -1114,13 +1243,23 @@ mod win_mf {
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        let (cw, ch, stride, provides, buf_sz) =
+                        let (cw, ch, stride, color_format, provides, buf_sz) =
                             Self::select_nv12_output_type(&self.transform, display_w, display_h)?;
                         self.coded_w = cw;
                         self.coded_h = ch;
                         self.default_stride = stride;
+                        self.color_format = color_format;
                         self.provides_samples = provides;
                         self.output_buf_size = buf_sz;
+                        tracing::info!(
+                            "Media Foundation {:?} decoder stream changed (coded={}×{}, stride={}, matrix={:?}, full_range={})",
+                            self.codec,
+                            cw,
+                            ch,
+                            stride,
+                            color_format.matrix,
+                            color_format.full_range,
+                        );
                         continue;
                     }
                     Err(e) => {
@@ -1176,8 +1315,15 @@ mod win_mf {
                         };
                         if let Some((stride, uv_offset, total)) = maybe_slice_bounds {
                             let slice = unsafe { std::slice::from_raw_parts(scan0, total) };
-                            let conv_res = nv12_to_rgba_bt709(
-                                slice, stride, uv_offset, stride, dw, dh, rgba_out,
+                            let conv_res = nv12_to_rgba_with_color(
+                                slice,
+                                stride,
+                                uv_offset,
+                                stride,
+                                dw,
+                                dh,
+                                self.color_format,
+                                rgba_out,
                             );
                             unsafe {
                                 let _ = buf2d.Unlock2D();
@@ -1215,7 +1361,16 @@ mod win_mf {
                     }
                     "NV12 UV plane offset overflow".to_string()
                 })?;
-            let conv_res = nv12_to_rgba_bt709(slice, stride, uv_offset, stride, dw, dh, rgba_out);
+            let conv_res = nv12_to_rgba_with_color(
+                slice,
+                stride,
+                uv_offset,
+                stride,
+                dw,
+                dh,
+                self.color_format,
+                rgba_out,
+            );
             unsafe {
                 let _ = buf.Unlock();
             }
@@ -1301,6 +1456,124 @@ mod tests {
         check_px(12, 12, 240, 240, 240);
         // Bottom-right odd edge pixel (16, 14) must also decode cleanly without black border!
         check_px(16, 14, 240, 240, 240);
+    }
+
+    #[test]
+    fn nv12_to_rgba_with_color_matches_full_range_and_bt601_outputs() {
+        let mut rgba = Vec::new();
+        // Full-range BT.709 pure black (Y=0,U=128,V=128) & white (Y=255,U=128,V=128)
+        let nv12_black = [0u8, 0, 0, 0, 128, 128];
+        nv12_to_rgba_with_color(
+            &nv12_black,
+            2,
+            4,
+            2,
+            2,
+            2,
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt709,
+                full_range: true,
+            },
+            &mut rgba,
+        )
+        .unwrap();
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+
+        let nv12_dark = [20u8, 20, 20, 20, 128, 128];
+        nv12_to_rgba_with_color(
+            &nv12_dark,
+            2,
+            4,
+            2,
+            2,
+            2,
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt709,
+                full_range: true,
+            },
+            &mut rgba,
+        )
+        .unwrap();
+        assert_eq!(&rgba[0..4], &[20, 20, 20, 255]);
+
+        let nv12_white = [255u8, 255, 255, 255, 128, 128];
+        nv12_to_rgba_with_color(
+            &nv12_white,
+            2,
+            4,
+            2,
+            2,
+            2,
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt709,
+                full_range: true,
+            },
+            &mut rgba,
+        )
+        .unwrap();
+        assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+
+        // Studio-range BT.601 teal reference: RGB (32,176,208) -> Y=133, U=163, V=63
+        let nv12_601 = [133u8, 133, 133, 133, 163, 63];
+        nv12_to_rgba_with_color(
+            &nv12_601,
+            2,
+            4,
+            2,
+            2,
+            2,
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt601,
+                full_range: false,
+            },
+            &mut rgba,
+        )
+        .unwrap();
+        assert!(
+            rgba[0].abs_diff(32) <= 3
+                && rgba[1].abs_diff(176) <= 3
+                && rgba[2].abs_diff(208) <= 3
+                && rgba[3] == 255
+        );
+
+        // Full-range BT.601 teal reference: RGB (32,176,208) -> Y=136, U=168, V=53
+        let nv12_601_full = [136u8, 136, 136, 136, 168, 53];
+        nv12_to_rgba_with_color(
+            &nv12_601_full,
+            2,
+            4,
+            2,
+            2,
+            2,
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt601,
+                full_range: true,
+            },
+            &mut rgba,
+        )
+        .unwrap();
+        assert!(
+            rgba[0].abs_diff(32) <= 3
+                && rgba[1].abs_diff(176) <= 3
+                && rgba[2].abs_diff(208) <= 3
+                && rgba[3] == 255
+        );
+
+        // Verify MF attribute mapping helper defaults safely to studio BT.709
+        assert_eq!(
+            nv12_color_format_from_mf_values(None, None),
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt709,
+                full_range: false,
+            }
+        );
+        assert_eq!(
+            nv12_color_format_from_mf_values(Some(2), Some(1)),
+            Nv12ColorFormat {
+                matrix: YuvMatrix::Bt601,
+                full_range: true,
+            }
+        );
     }
 
     #[test]

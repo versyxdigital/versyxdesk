@@ -8709,7 +8709,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "versyxdesk-app"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8734,7 +8734,7 @@ dependencies = [
 
 [[package]]
 name = "versyxdesk-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "axum",
@@ -8787,7 +8787,7 @@ dependencies = [
 
 [[package]]
 name = "versyxdesk-host"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "arboard",

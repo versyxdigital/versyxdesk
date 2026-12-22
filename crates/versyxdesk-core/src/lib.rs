@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod desktop;
+pub mod diagnostics;
 pub mod mcp;
 pub mod playbooks;
 pub mod server;

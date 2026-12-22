@@ -4435,10 +4435,10 @@ pub fn render_topbar_popovers(
                 .gap(px(2.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                // Row 1: Disabled placeholder reserved for upcoming Help sidebar
+                // Row 1a: About & Diagnostics drawer
                 .child(
                     div()
-                        .id("help-about-placeholder")
+                        .id("help-about-diagnostics")
                         .w_full()
                         .px(px(8.))
                         .py(px(6.))
@@ -4447,7 +4447,11 @@ pub fn render_topbar_popovers(
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
-                        .cursor_default()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_help_drawer(crate::state::HelpDrawerTab::About, window, cx);
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -4457,7 +4461,7 @@ pub fn render_topbar_popovers(
                                 .child(
                                     Icon::new(IconName::Info)
                                         .size(px(13.5))
-                                        .text_color(theme::text_dim())
+                                        .text_color(theme::text_secondary())
                                         .flex_none(),
                                 )
                                 .child(
@@ -4465,22 +4469,104 @@ pub fn render_topbar_popovers(
                                         .truncate()
                                         .text_size(px(theme::TEXT_XS))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::text_dim())
-                                        .child("About VersyxDesk"),
+                                        .text_color(theme::text_primary())
+                                        .child("About & Diagnostics"),
                                 ),
-                        )
+                        ),
+                )
+                // Row 1b: Keyboard Shortcuts tab
+                .child(
+                    div()
+                        .id("help-keyboard-shortcuts")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_help_drawer(
+                                crate::state::HelpDrawerTab::Shortcuts,
+                                window,
+                                cx,
+                            );
+                        }))
                         .child(
                             div()
-                                .flex_none()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(theme::RADIUS_XS))
-                                .bg(theme::bg_white_03())
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(theme::TEXT_2XS))
-                                .text_color(theme::text_dim())
-                                .child("Soon"),
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(VersyxIcon::Keyboard)
+                                        .size(px(13.5))
+                                        .text_color(theme::text_secondary())
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child("Keyboard Shortcuts"),
+                                ),
                         ),
+                )
+                // Row 1c: MCP Quick-Setup tab
+                .child(
+                    div()
+                        .id("help-mcp-setup")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_help_drawer(
+                                crate::state::HelpDrawerTab::McpSetup,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(IconName::SquareTerminal)
+                                        .size(px(13.5))
+                                        .text_color(theme::text_secondary())
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child("MCP Quick-Setup"),
+                                ),
+                        ),
+                )
+                // Subtle divider before Update action
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.))
+                        .my(px(4.))
+                        .bg(theme::border_subtle()),
                 )
                 // Row 2: Clickable update action
                 .child(

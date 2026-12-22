@@ -100,9 +100,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 - `[~]` **Wake-on-LAN (WoL) & Remote Power Actions** *(Implemented on `develop` for `v0.1.16`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
   - **Scope:** Store an optional normalized MAC address and broadcast IP per saved host (with 1-click "Fill from live host" post-auth MAC hint) to broadcast 102-byte Wake-on-LAN Magic Packets directly from Mission Control or `POST /api/hosts/{id}/wake`, alongside opt-in (`allow_power_actions`, default `false`) two-step confirmed `Lock` / `Sleep` / `Restart` remote power actions strictly excluded from MCP/AI.
-- `[ ]` **Help, About, Shortcuts & MCP Quick-Setup Drawer**
-  - **Target crates:** `versyxdesk-app`
-  - **Scope:** Replace the reserved `About VersyxDesk` placeholder in the Help menu with an interactive drawer covering keyboard shortcuts, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity), engine port/auth status, and a sanitized diagnostics bundle export.
+- `[~]` **Help, About, Shortcuts & MCP Quick-Setup Drawer** *(Implemented on `develop` for `v0.1.16`)*
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Replaced the reserved `About VersyxDesk` placeholder in the Help menu with an interactive 4-tab slide-over drawer (**About**, **Shortcuts**, **MCP Setup**, **Diagnostics**) featuring live engine/port/auth status, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity) with safe bearer-token placeholders & Verify Engine probe, and a zero-secret sanitized Markdown diagnostics bundle exporter with default-ON hostname/IP masking.
 - `[ ]` **Host Card Connection History & Session Audit Log**
   - **Target crates:** `versyxdesk-host`
   - **Scope:** Display recent authenticated connections (client name, IP, duration, received files) inside the Host Card so host owners have clear visibility into remote access activity.

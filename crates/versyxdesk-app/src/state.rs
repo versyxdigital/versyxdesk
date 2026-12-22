@@ -40,6 +40,11 @@ use versyxdesk_core::desktop::power::{
 use versyxdesk_core::desktop::session_manager::{
     DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
 };
+use versyxdesk_core::diagnostics::{
+    DiagnosticsBundle, DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
+    detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
+    probe_local_mcp_engine,
+};
 use versyxdesk_core::playbooks::{
     RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
@@ -86,6 +91,26 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     } else {
         format!("{trimmed}:{port}")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpDrawerTab {
+    About,
+    Shortcuts,
+    McpSetup,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpVerifyState {
+    Idle,
+    Checking,
+    Healthy {
+        version: String,
+        tools: usize,
+        sse: bool,
+    },
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,6 +927,7 @@ pub fn compute_desired_monitor_subscriptions(
 
 pub struct VersyxDeskWorkbench {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
+    pub server_bind_host: String,
     pub server_port: u16,
 
     // Cached snapshots (avoids locking CONFIG_STORE / fs::read_dir inside render())
@@ -1039,6 +1065,14 @@ pub struct VersyxDeskWorkbench {
 
     // Client update system state
     pub update_modal_open: bool,
+    pub help_drawer_open: bool,
+    pub help_drawer_tab: HelpDrawerTab,
+    pub help_mcp_client: McpClientKind,
+    pub diagnostics_mask_hosts: bool,
+    pub diagnostics_preview_bundle: Option<DiagnosticsBundle>,
+    pub last_diagnostics_export: Option<std::path::PathBuf>,
+    pub mcp_verify_state: McpVerifyState,
+    mcp_verify_gen: u64,
     pub update_state: UpdateUiState,
     pub update_etag: Option<String>,
     pub update_cached_release: Option<UpdateReleaseInfo>,
@@ -1228,6 +1262,7 @@ fn multi_input(
 impl VersyxDeskWorkbench {
     pub fn new(
         tokio_rt: Arc<tokio::runtime::Runtime>,
+        server_bind_host: String,
         server_port: u16,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1463,6 +1498,7 @@ impl VersyxDeskWorkbench {
 
         let mut wb = Self {
             tokio_rt,
+            server_bind_host,
             server_port,
             hosts,
             sessions,
@@ -1580,6 +1616,14 @@ impl VersyxDeskWorkbench {
             pending_remote_updates: HashMap::new(),
             dismissed_remote_update_status: HashMap::new(),
             update_modal_open: false,
+            help_drawer_open: false,
+            help_drawer_tab: HelpDrawerTab::About,
+            help_mcp_client: McpClientKind::ClaudeCode,
+            diagnostics_mask_hosts: true,
+            diagnostics_preview_bundle: None,
+            last_diagnostics_export: None,
+            mcp_verify_state: McpVerifyState::Idle,
+            mcp_verify_gen: 0,
             update_state: UpdateUiState::Idle,
             update_etag: None,
             update_cached_release: None,
@@ -1828,12 +1872,46 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
+            } else if key.len() == 1
+                && key.as_bytes()[0].is_ascii_digit()
+                && key.as_bytes()[0] != b'0'
+                && evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                        || this.sessions.is_empty()
+                    {
+                        return false;
+                    }
+                    let idx = (key.as_bytes()[0] - b'1') as usize;
+                    let Some(target_sid) = this.sessions.get(idx).map(|s| s.id.clone()) else {
+                        return false;
+                    };
+                    if this.active_session_id.as_deref() != Some(target_sid.as_str())
+                        && let Some(sess) = SESSION_MANAGER.get_session(&target_sid)
+                    {
+                        this.attach_session(sess, window, cx);
+                    }
+                    this.suppressed_keyups.insert(key.to_string());
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
             } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
                 && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary())
                 && !evt.keystroke.modifiers.alt
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
                     if !this.agent_goal_input.read(cx).focus_handle(cx).is_focused(window) {
                         return false;
+                    }
+                    if this.has_blocking_modal_or_popover() {
+                        // Swallow Ctrl+Enter while an overlay/drawer is open so it neither submits
+                        // a hidden prompt nor inserts a stray newline into the background input.
+                        return true;
                     }
                     this.submit_agent_goal_shortcut(window, cx);
                     true
@@ -4793,7 +4871,11 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_modal_open || self.host_modal_open || self.dvr_zoom_open {
+        if self.update_modal_open
+            || self.help_drawer_open
+            || self.host_modal_open
+            || self.dvr_zoom_open
+        {
             return;
         }
         let was_focused = self.viewport_focus.is_focused(window);
@@ -4855,6 +4937,7 @@ impl VersyxDeskWorkbench {
     pub fn has_blocking_modal_or_popover(&self) -> bool {
         self.host_modal_open
             || self.update_modal_open
+            || self.help_drawer_open
             || self.dvr_zoom_open
             || self.host_switcher_open
             || self.clipboard_popover_open
@@ -4962,6 +5045,9 @@ impl VersyxDeskWorkbench {
                 self.update_modal_open = false;
                 dismissed = true;
             }
+        } else if self.help_drawer_open {
+            self.help_drawer_open = false;
+            dismissed = true;
         } else if self.dvr_zoom_open {
             self.dvr_zoom_open = false;
             dismissed = true;
@@ -7083,6 +7169,9 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn submit_agent_goal_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_modal_or_popover() {
+            return;
+        }
         let is_running = self
             .active_run
             .as_ref()
@@ -7387,6 +7476,9 @@ impl VersyxDeskWorkbench {
                 let pending_select = std::mem::take(&mut this.dvr_ffmpeg_select_mp4_pending);
                 let changed = this.dvr_ffmpeg_available != available;
                 this.dvr_ffmpeg_available = available;
+                if changed && this.diagnostics_preview_bundle.is_some() {
+                    this.refresh_diagnostics_preview();
+                }
 
                 if this.dvr_exporting {
                     if changed {
@@ -9473,6 +9565,154 @@ impl VersyxDeskWorkbench {
             cx,
         );
         cx.notify();
+    }
+
+    pub fn open_help_drawer(
+        &mut self,
+        tab: HelpDrawerTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disarm_keyboard_grab_and_release(cx);
+        self.close_topbar_popovers();
+        self.help_drawer_open = true;
+        self.sync_keyboard_grab_arming(window);
+        if !self.dvr_ffmpeg_available {
+            self.refresh_ffmpeg_availability_async(cx);
+        }
+        self.select_help_drawer_tab(tab, cx);
+    }
+
+    pub fn select_help_drawer_tab(&mut self, tab: HelpDrawerTab, cx: &mut Context<Self>) {
+        self.help_drawer_tab = tab;
+        if tab == HelpDrawerTab::McpSetup && matches!(self.mcp_verify_state, McpVerifyState::Idle) {
+            self.verify_mcp_engine(cx);
+        } else if tab == HelpDrawerTab::Diagnostics {
+            self.refresh_diagnostics_preview();
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_diagnostics_preview(&mut self) {
+        let env = detect_runtime_environment_with_ffmpeg(
+            &self.server_bind_host,
+            self.server_port,
+            self.dvr_ffmpeg_available,
+        );
+        self.diagnostics_preview_bundle = Some(build_diagnostics_bundle(
+            &env,
+            &self.sanitized_config,
+            &self.hosts,
+            &self.sessions,
+            &self.playbooks,
+            DiagnosticsOptions {
+                mask_hosts: self.diagnostics_mask_hosts,
+            },
+        ));
+    }
+
+    pub fn close_help_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.help_drawer_open {
+            self.help_drawer_open = false;
+            self.restore_viewport_focus_if_unblocked(window);
+            cx.notify();
+        }
+    }
+
+    /// Probes the local embedded HTTP/MCP server (`/api/health` + `/mcp`) off the UI thread
+    /// without ever exposing or logging `VERSYXDESK_API_TOKEN`.
+    pub fn verify_mcp_engine(&mut self, cx: &mut Context<Self>) {
+        self.mcp_verify_gen = self.mcp_verify_gen.wrapping_add(1);
+        let my_gen = self.mcp_verify_gen;
+        self.mcp_verify_state = McpVerifyState::Checking;
+        cx.notify();
+
+        let bind_host = self.server_bind_host.clone();
+        let port = self.server_port;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn(async move { probe_local_mcp_engine(&bind_host, port).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Verify task failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.mcp_verify_gen != my_gen {
+                    return;
+                }
+                this.mcp_verify_state = match outcome {
+                    Ok(probe) => McpVerifyState::Healthy {
+                        version: probe.version,
+                        tools: probe.tools,
+                        sse: probe.sse_enabled,
+                    },
+                    Err(err) => McpVerifyState::Error(err),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_diagnostics_bundle(&mut self, cx: &mut Context<Self>) {
+        let env = detect_runtime_environment_with_ffmpeg(
+            &self.server_bind_host,
+            self.server_port,
+            self.dvr_ffmpeg_available,
+        );
+        let bundle = build_diagnostics_bundle(
+            &env,
+            &self.sanitized_config,
+            &self.hosts,
+            &self.sessions,
+            &self.playbooks,
+            DiagnosticsOptions {
+                mask_hosts: self.diagnostics_mask_hosts,
+            },
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(bundle.markdown));
+        self.show_toast("Copied sanitized diagnostics bundle", "info", cx);
+    }
+
+    pub fn export_diagnostics_bundle(&mut self, cx: &mut Context<Self>) {
+        let env = detect_runtime_environment_with_ffmpeg(
+            &self.server_bind_host,
+            self.server_port,
+            self.dvr_ffmpeg_available,
+        );
+        let bundle = build_diagnostics_bundle(
+            &env,
+            &self.sanitized_config,
+            &self.hosts,
+            &self.sessions,
+            &self.playbooks,
+            DiagnosticsOptions {
+                mask_hosts: self.diagnostics_mask_hosts,
+            },
+        );
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { export_diagnostics_bundle_atomic(&bundle, None) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "diagnostics.md".into());
+                    this.last_diagnostics_export = Some(path);
+                    this.show_toast(format!("Exported {fname}"), "success", cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.show_toast(err, "warning", cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn install_staged_update_and_restart(

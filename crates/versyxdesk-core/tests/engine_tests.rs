@@ -15262,3 +15262,118 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
+#[tokio::test]
+async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
+    use axum::{Json, Router, routing::get};
+    use tokio::net::TcpListener;
+    use versyxdesk_core::diagnostics::probe_local_mcp_engine;
+    use versyxdesk_core::server::build_router;
+
+    // 1. Live IPv4 loopback router succeeds
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(None)).await;
+    });
+
+    let probe = probe_local_mcp_engine("127.0.0.1", port)
+        .await
+        .expect("probe live IPv4 server");
+    assert_eq!(probe.version, versyxdesk_core::core_version());
+    assert_eq!(probe.tools, 20);
+    assert!(probe.sse_enabled);
+
+    // Wildcard 0.0.0.0 also probes loopback cleanly
+    let probe_wild = probe_local_mcp_engine("0.0.0.0", port)
+        .await
+        .expect("probe wildcard server");
+    assert_eq!(probe_wild.tools, 20);
+    task.abort();
+
+    // 2. Live IPv6 loopback [::1] router succeeds (if IPv6 loopback is enabled on host)
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_listener.local_addr().unwrap().port();
+        let v6_task = tokio::spawn(async move {
+            let _ = axum::serve(v6_listener, build_router(None)).await;
+        });
+        let probe_v6 = probe_local_mcp_engine("::1", v6_port)
+            .await
+            .expect("probe live IPv6 server");
+        assert_eq!(probe_v6.tools, 20);
+        assert!(probe_v6.sse_enabled);
+        v6_task.abort();
+    }
+
+    // 3. Unrelated 200 OK `{}` HTTP listener MUST NOT report Healthy
+    let fake_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_port = fake_listener.local_addr().unwrap().port();
+    let fake_app = Router::new()
+        .route("/api/health", get(|| async { Json(serde_json::json!({})) }))
+        .route("/mcp", get(|| async { Json(serde_json::json!({})) }));
+    let fake_task = tokio::spawn(async move {
+        let _ = axum::serve(fake_listener, fake_app).await;
+    });
+    assert!(
+        probe_local_mcp_engine("127.0.0.1", fake_port)
+            .await
+            .is_err(),
+        "fake empty 200 OK server must fail health verification"
+    );
+    fake_task.abort();
+
+    // 4. Bearer-authenticated /mcp succeeds with matching token and NEVER leaks the token on 401 error
+    use axum::http::{HeaderMap, StatusCode};
+    use versyxdesk_core::diagnostics::probe_local_mcp_engine_with_token;
+    const SECRET_TOK: &str = "VXD-TEST-BEARER-SECRET-9999";
+    let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_port = auth_listener.local_addr().unwrap().port();
+    let auth_app = Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(serde_json::json!({ "ok": true, "version": "0.1.16" })) }),
+        )
+        .route(
+            "/mcp",
+            get(|headers: HeaderMap| async move {
+                let expected = format!("Bearer {SECRET_TOK}");
+                if headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected.as_str())
+                {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "name": "versyxdesk",
+                            "tools": 20,
+                            "resources": { "subscribe": true }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": "Unauthorized" })),
+                    )
+                }
+            }),
+        );
+    let auth_task = tokio::spawn(async move {
+        let _ = axum::serve(auth_listener, auth_app).await;
+    });
+    let authed_ok = probe_local_mcp_engine_with_token("127.0.0.1", auth_port, Some(SECRET_TOK))
+        .await
+        .expect("matching bearer token must succeed");
+    assert_eq!(authed_ok.tools, 20);
+    assert!(authed_ok.sse_enabled);
+
+    let wrong_tok = "WRONG-SECRET-LEAK-CHECK-1234";
+    let authed_err = probe_local_mcp_engine_with_token("127.0.0.1", auth_port, Some(wrong_tok))
+        .await
+        .unwrap_err();
+    assert!(authed_err.contains("401"));
+    assert!(!authed_err.contains(wrong_tok));
+    assert!(!authed_err.contains(SECRET_TOK));
+    auth_task.abort();
+}
+
+

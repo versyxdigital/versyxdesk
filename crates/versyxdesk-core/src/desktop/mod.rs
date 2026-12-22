@@ -12,6 +12,7 @@ pub mod guardrails;
 pub mod keysyms;
 pub mod native_proto;
 pub mod ocr;
+pub mod power;
 pub mod protocol;
 pub mod sandbox;
 pub mod session_manager;

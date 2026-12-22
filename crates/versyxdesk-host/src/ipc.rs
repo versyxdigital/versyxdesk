@@ -1,4 +1,5 @@
 use crate::SharedHostState;
+use crate::audit::{MAX_SNAPSHOT_AUDIT_ENTRIES, SessionAuditEntry};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -27,6 +28,7 @@ pub enum PermissionKind {
     UiAutomation,
     RemoteUpdate,
     Discovery,
+    PowerActions,
     PauseScreen,
 }
 
@@ -65,6 +67,8 @@ pub struct HostSnapshot {
     #[serde(default = "default_true")]
     pub allow_discovery: bool,
     #[serde(default)]
+    pub allow_power_actions: bool,
+    #[serde(default)]
     pub remote_update_eligible: bool,
     #[serde(default)]
     pub listen_is_loopback: bool,
@@ -72,6 +76,8 @@ pub struct HostSnapshot {
     pub running_as_service: bool,
     pub active_desktop: String,
     pub clients: Vec<ConnectedClientDto>,
+    #[serde(default)]
+    pub recent_sessions: Vec<SessionAuditEntry>,
 }
 
 impl HostSnapshot {
@@ -111,12 +117,14 @@ impl HostSnapshot {
             allow_ui_automation: shared.allow_ui_automation.load(Ordering::Relaxed),
             allow_remote_update: shared.allow_remote_update.load(Ordering::Relaxed),
             allow_discovery: shared.allow_discovery.load(Ordering::Relaxed),
+            allow_power_actions: shared.allow_power_actions.load(Ordering::Relaxed),
             remote_update_eligible: shared.remote_update_eligible,
             listen_is_loopback: shared.listen_addr.ip().is_loopback(),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
             running_as_service: shared.running_as_service,
             active_desktop,
             clients,
+            recent_sessions: shared.recent_audit_sessions_snapshot(MAX_SNAPSHOT_AUDIT_ENTRIES),
         }
     }
 
@@ -151,6 +159,7 @@ pub enum IpcRequest {
     SetPermission { kind: PermissionKind, value: bool },
     RotateToken,
     DisconnectAll,
+    ClearAuditHistory,
     ReadLog {
         #[serde(default)]
         max_bytes: usize,
@@ -222,6 +231,7 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::UiAutomation => shared.set_allow_ui_automation(value),
                 PermissionKind::RemoteUpdate => shared.set_allow_remote_update(value),
                 PermissionKind::Discovery => shared.set_allow_discovery(value),
+                PermissionKind::PowerActions => shared.set_allow_power_actions(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -246,6 +256,19 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 message: Some("Disconnected remote client(s)".into()),
             }
         }
+        IpcRequest::ClearAuditHistory => match shared.clear_audit_history() {
+            Ok(cleared) => IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if cleared {
+                    "Cleared connection history".into()
+                } else {
+                    "No completed history to clear".into()
+                }),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("Failed clearing connection history: {err}"),
+            },
+        },
         IpcRequest::ReadLog { max_bytes } => match read_log_tail(&shared.log_path, max_bytes) {
             Ok((content, truncated)) => IpcResponse::Log {
                 content,
@@ -1533,6 +1556,95 @@ mod tests {
             IpcResponse::State { snapshot, .. } => {
                 assert!(!snapshot.allow_discovery);
                 assert!(!fixture.allow_discovery.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_ipc_request_toggles_power_actions_and_legacy_snapshot_defaults_false() {
+        let fixture = SharedHostState::new_test_fixture();
+        // Default must be opt-in disabled (false)
+        let snap0 = HostSnapshot::from_shared(&fixture);
+        assert!(!snap0.allow_power_actions);
+
+        // Wire roundtrip for PermissionKind::PowerActions
+        let req = IpcRequest::SetPermission {
+            kind: PermissionKind::PowerActions,
+            value: true,
+        };
+        let bytes = encode_framed_json(&req, MAX_IPC_REQUEST_BYTES).expect("encode power perm");
+        let decoded: IpcRequest =
+            decode_framed_json(&bytes, MAX_IPC_REQUEST_BYTES).expect("decode power perm");
+        assert!(matches!(
+            decoded,
+            IpcRequest::SetPermission {
+                kind: PermissionKind::PowerActions,
+                value: true
+            }
+        ));
+
+        match dispatch_ipc_request(&fixture, req) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(snapshot.allow_power_actions);
+                assert!(fixture.allow_power_actions.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
+        }
+
+        // Legacy v0.1.15 snapshot JSON missing allowPowerActions & recentSessions deserializes safely
+        let mut legacy_val = serde_json::to_value(&snap0).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("allowPowerActions");
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("recentSessions");
+        let legacy_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert!(!legacy_snap.allow_power_actions);
+        assert!(legacy_snap.recent_sessions.is_empty());
+    }
+
+    #[test]
+    fn dispatch_ipc_request_exposes_and_clears_audit_history() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+
+        let shared = Arc::new(SharedHostState::new_test_fixture());
+        let done_id =
+            shared.record_audit_session_start("Desk-Alpha", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)));
+        shared.record_audit_file_received(done_id, "spec.pdf", 8192);
+        shared.record_audit_session_end(done_id, 75, crate::audit::SessionAuditOutcome::Closed);
+
+        let live_id =
+            shared.record_audit_session_start("Desk-Live", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)));
+        shared.record_audit_power_action(live_id, "Lock");
+
+        // Snapshot includes both entries newest-first and round-trips through framed JSON
+        let snap = HostSnapshot::from_shared(&shared);
+        assert_eq!(snap.recent_sessions.len(), 2);
+        assert_eq!(snap.recent_sessions[0].id, live_id);
+        assert_eq!(snap.recent_sessions[0].power_actions, vec!["Lock"]);
+        assert_eq!(snap.recent_sessions[1].id, done_id);
+        assert_eq!(snap.recent_sessions[1].files_received, vec!["spec.pdf"]);
+
+        let req = IpcRequest::ClearAuditHistory;
+        let wire = encode_framed_json(&req, MAX_IPC_REQUEST_BYTES).expect("encode clear audit");
+        let decoded: IpcRequest =
+            decode_framed_json(&wire, MAX_IPC_REQUEST_BYTES).expect("decode clear audit");
+        assert!(matches!(decoded, IpcRequest::ClearAuditHistory));
+
+        match dispatch_ipc_request(&shared, decoded) {
+            IpcResponse::State { snapshot, message } => {
+                assert_eq!(message.as_deref(), Some("Cleared connection history"));
+                assert_eq!(
+                    snapshot.recent_sessions.len(),
+                    1,
+                    "active session must be preserved when clearing history"
+                );
+                assert_eq!(snapshot.recent_sessions[0].id, live_id);
             }
             other => panic!("expected State response, got {other:?}"),
         }

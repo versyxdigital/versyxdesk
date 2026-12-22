@@ -171,11 +171,12 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` / `POST` | `/api/hosts` | List sanitized hosts / create a new host (`native`, `rdp`, `vnc`, `sandbox`, optional `pinnedCertSha256` 64-hex TLS pin) |
+| `GET` / `POST` | `/api/hosts` | List sanitized hosts / create a new host (`native`, `rdp`, `vnc`, `sandbox`, optional `pinnedCertSha256` 64-hex TLS pin, optional `macAddress` & `wolBroadcast` for Wake-on-LAN) |
 | `GET` | `/api/hosts/discover` | On-demand nearby LAN mDNS (`_versyxdesk._tcp.local.`) and Tailscale peer discovery (`?timeoutMs=300..4000`, capped at 2 concurrent scans) |
 | `POST` | `/api/hosts/parse-pairing-uri` | Parse and validate a `versyxdesk://` pairing URI (`{ uri }`) into structured host, port, name, token, and normalized 64-hex `fingerprint` |
-| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update (`pinnedCertSha256: ""` clears an existing TLS pin; omitting preserves it), or delete a saved host |
+| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update (`pinnedCertSha256`, `macAddress`, `wolBroadcast`: `""` clears an existing value; omitting preserves it), or delete a saved host |
 | `POST` | `/api/hosts/{id}/test` | Probe TCP reachability of a host |
+| `POST` | `/api/hosts/{id}/wake` | Broadcast a standard 102-byte Wake-on-LAN Magic Packet (`UDP 9 & 7`, optional `{ broadcastIp }` override, rate-limited to 1 per 2s per host / 10 per minute globally) for a non-Sandbox host with a configured `macAddress`. Intentionally **excluded from MCP**. |
 | `GET` / `PUT` | `/api/hosts/{id}/regions` | List or upsert named screen regions |
 | `DELETE` | `/api/hosts/{id}/regions/{name}` | Remove a named region |
 | `GET` / `PUT` | `/api/hosts/{id}/guardrails` | Read or update blocked hotkeys and protected click zones |
@@ -187,6 +188,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `POST` | `/api/sessions` | List active sessions (including `hostVersion`, `audio*`, `clipboardImage*`, live `telemetry`, `uiAutomation*`, `remoteUpdateSupported`/`remoteUpdateAllowed`/`hostInstallMode`/`remoteUpdate`, and `reconnect` fields) / open a persistent session (`{ hostId, width?, height? }`) |
 | `GET` / `DELETE` | `/api/sessions/{id}` | Inspect or terminate a session |
 | `POST` | `/api/sessions/{id}/update-host` | Trigger an opt-in 1-click verified remote host self-update on a connected Versyx Native `v0.1.10+` session (optional `{ targetVersion }`, max `4 KiB` body; returns `202 Accepted` / `400` / `403` / `404` / `409`). Intentionally **excluded from MCP** so autonomous AI agents cannot trigger remote binary upgrades or reboots. |
+| `POST` | `/api/sessions/{id}/power` | Execute an opt-in confirmed remote power action (`{ action: "lock" \| "sleep" \| "restart", confirm: true }`, max `1 KiB` body) on a connected Versyx Native `v0.1.16+` session when the host has `allow_power_actions` enabled (`400` if `confirm != true` or legacy host, `403` if disabled on host, `404` unknown session, `409` disconnected or another power action is already in progress). Strictly human-initiated and intentionally **excluded from MCP** so autonomous AI agents can never lock, suspend, or reboot a workstation. |
 | `GET` | `/api/sessions/{id}/screenshot` | Capture PNG screenshot (query params: `withGrid`, `gridStep`, `maxWidth`, `regionName`, `x/y/width/height`) |
 | `GET` / `POST` | `/api/sessions/{id}/ui-tree` | Inspect semantic Windows UI Automation tree + optional local offline Windows OCR (`scope`, `maxDepth`, `maxNodes`, `includeOffscreen`, `pointX`/`pointY`, `region`/`regionName`, `ocrFallback`, `ocrIncludeWords`, `filterText`, `roles`) |
 | `POST` | `/api/sessions/{id}/wait-for-change` | Wait for visual change / settle |
@@ -204,9 +206,13 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `DELETE` | `/api/sessions/{id}/timeline` | List or clear the 120-frame two-tier DVR timeline (`480px` Q74 thumbnails kept in RAM + up to `1920px` Q84 high-res JPEGs spilled to an owner-restricted ephemeral session cache for crisp exports & zoom preview). `GET` returns `{ frames, ffmpegAvailable }` where each `TimelineFrame` optionally includes `desktopWidth`, `desktopHeight`, and `highlight` (`{ kind, x, y, fromX?, fromY? }`) for click/drag/scroll actions. |
 | `POST` | `/api/sessions/{id}/timeline/snapshot` | Capture an explicit DVR checkpoint frame |
 | `POST` | `/api/sessions/{id}/timeline/export` | Export the session DVR timeline as an Animated **WebP** (`webp`, default), Animated **GIF** (`gif`), optional H.264 **MP4** (`mp4`, requires local `ffmpeg` on `PATH`), or **Markdown** audit summary (`markdown`). Accepts an optional JSON body (max `4 KiB`): `{ format?, frameDelayMs? (default 850), includeHighlights? (default true), includeHud? (default true), redactTextInputs? (default false), maxWidth? (default 1280, range 160..=1920), region? ({ x, y, width, height }; takes precedence over regionName if both are set), regionName? }`. Returns binary/Markdown bytes with `Content-Disposition`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `x-dvr-frame-count`, and `x-dvr-dimensions` headers (or `400`/`413`/`415`/`422` on empty timeline or invalid/oversized request, `404` unknown session, `429` concurrent export in flight, `503` when `mp4` requested without `ffmpeg`). Intentionally **excluded from MCP** so autonomous AI agents cannot trigger heavy media encoding or bulk-exfiltrate recorded session timelines. |
-| `GET` | `/api/sessions/{id}/files` | List staged/transferred files |
-| `POST` | `/api/sessions/{id}/files/upload` | Multipart upload (max `25 MiB` file, `36 MiB` request body limit) |
-| `GET` | `/api/sessions/{id}/files/{filename}` | Download a staged file |
+| `GET` | `/api/sessions/{id}/files` | List locally staged/transferred files |
+| `POST` | `/api/sessions/{id}/files/upload` | Single-shot HTTP multipart upload (max `25 MiB` file, `36 MiB` request body limit; for `> 25 MiB` up to `2 GiB`, use GPUI drag-and-drop / `+ Upload` which streams directly from disk over Native v2 chunked transfers) |
+| `GET` | `/api/sessions/{id}/files/remote` | List regular non-symlink files inside the connected Native `v0.1.16+` host's `VersyxDesk Transfers` folder (max 256 entries, gated on host `allow_files`) |
+| `POST` | `/api/sessions/{id}/files/pull` | Start an authenticated SHA-256-verified Host → Client chunked download (`{ filename }`, max `2 GiB`) saved collision-safely into `%USERPROFILE%\Downloads\VersyxDesk\` (never accepts arbitrary local destination paths; returns `202 Accepted` with initial `FileTransferProgressInfo`) |
+| `GET` | `/api/sessions/{id}/transfers` | List active and recent chunked bidirectional file transfers (`FileTransferProgressInfo[]`; live updates also broadcast over `/ws/events?sessionId={id}` as `file_transfer_progress` events) |
+| `POST` | `/api/sessions/{id}/transfers/{transferId}/cancel` | Cancel an active chunked upload or download and immediately clean up temporary `.vxd-part-*.tmp` files |
+| `GET` | `/api/sessions/{id}/files/{filename}` | Download a locally staged file |
 
 ### Playbooks & Reusable Workflows
 

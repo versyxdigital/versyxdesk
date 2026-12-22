@@ -289,6 +289,48 @@ pub fn service_lacks_m4_ipc(
     SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_m4_ver)
 }
 
+/// Minimum `SYSTEM` service version that supports Milestone 8 IPC features
+/// (`PermissionKind::PowerActions`, `HostSnapshot.recent_sessions`, `IpcRequest::ClearAuditHistory` — `v0.1.16`).
+pub fn service_lacks_m8_power_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    if detect_service_version_mismatch(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let min_m8_ver = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 16,
+        pre: Vec::new(),
+    };
+    SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_m8_ver)
+}
+
+/// Alias documenting the same `v0.1.16` minimum `SYSTEM` service gate for session audit log IPC.
+pub fn service_lacks_m8_audit_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    service_lacks_m8_power_ipc(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+}
+
 /// Computes the effective current version to compare against GitHub Releases.
 ///
 /// In reachable `RemoteIpc` mode, compares against `min(card_ver, service_ver)` when both parse
@@ -2749,6 +2791,30 @@ mod tests {
         assert!(service_lacks_m4_ipc(true, true, "0.1.9", "0.2.0"));
         assert!(!service_lacks_m4_ipc(true, true, "0.1.10", "0.2.0"));
         assert!(!service_lacks_m4_ipc(true, true, "0.1.10", "0.1.10"));
+    }
+
+    #[test]
+    fn service_lacks_m8_power_ipc_gates_only_pre_0_1_16_mismatched_services() {
+        assert!(!service_lacks_m8_power_ipc(false, true, "0.1.15", "0.1.16"));
+        assert!(!service_lacks_m8_power_ipc(true, false, "0.1.15", "0.1.16"));
+        assert!(!service_lacks_m8_power_ipc(true, true, "0.1.15", "0.1.15"));
+        assert!(service_lacks_m8_power_ipc(true, true, "", "0.1.16"));
+        assert!(service_lacks_m8_power_ipc(true, true, "0.1.15", "0.1.16"));
+        assert!(service_lacks_m8_power_ipc(true, true, "0.1.15", "0.2.0"));
+        assert!(!service_lacks_m8_power_ipc(true, true, "0.1.16", "0.2.0"));
+        assert!(!service_lacks_m8_power_ipc(true, true, "0.1.16", "0.1.16"));
+    }
+
+    #[test]
+    fn service_lacks_m8_audit_ipc_gates_only_pre_0_1_16_mismatched_services() {
+        assert!(!service_lacks_m8_audit_ipc(false, true, "0.1.15", "0.1.16"));
+        assert!(!service_lacks_m8_audit_ipc(true, false, "0.1.15", "0.1.16"));
+        assert!(!service_lacks_m8_audit_ipc(true, true, "0.1.15", "0.1.15"));
+        assert!(service_lacks_m8_audit_ipc(true, true, "", "0.1.16"));
+        assert!(service_lacks_m8_audit_ipc(true, true, "0.1.15", "0.1.16"));
+        assert!(service_lacks_m8_audit_ipc(true, true, "0.1.15", "0.2.0"));
+        assert!(!service_lacks_m8_audit_ipc(true, true, "0.1.16", "0.2.0"));
+        assert!(!service_lacks_m8_audit_ipc(true, true, "0.1.16", "0.1.16"));
     }
 
     #[test]

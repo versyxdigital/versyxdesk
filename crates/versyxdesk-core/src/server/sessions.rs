@@ -1,7 +1,10 @@
 use crate::desktop::dvr_export::{
     DvrExportError, export_dvr_replay, is_ffmpeg_available,
 };
-use crate::desktop::session_manager::{SESSION_MANAGER, TriggerHostUpdateError};
+use crate::desktop::native_proto::PowerActionKind;
+use crate::desktop::session_manager::{
+    SESSION_MANAGER, TriggerHostUpdateError, TriggerPowerActionError,
+};
 use crate::types::{
     ActionSequenceStepInput, ActionSource, ControlMode, DesktopAction, DvrExportFormat,
     DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, ScreenRegion,
@@ -75,14 +78,28 @@ pub fn router() -> Router<()> {
             post(export_timeline).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/sessions/{id}/files", get(list_files))
+        .route("/api/sessions/{id}/files/remote", get(list_remote_files))
+        .route(
+            "/api/sessions/{id}/files/pull",
+            post(pull_remote_file).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/sessions/{id}/files/upload",
             post(upload_file).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
         )
         .route("/api/sessions/{id}/files/{filename}", get(download_file))
+        .route("/api/sessions/{id}/transfers", get(list_transfers))
+        .route(
+            "/api/sessions/{id}/transfers/{transfer_id}/cancel",
+            post(cancel_transfer),
+        )
         .route(
             "/api/sessions/{id}/update-host",
             post(trigger_host_update).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/sessions/{id}/power",
+            post(trigger_power_action).layer(DefaultBodyLimit::max(1024)),
         )
 }
 
@@ -1058,6 +1075,147 @@ async fn download_file(
             Json(json!({ "error": format!("Failed reading file: {e}") })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullRemoteFileBody {
+    filename: String,
+}
+
+async fn list_remote_files(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    match sess.list_remote_files().await {
+        Ok(resp) => {
+            if resp.ok {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "transfersDir": resp.transfers_dir,
+                        "files": resp.files,
+                    })),
+                )
+            } else {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "error": resp.error.unwrap_or_else(|| "Remote file listing rejected by host.".into()),
+                    })),
+                )
+            }
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn pull_remote_file(
+    Path(id): Path<String>,
+    Json(body): Json<PullRemoteFileBody>,
+) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    // Always save into the fixed safe VersyxDesk Downloads directory via REST (never allow
+    // untrusted callers to specify arbitrary local filesystem write directories).
+    match sess.start_remote_file_pull(&body.filename, None).await {
+        Ok(transfer) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "transfer": transfer })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn list_transfers(Path(id): Path<String>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "downloadsDir": crate::desktop::session_manager::resolve_default_downloads_dir()
+                .to_string_lossy()
+                .to_string(),
+            "transfers": sess.list_transfers(),
+        })),
+    )
+}
+
+async fn cancel_transfer(Path((id, transfer_id)): Path<(String, u64)>) -> impl IntoResponse {
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    if sess.cancel_transfer(transfer_id) {
+        (StatusCode::OK, Json(json!({ "ok": true, "transferId": transfer_id })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Active transfer not found: {transfer_id}") })),
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PowerActionBody {
+    action: PowerActionKind,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn trigger_power_action(
+    Path(id): Path<String>,
+    Json(body): Json<PowerActionBody>,
+) -> impl IntoResponse {
+    if !body.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Remote power actions require explicit confirmation (`\"confirm\": true`)."
+            })),
+        );
+    }
+    let Some(sess) = SESSION_MANAGER.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Session not found: {id}") })),
+        );
+    };
+    match sess.trigger_remote_power_action(body.action).await {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        ),
+        Err(err) => {
+            let status = match err {
+                TriggerPowerActionError::DisabledOnHost => StatusCode::FORBIDDEN,
+                TriggerPowerActionError::SessionClosed
+                | TriggerPowerActionError::NotConnected
+                | TriggerPowerActionError::AlreadyInProgress => StatusCode::CONFLICT,
+                TriggerPowerActionError::UnsupportedProtocol
+                | TriggerPowerActionError::UnsupportedHost
+                | TriggerPowerActionError::Rejected(_) => StatusCode::BAD_REQUEST,
+                TriggerPowerActionError::Transport(_) => StatusCode::BAD_GATEWAY,
+            };
+            (status, Json(json!({ "error": err.to_string() })))
+        }
     }
 }
 

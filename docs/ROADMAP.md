@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.14**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.16**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -78,7 +78,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 7. AI Co-Pilot Visual Trust, Workflows & Multi-Host MCP *(Completed — v0.1.15)*
+## 7. AI Co-Pilot Visual Trust, Workflows & Multi-Host MCP *(Shipped in v0.1.15)*
 
 - `[x]` **Ghost Action Preview Before Approval (Co-Pilot & MCP Gate)** *(v0.1.15)*
   - **Target crates:** `versyxdesk-app`, `versyxdesk-core`
@@ -92,20 +92,20 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 8. Power-User Transfers, Power Control & Polish *(Planned)*
+## 8. Power-User Transfers, Power Control & Polish *(Shipped in v0.1.16)*
 
-- `[ ]` **Bidirectional & Chunked File Transfers (>25 MiB)**
+- `[x]` **Bidirectional & Chunked File Transfers (>25 MiB)** *(v0.1.16)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Add chunked file streaming with progress bars and cancellation to lift the 25 MiB single-packet cap, plus host-to-client file pull (lightweight remote `VersyxDesk Transfers` browser / drag-out) while preserving strict path-traversal sanitization and `allow_files` enforcement.
-- `[ ]` **Wake-on-LAN (WoL) & Remote Power Actions**
+  - **Scope:** Chunked file streaming up to `2 GiB` (`256 KiB` chunks, O(1) RAM, SHA-256 integrity verification, lowest-priority bulk wire tier) with progress bars and cancellation, plus host-to-client Remote Transfers browser & 1-click collision-safe pull into `Downloads\VersyxDesk` while preserving strict path/junction sanitization, OneDrive Cloud Files compatibility, `SYSTEM` user impersonation, and live `allow_files` enforcement.
+- `[x]` **Wake-on-LAN (WoL) & Remote Power Actions** *(v0.1.16)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Store an optional MAC address per saved host to wake sleeping PCs directly from Mission Control, alongside safe confirmed Lock / Sleep / Restart actions.
-- `[ ]` **Help, About, Shortcuts & MCP Quick-Setup Drawer**
-  - **Target crates:** `versyxdesk-app`
-  - **Scope:** Replace the reserved `About VersyxDesk` placeholder in the Help menu with an interactive drawer covering keyboard shortcuts, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity), engine port/auth status, and a sanitized diagnostics bundle export.
-- `[ ]` **Host Card Connection History & Session Audit Log**
+  - **Scope:** Store an optional normalized MAC address and broadcast IP per saved host (with 1-click "Fill from live host" post-auth MAC hint) to broadcast 102-byte Wake-on-LAN Magic Packets directly from Mission Control or `POST /api/hosts/{id}/wake`, alongside opt-in (`allow_power_actions`, default `false`) two-step confirmed `Lock` / `Sleep` / `Restart` remote power actions strictly excluded from MCP/AI.
+- `[x]` **Help, About, Shortcuts & MCP Quick-Setup Drawer** *(v0.1.16)*
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Replaced the reserved `About VersyxDesk` placeholder in the Help menu with an interactive 4-tab slide-over drawer (**About**, **Shortcuts**, **MCP Setup**, **Diagnostics**) featuring live engine/port/auth status, one-click copyable MCP client configs (Claude Code, Codex, Cursor, Antigravity) with safe bearer-token placeholders & Verify Engine probe, and a zero-secret sanitized Markdown diagnostics bundle exporter with default-ON hostname/IP masking.
+- `[x]` **Host Card Connection History & Session Audit Log** *(v0.1.16)*
   - **Target crates:** `versyxdesk-host`
-  - **Scope:** Display recent authenticated connections (client name, IP, duration, received files) inside the Host Card so host owners have clear visibility into remote access activity.
+  - **Scope:** Persistent bounded session audit ring (`audit-history.json`, latest 50 entries with owner/SYSTEM+Admins ACLs, atomic writes, crash-recovery orphan cleanup, and brute-force flood coalescing) surfaced inside a dedicated **Activity** tab in the compact `408 × 712` Host Card (showing live & recent client connections, peer IP, elapsed duration, received/sent file tags, executed power actions, rejected auth attempts, sanitized plain-text Copy Summary, and two-click Clear History across standalone & `SYSTEM` service IPC modes).
 
 ---
 

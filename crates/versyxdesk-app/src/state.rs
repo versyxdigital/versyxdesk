@@ -31,9 +31,20 @@ use versyxdesk_core::desktop::dvr_export::{
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::{hotkey_to_key_events, keysym};
 use versyxdesk_core::desktop::native_proto::{
-    HostUpdatePhase, HostUpdateStatusPayload, MAX_SUBSCRIBED_MONITORS, StandardCursorKind,
+    FileTransferDirection, HostUpdatePhase, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
+    MAX_SUBSCRIBED_MONITORS, PowerActionKind, RemoteFileEntry, StandardCursorKind,
 };
-use versyxdesk_core::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
+use versyxdesk_core::desktop::power::{
+    parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
+};
+use versyxdesk_core::desktop::session_manager::{
+    DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
+};
+use versyxdesk_core::diagnostics::{
+    DiagnosticsBundle, DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
+    detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
+    probe_local_mcp_engine,
+};
 use versyxdesk_core::playbooks::{
     RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
@@ -41,12 +52,12 @@ use versyxdesk_core::playbooks::{
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
 use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
-    ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, HarnessMode, HarnessPreset,
-    HostGuardrails, HostProtocol, HostPublicConfig, KeyboardGrabEscapeChord, McpActivityRecord,
-    McpActivityStatus, MonitorInfo, NewlineMode, OpenAISubMode, Playbook, PlaybookKind,
-    PlaybookParam, ProtectedZone, ProviderId, RdpSecurity, RecordedAction, ResizeMethod,
-    SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo, SessionStreamEvent, TimelineFrame,
-    TransferredFileInfo, TypeMethod,
+    ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
+    FileTransferState, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
+    KeyboardGrabEscapeChord, McpActivityRecord, McpActivityStatus, MonitorInfo, NewlineMode,
+    OpenAISubMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId, RdpSecurity,
+    RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo,
+    SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -80,6 +91,26 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     } else {
         format!("{trimmed}:{port}")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpDrawerTab {
+    About,
+    Shortcuts,
+    McpSetup,
+    Diagnostics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpVerifyState {
+    Idle,
+    Checking,
+    Healthy {
+        version: String,
+        tools: usize,
+        sse: bool,
+    },
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,6 +745,8 @@ pub struct HostModalInputs {
     pub width: Entity<InputState>,
     pub height: Entity<InputState>,
     pub dpi: Entity<InputState>,
+    pub mac_address: Entity<InputState>,
+    pub wol_broadcast: Entity<InputState>,
 }
 
 pub struct ControlInputs {
@@ -894,6 +927,7 @@ pub fn compute_desired_monitor_subscriptions(
 
 pub struct VersyxDeskWorkbench {
     pub tokio_rt: Arc<tokio::runtime::Runtime>,
+    pub server_bind_host: String,
     pub server_port: u16,
 
     // Cached snapshots (avoids locking CONFIG_STORE / fs::read_dir inside render())
@@ -909,6 +943,13 @@ pub struct VersyxDeskWorkbench {
     pub mcp_activities: Vec<McpActivityRecord>,
     pub timeline_frames: Vec<TimelineFrame>,
     pub transferred_files: Vec<TransferredFileInfo>,
+    pub active_transfers: Vec<FileTransferProgressInfo>,
+    pub remote_files: Vec<RemoteFileEntry>,
+    pub remote_transfers_dir: Option<String>,
+    pub remote_files_loading: bool,
+    pub remote_files_loaded: bool,
+    pub remote_files_expanded: bool,
+    pub remote_files_error: Option<String>,
     pub recorded_actions: Vec<RecordedAction>,
 
     // Dedicated 60fps framebuffer & remote cursor view entities (avoids re-rendering TopBar/Sidebar/Markdown)
@@ -1024,6 +1065,14 @@ pub struct VersyxDeskWorkbench {
 
     // Client update system state
     pub update_modal_open: bool,
+    pub help_drawer_open: bool,
+    pub help_drawer_tab: HelpDrawerTab,
+    pub help_mcp_client: McpClientKind,
+    pub diagnostics_mask_hosts: bool,
+    pub diagnostics_preview_bundle: Option<DiagnosticsBundle>,
+    pub last_diagnostics_export: Option<std::path::PathBuf>,
+    pub mcp_verify_state: McpVerifyState,
+    mcp_verify_gen: u64,
     pub update_state: UpdateUiState,
     pub update_etag: Option<String>,
     pub update_cached_release: Option<UpdateReleaseInfo>,
@@ -1059,6 +1108,14 @@ pub struct VersyxDeskWorkbench {
     host_discovery_abort: Option<tokio::task::AbortHandle>,
     /// Two-step delete confirmation for saved hosts (`(host_id, expires_at)`).
     pub pending_delete_host: Option<(String, Instant)>,
+    /// Two-step inline confirmation for destructive remote power actions (`(session_id, action, expires_at)`).
+    pub pending_power_action: Option<(String, PowerActionKind, Instant)>,
+    /// Per-session in-flight remote power action tracker (`session_id -> request_gen`) so
+    /// switching tabs never allows duplicate overlapping requests or stale-request clear races.
+    pub power_actions_in_flight: HashMap<String, u64>,
+    power_action_gen: u64,
+    /// Per-host 2-second UI cooldown for Wake-on-LAN Magic Packet triggers.
+    wol_last_sent: HashMap<String, Instant>,
 
     // Topbar inputs
     pub clipboard_input: Entity<InputState>,
@@ -1205,6 +1262,7 @@ fn multi_input(
 impl VersyxDeskWorkbench {
     pub fn new(
         tokio_rt: Arc<tokio::runtime::Runtime>,
+        server_bind_host: String,
         server_port: u16,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1232,6 +1290,8 @@ impl VersyxDeskWorkbench {
             width: single_input("1280", "1280", false, window, cx),
             height: single_input("720", "720", false, window, cx),
             dpi: single_input("96", "96", false, window, cx),
+            mac_address: single_input("AA:BB:CC:DD:EE:FF (optional)", "", false, window, cx),
+            wol_broadcast: single_input("Auto (e.g. 192.0.2.255)", "", false, window, cx),
         };
 
         let control_inputs = ControlInputs {
@@ -1438,6 +1498,7 @@ impl VersyxDeskWorkbench {
 
         let mut wb = Self {
             tokio_rt,
+            server_bind_host,
             server_port,
             hosts,
             sessions,
@@ -1451,6 +1512,13 @@ impl VersyxDeskWorkbench {
             mcp_activities: Vec::new(),
             timeline_frames: Vec::new(),
             transferred_files: Vec::new(),
+            active_transfers: Vec::new(),
+            remote_files: Vec::new(),
+            remote_transfers_dir: None,
+            remote_files_loading: false,
+            remote_files_loaded: false,
+            remote_files_expanded: false,
+            remote_files_error: None,
             recorded_actions: Vec::new(),
             desktop_frame_view,
             remote_cursor_view,
@@ -1548,6 +1616,14 @@ impl VersyxDeskWorkbench {
             pending_remote_updates: HashMap::new(),
             dismissed_remote_update_status: HashMap::new(),
             update_modal_open: false,
+            help_drawer_open: false,
+            help_drawer_tab: HelpDrawerTab::About,
+            help_mcp_client: McpClientKind::ClaudeCode,
+            diagnostics_mask_hosts: true,
+            diagnostics_preview_bundle: None,
+            last_diagnostics_export: None,
+            mcp_verify_state: McpVerifyState::Idle,
+            mcp_verify_gen: 0,
             update_state: UpdateUiState::Idle,
             update_etag: None,
             update_cached_release: None,
@@ -1576,6 +1652,10 @@ impl VersyxDeskWorkbench {
             host_discovery_gen: 0,
             host_discovery_abort: None,
             pending_delete_host: None,
+            pending_power_action: None,
+            power_actions_in_flight: HashMap::new(),
+            power_action_gen: 0,
+            wol_last_sent: HashMap::new(),
             clipboard_input,
             resize_w_input,
             resize_h_input,
@@ -1792,12 +1872,47 @@ impl VersyxDeskWorkbench {
                 && handled
             {
                 cx.stop_propagation();
+            } else if key.len() == 1
+                && key.as_bytes()[0].is_ascii_digit()
+                && key.as_bytes()[0] != b'0'
+                && evt.keystroke.modifiers.control
+                && !evt.keystroke.modifiers.alt
+                && !evt.keystroke.modifiers.shift
+                && !evt.keystroke.modifiers.platform
+                && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
+                    if this.has_blocking_modal_or_popover()
+                        || this.is_keyboard_grab_armed(window)
+                        || this.sessions.len() < 2
+                    {
+                        return false;
+                    }
+                    let idx = (key.as_bytes()[0] - b'1') as usize;
+                    let Some(target_sid) = this.sessions.get(idx).map(|s| s.id.clone()) else {
+                        return false;
+                    };
+                    if this.active_session_id.as_deref() == Some(target_sid.as_str()) {
+                        return false;
+                    }
+                    if let Some(sess) = SESSION_MANAGER.get_session(&target_sid) {
+                        this.attach_session(sess, window, cx);
+                    }
+                    this.suppressed_keyups.insert(key.to_string());
+                    true
+                })
+                && handled
+            {
+                cx.stop_propagation();
             } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
                 && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary())
                 && !evt.keystroke.modifiers.alt
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
                     if !this.agent_goal_input.read(cx).focus_handle(cx).is_focused(window) {
                         return false;
+                    }
+                    if this.has_blocking_modal_or_popover() {
+                        // Swallow Ctrl+Enter while an overlay/drawer is open so it neither submits
+                        // a hidden prompt nor inserts a stray newline into the background input.
+                        return true;
                     }
                     this.submit_agent_goal_shortcut(window, cx);
                     true
@@ -3319,6 +3434,7 @@ impl VersyxDeskWorkbench {
             || self.hud_toast.is_some()
             || self.copied_badge.is_some()
             || self.pending_delete_host.is_some()
+            || self.pending_power_action.is_some()
             || self.pending_delete_playbook.is_some()
             || self.fullscreen_pill_hide_at.is_some()
             || self.dvr_playing
@@ -3361,6 +3477,9 @@ impl VersyxDeskWorkbench {
                             || a.subscribed_monitors != b.subscribed_monitors
                             || a.remote_monitors != b.remote_monitors
                             || a.active_monitor_index != b.active_monitor_index
+                            || a.power_actions_supported != b.power_actions_supported
+                            || a.power_actions_allowed != b.power_actions_allowed
+                            || a.host_mac_address != b.host_mac_address
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -3386,6 +3505,9 @@ impl VersyxDeskWorkbench {
                         || !Self::is_human_input_mode(active_info.control_mode)
                     {
                         self.disarm_keyboard_grab_and_release(cx);
+                        if !active_info.connected {
+                            self.pending_power_action = None;
+                        }
                     } else if self.pending_fullscreen_auto_grab
                         && self.is_fullscreen
                         && self.auto_grab_in_fullscreen
@@ -3393,6 +3515,11 @@ impl VersyxDeskWorkbench {
                         && let Err(err) = self.set_keyboard_grab_inner(true, true, None, cx)
                     {
                         self.show_toast(err, "warning", cx);
+                    }
+                    if (!active_info.power_actions_supported || !active_info.power_actions_allowed)
+                        && self.pending_power_action.is_some()
+                    {
+                        self.pending_power_action = None;
                     }
                 }
                 self.sync_audio_player_active();
@@ -3457,6 +3584,7 @@ impl VersyxDeskWorkbench {
 
         // Coalesce bursty session events so large snapshots (e.g. 120 DVR frames) are cloned at most ONCE per tick
         let mut need_files_refresh = false;
+        let mut need_remote_files_refresh = false;
         let mut need_mcp_refresh = false;
         let mut need_timeline_refresh = false;
         let mut need_recorded_refresh = false;
@@ -3527,6 +3655,25 @@ impl VersyxDeskWorkbench {
                 SessionStreamEvent::FileTransferred { .. } => {
                     need_files_refresh = true;
                 }
+                SessionStreamEvent::FileTransferProgress { transfer } => {
+                    let completed_upload = transfer.status == FileTransferState::Completed
+                        && transfer.direction == FileTransferDirection::Upload;
+                    if let Some(existing) = self
+                        .active_transfers
+                        .iter_mut()
+                        .find(|t| t.transfer_id == transfer.transfer_id)
+                    {
+                        *existing = *transfer;
+                    } else {
+                        self.active_transfers.insert(0, *transfer);
+                        if self.active_transfers.len() > 24 {
+                            self.active_transfers.truncate(24);
+                        }
+                    }
+                    if completed_upload {
+                        need_remote_files_refresh = true;
+                    }
+                }
                 SessionStreamEvent::SessionUpdate { session } => {
                     saw_session_update = true;
                     if session.timeline_count != self.timeline_frames.len() {
@@ -3534,6 +3681,7 @@ impl VersyxDeskWorkbench {
                     }
                     let is_active = self.active_session_id.as_deref() == Some(session.id.as_str());
                     let is_connected = session.connected;
+                    let file_transfer_v2_supported = session.file_transfer_v2_supported;
                     let control_mode = session.control_mode;
                     let has_reconnect = session.reconnect.is_some();
                     let host_name = session.host_name.clone();
@@ -3560,6 +3708,16 @@ impl VersyxDeskWorkbench {
                         }
                         if !is_connected && self.viewport_draw.is_some() {
                             self.viewport_draw = None;
+                        }
+                        if !is_connected {
+                            self.remote_files_loaded = false;
+                            self.remote_files_error = None;
+                        } else if file_transfer_v2_supported
+                            && !self.remote_files_loaded
+                            && !self.remote_files_loading
+                            && self.remote_files_error.is_none()
+                        {
+                            need_remote_files_refresh = true;
                         }
                         if has_reconnect {
                             self.was_reconnecting = true;
@@ -3728,6 +3886,9 @@ impl VersyxDeskWorkbench {
         if need_files_refresh {
             self.refresh_transferred_files_async(cx);
         }
+        if need_remote_files_refresh {
+            self.refresh_remote_files_async(cx);
+        }
 
         let now = Instant::now();
         if let Some(ref c) = self.agent_cursor
@@ -3758,6 +3919,12 @@ impl VersyxDeskWorkbench {
             && now >= exp
         {
             self.pending_delete_host = None;
+            changed = true;
+        }
+        if let Some((_, _, exp)) = self.pending_power_action
+            && now >= exp
+        {
+            self.pending_power_action = None;
             changed = true;
         }
         if let Some(hide_at) = self.fullscreen_pill_hide_at
@@ -4157,6 +4324,7 @@ impl VersyxDeskWorkbench {
             self.mcp_activities = s.mcp_activities();
             self.timeline_frames = s.timeline_frames();
             self.recorded_actions = s.recorded_actions();
+            self.active_transfers = s.list_transfers();
             self.refresh_transferred_files_async(cx);
         }
         cx.notify();
@@ -4281,12 +4449,20 @@ impl VersyxDeskWorkbench {
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
+        self.pending_power_action = None;
 
         self.active_session_id = Some(sess.id.clone());
         self.event_rx = Some(sess.subscribe_events());
         self.mcp_activities = sess.mcp_activities();
         self.timeline_frames = sess.timeline_frames();
         self.recorded_actions = sess.recorded_actions();
+        self.active_transfers = sess.list_transfers();
+        self.remote_files.clear();
+        self.remote_transfers_dir = None;
+        self.remote_files_loading = false;
+        self.remote_files_loaded = false;
+        self.remote_files_expanded = false;
+        self.remote_files_error = None;
         let (w, h) = sess.dimensions();
         self.resize_w_input
             .update(cx, |s, cx| s.set_value(w.to_string(), window, cx));
@@ -4305,6 +4481,9 @@ impl VersyxDeskWorkbench {
         self.start_cursor_watcher(sess.clone(), cx);
         self.sync_multi_monitor_subscriptions_for_session(&sess);
         self.refresh_all_snapshots(cx);
+        if initial_info.connected && initial_info.file_transfer_v2_supported {
+            self.refresh_remote_files_async(cx);
+        }
         window.focus(&self.viewport_focus);
         self.pending_fullscreen_auto_grab = false;
         if self.is_fullscreen {
@@ -4600,6 +4779,13 @@ impl VersyxDeskWorkbench {
         self.timeline_frames.clear();
         self.mcp_activities.clear();
         self.transferred_files.clear();
+        self.active_transfers.clear();
+        self.remote_files.clear();
+        self.remote_transfers_dir = None;
+        self.remote_files_loading = false;
+        self.remote_files_loaded = false;
+        self.remote_files_expanded = false;
+        self.remote_files_error = None;
         self.recorded_actions.clear();
         self.dvr_selected_index = None;
         self.dvr_playing = false;
@@ -4621,6 +4807,7 @@ impl VersyxDeskWorkbench {
         self.anthropic_model_dropdown_open = false;
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
+        self.pending_power_action = None;
         self.refresh_all_snapshots(cx);
     }
 
@@ -4639,6 +4826,14 @@ impl VersyxDeskWorkbench {
         self.close_popout_windows_for_session(session_id, cx);
         self.pending_remote_updates.remove(session_id);
         self.dismissed_remote_update_status.remove(session_id);
+        self.power_actions_in_flight.remove(session_id);
+        if self
+            .pending_power_action
+            .as_ref()
+            .is_some_and(|(sid, _, _)| sid == session_id)
+        {
+            self.pending_power_action = None;
+        }
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
             self.detach_session(window, cx);
@@ -4677,7 +4872,11 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.update_modal_open || self.host_modal_open || self.dvr_zoom_open {
+        if self.update_modal_open
+            || self.help_drawer_open
+            || self.host_modal_open
+            || self.dvr_zoom_open
+        {
             return;
         }
         let was_focused = self.viewport_focus.is_focused(window);
@@ -4739,6 +4938,7 @@ impl VersyxDeskWorkbench {
     pub fn has_blocking_modal_or_popover(&self) -> bool {
         self.host_modal_open
             || self.update_modal_open
+            || self.help_drawer_open
             || self.dvr_zoom_open
             || self.host_switcher_open
             || self.clipboard_popover_open
@@ -4846,6 +5046,9 @@ impl VersyxDeskWorkbench {
                 self.update_modal_open = false;
                 dismissed = true;
             }
+        } else if self.help_drawer_open {
+            self.help_drawer_open = false;
+            dismissed = true;
         } else if self.dvr_zoom_open {
             self.dvr_zoom_open = false;
             dismissed = true;
@@ -5386,6 +5589,12 @@ impl VersyxDeskWorkbench {
         self.host_modal_inputs
             .password
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .mac_address
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .wol_broadcast
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
     }
 
     pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5470,6 +5679,15 @@ impl VersyxDeskWorkbench {
                     }
                     false
                 };
+                if switching_host {
+                    set(&self.host_modal_inputs.mac_address, String::new(), window, cx);
+                    set(
+                        &self.host_modal_inputs.wol_broadcast,
+                        String::new(),
+                        window,
+                        cx,
+                    );
+                }
                 let has_pin = parsed.fingerprint.is_some();
                 self.host_modal_pinned_cert = parsed.fingerprint;
                 let placeholder =
@@ -5612,6 +5830,13 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.port, next_port, window, cx);
         if self.host_modal_edit_id.is_none() || !same_host {
             set(&self.host_modal_inputs.password, String::new(), window, cx);
+            set(&self.host_modal_inputs.mac_address, String::new(), window, cx);
+            set(
+                &self.host_modal_inputs.wol_broadcast,
+                String::new(),
+                window,
+                cx,
+            );
         }
         if self.host_modal_edit_id.is_some() && !same_host {
             self.host_modal_require_new_password = true;
@@ -5674,6 +5899,8 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.width, "1280", window, cx);
         set(&self.host_modal_inputs.height, "720", window, cx);
         set(&self.host_modal_inputs.dpi, "96", window, cx);
+        set(&self.host_modal_inputs.mac_address, "", window, cx);
+        set(&self.host_modal_inputs.wol_broadcast, "", window, cx);
 
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -5761,6 +5988,18 @@ impl VersyxDeskWorkbench {
         set(
             &self.host_modal_inputs.dpi,
             h.dpi.unwrap_or(96).to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.mac_address,
+            h.mac_address.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set(
+            &self.host_modal_inputs.wol_broadcast,
+            h.wol_broadcast.unwrap_or_default(),
             window,
             cx,
         );
@@ -5864,6 +6103,62 @@ impl VersyxDeskWorkbench {
             None
         };
 
+        let mac_address = if self.host_modal_protocol == HostProtocol::Sandbox {
+            if self.host_modal_edit_id.is_some() {
+                Some(String::new())
+            } else {
+                None
+            }
+        } else {
+            let raw = get(&self.host_modal_inputs.mac_address, cx)
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                if self.host_modal_edit_id.is_some() {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            } else {
+                match parse_and_normalize_mac(&raw) {
+                    Ok((_, norm)) => Some(norm),
+                    Err(err) => {
+                        self.host_modal_error = Some(err.clone());
+                        self.show_toast(err, "warning", cx);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let wol_broadcast = if self.host_modal_protocol == HostProtocol::Sandbox {
+            if self.host_modal_edit_id.is_some() {
+                Some(String::new())
+            } else {
+                None
+            }
+        } else {
+            let raw = get(&self.host_modal_inputs.wol_broadcast, cx)
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                if self.host_modal_edit_id.is_some() {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            } else {
+                match validate_wol_broadcast(&raw) {
+                    Ok(valid) => Some(valid.to_string()),
+                    Err(err) => {
+                        self.host_modal_error = Some(err.clone());
+                        self.show_toast(err, "warning", cx);
+                        return;
+                    }
+                }
+            }
+        };
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -5888,6 +6183,8 @@ impl VersyxDeskWorkbench {
             enable_audio: Some(self.host_modal_audio),
             color_depth: Some(24),
             tags: None,
+            mac_address,
+            wol_broadcast,
         });
 
         // Dispose any stale or protocol/port/TLS-pin-changed sessions for the edited host cleanly via end_session
@@ -5934,6 +6231,223 @@ impl VersyxDeskWorkbench {
         self.restore_viewport_focus_if_unblocked(window);
         self.refresh_all_snapshots(cx);
         self.show_toast(format!("Saved target \"{}\"", saved.name), "info", cx);
+    }
+
+    /// Returns the post-auth MAC address reported by a live connected Native session for the
+    /// currently edited host, only while protocol remains Native and hostname was not repointed.
+    pub fn live_host_mac_for_modal(&self, cx: &App) -> Option<String> {
+        if self.host_modal_protocol != HostProtocol::Native {
+            return None;
+        }
+        let edit_id = self.host_modal_edit_id.as_deref()?;
+        let cur_hostname = self
+            .host_modal_inputs
+            .hostname
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if let Some(orig) = self.host_modal_orig_hostname.as_deref()
+            && !orig.trim().eq_ignore_ascii_case(&cur_hostname)
+        {
+            return None;
+        }
+        self.sessions.iter().find_map(|s| {
+            if s.host_id == edit_id && s.connected && s.protocol == HostProtocol::Native {
+                s.host_mac_address.clone()
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn fill_host_modal_mac_from_live_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mac) = self.live_host_mac_for_modal(cx) else {
+            self.show_toast(
+                "Connect to this Native host first to read its LAN MAC address",
+                "warning",
+                cx,
+            );
+            return;
+        };
+        self.host_modal_inputs
+            .mac_address
+            .update(cx, |s, cx| s.set_value(mac.clone(), window, cx));
+        self.host_modal_error = None;
+        self.show_toast(format!("Filled MAC {mac} from live host"), "info", cx);
+    }
+
+    /// Broadcasts a Wake-on-LAN Magic Packet off the UI thread for a saved host with a MAC address.
+    pub fn wake_saved_host(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let Some(host) = CONFIG_STORE.get_host(host_id) else {
+            self.show_toast("Saved target not found", "warning", cx);
+            return;
+        };
+        if host.protocol == HostProtocol::Sandbox {
+            self.show_toast("Wake-on-LAN is not applicable to the local Sandbox", "warning", cx);
+            return;
+        }
+        let Some(mac) = host.mac_address.clone() else {
+            self.show_toast(
+                format!("Configure a MAC address on \"{}\" first", host.name),
+                "warning",
+                cx,
+            );
+            return;
+        };
+        let now = Instant::now();
+        if let Some(prev) = self.wol_last_sent.get(host_id)
+            && now.duration_since(*prev) < Duration::from_secs(2)
+        {
+            self.show_toast("Wake packet just sent — please wait a moment", "info", cx);
+            return;
+        }
+        self.wol_last_sent.insert(host_id.to_string(), now);
+        self.wol_last_sent
+            .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+
+        let host_name = host.name.clone();
+        let broadcast = host.wol_broadcast.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let mac_for_send = mac.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { send_wol_magic_packet(&mac_for_send, broadcast.as_deref()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(report) => {
+                    this.show_toast(
+                        format!(
+                            "Sent Wake-on-LAN packet to {} ({}) ({} packet(s))",
+                            host_name,
+                            report.mac_address,
+                            report.packets_sent
+                        ),
+                        "info",
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    this.show_toast(format!("Wake-on-LAN failed: {err}"), "warning", cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn is_power_action_in_flight_for(&self, session_id: &str) -> bool {
+        self.power_actions_in_flight.contains_key(session_id)
+    }
+
+    /// Step 1 of the two-step inline confirmation for remote Lock / Sleep / Restart.
+    pub fn arm_remote_power_action(&mut self, action: PowerActionKind, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            self.show_toast("Connect to a Native Windows host first", "warning", cx);
+            return;
+        };
+        if self.power_actions_in_flight.contains_key(&sess.id) {
+            return;
+        }
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native || !info.connected {
+            self.show_toast("Remote power actions require a live Native session", "warning", cx);
+            return;
+        }
+        if !info.power_actions_supported {
+            self.show_toast(
+                "Upgrade VersyxDesk Host to v0.1.16+ for remote power actions",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if !info.power_actions_allowed {
+            self.show_toast(
+                "Enable \"Remote power actions\" in Host Card Settings on the remote PC",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        self.pending_power_action = Some((
+            sess.id.clone(),
+            action,
+            Instant::now() + Duration::from_secs(6),
+        ));
+        cx.notify();
+    }
+
+    pub fn cancel_pending_power_action(&mut self, cx: &mut Context<Self>) {
+        if self.pending_power_action.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Step 2 of the two-step confirmation: dispatches the confirmed `0x31 PowerActionRequest`.
+    pub fn confirm_remote_power_action(&mut self, cx: &mut Context<Self>) {
+        let Some((armed_sid, action, expires_at)) = self.pending_power_action.take() else {
+            return;
+        };
+        if Instant::now() >= expires_at {
+            cx.notify();
+            return;
+        }
+        let Some(sess) = self.active_session.clone() else {
+            cx.notify();
+            return;
+        };
+        if sess.id != armed_sid || self.power_actions_in_flight.contains_key(&sess.id) {
+            cx.notify();
+            return;
+        }
+
+        let host_name = sess.host.name.clone();
+        let expected_sid = sess.id.clone();
+        self.power_action_gen = self.power_action_gen.wrapping_add(1);
+        let req_gen = self.power_action_gen;
+        self.power_actions_in_flight
+            .insert(expected_sid.clone(), req_gen);
+        cx.notify();
+
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.trigger_remote_power_action(action).await })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(
+                        versyxdesk_core::desktop::session_manager::TriggerPowerActionError::Transport(
+                            format!("Power action task failed: {e}"),
+                        ),
+                    )
+                });
+            let _ = weak.update(cx, |this, cx| {
+                if this.power_actions_in_flight.get(&expected_sid).copied() == Some(req_gen) {
+                    this.power_actions_in_flight.remove(&expected_sid);
+                }
+                match res {
+                    Ok(payload) => {
+                        let msg = if payload.message.is_empty() {
+                            format!("{} sent to {}", action.label(), host_name)
+                        } else {
+                            payload.message
+                        };
+                        this.show_toast(msg, "info", cx);
+                    }
+                    Err(err) => {
+                        this.show_toast(err.to_string(), "warning", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn start_agent_run_with_goal(
@@ -6656,6 +7170,9 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn submit_agent_goal_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_modal_or_popover() {
+            return;
+        }
         let is_running = self
             .active_run
             .as_ref()
@@ -6960,6 +7477,9 @@ impl VersyxDeskWorkbench {
                 let pending_select = std::mem::take(&mut this.dvr_ffmpeg_select_mp4_pending);
                 let changed = this.dvr_ffmpeg_available != available;
                 this.dvr_ffmpeg_available = available;
+                if changed && this.diagnostics_preview_bundle.is_some() {
+                    this.refresh_diagnostics_preview();
+                }
 
                 if this.dvr_exporting {
                     if changed {
@@ -7380,7 +7900,6 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn pick_and_upload_file(&mut self, cx: &mut Context<Self>) {
-        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
         let Some(sess) = self.active_session.clone() else {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
@@ -7402,134 +7921,233 @@ impl VersyxDeskWorkbench {
             if paths.is_empty() {
                 return;
             }
-            let (uploaded, failed) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut count = 0usize;
-                    let mut errs = 0usize;
-                    for path in paths {
-                        let Ok(meta) = std::fs::metadata(&path) else {
-                            errs += 1;
-                            continue;
-                        };
-                        if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES {
-                            errs += 1;
-                            continue;
-                        }
-                        let fname = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("upload.bin")
-                            .to_string();
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                if sess.save_transferred_file(&fname, &bytes).is_ok() {
-                                    count += 1;
-                                } else {
-                                    errs += 1;
-                                }
-                            }
-                            Err(_) => errs += 1,
-                        }
-                    }
-                    (count, errs)
-                })
-                .await;
             let _ = weak.update(cx, |this, cx| {
-                if uploaded > 0 && failed == 0 {
-                    // For Native sessions, FileTransferAck delivers the remote confirmation toast
-                    if !is_native {
-                        this.show_toast(format!("Staged {uploaded} file(s)"), "info", cx);
-                    }
-                    this.refresh_transferred_files_async(cx);
-                } else if uploaded > 0 {
-                    this.show_toast(
-                        format!("Uploaded {uploaded} file(s); {failed} skipped (max 25 MB)"),
-                        "warning",
-                        cx,
-                    );
-                    this.refresh_transferred_files_async(cx);
-                } else if failed > 0 {
-                    this.show_toast(
-                        "Upload failed (file unreadable or exceeds 25 MB limit)",
-                        "warning",
-                        cx,
-                    );
-                }
+                this.upload_paths_to_active_session(paths, cx);
             });
         })
         .detach();
     }
 
     pub fn stage_dropped_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
-        let Some(sess) = self.active_session.clone() else {
-            return;
-        };
-        let is_native = sess.host.protocol == HostProtocol::Native;
-        let owned_paths: Vec<std::path::PathBuf> = paths.to_vec();
-        if owned_paths.is_empty() {
+        if paths.is_empty() {
             return;
         }
+        self.upload_paths_to_active_session(paths.to_vec(), cx);
+    }
+
+    fn upload_paths_to_active_session(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let is_native = sess.host.protocol == HostProtocol::Native;
+        let info = sess.get_info();
+        let v2_supported = info.file_transfer_v2_supported;
+        let max_label = if v2_supported {
+            let max_bytes = if info.max_chunked_file_bytes > 0 {
+                info.max_chunked_file_bytes
+            } else {
+                MAX_CHUNKED_FILE_BYTES
+            };
+            format_transfer_byte_limit(max_bytes)
+        } else {
+            "25 MB".to_string()
+        };
+        let rt = self.tokio_rt.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (count, failed) = cx
-                .background_executor()
+            let Ok((chunked_started, legacy_uploaded, first_err, failed)) = rt
                 .spawn(async move {
-                    let mut n = 0usize;
+                    let mut chunked_n = 0usize;
+                    let mut legacy_n = 0usize;
                     let mut errs = 0usize;
-                    for p in owned_paths {
-                        let Ok(meta) = std::fs::metadata(&p) else {
-                            errs += 1;
-                            continue;
-                        };
-                        if !meta.is_file() || meta.len() > MAX_UPLOAD_BYTES {
-                            errs += 1;
-                            continue;
-                        }
-                        let fname = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("dropped.bin")
-                            .to_string();
-                        match std::fs::read(&p) {
-                            Ok(bytes) => {
-                                if sess.save_transferred_file(&fname, &bytes).is_ok() {
-                                    n += 1;
-                                } else {
-                                    errs += 1;
+                    let mut first_error: Option<String> = None;
+                    for path in paths {
+                        match sess.upload_file_from_path(path).await {
+                            Ok(UploadPathOutcome::Chunked(_)) => chunked_n += 1,
+                            Ok(UploadPathOutcome::Legacy(_)) => legacy_n += 1,
+                            Err(err) => {
+                                errs += 1;
+                                if first_error.is_none() {
+                                    first_error = Some(err);
                                 }
                             }
-                            Err(_) => errs += 1,
                         }
                     }
-                    (n, errs)
+                    (chunked_n, legacy_n, first_error, errs)
                 })
-                .await;
+                .await
+            else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
-                if count > 0 {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                    return;
+                }
+                if let Some(ref active) = this.active_session {
+                    this.active_transfers = active.list_transfers();
+                }
+                if legacy_uploaded > 0 {
                     this.refresh_transferred_files_async(cx);
-                    if failed > 0 {
+                }
+                let total_ok = chunked_started + legacy_uploaded;
+                if total_ok > 0 && failed == 0 {
+                    if !is_native && legacy_uploaded > 0 {
                         this.show_toast(
-                            format!("Transferred {count} file(s); {failed} skipped (folders or >25 MB)"),
-                            "warning",
-                            cx,
-                        );
-                    } else if !is_native {
-                        this.show_toast(
-                            format!("Staged {count} file(s) in local transfer folder"),
+                            format!("Staged {legacy_uploaded} file(s) in local transfer folder"),
                             "info",
                             cx,
                         );
                     }
-                } else if failed > 0 {
+                } else if total_ok > 0 {
+                    let detail = first_err
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_else(|| format!(" (folders or >{max_label})"));
                     this.show_toast(
-                        "Drop skipped (folders and files >25 MB are not supported)",
+                        format!("Started {total_ok} transfer(s); {failed} skipped{detail}"),
                         "warning",
                         cx,
                     );
+                } else if failed > 0 {
+                    let msg = first_err.unwrap_or_else(|| {
+                        format!("Transfer failed (folders or files >{max_label} are not supported)")
+                    });
+                    this.show_toast(msg, "warning", cx);
                 }
+                cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub fn refresh_remote_files_async(&mut self, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.remote_files.clear();
+            self.remote_transfers_dir = None;
+            self.remote_files_loading = false;
+            self.remote_files_loaded = false;
+            self.remote_files_error = None;
+            return;
+        };
+        let info = sess.get_info();
+        if info.protocol != HostProtocol::Native || !info.connected || !info.file_transfer_v2_supported
+        {
+            self.remote_files.clear();
+            self.remote_transfers_dir = None;
+            self.remote_files_loading = false;
+            self.remote_files_loaded = false;
+            self.remote_files_error = None;
+            return;
+        }
+        let expected_sid = sess.id.clone();
+        self.remote_files_loading = true;
+        self.remote_files_error = None;
+        cx.notify();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.list_remote_files().await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Remote file list failed: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                    return;
+                }
+                this.remote_files_loading = false;
+                this.remote_files_loaded = true;
+                match res {
+                    Ok(resp) => {
+                        if resp.ok {
+                            this.remote_files = resp.files;
+                            this.remote_transfers_dir = resp.transfers_dir;
+                            this.remote_files_error = None;
+                        } else {
+                            this.remote_files_error = Some(
+                                resp.error
+                                    .unwrap_or_else(|| "Failed listing remote files.".into()),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        this.remote_files_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pull_remote_file(&mut self, filename: String, cx: &mut Context<Self>) {
+        let Some(sess) = self.active_session.clone() else {
+            self.show_toast("Connect to a Windows target first", "warning", cx);
+            return;
+        };
+        let expected_sid = sess.id.clone();
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { sess.start_remote_file_pull(&filename, None).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Failed starting file pull: {e}")));
+            let _ = weak.update(cx, |this, cx| {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                    return;
+                }
+                if let Some(ref active) = this.active_session {
+                    this.active_transfers = active.list_transfers();
+                }
+                if let Err(err) = res {
+                    this.show_toast(err, "warning", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_file_transfer(&mut self, transfer_id: u64, cx: &mut Context<Self>) {
+        let Some(ref sess) = self.active_session else {
+            return;
+        };
+        if sess.cancel_transfer(transfer_id) {
+            self.active_transfers = sess.list_transfers();
+            cx.notify();
+        }
+    }
+
+    pub fn open_downloads_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = resolve_default_downloads_dir();
+        self.open_local_path_in_explorer(dir, false, cx);
+    }
+
+    /// Reveals a local file or opens a local folder in Windows Explorer off the GPUI UI thread
+    /// using `%SystemRoot%\explorer.exe` (`CREATE_NO_WINDOW`) so GPUI's `AppCell` is never borrowed
+    /// re-entrantly and PATH hijacking is impossible.
+    pub fn open_local_path_in_explorer(
+        &mut self,
+        path: std::path::PathBuf,
+        select_file: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { open_path_in_explorer_sync(&path, select_file) })
+                .await;
+            if let Err(err) = res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.show_toast(err, "warning", cx);
+                });
+            }
         })
         .detach();
     }
@@ -8950,6 +9568,154 @@ impl VersyxDeskWorkbench {
         cx.notify();
     }
 
+    pub fn open_help_drawer(
+        &mut self,
+        tab: HelpDrawerTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disarm_keyboard_grab_and_release(cx);
+        self.close_topbar_popovers();
+        self.help_drawer_open = true;
+        self.sync_keyboard_grab_arming(window);
+        if !self.dvr_ffmpeg_available {
+            self.refresh_ffmpeg_availability_async(cx);
+        }
+        self.select_help_drawer_tab(tab, cx);
+    }
+
+    pub fn select_help_drawer_tab(&mut self, tab: HelpDrawerTab, cx: &mut Context<Self>) {
+        self.help_drawer_tab = tab;
+        if tab == HelpDrawerTab::McpSetup && matches!(self.mcp_verify_state, McpVerifyState::Idle) {
+            self.verify_mcp_engine(cx);
+        } else if tab == HelpDrawerTab::Diagnostics {
+            self.refresh_diagnostics_preview();
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_diagnostics_preview(&mut self) {
+        let env = detect_runtime_environment_with_ffmpeg(
+            &self.server_bind_host,
+            self.server_port,
+            self.dvr_ffmpeg_available,
+        );
+        self.diagnostics_preview_bundle = Some(build_diagnostics_bundle(
+            &env,
+            &self.sanitized_config,
+            &self.hosts,
+            &self.sessions,
+            &self.playbooks,
+            DiagnosticsOptions {
+                mask_hosts: self.diagnostics_mask_hosts,
+            },
+        ));
+    }
+
+    pub fn close_help_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.help_drawer_open {
+            self.help_drawer_open = false;
+            self.restore_viewport_focus_if_unblocked(window);
+            cx.notify();
+        }
+    }
+
+    /// Probes the local embedded HTTP/MCP server (`/api/health` + `/mcp`) off the UI thread
+    /// without ever exposing or logging `VERSYXDESK_API_TOKEN`.
+    pub fn verify_mcp_engine(&mut self, cx: &mut Context<Self>) {
+        self.mcp_verify_gen = self.mcp_verify_gen.wrapping_add(1);
+        let my_gen = self.mcp_verify_gen;
+        self.mcp_verify_state = McpVerifyState::Checking;
+        cx.notify();
+
+        let bind_host = self.server_bind_host.clone();
+        let port = self.server_port;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn(async move { probe_local_mcp_engine(&bind_host, port).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("Verify task failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.mcp_verify_gen != my_gen {
+                    return;
+                }
+                this.mcp_verify_state = match outcome {
+                    Ok(probe) => McpVerifyState::Healthy {
+                        version: probe.version,
+                        tools: probe.tools,
+                        sse: probe.sse_enabled,
+                    },
+                    Err(err) => McpVerifyState::Error(err),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_diagnostics_bundle(&mut self, cx: &mut Context<Self>) {
+        let env = detect_runtime_environment_with_ffmpeg(
+            &self.server_bind_host,
+            self.server_port,
+            self.dvr_ffmpeg_available,
+        );
+        let bundle = build_diagnostics_bundle(
+            &env,
+            &self.sanitized_config,
+            &self.hosts,
+            &self.sessions,
+            &self.playbooks,
+            DiagnosticsOptions {
+                mask_hosts: self.diagnostics_mask_hosts,
+            },
+        );
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(bundle.markdown));
+        self.show_toast("Copied sanitized diagnostics bundle", "info", cx);
+    }
+
+    pub fn export_diagnostics_bundle(&mut self, cx: &mut Context<Self>) {
+        let env = detect_runtime_environment_with_ffmpeg(
+            &self.server_bind_host,
+            self.server_port,
+            self.dvr_ffmpeg_available,
+        );
+        let bundle = build_diagnostics_bundle(
+            &env,
+            &self.sanitized_config,
+            &self.hosts,
+            &self.sessions,
+            &self.playbooks,
+            DiagnosticsOptions {
+                mask_hosts: self.diagnostics_mask_hosts,
+            },
+        );
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { export_diagnostics_bundle_atomic(&bundle, None) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "diagnostics.md".into());
+                    this.last_diagnostics_export = Some(path);
+                    this.show_toast(format!("Exported {fname}"), "success", cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.show_toast(err, "warning", cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn install_staged_update_and_restart(
         &mut self,
         window: &mut Window,
@@ -9042,6 +9808,158 @@ impl VersyxDeskWorkbench {
             }
         })
         .detach();
+    }
+}
+
+/// Formats a file transfer byte limit consistently across controls copy and toasts (`2 GB`, `25 MB`).
+pub fn format_transfer_byte_limit(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GB", bytes / GIB)
+        } else {
+            format!("{:.1} GB", bytes as f64 / GIB as f64)
+        }
+    } else if bytes >= MIB {
+        if bytes.is_multiple_of(MIB) {
+            format!("{} MB", bytes / MIB)
+        } else {
+            format!("{:.1} MB", bytes as f64 / MIB as f64)
+        }
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\X:\` -> `X:\`) so
+/// Windows Explorer accepts the path cleanly without falling back to Documents.
+#[cfg(target_os = "windows")]
+fn strip_verbatim_explorer_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const VERBATIM: &[u16] = &[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if let Some(rest) = wide.strip_prefix(VERBATIM) {
+        if rest.len() >= 4
+            && matches!(rest[0], 0x55 | 0x75)
+            && matches!(rest[1], 0x4E | 0x6E)
+            && matches!(rest[2], 0x43 | 0x63)
+            && rest[3] == b'\\' as u16
+        {
+            let mut unc = Vec::with_capacity(2 + rest.len() - 4);
+            unc.push(b'\\' as u16);
+            unc.push(b'\\' as u16);
+            unc.extend_from_slice(&rest[4..]);
+            return std::path::PathBuf::from(OsString::from_wide(&unc));
+        }
+        if rest.len() >= 3
+            && u8::try_from(rest[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && rest[1] == b':' as u16
+            && rest[2] == b'\\' as u16
+        {
+            return std::path::PathBuf::from(OsString::from_wide(rest));
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_explorer_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    if path.as_os_str().is_empty() {
+        return std::path::PathBuf::new();
+    }
+    let slashed_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+        .collect();
+    let slashed = std::path::PathBuf::from(OsString::from_wide(&slashed_wide));
+    let unprefixed = strip_verbatim_explorer_prefix(&slashed);
+    let resolved = std::path::absolute(&unprefixed).unwrap_or(unprefixed);
+    let cleaned = strip_verbatim_explorer_prefix(&resolved);
+    let wide: Vec<u16> = cleaned
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+        .collect();
+    std::path::PathBuf::from(OsString::from_wide(&wide))
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_explorer_binary() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let candidate = root.join("explorer.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("explorer.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn explorer_select_raw_arg(path: &std::path::Path) -> String {
+    let normalized = normalize_explorer_path(path);
+    let mut sanitized = normalized.to_string_lossy().replace('"', "");
+    while sanitized.ends_with('\\') && sanitized.len() > 3 && !sanitized.ends_with(r":\") {
+        sanitized.pop();
+    }
+    if sanitized.ends_with('\\') {
+        let trailing = sanitized.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing {
+            sanitized.push('\\');
+        }
+    }
+    format!("/select,\"{sanitized}\"")
+}
+
+/// Opens a directory or reveals a specific file in Windows Explorer (blocking helper — always call
+/// from a background executor, never synchronously inside a GPUI `cx.update` borrow).
+fn open_path_in_explorer_sync(path: &std::path::Path, select_file: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let explorer = resolve_explorer_binary();
+        if select_file && path.is_file() {
+            let raw_arg = explorer_select_raw_arg(path);
+            std::process::Command::new(explorer)
+                .raw_arg(raw_arg)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open Explorer: {e}"))
+        } else {
+            let target_dir = if select_file {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            };
+            if !target_dir.exists() {
+                let _ = std::fs::create_dir_all(target_dir);
+            }
+            let normalized = normalize_explorer_path(target_dir);
+            std::process::Command::new(explorer)
+                .arg(&normalized)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not open folder: {e}"))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, select_file);
+        Ok(())
     }
 }
 
@@ -9253,5 +10171,23 @@ mod cursor_tests {
         let psz = p_img.size(0);
         assert!(psz.width.0 <= 320 && psz.height.0 == 180);
         assert!((psz.width.0 - 101).abs() <= 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn explorer_select_arg_sanitizes_verbatim_spaces_and_quotes() {
+        use super::{explorer_select_raw_arg, normalize_explorer_path};
+        use std::path::Path;
+
+        let norm = normalize_explorer_path(Path::new(r"\\?\C:\Users\demo\Downloads\VersyxDesk\report (1).pdf"));
+        assert_eq!(
+            norm.to_string_lossy(),
+            r"C:\Users\demo\Downloads\VersyxDesk\report (1).pdf"
+        );
+        let arg = explorer_select_raw_arg(Path::new(r"\\?\C:\Users\demo\Downloads\VersyxDesk\my file.zip"));
+        assert_eq!(
+            arg,
+            r#"/select,"C:\Users\demo\Downloads\VersyxDesk\my file.zip""#
+        );
     }
 }

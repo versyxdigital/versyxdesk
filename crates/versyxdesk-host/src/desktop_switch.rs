@@ -376,3 +376,343 @@ pub fn restrict_service_data_dir(path: &Path) -> std::io::Result<()> {
     versyxdesk_core::store::config::restrict_dir_tree_to_system_admins(path)
         .map_err(std::io::Error::other)
 }
+
+/// Thread-local RAII guard (`!Send`) that impersonates the active interactive Windows console user
+/// when `versyxdesk-host` is running as `NT AUTHORITY\SYSTEM`, reverting via `RevertToSelf()` on
+/// drop. Always construct inside `spawn_blocking` (never across `.await` points) so transfer I/O
+/// in a user-writable Desktop folder enforces the signed-in user's ACLs instead of `SYSTEM`.
+pub struct ActiveUserImpersonationGuard {
+    impersonating: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ActiveUserImpersonationGuard {
+    /// Impersonates the active interactive console user when running as `SYSTEM`.
+    /// - In standalone non-SYSTEM mode: returns a no-op guard (`Ok`).
+    /// - In `SYSTEM` mode when an interactive user is signed in: impersonates their token (`Ok`).
+    /// - In `SYSTEM` mode when no interactive user is signed in: returns `Ok` no-op ONLY if the
+    ///   target path is under `Public\Desktop`; otherwise fails closed if `WTSQueryUserToken` fails
+    ///   while targeting a user profile directory.
+    pub fn enter_for_transfers_dir(transfers_dir: &Path) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            if !is_running_as_system() {
+                return Ok(Self {
+                    impersonating: false,
+                    _not_send: std::marker::PhantomData,
+                });
+            }
+
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::Security::ImpersonateLoggedOnUser;
+            use windows::Win32::System::RemoteDesktop::{
+                WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+            };
+
+            let sid = unsafe { WTSGetActiveConsoleSessionId() };
+            if sid != 0xFFFF_FFFF {
+                let mut token = HANDLE::default();
+                if unsafe { WTSQueryUserToken(sid, &mut token) }.is_ok() {
+                    let imp_res = unsafe { ImpersonateLoggedOnUser(token) };
+                    let _ = unsafe { CloseHandle(token) };
+                    imp_res.map_err(|e| format!("Failed impersonating active console user: {e}"))?;
+                    return Ok(Self {
+                        impersonating: true,
+                        _not_send: std::marker::PhantomData,
+                    });
+                }
+            }
+
+            // No active interactive console user signed in (e.g. Lock Screen before sign-in):
+            // permit only if the configured folder is NOT inside another user's profile, or fail
+            // closed if under `%SystemDrive%\Users\...` outside `Public\Desktop`.
+            let normalized = std::path::absolute(transfers_dir)
+                .unwrap_or_else(|_| transfers_dir.to_path_buf());
+            let mut lower = normalized.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if let Some(stripped) = lower.strip_prefix(r"\\?\") {
+                lower = stripped.to_string();
+            }
+            let public_desktop = std::env::var("PUBLIC").ok().map(|p| {
+                let norm = p.trim().replace('/', "\\").to_ascii_lowercase();
+                format!("{}\\desktop", norm.trim_end_matches('\\'))
+            });
+            let is_public = public_desktop.as_deref().is_some_and(|pub_d| {
+                lower == pub_d || lower.starts_with(&format!("{pub_d}\\"))
+            });
+            if lower.contains("\\users\\") && !is_public {
+                return Err(
+                    "No interactive console user session is available to access user transfers folder."
+                        .into(),
+                );
+            }
+            Ok(Self {
+                impersonating: false,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = transfers_dir;
+            Ok(Self {
+                impersonating: false,
+                _not_send: std::marker::PhantomData,
+            })
+        }
+    }
+}
+
+impl Drop for ActiveUserImpersonationGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.impersonating {
+            let _ = unsafe { windows::Win32::Security::RevertToSelf() };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enable_process_privilege(privilege_name: windows::core::PCWSTR, label: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PCWSTR;
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+
+        let mut luid = LUID::default();
+        let lookup_res = LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid);
+        if let Err(e) = lookup_res {
+            let _ = CloseHandle(token);
+            return Err(format!("LookupPrivilegeValueW({label}) failed: {e}"));
+        }
+
+        let mut tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+        let adjust_res = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let last_err = GetLastError();
+        let _ = CloseHandle(token);
+        adjust_res.map_err(|e| format!("AdjustTokenPrivileges({label}) failed: {e}"))?;
+        if last_err == ERROR_NOT_ALL_ASSIGNED {
+            return Err(format!("Process does not hold {label}."));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn enable_shutdown_privilege() -> Result<(), String> {
+    enable_process_privilege(
+        windows::Win32::Security::SE_SHUTDOWN_NAME,
+        "SeShutdownPrivilege",
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_system32_dir() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_System, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None) {
+            let resolved = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+            if let Some(dir) = resolved.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                return PathBuf::from(dir);
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+/// Locks the active Windows desktop workstation.
+/// - Standalone interactive mode: invokes Win32 `LockWorkStation()` directly.
+/// - `SYSTEM` service mode: launches `<System32>\rundll32.exe "<System32>\user32.dll",LockWorkStation`
+///   under the active interactive console user token (`WTSQueryUserToken` + `CreateProcessAsUserW`
+///   with `CREATE_NO_WINDOW` and `lpCurrentDirectory = System32`) so Windows reliably locks the
+///   real interactive user desktop even for non-admin accounts.
+pub fn lock_active_console_workstation() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_running_as_system() {
+            return unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+                .map_err(|e| format!("LockWorkStation failed: {e}"));
+        }
+
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME};
+        use windows::Win32::System::RemoteDesktop::{
+            WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        };
+        use windows::Win32::System::Threading::{
+            CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
+            WaitForSingleObject,
+        };
+        use windows::core::{PCWSTR, PWSTR};
+
+        // Best-effort enable token-assignment privileges on the SYSTEM process token in case
+        // the host was launched under SYSTEM outside the SCM service wrapper.
+        let _ = enable_process_privilege(
+            SE_ASSIGNPRIMARYTOKEN_NAME,
+            "SeAssignPrimaryTokenPrivilege",
+        );
+        let _ = enable_process_privilege(SE_INCREASE_QUOTA_NAME, "SeIncreaseQuotaPrivilege");
+
+        let sid = unsafe { WTSGetActiveConsoleSessionId() };
+        if sid == 0xFFFF_FFFF {
+            return Err("No active console session is signed in to lock.".into());
+        }
+        let mut user_token = HANDLE::default();
+        unsafe { WTSQueryUserToken(sid, &mut user_token) }
+            .map_err(|e| format!("No signed-in interactive user session to lock ({e})."))?;
+
+        let system32 = resolve_system32_dir();
+        let rundll32 = system32.join("rundll32.exe");
+        let user32 = system32.join("user32.dll");
+        let exe_wide: Vec<u16> = rundll32
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let cwd_wide: Vec<u16> = system32
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmdline_wide: Vec<u16> = format!(
+            "\"{}\" \"{}\",LockWorkStation",
+            rundll32.to_string_lossy(),
+            user32.to_string_lossy()
+        )
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        let mut desktop_wide: Vec<u16> = "winsta0\\default"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let si = STARTUPINFOW {
+            cb: core::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let spawn_res = unsafe {
+            CreateProcessAsUserW(
+                Some(user_token),
+                PCWSTR(exe_wide.as_ptr()),
+                Some(PWSTR(cmdline_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW,
+                None,
+                PCWSTR(cwd_wide.as_ptr()),
+                &si,
+                &mut pi,
+            )
+        };
+        let _ = unsafe { CloseHandle(user_token) };
+        spawn_res.map_err(|e| format!("CreateProcessAsUserW(LockWorkStation) failed: {e}"))?;
+        unsafe {
+            let _ = WaitForSingleObject(pi.hProcess, 3000);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Remote Lock is only supported on Windows hosts.".into())
+    }
+}
+
+/// Pre-validates privileges and OS power capability for Sleep **before** notifying or disconnecting
+/// active clients, so missing privileges or sleep-disabled hardware return a clean error instead
+/// of stranding the client disconnected on a machine that never slept.
+pub fn preflight_suspend_host_workstation() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        enable_shutdown_privilege()?;
+        let allowed = unsafe { windows::Win32::System::Power::IsPwrSuspendAllowed() };
+        if !allowed {
+            return Err("Windows power policy reports sleep/suspend is unavailable on this machine.".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Remote Sleep is only supported on Windows hosts.".into())
+    }
+}
+
+/// Suspends the Windows host into sleep (S3/Modern Standby) after acquiring `SeShutdownPrivilege`.
+pub fn suspend_host_workstation() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        enable_shutdown_privilege()?;
+        let ok = unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) };
+        if ok {
+            Ok(())
+        } else {
+            Err("Windows SetSuspendState returned false (sleep may be disabled by power policy).".into())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Remote Sleep is only supported on Windows hosts.".into())
+    }
+}
+
+/// Initiates a planned graceful Windows reboot (`InitiateSystemShutdownExW`) with `grace_secs`
+/// timeout after acquiring `SeShutdownPrivilege`.
+pub fn restart_host_workstation(grace_secs: u32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Shutdown::{
+            InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_APPLICATION,
+            SHTDN_REASON_MINOR_MAINTENANCE,
+        };
+        use windows::core::PCWSTR;
+
+        enable_shutdown_privilege()?;
+        let msg_wide: Vec<u16> = "VersyxDesk remote restart requested by authenticated operator."
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            InitiateSystemShutdownExW(
+                PCWSTR::null(),
+                PCWSTR(msg_wide.as_ptr()),
+                grace_secs,
+                false,
+                true,
+                SHTDN_REASON_MAJOR_APPLICATION
+                    | SHTDN_REASON_MINOR_MAINTENANCE
+                    | SHTDN_REASON_FLAG_PLANNED,
+            )
+        }
+        .map_err(|e| format!("InitiateSystemShutdownExW failed: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = grace_secs;
+        Err("Remote Restart is only supported on Windows hosts.".into())
+    }
+}

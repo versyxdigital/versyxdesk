@@ -26,6 +26,8 @@ pub fn render_host_modal(
     let is_edit = wb.host_modal_edit_id.is_some();
     let is_rdp = wb.host_modal_protocol == HostProtocol::Rdp;
     let is_native = wb.host_modal_protocol == HostProtocol::Native;
+    let is_sandbox = wb.host_modal_protocol == HostProtocol::Sandbox;
+    let live_mac_hint = wb.live_host_mac_for_modal(cx);
     let res_presets: [(&str, &str, &str); 4] = [
         ("1280×720", "1280", "720"),
         ("1440×900", "1440", "900"),
@@ -486,6 +488,93 @@ pub fn render_host_modal(
                                                                         cx.notify();
                                                                     },
                                                                 )),
+                                                        ),
+                                                )
+                                            })
+                                            .when(!is_sandbox, |col| {
+                                                col.child(
+                                                    div()
+                                                        .pt(px(8.))
+                                                        .border_t_1()
+                                                        .border_color(theme::border_subtle())
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(theme::TEXT_XS))
+                                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                                        .text_color(theme::text_secondary())
+                                                                        .child("Wake-on-LAN (Optional)"),
+                                                                )
+                                                                .when_some(live_mac_hint.clone(), |row, mac| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .id("hm-fill-live-mac")
+                                                                            .flex_none()
+                                                                            .px(px(8.))
+                                                                            .py(px(3.))
+                                                                            .rounded(px(theme::RADIUS_SM))
+                                                                            .bg(theme::bg_pill())
+                                                                            .border_1()
+                                                                            .border_color(theme::border_hairline())
+                                                                            .font_family(theme::MONO_FONT)
+                                                                            .text_size(px(theme::TEXT_2XS))
+                                                                            .text_color(theme::text_secondary())
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(theme::bg_pill_hover())
+                                                                                    .text_color(theme::text_white())
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                |this, _, window, cx| {
+                                                                                    this.fill_host_modal_mac_from_live_session(
+                                                                                        window, cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(format!(
+                                                                                "Fill from live host ({mac})"
+                                                                            )),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div().flex_1().min_w_0().child(
+                                                                        field_group(
+                                                                            "MAC Address",
+                                                                            theme::styled_input(
+                                                                                &wb.host_modal_inputs.mac_address,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div().flex_1().min_w_0().child(
+                                                                        field_group(
+                                                                            "Broadcast IP (Optional)",
+                                                                            theme::styled_input(
+                                                                                &wb.host_modal_inputs.wol_broadcast,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(theme::TEXT_2XS))
+                                                                .text_color(theme::text_dim())
+                                                                .child("Sends a local LAN Magic Packet (UDP 9 & 7). Requires NIC Wake-on-LAN enabled on the same subnet."),
                                                         ),
                                                 )
                                             }),

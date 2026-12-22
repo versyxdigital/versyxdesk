@@ -2,25 +2,64 @@ use crate::desktop::direct_vnc::probe_direct_tcp;
 use crate::desktop::discovery::{
     discover_nearby_hosts, normalize_cert_fingerprint_hex, parse_pairing_uri,
 };
+use crate::desktop::power::{
+    parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
+};
 use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
 use crate::types::{
     HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
 };
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 static DISCOVER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 fn discover_semaphore() -> &'static Arc<Semaphore> {
     DISCOVER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
+
+#[derive(Default)]
+struct WolRateLimiter {
+    per_host: HashMap<String, Instant>,
+    global_window: VecDeque<Instant>,
+}
+
+impl WolRateLimiter {
+    fn check_and_record(&mut self, host_id: &str) -> Result<(), String> {
+        let now = Instant::now();
+        self.global_window
+            .retain(|ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+        self.per_host
+            .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+        if let Some(prev) = self.per_host.get(host_id)
+            && now.saturating_duration_since(*prev) < Duration::from_secs(2)
+        {
+            return Err(
+                "Wake-on-LAN rate limited for this host; wait 2 seconds before retrying.".into(),
+            );
+        }
+        if self.global_window.len() >= 10 {
+            return Err("Wake-on-LAN global rate limit reached (max 10/minute).".into());
+        }
+        self.per_host.insert(host_id.to_string(), now);
+        self.global_window.push_back(now);
+        Ok(())
+    }
+}
+
+fn wol_rate_limiter() -> &'static Mutex<WolRateLimiter> {
+    static LIMITER: OnceLock<Mutex<WolRateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(WolRateLimiter::default()))
 }
 
 pub fn router() -> Router<()> {
@@ -36,6 +75,10 @@ pub fn router() -> Router<()> {
             get(get_host).put(update_host).delete(delete_host),
         )
         .route("/api/hosts/{id}/test", post(test_host))
+        .route(
+            "/api/hosts/{id}/wake",
+            post(wake_host).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/hosts/{id}/regions",
             get(list_regions).put(save_region),
@@ -67,6 +110,10 @@ struct HostBody {
     /// Optional 64-hex SHA-256 TLS certificate pin. On `PUT /api/hosts/{id}`: omitted/`null`
     /// preserves the existing pin, `""` clears it, and a valid 64-hex string replaces it.
     pinned_cert_sha256: Option<String>,
+    /// Optional MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN (`""` clears on update).
+    mac_address: Option<String>,
+    /// Optional IPv4 broadcast override for Wake-on-LAN (`""` clears on update).
+    wol_broadcast: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     dpi: Option<u32>,
@@ -81,7 +128,11 @@ struct HostBody {
 }
 
 impl HostBody {
-    fn into_input(self, id_override: Option<String>) -> Result<UpsertHostInput, String> {
+    fn into_input(
+        self,
+        id_override: Option<String>,
+        existing_protocol: Option<HostProtocol>,
+    ) -> Result<UpsertHostInput, String> {
         let name = self
             .name
             .map(|s| s.trim().to_string())
@@ -106,6 +157,33 @@ impl HostBody {
                 }
             }
         };
+        let is_sandbox = self.protocol.or(existing_protocol) == Some(HostProtocol::Sandbox);
+        let mac_address = match self.mac_address {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(String::new())
+                } else if is_sandbox {
+                    return Err("Built-in Sandbox hosts cannot store a Wake-on-LAN MAC address.".to_string());
+                } else {
+                    Some(parse_and_normalize_mac(trimmed)?.1)
+                }
+            }
+        };
+        let wol_broadcast = match self.wol_broadcast {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(String::new())
+                } else if is_sandbox {
+                    return Err("Built-in Sandbox hosts cannot store a Wake-on-LAN broadcast override.".to_string());
+                } else {
+                    Some(validate_wol_broadcast(trimmed)?.to_string())
+                }
+            }
+        };
 
         Ok(UpsertHostInput {
             id: id_override.or(self.id),
@@ -120,6 +198,8 @@ impl HostBody {
             security: self.security,
             ignore_cert: self.ignore_cert,
             pinned_cert_sha256,
+            mac_address,
+            wol_broadcast,
             width: self.width,
             height: self.height,
             dpi: self.dpi,
@@ -181,7 +261,7 @@ async fn get_host(Path(id): Path<String>) -> impl IntoResponse {
 }
 
 async fn create_host(Json(body): Json<HostBody>) -> impl IntoResponse {
-    match body.into_input(None) {
+    match body.into_input(None, None) {
         Ok(mut input) => {
             if let Some(ref id) = input.id {
                 let trimmed = id.trim();
@@ -217,13 +297,13 @@ async fn create_host(Json(body): Json<HostBody>) -> impl IntoResponse {
 }
 
 async fn update_host(Path(id): Path<String>, Json(body): Json<HostBody>) -> impl IntoResponse {
-    if CONFIG_STORE.get_host(&id).is_none() {
+    let Some(existing) = CONFIG_STORE.get_host(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Host not found: {id}") })),
         );
-    }
-    match body.into_input(Some(id)) {
+    };
+    match body.into_input(Some(id), Some(existing.protocol)) {
         Ok(input) => {
             let saved = CONFIG_STORE.upsert_host(input);
             (
@@ -281,6 +361,118 @@ async fn test_host(Path(id): Path<String>) -> impl IntoResponse {
             }
         })),
     )
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WakeHostBody {
+    #[serde(default)]
+    broadcast_ip: Option<String>,
+}
+
+async fn wake_host(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<WakeHostBody>, JsonRejection>,
+) -> Response {
+    let is_empty_body = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| v.trim() == "0")
+        && headers.get(header::TRANSFER_ENCODING).is_none();
+    let parsed_body: WakeHostBody = match body {
+        Ok(Json(b)) => b,
+        Err(JsonRejection::MissingJsonContentType(_))
+            if headers.get(header::CONTENT_TYPE).is_none() && is_empty_body =>
+        {
+            WakeHostBody::default()
+        }
+        Err(JsonRejection::JsonSyntaxError(_)) if is_empty_body => WakeHostBody::default(),
+        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid Wake-on-LAN request body: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let Some(host) = CONFIG_STORE.get_host(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Host not found: {id}") })),
+        )
+            .into_response();
+    };
+    if host.protocol == HostProtocol::Sandbox {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Built-in Sandbox does not use Wake-on-LAN." })),
+        )
+            .into_response();
+    }
+    let Some(mac) = host.mac_address.clone().filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Host '{}' does not have a Wake-on-LAN MAC address configured.", host.name)
+            })),
+        )
+            .into_response();
+    };
+    if let Err(err) = parse_and_normalize_mac(&mac) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+    }
+    let req_broadcast = parsed_body
+        .broadcast_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let broadcast_override = req_broadcast.or_else(|| {
+        host.wol_broadcast
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    });
+    if let Some(ref bcast) = broadcast_override
+        && let Err(err) = validate_wol_broadcast(bcast)
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+    }
+    if let Err(msg) = wol_rate_limiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .check_and_record(&id)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        send_wol_magic_packet(&mac, broadcast_override.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Wake-on-LAN worker failed: {e}"))
+    .and_then(|r| r)
+    {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "hostId": host.id,
+                "hostName": host.name,
+                "macAddress": report.mac_address,
+                "packetsSent": report.packets_sent,
+                "targets": report.targets,
+            })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
 }
 
 async fn list_regions(Path(id): Path<String>) -> impl IntoResponse {

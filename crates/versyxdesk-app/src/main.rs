@@ -4,6 +4,7 @@ mod assets;
 mod audio;
 mod clipboard;
 mod color_picker;
+mod help_drawer;
 mod host_modal;
 mod keyboard_grab;
 mod launcher;
@@ -190,6 +191,10 @@ impl Render for VersyxDeskWorkbench {
                 |root, zoom| root.child(zoom),
             )
             .when_some(
+                help_drawer::render_help_drawer(self, window, cx),
+                |root, drawer| root.child(drawer),
+            )
+            .when_some(
                 update_modal::render_update_modal(self, window, cx),
                 |root, modal| root.child(modal),
             )
@@ -313,6 +318,7 @@ fn main() -> anyhow::Result<()> {
         }
         unreachable!("max_attempts is always >= 1")
     })?;
+    let bound_host = server_handle.local_addr.ip().to_string();
     let bound_port = server_handle.local_addr.port();
     tracing::info!(
         "VersyxDesk embedded HTTP/MCP server listening on http://{}",
@@ -352,8 +358,9 @@ fn main() -> anyhow::Result<()> {
                 move |window, cx| {
                     theme::apply_versyx_theme(window, cx);
                     window.set_window_title("VersyxDesk — Versyx Digital");
-                    let wb =
-                        cx.new(|cx| VersyxDeskWorkbench::new(rt_clone, bound_port, window, cx));
+                    let wb = cx.new(|cx| {
+                        VersyxDeskWorkbench::new(rt_clone, bound_host, bound_port, window, cx)
+                    });
                     let wb_close = wb.downgrade();
                     window.on_window_should_close(cx, move |_window, cx| {
                         let _ = wb_close.update(cx, |this, cx| {

@@ -1,6 +1,10 @@
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
 pub use crate::desktop::native_proto::{
-    HostInstallMode, HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload,
+    ActiveVideoCodec, AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
+    DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
+    HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativeVideoFrame,
+    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, VideoCodecConfigPayload,
+    VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
@@ -1340,6 +1344,13 @@ pub struct ReconnectStatus {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPendingStatus {
+    pub timeout_secs: u32,
+    pub expires_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
@@ -1406,6 +1417,28 @@ pub struct SessionInfo {
     pub power_actions_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_mac_address: Option<String>,
+    #[serde(default)]
+    pub display_resize_supported: bool,
+    #[serde(default)]
+    pub display_resize_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_display: Option<HeadlessDisplayStatus>,
+    #[serde(default)]
+    pub display_mode_modified: bool,
+    #[serde(default)]
+    pub privacy_curtain_supported: bool,
+    #[serde(default)]
+    pub privacy_curtain_allowed: bool,
+    #[serde(default)]
+    pub privacy_curtain_active: bool,
+    #[serde(default)]
+    pub privacy_curtain_local_input_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_pending: Option<ApprovalPendingStatus>,
+    #[serde(default)]
+    pub video_codec_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<VideoCodecStatusPayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1474,6 +1507,18 @@ pub enum SessionStreamEvent {
     #[serde(rename = "file_transfer_progress")]
     FileTransferProgress {
         transfer: Box<FileTransferProgressInfo>,
+    },
+    #[serde(rename = "display_mode_update")]
+    DisplayModeUpdate {
+        response: Box<DisplayModeResponsePayload>,
+    },
+    #[serde(rename = "privacy_curtain_status")]
+    PrivacyCurtainStatus {
+        status: PrivacyCurtainStatusPayload,
+    },
+    #[serde(rename = "video_codec_status")]
+    VideoCodecStatus {
+        status: VideoCodecStatusPayload,
     },
 }
 

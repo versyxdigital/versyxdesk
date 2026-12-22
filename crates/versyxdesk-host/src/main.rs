@@ -5,8 +5,10 @@ mod audio;
 mod audit;
 mod capture;
 mod clipboard;
+mod curtain;
 mod desktop_switch;
 mod discovery;
+mod display;
 mod input;
 mod ipc;
 mod service;
@@ -15,6 +17,7 @@ mod tray;
 mod ui;
 mod ui_automation;
 mod update_ui;
+mod video_encode;
 
 use crate::audit::{
     AUDIT_HISTORY_FILENAME, AuditLog, SessionAuditEntry, SessionAuditOutcome,
@@ -47,18 +50,22 @@ use tokio_rustls::TlsAcceptor;
 use versyxdesk_core::desktop::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use versyxdesk_core::desktop::canvas::{RgbaCanvas, TextAlign};
 use versyxdesk_core::desktop::native_proto::{
-    AudioStatusPayload, AuthResultPayload, ClientAuthPayload, DisconnectNoticePayload,
-    FILE_CHUNK_SIZE, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
-    FileTransferAckPayload, FileTransferBeginPayload, FileTransferCancelPayload,
-    FileTransferDirection, FileTransferEventPayload, FileTransferPhase, HostTelemetryPayload,
+    AudioStatusPayload, AuthPendingPayload, AuthResultPayload, ClientAuthPayload,
+    DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, DisconnectNoticePayload, DisplayModeErrorCode,
+    DisplayModeOp, DisplayModeRequestPayload, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
+    FileChunkPayload, FileListRequestPayload, FileListResponsePayload, FileTransferAckPayload,
+    FileTransferBeginPayload, FileTransferCancelPayload, FileTransferDirection,
+    FileTransferEventPayload, FileTransferPhase, HeadlessDisplayStatus, HostTelemetryPayload,
     HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, IncrementalSha256,
-    MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS, MAX_FILE_CHUNK_BYTES,
-    MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES, MonitorsChangedPayload,
-    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame, NativeClipboardImage,
-    NativeFrameUpdate, NativeMessage, PowerActionKind, PowerActionRequestPayload,
-    PowerActionResultPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
-    build_server_tls_config, build_standard_cursor_update, cert_sha256_bytes,
-    cleanup_stale_part_files, compute_server_auth_hmac, constant_time_hex_eq,
+    KNOCK_APPROVAL_TIMEOUT_SECS, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
+    MAX_FILE_CHUNK_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_REMOTE_FILE_LIST_ENTRIES,
+    MonitorsChangedPayload, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
+    NativeClipboardImage, NativeFrameUpdate, NativeMessage, NativeVideoFrame, PowerActionKind,
+    PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
+    PrivacyCurtainStatusPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
+    TileEncodeScratch, VideoCodecConfigPayload, build_server_tls_config,
+    build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
+    compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch,
     encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
     read_native_message_or_eof, read_native_message_with_limit, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse, validate_opened_regular_file_in_dir,
@@ -108,6 +115,18 @@ struct HostAgentConfig {
     /// (`0x31 PowerActionRequest`). Defaults to `false`.
     #[serde(default)]
     allow_power_actions: bool,
+    /// Opt-in policy permitting authenticated human operators to dynamically adjust display
+    /// resolution & DPI scaling (`0x32 DisplayModeRequest`). Defaults to `false`.
+    #[serde(default)]
+    allow_display_resize: bool,
+    /// Opt-in policy permitting authenticated human operators to blank physical monitor(s) via
+    /// `WDA_EXCLUDEFROMCAPTURE` Privacy Curtain Mode (`0x33 PrivacyCurtainRequest`). Defaults to `false`.
+    #[serde(default)]
+    allow_privacy_curtain: bool,
+    /// Opt-in Attended "Knock to Connect" policy requiring local Approve/Deny after valid HMAC-SHA256
+    /// (`0x41 AuthPending`). Defaults to `false`.
+    #[serde(default)]
+    require_approval_to_connect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +157,12 @@ struct CliArgs {
     no_discovery: bool,
     allow_power_actions: bool,
     no_power_actions: bool,
+    allow_display_resize: bool,
+    no_display_resize: bool,
+    allow_privacy_curtain: bool,
+    no_privacy_curtain: bool,
+    require_approval: bool,
+    no_require_approval: bool,
     run_service: bool,
     session_worker: bool,
     install_service: bool,
@@ -180,6 +205,12 @@ where
         no_discovery: false,
         allow_power_actions: false,
         no_power_actions: false,
+        allow_display_resize: false,
+        no_display_resize: false,
+        allow_privacy_curtain: false,
+        no_privacy_curtain: false,
+        require_approval: false,
+        no_require_approval: false,
         run_service: false,
         session_worker: false,
         install_service: false,
@@ -258,6 +289,30 @@ where
             "--no-power-actions" => {
                 out.no_power_actions = true;
                 out.allow_power_actions = false;
+            }
+            "--allow-display-resize" => {
+                out.allow_display_resize = true;
+                out.no_display_resize = false;
+            }
+            "--no-display-resize" => {
+                out.no_display_resize = true;
+                out.allow_display_resize = false;
+            }
+            "--allow-privacy-curtain" => {
+                out.allow_privacy_curtain = true;
+                out.no_privacy_curtain = false;
+            }
+            "--no-privacy-curtain" => {
+                out.no_privacy_curtain = true;
+                out.allow_privacy_curtain = false;
+            }
+            "--require-approval" => {
+                out.require_approval = true;
+                out.no_require_approval = false;
+            }
+            "--no-require-approval" => {
+                out.no_require_approval = true;
+                out.require_approval = false;
             }
             "--service" => out.run_service = true,
             "--session-worker" => out.session_worker = true,
@@ -402,6 +457,12 @@ OPTIONS:
   --no-remote-update      Block remote client-triggered host self-updates (default)
   --allow-power-actions   Allow authenticated human operators to trigger Lock / Sleep / Restart
   --no-power-actions      Block remote Lock / Sleep / Restart actions (default)
+  --allow-display-resize  Allow authenticated human operators to change display resolution & DPI
+  --no-display-resize     Block remote display resolution & DPI changes (default)
+  --allow-privacy-curtain Allow authenticated human operators to enable Privacy Curtain blackout mode
+  --no-privacy-curtain    Block Privacy Curtain blackout mode (default)
+  --require-approval      Require local Host Card Approve/Deny (Knock to Connect) after HMAC auth
+  --no-require-approval   Allow unattended connections with valid Access Token (default)
   --allow-discovery       Enable zero-idle-CPU LAN mDNS discovery (_versyxdesk._tcp.local.)
   --no-discovery          Disable LAN mDNS discovery broadcasts
   --headless              Run without the GUI card window or tray icon (CLI/service mode)
@@ -542,6 +603,9 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_remote_update: false,
                 allow_discovery: true,
                 allow_power_actions: false,
+                allow_display_resize: false,
+                allow_privacy_curtain: false,
+                require_approval_to_connect: false,
             })
     } else {
         HostAgentConfig {
@@ -556,6 +620,9 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_remote_update: false,
             allow_discovery: true,
             allow_power_actions: false,
+            allow_display_resize: false,
+            allow_privacy_curtain: false,
+            require_approval_to_connect: false,
         }
     };
 
@@ -622,6 +689,33 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cli.allow_power_actions && !cfg.allow_power_actions {
         cfg.allow_power_actions = true;
+        dirty = true;
+    }
+    if cli.no_display_resize {
+        if cfg.allow_display_resize {
+            cfg.allow_display_resize = false;
+            dirty = true;
+        }
+    } else if cli.allow_display_resize && !cfg.allow_display_resize {
+        cfg.allow_display_resize = true;
+        dirty = true;
+    }
+    if cli.no_privacy_curtain {
+        if cfg.allow_privacy_curtain {
+            cfg.allow_privacy_curtain = false;
+            dirty = true;
+        }
+    } else if cli.allow_privacy_curtain && !cfg.allow_privacy_curtain {
+        cfg.allow_privacy_curtain = true;
+        dirty = true;
+    }
+    if cli.no_require_approval {
+        if cfg.require_approval_to_connect {
+            cfg.require_approval_to_connect = false;
+            dirty = true;
+        }
+    } else if cli.require_approval && !cfg.require_approval_to_connect {
+        cfg.require_approval_to_connect = true;
         dirty = true;
     }
 
@@ -769,6 +863,133 @@ pub enum HostDisconnectKind {
     HostPowerSleep,
 }
 
+const MAX_PENDING_KNOCKS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKnockEnqueueError {
+    QueueFull,
+    AlreadyPendingForIp,
+}
+
+struct PendingKnockEntry {
+    knock_id: u64,
+    peer_ip: IpAddr,
+    peer: SocketAddr,
+    client_name: String,
+    expires_at: Instant,
+    decision_tx: oneshot::Sender<bool>,
+}
+
+struct PendingKnockManager {
+    next_id: u64,
+    entries: Vec<PendingKnockEntry>,
+}
+
+impl Default for PendingKnockManager {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl PendingKnockManager {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|e| e.expires_at > now);
+    }
+
+    fn enqueue(
+        &mut self,
+        peer: SocketAddr,
+        client_name: String,
+        timeout: Duration,
+    ) -> Result<(u64, oneshot::Receiver<bool>), PendingKnockEnqueueError> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if self.entries.iter().any(|e| e.peer_ip == peer.ip()) {
+            return Err(PendingKnockEnqueueError::AlreadyPendingForIp);
+        }
+        if self.entries.len() >= MAX_PENDING_KNOCKS {
+            return Err(PendingKnockEnqueueError::QueueFull);
+        }
+        let knock_id = self.next_id.max(1);
+        self.next_id = knock_id.saturating_add(1);
+        let (decision_tx, decision_rx) = oneshot::channel();
+        self.entries.push(PendingKnockEntry {
+            knock_id,
+            peer_ip: peer.ip(),
+            peer,
+            client_name,
+            expires_at: now + timeout,
+            decision_tx,
+        });
+        Ok((knock_id, decision_rx))
+    }
+
+    fn respond(&mut self, knock_id: u64, approve: bool) -> bool {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|e| e.knock_id == knock_id) {
+            let entry = self.entries.remove(pos);
+            let _ = entry.decision_tx.send(approve);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self, knock_id: u64) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| e.knock_id == knock_id) {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn deny_all(&mut self) {
+        for entry in self.entries.drain(..) {
+            let _ = entry.decision_tx.send(false);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ipc::PendingKnockDto> {
+        let now = Instant::now();
+        self.entries
+            .iter()
+            .filter(|e| e.expires_at > now)
+            .map(|e| ipc::PendingKnockDto {
+                knock_id: e.knock_id,
+                client_name: e.client_name.clone(),
+                peer: e.peer.to_string(),
+                remaining_secs: e.expires_at.saturating_duration_since(now).as_secs().max(1),
+            })
+            .collect()
+    }
+}
+
+struct PendingKnockGuard {
+    shared: Arc<SharedHostState>,
+    knock_id: Option<u64>,
+}
+
+impl Drop for PendingKnockGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.knock_id.take() {
+            let removed = self
+                .shared
+                .pending_knocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(id);
+            if removed {
+                self.shared.ui_notify.notify_waiters();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedClientInfo {
     pub id: u64,
@@ -794,6 +1015,13 @@ pub struct SharedHostState {
     pub relaunch_args: Vec<OsString>,
     pub hidden_in_tray: Arc<AtomicBool>,
     pub active_desktop_name: RwLock<String>,
+    pub headless_display: RwLock<HeadlessDisplayStatus>,
+    pub display_manager: Arc<display::HostDisplayManager>,
+    pub display_mode_event_tx: broadcast::Sender<DisplayModeResponsePayload>,
+    pub display_reinit_gen: Arc<AtomicU64>,
+    pub curtain_manager: Arc<curtain::HostCurtainManager>,
+    pub privacy_curtain_status_tx: broadcast::Sender<PrivacyCurtainStatusPayload>,
+    pending_knocks: Mutex<PendingKnockManager>,
 
     access_token: RwLock<String>,
     config_snapshot: Mutex<HostAgentConfig>,
@@ -838,6 +1066,9 @@ pub struct SharedHostState {
     pub allow_remote_update: Arc<AtomicBool>,
     pub allow_discovery: Arc<AtomicBool>,
     pub allow_power_actions: Arc<AtomicBool>,
+    pub allow_display_resize: Arc<AtomicBool>,
+    pub allow_privacy_curtain: Arc<AtomicBool>,
+    pub require_approval_to_connect: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
     disconnect_tx: broadcast::Sender<HostDisconnectKind>,
@@ -1218,6 +1449,39 @@ impl SharedHostState {
         }
     }
 
+    pub fn record_audit_knock_rejected(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        client_name: &str,
+        timed_out: bool,
+    ) {
+        self.audit_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_knock_rejected(peer_ip, client_name, timed_out);
+        self.ui_notify.notify_waiters();
+        self.schedule_audit_persist();
+    }
+
+    pub fn pending_knocks_snapshot(&self) -> Vec<ipc::PendingKnockDto> {
+        self.pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    pub fn respond_to_pending_knock(&self, knock_id: u64, approve: bool) -> bool {
+        let handled = self
+            .pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .respond(knock_id, approve);
+        if handled {
+            self.ui_notify.notify_waiters();
+        }
+        handled
+    }
+
     /// Atomically clears completed audit history using write-before-mutate so disk-write errors
     /// never clobber concurrent live sessions, file transfers, power actions, or disconnects.
     pub fn clear_audit_history(&self) -> Result<bool, String> {
@@ -1395,6 +1659,9 @@ impl SharedHostState {
         let allow_remote_update = self.allow_remote_update.load(Ordering::Acquire);
         let allow_discovery = self.allow_discovery.load(Ordering::Acquire);
         let allow_power_actions = self.allow_power_actions.load(Ordering::Acquire);
+        let allow_display_resize = self.allow_display_resize.load(Ordering::Acquire);
+        let allow_privacy_curtain = self.allow_privacy_curtain.load(Ordering::Acquire);
+        let require_approval_to_connect = self.require_approval_to_connect.load(Ordering::Acquire);
         let mut cfg = self
             .config_snapshot
             .lock()
@@ -1402,6 +1669,9 @@ impl SharedHostState {
         cfg.allow_remote_update = allow_remote_update;
         cfg.allow_discovery = allow_discovery;
         cfg.allow_power_actions = allow_power_actions;
+        cfg.allow_display_resize = allow_display_resize;
+        cfg.allow_privacy_curtain = allow_privacy_curtain;
+        cfg.require_approval_to_connect = require_approval_to_connect;
         let json =
             serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?;
         self.persist_config_json(json.as_bytes())
@@ -1432,6 +1702,84 @@ impl SharedHostState {
         tracing::info!("Remote power actions policy set to {allow}");
     }
 
+    pub fn set_allow_display_resize(&self, allow: bool) {
+        self.allow_display_resize.store(allow, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting allowDisplayResize={allow}: {err}");
+        }
+        let notice = self.display_manager.build_policy_update_notice(allow);
+        let _ = self.display_mode_event_tx.send(notice);
+        tracing::info!("Remote display resize policy set to {allow}");
+    }
+
+    pub fn apply_privacy_curtain_policy(&self, allow: bool) -> Result<(), String> {
+        self.allow_privacy_curtain.store(allow, Ordering::SeqCst);
+        let persist_res = self.persist_policy_from_atomics();
+        let disabled = if !allow {
+            self.curtain_manager.disable()
+        } else {
+            false
+        };
+        let status = self.curtain_manager.build_status_payload(
+            allow,
+            if disabled {
+                Some("Privacy Curtain disabled by host policy.".into())
+            } else {
+                None
+            },
+            None,
+        );
+        let _ = self.privacy_curtain_status_tx.send(status);
+        self.ui_notify.notify_waiters();
+        tracing::info!("Privacy Curtain policy set to {allow}");
+        persist_res
+    }
+
+    pub fn set_allow_privacy_curtain(&self, allow: bool) {
+        if let Err(err) = self.apply_privacy_curtain_policy(allow) {
+            tracing::warn!("Failed persisting allowPrivacyCurtain={allow}: {err}");
+        }
+    }
+
+    pub fn set_require_approval_to_connect(&self, require: bool) {
+        self.require_approval_to_connect
+            .store(require, Ordering::SeqCst);
+        if let Err(err) = self.persist_policy_from_atomics() {
+            tracing::warn!("Failed persisting requireApprovalToConnect={require}: {err}");
+        }
+        self.ui_notify.notify_waiters();
+        tracing::info!("Attended Knock-to-Connect policy set to {require}");
+    }
+
+    pub fn disable_privacy_curtain_now(&self, reason: &str) -> bool {
+        let was_active = self.curtain_manager.disable();
+        let allow = self.allow_privacy_curtain.load(Ordering::Acquire);
+        if was_active {
+            let status = self.curtain_manager.build_status_payload(
+                allow,
+                Some(reason.to_string()),
+                None,
+            );
+            let _ = self.privacy_curtain_status_tx.send(status);
+            self.ui_notify.notify_waiters();
+        }
+        was_active
+    }
+
+    pub fn update_headless_display_status(&self, status: HeadlessDisplayStatus) {
+        let clean = status.sanitized();
+        let mut changed = false;
+        if let Ok(mut slot) = self.headless_display.write()
+            && *slot != clean
+        {
+            *slot = clean;
+            changed = true;
+        }
+        if changed {
+            self.ui_notify.notify_waiters();
+        }
+    }
+
     pub fn set_pause_screen(&self, paused: bool) {
         self.pause_screen.store(paused, Ordering::SeqCst);
     }
@@ -1448,6 +1796,8 @@ impl SharedHostState {
         });
         let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
         let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
+        let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
+        let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
         let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
         let (shutdown_tx, _) = watch::channel(false);
         Self {
@@ -1467,6 +1817,13 @@ impl SharedHostState {
             relaunch_args: Vec::new(),
             hidden_in_tray: Arc::new(AtomicBool::new(false)),
             active_desktop_name: RwLock::new("Default".into()),
+            headless_display: RwLock::new(HeadlessDisplayStatus::default()),
+            display_manager: Arc::new(display::HostDisplayManager::new()),
+            display_mode_event_tx,
+            display_reinit_gen: Arc::new(AtomicU64::new(0)),
+            curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
+            privacy_curtain_status_tx,
+            pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
             config_snapshot: Mutex::new(HostAgentConfig {
                 bind: "127.0.0.1".into(),
@@ -1480,6 +1837,9 @@ impl SharedHostState {
                 allow_remote_update: false,
                 allow_discovery: true,
                 allow_power_actions: false,
+                allow_display_resize: false,
+                allow_privacy_curtain: false,
+                require_approval_to_connect: false,
             }),
             persist_config: false,
             cert_sha256: [0u8; 32],
@@ -1520,6 +1880,9 @@ impl SharedHostState {
             allow_remote_update: Arc::new(AtomicBool::new(false)),
             allow_discovery: Arc::new(AtomicBool::new(true)),
             allow_power_actions: Arc::new(AtomicBool::new(false)),
+            allow_display_resize: Arc::new(AtomicBool::new(false)),
+            allow_privacy_curtain: Arc::new(AtomicBool::new(false)),
+            require_approval_to_connect: Arc::new(AtomicBool::new(false)),
             pause_screen: Arc::new(AtomicBool::new(false)),
             disconnect_tx,
             shutdown_tx,
@@ -1553,6 +1916,11 @@ impl SharedHostState {
             }
         }
         *self.access_token.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        // Immediately deny any pending Knock-to-Connect requests authenticated with the revoked token.
+        self.pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deny_all();
         self.ui_notify.notify_waiters();
         tracing::info!("Regenerated host access token via Host UI");
         Ok(next)
@@ -1564,11 +1932,17 @@ impl SharedHostState {
             tracing::info!("Disconnecting {count} active client(s) via Host UI");
         }
         let _ = self.disconnect_tx.send(HostDisconnectKind::OwnerKicked);
+        let _ = self.disable_privacy_curtain_now("Privacy Curtain disabled on Disconnect All.");
         self.input.release_all();
     }
 
     pub fn request_shutdown(&self) {
         tracing::info!("Shutting down VersyxDesk Native Host...");
+        self.pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deny_all();
+        let _ = self.curtain_manager.disable();
         let _ = self.disconnect_tx.send(HostDisconnectKind::HostShutdown);
         let _ = self.shutdown_tx.send(true);
         self.discovery_notify.notify_waiters();
@@ -2151,6 +2525,27 @@ fn main() -> anyhow::Result<()> {
         } else {
             cfg.allow_power_actions
         };
+        let banner_display_resize = if cli.no_display_resize {
+            false
+        } else if cli.allow_display_resize {
+            true
+        } else {
+            cfg.allow_display_resize
+        };
+        let banner_privacy_curtain = if cli.no_privacy_curtain {
+            false
+        } else if cli.allow_privacy_curtain {
+            true
+        } else {
+            cfg.allow_privacy_curtain
+        };
+        let banner_require_approval = if cli.no_require_approval {
+            false
+        } else if cli.require_approval {
+            true
+        } else {
+            cfg.require_approval_to_connect
+        };
         println!(
             "  Remote Updates : {}",
             if banner_remote_update {
@@ -2165,6 +2560,30 @@ fn main() -> anyhow::Result<()> {
                 "Allowed (Lock / Sleep / Restart — human-confirmed only)"
             } else {
                 "Disabled (opt-in via Settings or --allow-power-actions)"
+            }
+        );
+        println!(
+            "  Display Resize : {}",
+            if banner_display_resize {
+                "Allowed (dynamic non-registry resolution & DPI, auto-restore on disconnect)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-display-resize)"
+            }
+        );
+        println!(
+            "  Privacy Curtain: {}",
+            if banner_privacy_curtain {
+                "Allowed (WDA_EXCLUDEFROMCAPTURE blackout + optional local input lock)"
+            } else {
+                "Disabled (opt-in via Settings or --allow-privacy-curtain)"
+            }
+        );
+        println!(
+            "  Knock Approval : {}",
+            if banner_require_approval {
+                "Required (post-HMAC interactive Approve/Deny, 30s timeout)"
+            } else {
+                "Off (unattended Access Token access; opt-in via --require-approval)"
             }
         );
         println!(
@@ -2229,6 +2648,28 @@ fn main() -> anyhow::Result<()> {
     } else {
         cfg.allow_power_actions
     };
+    let initial_allow_display_resize = if cli.no_display_resize {
+        false
+    } else if cli.allow_display_resize {
+        true
+    } else {
+        cfg.allow_display_resize
+    };
+    let initial_allow_privacy_curtain = if cli.no_privacy_curtain {
+        false
+    } else if cli.allow_privacy_curtain {
+        true
+    } else {
+        cfg.allow_privacy_curtain
+    };
+    let initial_require_approval = if cli.no_require_approval {
+        false
+    } else if cli.require_approval {
+        true
+    } else {
+        cfg.require_approval_to_connect
+    };
+    let initial_headless_display = display::detect_headless_display_status();
     let remote_update_eligible = compute_remote_update_eligible(running_as_service);
     let (clipboard_tx, _) = broadcast::channel::<String>(16);
     let (clipboard_image_tx, _) = broadcast::channel::<Arc<NativeClipboardImage>>(4);
@@ -2244,6 +2685,8 @@ fn main() -> anyhow::Result<()> {
     });
     let (telemetry_tx, _) = watch::channel::<Option<HostTelemetryPayload>>(None);
     let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
+    let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
+    let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
     let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -2267,6 +2710,13 @@ fn main() -> anyhow::Result<()> {
         relaunch_args: launch_ctx.relaunch_args.clone(),
         hidden_in_tray: Arc::new(AtomicBool::new(cli.minimized)),
         active_desktop_name: RwLock::new("Default".to_string()),
+        headless_display: RwLock::new(initial_headless_display),
+        display_manager: Arc::new(display::HostDisplayManager::new()),
+        display_mode_event_tx,
+        display_reinit_gen: Arc::new(AtomicU64::new(0)),
+        curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
+        privacy_curtain_status_tx,
+        pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
         config_snapshot: Mutex::new(cfg),
         persist_config: true,
@@ -2308,6 +2758,9 @@ fn main() -> anyhow::Result<()> {
         allow_remote_update: Arc::new(AtomicBool::new(initial_allow_remote_update)),
         allow_discovery: Arc::new(AtomicBool::new(initial_allow_discovery)),
         allow_power_actions: Arc::new(AtomicBool::new(initial_allow_power_actions)),
+        allow_display_resize: Arc::new(AtomicBool::new(initial_allow_display_resize)),
+        allow_privacy_curtain: Arc::new(AtomicBool::new(initial_allow_privacy_curtain)),
+        require_approval_to_connect: Arc::new(AtomicBool::new(initial_require_approval)),
         pause_screen: Arc::new(AtomicBool::new(false)),
         disconnect_tx,
         shutdown_tx,
@@ -2475,6 +2928,13 @@ fn main() -> anyhow::Result<()> {
             // Allow active client tasks to flush `0x19 DisconnectNotice(HostShutdown)` and TLS
             // `close_notify` cleanly before dropping the Tokio runtime.
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            let cm = shared.curtain_manager.clone();
+            let dm = shared.display_manager.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cm.disable();
+                dm.restore_on_disconnect_or_shutdown(true)
+            })
+            .await;
             shared.flush_audit_persist().await;
         });
     } else {
@@ -2486,6 +2946,13 @@ fn main() -> anyhow::Result<()> {
                 let _ = tokio::time::timeout(Duration::from_millis(400), t).await;
             }
             wait_for_clients_drain(&shared, Duration::from_millis(1200)).await;
+            let cm = shared.curtain_manager.clone();
+            let dm = shared.display_manager.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cm.disable();
+                dm.restore_on_disconnect_or_shutdown(true)
+            })
+            .await;
             shared.flush_audit_persist().await;
         });
     }
@@ -3608,6 +4075,69 @@ fn negotiate_client_power_actions(
     client_auth.power_actions_capable && host_power_actions_supported
 }
 
+/// Negotiates dynamic display resolution/DPI mode control (`0x32`/`0x42`) from `ClientAuth`.
+/// Legacy clients (`<= v0.1.16`) omit `displayModeCapable` (defaults to `false`) so the host
+/// never emits unknown tag `0x42` on legacy connections.
+fn negotiate_client_display_mode(
+    client_auth: &ClientAuthPayload,
+    host_display_resize_supported: bool,
+) -> bool {
+    client_auth.display_mode_capable && host_display_resize_supported
+}
+
+/// Negotiates Privacy Curtain Mode (`0x33`/`0x43`) from `ClientAuth`.
+/// Legacy clients (`<= v0.1.16`) omit `privacyCurtainCapable` (defaults to `false`) so the host
+/// never emits unknown tag `0x43` on legacy connections.
+fn negotiate_client_privacy_curtain(
+    client_auth: &ClientAuthPayload,
+    host_privacy_curtain_supported: bool,
+) -> bool {
+    client_auth.privacy_curtain_capable && host_privacy_curtain_supported
+}
+
+/// Builds a sanitized rejected `AuthResultPayload` guaranteed to leak ZERO post-auth metadata.
+fn rejected_auth_result(message: String) -> AuthResultPayload {
+    AuthResultPayload {
+        ok: false,
+        message,
+        server_hmac: [0u8; 32],
+        host_name: String::new(),
+        host_version: String::new(),
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+        audio_supported: false,
+        audio_allowed: false,
+        audio_sample_rate: 0,
+        audio_channels: 0,
+        clipboard_image_supported: false,
+        telemetry_supported: false,
+        ui_automation_supported: false,
+        ui_automation_allowed: false,
+        remote_update_supported: false,
+        remote_update_allowed: false,
+        host_install_mode: None,
+        cursor_shape_supported: false,
+        multi_monitor_supported: false,
+        file_transfer_v2_supported: false,
+        max_chunked_file_bytes: 0,
+        power_actions_supported: false,
+        power_actions_allowed: false,
+        host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        privacy_curtain_supported: false,
+        privacy_curtain_allowed: false,
+        privacy_curtain_active: false,
+        privacy_curtain_local_input_locked: false,
+        video_h264_supported: false,
+        video_hevc_supported: false,
+        video_encoder_name: None,
+    }
+}
+
 /// Negotiates per-client audio subscriptions from `ClientAuthPayload` while strictly preserving
 /// backward compatibility with legacy `<= v0.1.6` clients (`audio_capable == false`):
 /// - Legacy clients NEVER subscribe to `audio_tx` / `audio_status_tx` and NEVER wake WASAPI.
@@ -3699,37 +4229,9 @@ async fn handle_client(
         );
         let _ = write_native_message(
             &mut writer,
-            &NativeMessage::AuthResult(AuthResultPayload {
-                ok: false,
-                message: format!(
-                    "VersyxDesk Native v{NATIVE_PROTOCOL_VERSION} mutual auth required. Update your VersyxDesk client."
-                ),
-                server_hmac: [0u8; 32],
-                host_name: String::new(),
-                host_version: String::new(),
-                monitors: Vec::new(),
-                active_monitor: 0,
-                width: 0,
-                height: 0,
-                audio_supported: false,
-                audio_allowed: false,
-                audio_sample_rate: 0,
-                audio_channels: 0,
-                clipboard_image_supported: false,
-                telemetry_supported: false,
-                ui_automation_supported: false,
-                ui_automation_allowed: false,
-                remote_update_supported: false,
-                remote_update_allowed: false,
-                host_install_mode: None,
-                cursor_shape_supported: false,
-                multi_monitor_supported: false,
-                file_transfer_v2_supported: false,
-                max_chunked_file_bytes: 0,
-                power_actions_supported: false,
-                power_actions_allowed: false,
-                host_mac_address: None,
-            }),
+            &NativeMessage::AuthResult(rejected_auth_result(format!(
+                "VersyxDesk Native v{NATIVE_PROTOCOL_VERSION} mutual auth required. Update your VersyxDesk client."
+            ))),
         )
         .await;
         return Err("Missing or invalid client nonce".into());
@@ -3752,35 +4254,9 @@ async fn handle_client(
         tokio::time::sleep(Duration::from_millis(350)).await;
         let _ = write_native_message(
             &mut writer,
-            &NativeMessage::AuthResult(AuthResultPayload {
-                ok: false,
-                message: "Invalid VersyxDesk host access token/password.".into(),
-                server_hmac: [0u8; 32],
-                host_name: String::new(),
-                host_version: String::new(),
-                monitors: Vec::new(),
-                active_monitor: 0,
-                width: 0,
-                height: 0,
-                audio_supported: false,
-                audio_allowed: false,
-                audio_sample_rate: 0,
-                audio_channels: 0,
-                clipboard_image_supported: false,
-                telemetry_supported: false,
-                ui_automation_supported: false,
-                ui_automation_allowed: false,
-                remote_update_supported: false,
-                remote_update_allowed: false,
-                host_install_mode: None,
-                cursor_shape_supported: false,
-                multi_monitor_supported: false,
-                file_transfer_v2_supported: false,
-                max_chunked_file_bytes: 0,
-                power_actions_supported: false,
-                power_actions_allowed: false,
-                host_mac_address: None,
-            }),
+            &NativeMessage::AuthResult(rejected_auth_result(
+                "Invalid VersyxDesk host access token/password.".into(),
+            )),
         )
         .await;
         return Err("Authentication failed".into());
@@ -3788,43 +4264,172 @@ async fn handle_client(
 
     shared.auth_limiter.lock().unwrap().record_success(peer.ip());
 
+    // Early capacity check BEFORE prompting the host owner with a Knock popup if already full.
+    if shared.client_sem.available_permits() == 0 {
+        let _ = write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(rejected_auth_result(format!(
+                "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
+            ))),
+        )
+        .await;
+        return Err("Max authenticated clients reached".into());
+    }
+
+    // 3. Post-HMAC Attended "Knock to Connect" gate (when enabled by host owner).
+    // Strictly runs AFTER valid HMAC-SHA256 verification so unauthenticated LAN scanners can NEVER
+    // spam approval cards, and `0x41 AuthPending` carries ZERO host metadata until approved!
+    if shared.require_approval_to_connect.load(Ordering::Acquire) {
+        if !client_auth.auth_pending_capable {
+            let _ = write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(rejected_auth_result(
+                    "Host requires interactive approval (Knock to Connect). Upgrade VersyxDesk client to v0.1.17+."
+                        .into(),
+                )),
+            )
+            .await;
+            return Err("Legacy client lacks Knock-to-Connect approval support".into());
+        }
+
+        let knock_timeout = Duration::from_secs(u64::from(KNOCK_APPROVAL_TIMEOUT_SECS));
+        let enqueue_res = shared
+            .pending_knocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enqueue(peer, safe_client_name.clone(), knock_timeout);
+        let (knock_id, mut decision_rx) = match enqueue_res {
+            Ok(pair) => pair,
+            Err(PendingKnockEnqueueError::QueueFull) => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Host approval queue is full. Try again shortly.".into(),
+                    )),
+                )
+                .await;
+                return Err("Host approval queue is full".into());
+            }
+            Err(PendingKnockEnqueueError::AlreadyPendingForIp) => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "A connection from this address is already pending approval on the host."
+                            .into(),
+                    )),
+                )
+                .await;
+                return Err("Connection already pending approval from this IP".into());
+            }
+        };
+
+        let _knock_guard = PendingKnockGuard {
+            shared: shared.clone(),
+            knock_id: Some(knock_id),
+        };
+        shared.ui_notify.notify_waiters();
+        tracing::info!(
+            "Pending Knock-to-Connect approval #{knock_id} for {peer} ({safe_client_name}) [timeout: {KNOCK_APPROVAL_TIMEOUT_SECS}s]"
+        );
+
+        write_native_message(
+            &mut writer,
+            &NativeMessage::AuthPending(AuthPendingPayload {
+                timeout_secs: KNOCK_APPROVAL_TIMEOUT_SECS,
+                pending_id: knock_id,
+            }),
+        )
+        .await?;
+
+        let mut host_shutdown_rx = shared.shutdown_tx.subscribe();
+        enum KnockOutcome {
+            Approved,
+            Denied,
+            TimedOut,
+            ClientCancelled,
+            HostShutdown,
+        }
+
+        let outcome = tokio::select! {
+            res = &mut decision_rx => match res {
+                Ok(true) => KnockOutcome::Approved,
+                Ok(false) | Err(_) => KnockOutcome::Denied,
+            },
+            _ = tokio::time::sleep(knock_timeout) => KnockOutcome::TimedOut,
+            _ = read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES) => {
+                KnockOutcome::ClientCancelled
+            }
+            _ = async {
+                loop {
+                    if *host_shutdown_rx.borrow() {
+                        break;
+                    }
+                    if host_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => KnockOutcome::HostShutdown,
+        };
+
+        drop(_knock_guard);
+        match outcome {
+            KnockOutcome::Approved => {
+                tracing::info!("Approved Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
+            }
+            KnockOutcome::Denied => {
+                shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, false);
+                tracing::info!("Denied Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Connection denied by host owner.".into(),
+                    )),
+                )
+                .await;
+                return Err("Connection denied by host owner".into());
+            }
+            KnockOutcome::TimedOut => {
+                shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, true);
+                tracing::info!(
+                    "Knock-to-Connect #{knock_id} timed out for {peer} ({safe_client_name})"
+                );
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Connection approval timed out on host.".into(),
+                    )),
+                )
+                .await;
+                return Err("Connection approval timed out".into());
+            }
+            KnockOutcome::ClientCancelled => {
+                tracing::info!(
+                    "Client {peer} ({safe_client_name}) cancelled while waiting for Knock #{knock_id}"
+                );
+                return Err("Client cancelled while waiting for approval".into());
+            }
+            KnockOutcome::HostShutdown => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Host is shutting down.".into(),
+                    )),
+                )
+                .await;
+                return Err("Host shutting down during approval wait".into());
+            }
+        }
+    }
+
     // Acquire authenticated client slot before completing handshake
     let _client_permit = match shared.client_sem.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             let _ = write_native_message(
                 &mut writer,
-                &NativeMessage::AuthResult(AuthResultPayload {
-                    ok: false,
-                    message: format!(
-                        "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
-                    ),
-                    server_hmac: [0u8; 32],
-                    host_name: String::new(),
-                    host_version: String::new(),
-                    monitors: Vec::new(),
-                    active_monitor: 0,
-                    width: 0,
-                    height: 0,
-                    audio_supported: false,
-                    audio_allowed: false,
-                    audio_sample_rate: 0,
-                    audio_channels: 0,
-                    clipboard_image_supported: false,
-                    telemetry_supported: false,
-                    ui_automation_supported: false,
-                    ui_automation_allowed: false,
-                    remote_update_supported: false,
-                    remote_update_allowed: false,
-                    host_install_mode: None,
-                    cursor_shape_supported: false,
-                    multi_monitor_supported: false,
-                    file_transfer_v2_supported: false,
-                    max_chunked_file_bytes: 0,
-                    power_actions_supported: false,
-                    power_actions_allowed: false,
-                    host_mac_address: None,
-                }),
+                &NativeMessage::AuthResult(rejected_auth_result(format!(
+                    "Host reached maximum of {MAX_AUTHENTICATED_CLIENTS} concurrent clients."
+                ))),
             )
             .await;
             return Err("Max authenticated clients reached".into());
@@ -3852,14 +4457,26 @@ async fn handle_client(
     let host_multi_monitor_supported = cfg!(target_os = "windows");
     let host_file_transfer_v2_supported = true;
     let host_power_actions_supported = cfg!(target_os = "windows");
-    // Detect the live primary physical LAN MAC post-auth (off the async runtime) so boot-race
-    // DHCP or dock/undock changes always report the current adapter MAC without leaking pre-auth.
-    let live_host_mac = tokio::task::spawn_blocking(
-        versyxdesk_core::desktop::power::detect_primary_lan_mac,
-    )
+    let host_display_resize_supported = cfg!(target_os = "windows");
+    let host_privacy_curtain_supported = cfg!(target_os = "windows");
+    let curtain_snap = shared.curtain_manager.snapshot();
+    // Detect live primary LAN MAC, headless/VDD status, and Media Foundation encoder MFTs
+    // strictly post-auth off the async runtime so pre-auth handshakes never leak host topology
+    // or stall Tokio (MFTEnumEx result is cached lazily per process — 0% idle overhead).
+    let (live_host_mac, live_headless_display, host_video_caps) = tokio::task::spawn_blocking(|| {
+        (
+            versyxdesk_core::desktop::power::detect_primary_lan_mac(),
+            display::detect_headless_display_status(),
+            versyxdesk_core::desktop::video_codec::probe_host_video_capabilities().clone(),
+        )
+    })
     .await
     .ok()
-    .flatten();
+    .unwrap_or_else(|| (None, HeadlessDisplayStatus::default(), Default::default()));
+    let host_video_h264_supported = host_video_caps.h264_supported();
+    let host_video_hevc_supported = host_video_caps.hevc_supported();
+    let host_video_encoder_name = host_video_caps.preferred_encoder_name();
+    shared.update_headless_display_status(live_headless_display.clone());
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -3901,6 +4518,18 @@ async fn handle_client(
             power_actions_allowed: host_power_actions_supported
                 && shared.allow_power_actions.load(Ordering::Acquire),
             host_mac_address: live_host_mac,
+            display_resize_supported: host_display_resize_supported,
+            display_resize_allowed: host_display_resize_supported
+                && shared.allow_display_resize.load(Ordering::Acquire),
+            headless_display: Some(live_headless_display),
+            privacy_curtain_supported: host_privacy_curtain_supported,
+            privacy_curtain_allowed: host_privacy_curtain_supported
+                && shared.allow_privacy_curtain.load(Ordering::Acquire),
+            privacy_curtain_active: curtain_snap.active,
+            privacy_curtain_local_input_locked: curtain_snap.local_input_locked,
+            video_h264_supported: host_video_h264_supported,
+            video_hevc_supported: host_video_hevc_supported,
+            video_encoder_name: host_video_encoder_name,
         }),
     )
     .await?;
@@ -3917,8 +4546,19 @@ async fn handle_client(
         negotiate_client_file_transfer_v2(&client_auth, host_file_transfer_v2_supported);
     let client_power_actions_capable =
         negotiate_client_power_actions(&client_auth, host_power_actions_supported);
+    let client_display_mode_capable =
+        negotiate_client_display_mode(&client_auth, host_display_resize_supported);
+    let client_privacy_curtain_capable =
+        negotiate_client_privacy_curtain(&client_auth, host_privacy_curtain_supported);
+    let client_video_h264_capable = client_auth.video_h264_capable && host_video_h264_supported;
+    let client_video_hevc_capable = client_auth.video_hevc_capable && host_video_hevc_supported;
+    let client_video_capable = client_video_h264_capable || client_video_hevc_capable;
     let client_remote_update_rx = client_remote_update_capable
         .then(|| shared.remote_update_status_tx.subscribe());
+    let client_display_mode_rx = client_display_mode_capable
+        .then(|| shared.display_mode_event_tx.subscribe());
+    let client_privacy_curtain_rx = client_privacy_curtain_capable
+        .then(|| shared.privacy_curtain_status_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -4014,9 +4654,12 @@ async fn handle_client(
     let reconcile_lock = Arc::new(tokio::sync::Mutex::new(()));
     let last_reconciled_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let keyframe_flag = Arc::new(AtomicBool::new(true));
+    let (video_config_tx, video_config_rx) = watch::channel::<Option<VideoCodecConfigPayload>>(None);
+    let writer_flush_ms = Arc::new(AtomicU32::new(0));
 
     // Task A: Outbound TLS writer (disconnect notice > control > audio > clipboard image > video > bulk)
     let writer_shutdown = shutdown_tx.clone();
+    let writer_flush_metric = writer_flush_ms.clone();
     let writer_task = tokio::spawn(async move {
         let mut bulk_closed = false;
         loop {
@@ -4056,9 +4699,15 @@ async fn handle_client(
                     }
                 },
             };
+            let is_video_pkt = matches!(msg, NativeMessage::VideoFrame(_));
+            let t_write = is_video_pkt.then(Instant::now);
             if let Err(err) = write_native_message(&mut writer, &msg).await {
                 tracing::debug!("Write error to {peer}: {err}");
                 break;
+            }
+            if let Some(t0) = t_write {
+                let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                writer_flush_metric.store(ms, Ordering::Relaxed);
             }
         }
         let _ = tokio::time::timeout(Duration::from_millis(250), writer.shutdown()).await;
@@ -4075,6 +4724,7 @@ async fn handle_client(
     let cap_known_monitors = known_monitors.clone();
     let cap_secondary_captures = secondary_captures.clone();
     let cap_keyframe = keyframe_flag.clone();
+    let cap_writer_flush_ms = writer_flush_ms.clone();
     let target_fps = shared.fps.clamp(5, 120);
     let capture_task = tokio::task::spawn_blocking(move || {
         run_capture_thread(
@@ -4091,6 +4741,11 @@ async fn handle_client(
             target_fps,
             quality,
             client_cursor_shape_capable,
+            host_video_caps,
+            client_video_h264_capable,
+            client_video_hevc_capable,
+            video_config_rx,
+            cap_writer_flush_ms,
         );
     });
 
@@ -4140,6 +4795,26 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             u_rx,
+        ))
+    });
+
+    // Task C4b: Per-client subscriber to unsolicited host-wide `0x42 DisplayModeResponse` events
+    // (15s rollback timeout / restore notices). Never emits `0x42` to legacy `<= v0.1.16` clients.
+    let display_mode_event_task = client_display_mode_rx.map(|d_rx| {
+        tokio::spawn(run_client_display_mode_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            d_rx,
+        ))
+    });
+
+    // Task C4c: Per-client subscriber to host-wide `0x43 PrivacyCurtainStatus` broadcasts
+    // (local Ctrl+Alt+Esc exit, Secure Desktop teardown, policy toggle). Legacy-gated.
+    let privacy_curtain_event_task = client_privacy_curtain_rx.map(|p_rx| {
+        tokio::spawn(run_client_privacy_curtain_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            p_rx,
         ))
     });
 
@@ -4230,6 +4905,10 @@ async fn handle_client(
     let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_update_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_power_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_display_mode_sem = Arc::new(Semaphore::new(2));
+    let client_display_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_curtain_sem = Arc::new(Semaphore::new(1));
+    let client_curtain_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_file_list_sem = Arc::new(Semaphore::new(2));
     let reader_task = tokio::spawn(async move {
         let last_err: Option<String> = loop {
@@ -4548,6 +5227,34 @@ async fn handle_client(
                         &client_power_fast_err_sem,
                     );
                 }
+                Ok(Some(NativeMessage::DisplayModeRequest(req))) => {
+                    dispatch_client_display_mode_request(
+                        req,
+                        client_display_mode_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                        &client_display_mode_sem,
+                        &client_display_fast_err_sem,
+                    );
+                }
+                Ok(Some(NativeMessage::PrivacyCurtainRequest(req))) => {
+                    dispatch_client_privacy_curtain_request(
+                        req,
+                        client_privacy_curtain_capable,
+                        &reader_shared,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                        &client_curtain_sem,
+                        &client_curtain_fast_err_sem,
+                    );
+                }
+                Ok(Some(NativeMessage::VideoCodecConfig(cfg))) => {
+                    if client_video_capable {
+                        let _ = video_config_tx.send(Some(cfg.sanitized()));
+                        reader_keyframe.store(true, Ordering::SeqCst);
+                    }
+                }
                 Ok(Some(_)) => {}
                 Err(err) => break Some(err),
             }
@@ -4641,6 +5348,12 @@ async fn handle_client(
     if let Some(t) = remote_update_task {
         t.abort();
     }
+    if let Some(t) = display_mode_event_task {
+        t.abort();
+    }
+    if let Some(t) = privacy_curtain_event_task {
+        t.abort();
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     // Record & durably flush session termination BEFORE decrementing `active_clients` and
     // signaling `ui_notify` so graceful host shutdown (`wait_for_clients_drain`) never exits
@@ -4662,6 +5375,20 @@ async fn handle_client(
     let remaining = shared.active_clients.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
     if remaining == 0 {
         shared.wake_clipboard_watcher();
+        // Auto-disable Privacy Curtain & auto-restore any dynamically resized displays when the
+        // last authenticated client disconnects.
+        let dc_shared = shared.clone();
+        let dm = shared.display_manager.clone();
+        let reinit_gen = shared.display_reinit_gen.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            let _ = dc_shared.disable_privacy_curtain_now("Privacy Curtain disabled on disconnect.");
+            dm.restore_on_disconnect_or_shutdown(false)
+        })
+        .await
+        .unwrap_or(0);
+        if restored > 0 {
+            reinit_gen.fetch_add(1, Ordering::SeqCst);
+        }
     }
     shared.ui_notify.notify_waiters();
     match (host_disconnected_kind, read_err) {
@@ -6242,6 +6969,469 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
     });
 }
 
+async fn run_client_display_mode_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut event_rx: broadcast::Receiver<DisplayModeResponsePayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = event_rx.recv() => {
+                match res {
+                    Ok(payload) => {
+                        if ctrl_tx
+                            .send(NativeMessage::DisplayModeResponse(payload.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_client_display_mode_request(
+    req: DisplayModeRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    display_sem: &Arc<Semaphore>,
+    fast_err_sem: &Arc<Semaphore>,
+) {
+    if !client_capable {
+        return;
+    }
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+    let req_id = req.request_id;
+    let monitor_index = req.op.monitor_index();
+
+    let validated = match req.validated() {
+        Ok(v) => v,
+        Err(err) => {
+            if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+                let allow = shared.allow_display_resize.load(Ordering::Acquire);
+                tokio::spawn(async move {
+                    let _permit = fast_permit;
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                            request_id: req_id,
+                            ok: false,
+                            monitor_index,
+                            current_mode: None,
+                            current_dpi_scale_pct: None,
+                            supported_modes: Vec::new(),
+                            modified: false,
+                            awaiting_confirm: false,
+                            confirm_timeout_secs: 0,
+                            resize_allowed: Some(allow),
+                            headless_status: None,
+                            message: None,
+                            error: Some(err),
+                            code: Some(DisplayModeErrorCode::UnsupportedMode),
+                        }),
+                    )
+                    .await;
+                });
+            }
+            return;
+        }
+    };
+
+    // Enforce opt-in `allow_display_resize` strictly on `ApplyMode`. Read-only `QueryModes`,
+    // `ConfirmMode`, `RevertPending`, and `RestoreOriginal` remain permitted so operators can
+    // inspect capabilities or safely restore an already-modified monitor even if the owner disables
+    // resize mid-session.
+    if matches!(validated.op, DisplayModeOp::ApplyMode { .. })
+        && !shared.allow_display_resize.load(Ordering::Acquire)
+    {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                        request_id: req_id,
+                        ok: false,
+                        monitor_index,
+                        current_mode: None,
+                        current_dpi_scale_pct: None,
+                        supported_modes: Vec::new(),
+                        modified: false,
+                        awaiting_confirm: false,
+                        confirm_timeout_secs: 0,
+                        resize_allowed: Some(false),
+                        headless_status: None,
+                        message: None,
+                        error: Some(
+                            "Remote display resizing is disabled on this host. Enable \"Dynamic display resize\" in Host Card Settings."
+                                .into(),
+                        ),
+                        code: Some(DisplayModeErrorCode::PolicyDisabled),
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+
+    let Ok(permit) = display_sem.clone().try_acquire_owned() else {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let allow = shared.allow_display_resize.load(Ordering::Acquire);
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                        request_id: req_id,
+                        ok: false,
+                        monitor_index,
+                        current_mode: None,
+                        current_dpi_scale_pct: None,
+                        supported_modes: Vec::new(),
+                        modified: false,
+                        awaiting_confirm: false,
+                        confirm_timeout_secs: 0,
+                        resize_allowed: Some(allow),
+                        headless_status: None,
+                        message: None,
+                        error: Some("Another display mode request is already in progress.".into()),
+                        code: Some(DisplayModeErrorCode::Busy),
+                    }),
+                )
+                .await;
+            });
+        }
+        return;
+    };
+
+    let shared_ref = shared.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let dm = shared_ref.display_manager.clone();
+        let allow_now = shared_ref.allow_display_resize.load(Ordering::Acquire);
+        let op = validated.op;
+        let result = tokio::task::spawn_blocking(move || match op {
+            DisplayModeOp::QueryModes { monitor_index } => {
+                (dm.query_modes(req_id, monitor_index, allow_now), false, None)
+            }
+            DisplayModeOp::ApplyMode {
+                monitor_index,
+                width,
+                height,
+                refresh_hz,
+                dpi_scale_pct,
+                auto_restore_on_disconnect,
+            } => {
+                let outcome = dm.apply_mode(
+                    req_id,
+                    monitor_index,
+                    width,
+                    height,
+                    refresh_hz,
+                    dpi_scale_pct,
+                    auto_restore_on_disconnect,
+                );
+                (
+                    outcome.response,
+                    outcome.changed_os_mode,
+                    outcome.pending_rollback,
+                )
+            }
+            DisplayModeOp::ConfirmMode { monitor_index } => {
+                (dm.confirm_mode(req_id, monitor_index, allow_now), false, None)
+            }
+            DisplayModeOp::RevertPending { monitor_index } => {
+                let (resp, changed) = dm.revert_pending(req_id, monitor_index, allow_now);
+                (resp, changed, None)
+            }
+            DisplayModeOp::RestoreOriginal { monitor_index } => {
+                let (resp, changed) = dm.restore_original(req_id, monitor_index, allow_now);
+                (resp, changed, None)
+            }
+        })
+        .await;
+
+        let (resp, changed_os, pending_rollback) = match result {
+            Ok(tuple) => tuple,
+            Err(err) => (
+                DisplayModeResponsePayload {
+                    request_id: req_id,
+                    ok: false,
+                    monitor_index,
+                    current_mode: None,
+                    current_dpi_scale_pct: None,
+                    supported_modes: Vec::new(),
+                    modified: false,
+                    awaiting_confirm: false,
+                    confirm_timeout_secs: 0,
+                    resize_allowed: Some(shared_ref.allow_display_resize.load(Ordering::Acquire)),
+                    headless_status: None,
+                    message: None,
+                    error: Some(format!("Display mode worker failed: {err}")),
+                    code: Some(DisplayModeErrorCode::OsFailed),
+                },
+                false,
+                None,
+            ),
+        };
+
+        if let Some(ref headless) = resp.headless_status {
+            shared_ref.update_headless_display_status(headless.clone());
+        }
+        if changed_os {
+            shared_ref.display_reinit_gen.fetch_add(1, Ordering::SeqCst);
+            shared_ref.curtain_manager.sync_geometry();
+        }
+        let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::DisplayModeResponse(resp)).await;
+
+        if let Some((device_name, mon_idx, generation)) = pending_rollback {
+            let rollback_shared = shared_ref.clone();
+            let mut host_shutdown_rx = rollback_shared.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let sleep_fut =
+                    tokio::time::sleep(Duration::from_secs(u64::from(DISPLAY_MODE_CONFIRM_TIMEOUT_SECS)));
+                tokio::select! {
+                    _ = host_shutdown_rx.changed() => {
+                        if *host_shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = sleep_fut => {}
+                }
+                if *host_shutdown_rx.borrow() {
+                    return;
+                }
+                let dm = rollback_shared.display_manager.clone();
+                let allow = rollback_shared.allow_display_resize.load(Ordering::Acquire);
+                let maybe_reverted = tokio::task::spawn_blocking(move || {
+                    dm.handle_confirm_timeout(&device_name, mon_idx, generation, allow)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(reverted_resp) = maybe_reverted {
+                    rollback_shared
+                        .display_reinit_gen
+                        .fetch_add(1, Ordering::SeqCst);
+                    rollback_shared.curtain_manager.sync_geometry();
+                    if let Some(ref headless) = reverted_resp.headless_status {
+                        rollback_shared.update_headless_display_status(headless.clone());
+                    }
+                    let _ = rollback_shared.display_mode_event_tx.send(reverted_resp);
+                }
+            });
+        }
+    });
+}
+
+async fn run_client_privacy_curtain_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut status_rx: broadcast::Receiver<PrivacyCurtainStatusPayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = status_rx.recv() => {
+                match res {
+                    Ok(status) => {
+                        if ctrl_tx
+                            .send(NativeMessage::PrivacyCurtainStatus(status.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_client_privacy_curtain_request(
+    req: PrivacyCurtainRequestPayload,
+    client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    curtain_sem: &Arc<Semaphore>,
+    fast_err_sem: &Arc<Semaphore>,
+) {
+    if !client_capable {
+        return;
+    }
+    let tx = ctrl_tx.clone();
+    let mut sh = shutdown_rx.clone();
+
+    if req.enabled && !shared.allow_privacy_curtain.load(Ordering::Acquire) {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let status = shared.curtain_manager.build_status_payload(
+                false,
+                None,
+                Some(
+                    "Privacy Curtain Mode is disabled on this host. Enable \"Privacy Curtain\" in Host Card Settings."
+                        .into(),
+                ),
+            );
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PrivacyCurtainStatus(status),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+
+    let Ok(permit) = curtain_sem.clone().try_acquire_owned() else {
+        if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let allow = shared.allow_privacy_curtain.load(Ordering::Acquire);
+            let status = shared.curtain_manager.build_status_payload(
+                allow,
+                None,
+                Some("Another Privacy Curtain request is already in progress.".into()),
+            );
+            tokio::spawn(async move {
+                let _permit = fast_permit;
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PrivacyCurtainStatus(status),
+                )
+                .await;
+            });
+        }
+        return;
+    };
+
+    let shared_ref = shared.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        if req.enabled {
+            let enable_shared = shared_ref.clone();
+            let auto_exit_shared = shared_ref.clone();
+            let lock_local = req.lock_local_input;
+            let res = tokio::task::spawn_blocking(move || {
+                let on_exit = Arc::new(move |reason: String| {
+                    let allow_now = auto_exit_shared
+                        .allow_privacy_curtain
+                        .load(Ordering::Acquire);
+                    let status = PrivacyCurtainStatusPayload {
+                        active: false,
+                        local_input_locked: false,
+                        allowed: allow_now,
+                        message: Some(reason),
+                        error: None,
+                    }
+                    .sanitized();
+                    let _ = auto_exit_shared.privacy_curtain_status_tx.send(status);
+                    auto_exit_shared.ui_notify.notify_waiters();
+                });
+                enable_shared.curtain_manager.enable(lock_local, on_exit)
+            })
+            .await
+            .map_err(|e| format!("Privacy Curtain worker failed: {e}"))
+            .and_then(|r| r);
+
+            match res {
+                Ok(snap) => {
+                    // Anti-TOCTOU: if host policy was disabled or host/last client disconnected
+                    // concurrently while enabling, tear down immediately off the async executor.
+                    if !shared_ref.allow_privacy_curtain.load(Ordering::Acquire)
+                        || *sh.borrow()
+                        || shared_ref.active_clients.load(Ordering::Acquire) == 0
+                    {
+                        let td_shared = shared_ref.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            td_shared.disable_privacy_curtain_now("Privacy Curtain disabled.")
+                        })
+                        .await;
+                        return;
+                    }
+                    let msg = if snap.local_input_locked {
+                        "Privacy Curtain active · local keyboard & mouse locked (Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks)."
+                    } else {
+                        "Privacy Curtain active (Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks)."
+                    };
+                    let status = PrivacyCurtainStatusPayload {
+                        active: snap.active,
+                        local_input_locked: snap.local_input_locked,
+                        allowed: true,
+                        message: Some(msg.into()),
+                        error: None,
+                    }
+                    .sanitized();
+                    let _ = shared_ref.privacy_curtain_status_tx.send(status);
+                    shared_ref.ui_notify.notify_waiters();
+                }
+                Err(err) => {
+                    tracing::warn!("Failed enabling Privacy Curtain: {err}");
+                    let allow = shared_ref.allow_privacy_curtain.load(Ordering::Acquire);
+                    let status = shared_ref.curtain_manager.build_status_payload(
+                        allow,
+                        None,
+                        Some(err),
+                    );
+                    let _ = send_ctrl_or_shutdown(
+                        &tx,
+                        &mut sh,
+                        NativeMessage::PrivacyCurtainStatus(status),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let disable_shared = shared_ref.clone();
+            let was_active = tokio::task::spawn_blocking(move || {
+                disable_shared.disable_privacy_curtain_now("Privacy Curtain disabled.")
+            })
+            .await
+            .unwrap_or(false);
+            if !was_active {
+                let allow = shared_ref.allow_privacy_curtain.load(Ordering::Acquire);
+                let status = shared_ref.curtain_manager.build_status_payload(
+                    allow,
+                    Some("Privacy Curtain is off.".into()),
+                    None,
+                );
+                let _ = send_ctrl_or_shutdown(
+                    &tx,
+                    &mut sh,
+                    NativeMessage::PrivacyCurtainStatus(status),
+                )
+                .await;
+            }
+        }
+    });
+}
+
 fn pick_monitor(monitors: &[EnumeratedMonitor], requested: u32) -> EnumeratedMonitor {
     monitors
         .iter()
@@ -6258,6 +7448,7 @@ fn pick_monitor(monitors: &[EnumeratedMonitor], requested: u32) -> EnumeratedMon
                 y: 0,
                 primary: true,
             },
+            device_name: r"\\.\DISPLAY1".into(),
             adapter_index: 0,
             output_index: 0,
         })
@@ -6410,9 +7601,43 @@ fn run_secondary_capture_thread(
     let mut frame_seq: u64 = 0;
     let mut user_paused_notice_sent = false;
     let mut paused_notice_sent = false;
+    let mut seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() && !*stop_rx.borrow() {
+        let cur_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
+        if cur_display_gen != seen_display_gen {
+            seen_display_gen = cur_display_gen;
+            drop(capturer);
+            let mons = enumerate_monitors();
+            let mons_info: Vec<MonitorInfo> = mons.iter().map(|m| m.info.clone()).collect();
+            *known_monitors.lock().unwrap() = mons_info.clone();
+            let Some(next_mon) = mons.into_iter().find(|m| m.info.index == mon_idx) else {
+                let primary = active_monitor_info.lock().unwrap().clone();
+                let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                    MonitorsChangedPayload {
+                        monitors: mons_info,
+                        active_monitor: primary.index,
+                        width: primary.width,
+                        height: primary.height,
+                    },
+                ));
+                return;
+            };
+            current_mon = next_mon;
+            capturer = DesktopCapturer::open_quiet(&current_mon);
+            keyframe_flag.store(true, Ordering::SeqCst);
+            paused_notice_sent = false;
+            let primary = active_monitor_info.lock().unwrap().clone();
+            let _ = ctrl_tx.blocking_send(NativeMessage::MonitorsChanged(
+                MonitorsChangedPayload {
+                    monitors: mons_info,
+                    active_monitor: primary.index,
+                    width: primary.width,
+                    height: primary.height,
+                },
+            ));
+        }
         if last_desktop_check.elapsed() >= Duration::from_millis(250) {
             last_desktop_check = Instant::now();
             if let Ok(true) = desktop_tracker.sync_to_input_desktop() {
@@ -6626,11 +7851,23 @@ fn run_capture_thread(
     fps: u32,
     quality: u8,
     cursor_shape_capable: bool,
+    host_video_caps: versyxdesk_core::desktop::video_codec::HostVideoCapabilities,
+    client_video_h264_capable: bool,
+    client_video_hevc_capable: bool,
+    mut video_config_rx: watch::Receiver<Option<VideoCodecConfigPayload>>,
+    writer_flush_ms: Arc<AtomicU32>,
 ) {
     let mut primary_switch_gen: u64 = 0;
     let target_fps = fps.clamp(5, 120);
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
     let frame_timeout_ms = (1000 / target_fps).clamp(8, 50);
+    let mut video_session = video_encode::HostVideoSession::new(
+        host_video_caps,
+        client_video_h264_capable,
+        client_video_hevc_capable,
+        target_fps,
+    );
+    let mut fallback_tile_scratch = TileEncodeScratch::default();
 
     // Attach this dedicated capture thread to the active Windows input desktop (`Default` or
     // `Winlogon` for UAC / Lock Screen) before initializing DXGI / GDI.
@@ -6655,9 +7892,58 @@ fn run_capture_thread(
     let mut paused_notice_sent = false;
     let mut user_paused_notice_sent = false;
     let mut consecutive_secure_reinits: u32 = 0;
+    let mut seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
     let mut next_frame_deadline = Instant::now();
 
     while !*shutdown_rx.borrow() {
+        // Apply any live client `0x34 VideoCodecConfig` changes (mode, bitrate ceiling, lossless polish)
+        if video_config_rx.has_changed().unwrap_or(false)
+            && let Some(new_cfg) = *video_config_rx.borrow_and_update()
+            && video_session.reconfigure(new_cfg)
+        {
+            keyframe_flag.store(true, Ordering::SeqCst);
+        }
+        if video_session.client_supports_video()
+            && let Some(status) = video_session.take_status_if_dirty()
+            && ctrl_tx
+                .blocking_send(NativeMessage::VideoCodecStatus(status))
+                .is_err()
+        {
+            break;
+        }
+
+        let cur_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
+        if cur_display_gen != seen_display_gen {
+            seen_display_gen = cur_display_gen;
+            video_session.reset_encoder();
+            drop(capturer);
+            monitors = enumerate_monitors();
+            let mons_info: Vec<MonitorInfo> = monitors.iter().map(|m| m.info.clone()).collect();
+            *known_monitors.lock().unwrap() = mons_info.clone();
+            current_mon = pick_monitor(&monitors, current_idx);
+            let prev_idx = current_idx;
+            current_idx = current_mon.info.index;
+            *active_monitor_info.lock().unwrap() = current_mon.info.clone();
+            if current_idx != prev_idx {
+                signal_stop_colliding_secondary(&secondary_captures, current_idx, &shutdown_rx);
+                active_monitor_idx.store(current_idx, Ordering::SeqCst);
+                primary_switch_gen = primary_switch_gen.wrapping_add(1);
+                let _ = primary_mon_tx.send((primary_switch_gen, current_idx));
+            }
+            dxgi_disabled_for_format = false;
+            capturer = DesktopCapturer::open_quiet(&current_mon);
+            keyframe_flag.store(true, Ordering::SeqCst);
+            paused_notice_sent = false;
+            let msg = NativeMessage::MonitorsChanged(MonitorsChangedPayload {
+                monitors: mons_info,
+                active_monitor: current_idx,
+                width: current_mon.info.width,
+                height: current_mon.info.height,
+            });
+            if ctrl_tx.blocking_send(msg).is_err() {
+                break;
+            }
+        }
         // Proactively detect Windows desktop transitions (Default <-> Winlogon UAC / Lock Screen)
         // when running as SYSTEM so we reattach DXGI/GDI within milliseconds without pausing!
         if last_desktop_check.elapsed() >= Duration::from_millis(250) {
@@ -6667,6 +7953,7 @@ fn run_capture_thread(
                 shared.set_active_desktop_name(&dname);
                 tracing::info!("Capture thread switched to Windows input desktop '{dname}'");
                 // Drop previous DXGI duplication BEFORE opening on the new desktop.
+                video_session.reset_encoder();
                 drop(capturer);
                 monitors = enumerate_monitors();
                 *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
@@ -6691,6 +7978,7 @@ fn run_capture_thread(
         if wanted_idx != current_idx {
             // Explicitly drop the previous DXGI OutputDuplication BEFORE opening the new monitor
             // and BEFORE waking `reader_task` to spawn a companion thread on the old primary!
+            video_session.reset_encoder();
             drop(capturer);
             monitors = enumerate_monitors();
             *known_monitors.lock().unwrap() = monitors.iter().map(|m| m.info.clone()).collect();
@@ -6748,6 +8036,7 @@ fn run_capture_thread(
             continue;
         } else if user_paused_notice_sent {
             user_paused_notice_sent = false;
+            video_session.reset_encoder();
             keyframe_flag.store(true, Ordering::SeqCst);
         }
 
@@ -6785,54 +8074,193 @@ fn run_capture_thread(
         let force_kf = keyframe_flag.swap(false, Ordering::SeqCst);
         let next_seq = frame_seq.wrapping_add(1);
 
-        match capturer.capture_frame(
-            next_seq,
-            frame_timeout_ms,
-            quality,
-            force_kf,
-            cursor_shape_capable,
-        ) {
-            Ok(out) => {
-                if let Some(cursor_upd) = out.cursor
-                    && cursor_shape_capable
-                {
-                    match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Never stall capture on a momentarily full control queue; invalidate
-                            // cache so the next tick retries cleanly.
-                            capturer.invalidate_cursor_cache();
+        let capture_step_err: Option<CaptureError> = if video_session.is_video_active() {
+            let mut produced_video: Option<(
+                versyxdesk_core::desktop::native_proto::ActiveVideoCodec,
+                u32,
+                u32,
+                Vec<video_encode::EncodedVideoUnit>,
+            )> = None;
+            let mut degraded_tile_frame: Option<NativeFrameUpdate> = None;
+            let mon_index = current_mon.info.index;
+
+            match capturer.capture_for_video(
+                frame_timeout_ms,
+                force_kf,
+                cursor_shape_capable,
+                |bgra, row_pitch, w, h, is_kf| {
+                    if let Some((codec, units)) =
+                        video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
+                    {
+                        produced_video = Some((codec, w, h, units));
+                    } else if !video_session.is_video_active()
+                        && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
+                            bgra,
+                            row_pitch,
+                            w,
+                            h,
+                            0,
+                            0,
+                            w,
+                            h,
+                            quality,
+                            &mut fallback_tile_scratch,
+                        )
+                    {
+                        degraded_tile_frame = Some(NativeFrameUpdate {
+                            seq: next_seq,
+                            width: w,
+                            height: h,
+                            monitor_index: mon_index,
+                            moves: Vec::new(),
+                            tiles: vec![tile],
+                        });
+                    }
+                },
+            ) {
+                Ok(cursor_opt) => {
+                    if let Some(cursor_upd) = cursor_opt
+                        && cursor_shape_capable
+                    {
+                        match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                capturer.invalidate_cursor_cache();
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
-                }
-                if let Some((payload, _is_keyframe)) = out.frame {
-                    consecutive_secure_reinits = 0;
-                    if paused_notice_sent {
-                        tracing::info!(
-                            "Desktop capture resumed ({} {}×{})",
-                            capturer.backend_name(),
-                            current_mon.info.width,
-                            current_mon.info.height
-                        );
-                        paused_notice_sent = false;
-                    }
-                    frame_seq = next_seq;
-                    // Natural DXGI backpressure via bounded capacity-4 `frame_tx`: if the network is
-                    // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
-                    // waits — zero dropped deltas and zero congestion keyframe storms!
-                    if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
+                    if let Some(status) = video_session.take_status_if_dirty()
+                        && ctrl_tx
+                            .blocking_send(NativeMessage::VideoCodecStatus(status))
+                            .is_err()
+                    {
                         break;
                     }
+                    if let Some((codec, w, h, units)) = produced_video {
+                        consecutive_secure_reinits = 0;
+                        if paused_notice_sent {
+                            tracing::info!(
+                                "Desktop capture resumed ({} {}×{})",
+                                capturer.backend_name(),
+                                current_mon.info.width,
+                                current_mon.info.height
+                            );
+                            paused_notice_sent = false;
+                        }
+                        let mut channel_closed = false;
+                        for unit in units {
+                            frame_seq = frame_seq.wrapping_add(1);
+                            let vf = NativeVideoFrame {
+                                seq: frame_seq,
+                                monitor_index: mon_index,
+                                width: w,
+                                height: h,
+                                codec,
+                                is_keyframe: unit.is_keyframe,
+                                bitrate_kbps: video_session.target_bitrate_kbps(),
+                                data: unit.data,
+                            };
+                            let send_t0 = Instant::now();
+                            if frame_tx.blocking_send(NativeMessage::VideoFrame(vf)).is_err() {
+                                channel_closed = true;
+                                break;
+                            }
+                            let wait_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            let flush_ms = writer_flush_ms.load(Ordering::Relaxed);
+                            let latency_ms = wait_ms.max(flush_ms);
+                            let congested_drop_signal = u32::from(wait_ms >= 80);
+                            video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
+                        }
+                        if channel_closed {
+                            break;
+                        }
+                    } else if let Some(tile_payload) = degraded_tile_frame {
+                        consecutive_secure_reinits = 0;
+                        paused_notice_sent = false;
+                        frame_seq = next_seq;
+                        if frame_tx
+                            .blocking_send(NativeMessage::FrameUpdate(tile_payload))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if video_session.lossless_tracker.should_emit_polish(
+                        Instant::now(),
+                        video_session.lossless_text_refinement_enabled(),
+                    ) {
+                        video_session.lossless_tracker.on_polish_sent();
+                        if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
+                            frame_seq = next_seq;
+                            if frame_tx
+                                .blocking_send(NativeMessage::FrameUpdate(polish))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    None
                 }
+                Err(err) => Some(err),
             }
-            Err(CaptureError::FallbackToGdi(reason)) => {
-                tracing::warn!("{reason}");
-                dxgi_disabled_for_format = true;
-                capturer = DesktopCapturer::open_gdi(&current_mon);
-                keyframe_flag.store(true, Ordering::SeqCst);
+        } else {
+            match capturer.capture_frame(
+                next_seq,
+                frame_timeout_ms,
+                quality,
+                force_kf,
+                cursor_shape_capable,
+            ) {
+                Ok(out) => {
+                    if let Some(cursor_upd) = out.cursor
+                        && cursor_shape_capable
+                    {
+                        match ctrl_tx.try_send(NativeMessage::CursorShapeUpdate(cursor_upd)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                // Never stall capture on a momentarily full control queue; invalidate
+                                // cache so the next tick retries cleanly.
+                                capturer.invalidate_cursor_cache();
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    if let Some((payload, _is_keyframe)) = out.frame {
+                        consecutive_secure_reinits = 0;
+                        if paused_notice_sent {
+                            tracing::info!(
+                                "Desktop capture resumed ({} {}×{})",
+                                capturer.backend_name(),
+                                current_mon.info.width,
+                                current_mon.info.height
+                            );
+                            paused_notice_sent = false;
+                        }
+                        frame_seq = next_seq;
+                        // Natural DXGI backpressure via bounded capacity-4 `frame_tx`: if the network is
+                        // momentarily busy, DXGI accumulates dirty rects on the GPU while `blocking_send`
+                        // waits — zero dropped deltas and zero congestion keyframe storms!
+                        if frame_tx.blocking_send(NativeMessage::FrameUpdate(payload)).is_err() {
+                            break;
+                        }
+                    }
+                    None
+                }
+                Err(err) => Some(err),
             }
-            Err(CaptureError::ReinitRequired(reason)) => {
+        };
+
+        if let Some(err) = capture_step_err {
+            video_session.reset_encoder();
+            match err {
+                CaptureError::FallbackToGdi(reason) => {
+                    tracing::warn!("{reason}");
+                    dxgi_disabled_for_format = true;
+                    capturer = DesktopCapturer::open_gdi(&current_mon);
+                    keyframe_flag.store(true, Ordering::SeqCst);
+                }
+                CaptureError::ReinitRequired(reason) => {
                 // First attempt immediate desktop reattachment: when running as SYSTEM, Windows
                 // triggers DXGI_ERROR_ACCESS_LOST at the exact instant UAC or Lock Screen opens.
                 // Switching this thread onto Winlogon and re-opening capture streams UAC seamlessly!
@@ -6961,6 +8389,7 @@ fn run_capture_thread(
                         },
                     ));
                 }
+            }
             }
         }
     }
@@ -7379,6 +8808,7 @@ mod tests {
                 y: 0,
                 primary: idx == 0,
             },
+            device_name: format!(r"\\.\DISPLAY{}", idx + 1),
             adapter_index: 0,
             output_index: idx,
         };
@@ -9489,5 +10919,305 @@ mod tests {
         assert_eq!(AuditLog::load_from_dir(&dir).snapshot_recent(10).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_resize_policy_defaults_off_persists_and_enforces_legacy_and_policy_gates() {
+        use super::{
+            HostAgentConfig, SharedHostState, build_safe_relaunch_args,
+            dispatch_client_display_mode_request, load_or_create_host_config,
+            negotiate_client_display_mode, parse_cli_args_from,
+        };
+        use std::sync::Arc;
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+            NativeMessage,
+        };
+
+        // 1. Default config has allow_display_resize = false; CLI toggles & safe relaunch args
+        let legacy_cfg: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"127.0.0.1","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60}"#,
+        )
+        .expect("legacy host.json");
+        assert!(!legacy_cfg.allow_display_resize);
+
+        let cli_allow = parse_cli_args_from(["--allow-display-resize"]);
+        assert!(cli_allow.allow_display_resize);
+        assert!(!cli_allow.no_display_resize);
+        assert!(
+            !build_safe_relaunch_args(&cli_allow)
+                .iter()
+                .any(|a| a == "--allow-display-resize"),
+            "policy flags must not override persisted host.json across relaunches"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "versyxdesk-disp-policy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = load_or_create_host_config(&dir, &parse_cli_args_from(Vec::<String>::new()))
+            .expect("initial config");
+        assert!(!cfg.allow_display_resize);
+        let cfg_on = load_or_create_host_config(&dir, &cli_allow).expect("enable via cli");
+        assert!(cfg_on.allow_display_resize);
+
+        let mut fixture = SharedHostState::new_test_fixture();
+        fixture.data_dir = dir.clone();
+        fixture.persist_config = true;
+        fixture.set_allow_display_resize(true);
+        let saved: HostAgentConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("host.json")).unwrap())
+                .unwrap();
+        assert!(saved.allow_display_resize);
+        fixture.set_allow_display_resize(false);
+        let saved2: HostAgentConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("host.json")).unwrap())
+                .unwrap();
+        assert!(!saved2.allow_display_resize);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Capability negotiation gates legacy clients
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "Legacy",
+            "preferredQuality": 80
+        }))
+        .unwrap();
+        assert!(!negotiate_client_display_mode(&legacy_auth, true));
+        let modern_auth = ClientAuthPayload {
+            display_mode_capable: true,
+            ..legacy_auth
+        };
+        assert!(negotiate_client_display_mode(&modern_auth, true));
+        assert!(!negotiate_client_display_mode(&modern_auth, false));
+
+        // 3. PolicyDisabled enforced on ApplyMode when allow_display_resize == false;
+        //    legacy clients receive zero replies.
+        let shared = Arc::new(SharedHostState::new_test_fixture());
+        let mut policy_rx = shared.display_mode_event_tx.subscribe();
+        shared.set_allow_display_resize(true);
+        let notice_on = policy_rx.try_recv().expect("live toggle on broadcasts notice");
+        assert_eq!(notice_on.request_id, 0);
+        assert_eq!(notice_on.resize_allowed, Some(true));
+        shared.set_allow_display_resize(false);
+        let notice_off = policy_rx.try_recv().expect("live toggle off broadcasts notice");
+        assert_eq!(notice_off.resize_allowed, Some(false));
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (_sh_tx, sh_rx) = watch::channel(false);
+        let sem = Arc::new(Semaphore::new(2));
+        let fast_sem = Arc::new(Semaphore::new(4));
+
+        dispatch_client_display_mode_request(
+            DisplayModeRequestPayload {
+                request_id: 10,
+                op: DisplayModeOp::ApplyMode {
+                    monitor_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: Some(60),
+                    dpi_scale_pct: None,
+                    auto_restore_on_disconnect: true,
+                },
+            },
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &sem,
+            &fast_sem,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(ctrl_rx.try_recv().is_err(), "legacy client must receive zero 0x42 replies");
+
+        dispatch_client_display_mode_request(
+            DisplayModeRequestPayload {
+                request_id: 11,
+                op: DisplayModeOp::ApplyMode {
+                    monitor_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: Some(60),
+                    dpi_scale_pct: None,
+                    auto_restore_on_disconnect: true,
+                },
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &sem,
+            &fast_sem,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("response")
+        {
+            NativeMessage::DisplayModeResponse(resp) => {
+                assert_eq!(resp.request_id, 11);
+                assert!(!resp.ok);
+                assert_eq!(resp.code, Some(DisplayModeErrorCode::PolicyDisabled));
+                assert_eq!(resp.resize_allowed, Some(false));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn privacy_curtain_and_knock_policy_queue_and_dispatch_rules() {
+        use super::{
+            HostAgentConfig, PendingKnockEnqueueError, PendingKnockManager, SharedHostState,
+            build_safe_relaunch_args, dispatch_client_privacy_curtain_request,
+            negotiate_client_privacy_curtain, parse_cli_args_from, rejected_auth_result,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            ClientAuthPayload, NativeMessage, PrivacyCurtainRequestPayload,
+        };
+
+        // 1. HostAgentConfig defaults off + CLI flags parsed & omitted from safe relaunch args
+        let legacy_cfg: HostAgentConfig = serde_json::from_str(
+            r#"{"bind":"127.0.0.1","port":4685,"token":"VXD-DEMO-1111-2222-3333","fps":60}"#,
+        )
+        .expect("legacy host.json");
+        assert!(!legacy_cfg.allow_privacy_curtain);
+        assert!(!legacy_cfg.require_approval_to_connect);
+
+        let cli_on = parse_cli_args_from(["--allow-privacy-curtain", "--require-approval"]);
+        assert!(cli_on.allow_privacy_curtain);
+        assert!(cli_on.require_approval);
+        let relaunch = build_safe_relaunch_args(&cli_on);
+        assert!(!relaunch.iter().any(|a| a == "--allow-privacy-curtain"));
+        assert!(!relaunch.iter().any(|a| a == "--require-approval"));
+
+        let cli_off = parse_cli_args_from(["--no-privacy-curtain", "--no-require-approval"]);
+        assert!(cli_off.no_privacy_curtain);
+        assert!(cli_off.no_require_approval);
+
+        // 2. rejected_auth_result leaks ZERO post-auth host metadata
+        let rej = rejected_auth_result("Denied".into());
+        assert!(!rej.ok);
+        assert_eq!(rej.server_hmac, [0u8; 32]);
+        assert!(rej.host_name.is_empty());
+        assert!(rej.host_version.is_empty());
+        assert!(rej.monitors.is_empty());
+        assert_eq!((rej.width, rej.height), (0, 0));
+        assert!(!rej.privacy_curtain_supported);
+
+        // 3. PendingKnockManager enforces per-IP dedup, max queue cap (3), respond, cancel & deny_all
+        let mut mgr = PendingKnockManager::default();
+        let p1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40001);
+        let p1b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 40002);
+        let p2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 40003);
+        let p3 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)), 40004);
+        let p4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)), 40005);
+
+        let (id1, mut rx1) = mgr.enqueue(p1, "C1".into(), Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            mgr.enqueue(p1b, "C1-dup".into(), Duration::from_secs(30)).unwrap_err(),
+            PendingKnockEnqueueError::AlreadyPendingForIp
+        );
+        let (id2, mut rx2) = mgr.enqueue(p2, "C2".into(), Duration::from_secs(30)).unwrap();
+        let (_id3, mut rx3) = mgr.enqueue(p3, "C3".into(), Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            mgr.enqueue(p4, "C4".into(), Duration::from_secs(30)).unwrap_err(),
+            PendingKnockEnqueueError::QueueFull
+        );
+        assert_eq!(mgr.snapshot().len(), 3);
+
+        assert!(mgr.respond(id1, true));
+        assert_eq!(rx1.try_recv(), Ok(true));
+        assert!(!mgr.respond(id1, false));
+
+        assert!(mgr.cancel(id2));
+        assert!(rx2.try_recv().is_err());
+
+        mgr.deny_all();
+        assert_eq!(rx3.try_recv(), Ok(false));
+        assert!(mgr.snapshot().is_empty());
+
+        // 3b. Rotating the host access token immediately denies pending knocks from the revoked token
+        let tok_shared = Arc::new(SharedHostState::new_test_fixture());
+        let (_kid_rot, mut rx_rot) = tok_shared
+            .pending_knocks
+            .lock()
+            .unwrap()
+            .enqueue(p1, "OldTokenClient".into(), Duration::from_secs(30))
+            .unwrap();
+        let _ = tok_shared.rotate_access_token().expect("rotate token");
+        assert_eq!(rx_rot.try_recv(), Ok(false));
+        assert!(tok_shared.pending_knocks_snapshot().is_empty());
+
+        // 4. Privacy curtain capability negotiation & dispatch_client_privacy_curtain_request
+        let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+            "hmacSha256": vec![1u8; 32],
+            "clientNonce": vec![2u8; 32],
+            "clientName": "Legacy",
+            "preferredQuality": 80
+        }))
+        .unwrap();
+        assert!(!negotiate_client_privacy_curtain(&legacy_auth, true));
+        let modern_auth = ClientAuthPayload {
+            privacy_curtain_capable: true,
+            ..legacy_auth
+        };
+        assert!(negotiate_client_privacy_curtain(&modern_auth, true));
+        assert!(!negotiate_client_privacy_curtain(&modern_auth, false));
+
+        let shared = Arc::new(SharedHostState::new_test_fixture());
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (_sh_tx, sh_rx) = watch::channel(false);
+        let curtain_sem = Arc::new(Semaphore::new(1));
+        let fast_sem = Arc::new(Semaphore::new(4));
+
+        // Legacy client gets zero 0x43 replies
+        dispatch_client_privacy_curtain_request(
+            PrivacyCurtainRequestPayload {
+                enabled: true,
+                lock_local_input: true,
+            },
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &curtain_sem,
+            &fast_sem,
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(ctrl_rx.try_recv().is_err());
+
+        // Capable client when allow_privacy_curtain == false receives policy rejection status
+        dispatch_client_privacy_curtain_request(
+            PrivacyCurtainRequestPayload {
+                enabled: true,
+                lock_local_input: true,
+            },
+            true,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &curtain_sem,
+            &fast_sem,
+        );
+        match tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("status")
+        {
+            NativeMessage::PrivacyCurtainStatus(st) => {
+                assert!(!st.allowed);
+                assert!(!st.active);
+                assert!(!st.local_input_locked);
+                assert!(st.error.as_deref().unwrap_or("").contains("disabled"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 }

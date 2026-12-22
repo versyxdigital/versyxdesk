@@ -6,19 +6,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use versyxdesk_core::desktop::audio::{
-    AUDIO_SAMPLE_RATE, LinearStereoResampler, NativeAudioDecoder,
+    AUDIO_SAMPLE_RATE, LinearStereoResampler, NativeAudioDecoder, SessionAudioPacket,
 };
 use versyxdesk_core::desktop::native_proto::NativeAudioFrame;
 
-/// Bounded incoming packet queue between `direct_native` reader and client Opus decoder (8 × 20 ms = 160 ms).
-const AUDIO_PACKET_QUEUE_CAPACITY: usize = 8;
+/// Bounded incoming packet queue between transport readers (Native Opus / Direct RDP PCM) and
+/// the client audio decode/resample thread (16 packets, bounded memory & low latency).
+const AUDIO_PACKET_QUEUE_CAPACITY: usize = 16;
 
 /// Pre-buffer target before resuming audio output after silence/underrun (40 ms = 2 Opus frames).
 const JITTER_PREBUFFER_MS: usize = 40;
-/// Steady-state backlog target when trimming after a network burst (60 ms = 3 Opus frames).
-const JITTER_TARGET_MS: usize = 60;
-/// Maximum buffered audio before trimming oldest samples to preserve tight A/V sync (160 ms).
-const JITTER_MAX_MS: usize = 160;
+/// Steady-state backlog target when trimming after a network burst (80 ms).
+const JITTER_TARGET_MS: usize = 80;
+/// Maximum buffered audio before trimming oldest samples to preserve tight A/V sync (320 ms —
+/// accommodates both 20 ms Native Opus frames and larger 80–200 ms Windows RDP RDPSND wave blocks).
+const JITTER_MAX_MS: usize = 320;
 /// Linear fade duration on underrun / start to eliminate clicks & pops (~3 ms).
 const FADE_DURATION_MS: usize = 3;
 /// Periodic check interval to detect when the local Windows default playback device changes.
@@ -164,6 +166,7 @@ struct SharedAudioPlayback {
     active: AtomicBool,
     shutdown: AtomicBool,
     flush_gen: AtomicU64,
+    pending_barrier_gen: AtomicU64,
     output_rate: AtomicU64,
     device_broken: AtomicBool,
     wake: (Mutex<()>, Condvar),
@@ -194,19 +197,20 @@ impl SharedAudioPlayback {
 /// - Never blocks the GPUI UI thread or the Tokio network reader.
 /// - Automatically recovers when the user switches or unplugs local speakers/headphones.
 pub struct ClientAudioPlayer {
-    packet_tx: mpsc::Sender<NativeAudioFrame>,
+    packet_tx: mpsc::Sender<SessionAudioPacket>,
     shared: Arc<SharedAudioPlayback>,
 }
 
 impl ClientAudioPlayer {
     pub fn new(initial_muted: bool, initial_volume_percent: u8) -> Self {
-        let (packet_tx, packet_rx) = mpsc::channel::<NativeAudioFrame>(AUDIO_PACKET_QUEUE_CAPACITY);
+        let (packet_tx, packet_rx) = mpsc::channel::<SessionAudioPacket>(AUDIO_PACKET_QUEUE_CAPACITY);
         let shared = Arc::new(SharedAudioPlayback {
             muted: AtomicBool::new(initial_muted),
             volume_percent: AtomicU8::new(initial_volume_percent.min(100)),
             active: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             flush_gen: AtomicU64::new(1),
+            pending_barrier_gen: AtomicU64::new(1),
             output_rate: AtomicU64::new(u64::from(AUDIO_SAMPLE_RATE)),
             device_broken: AtomicBool::new(false),
             wake: (Mutex::new(()), Condvar::new()),
@@ -236,7 +240,7 @@ impl ClientAudioPlayer {
         Self { packet_tx, shared }
     }
 
-    pub fn sender(&self) -> mpsc::Sender<NativeAudioFrame> {
+    pub fn sender(&self) -> mpsc::Sender<SessionAudioPacket> {
         self.packet_tx.clone()
     }
 
@@ -271,9 +275,20 @@ impl ClientAudioPlayer {
     }
 
     pub fn clear_buffer(&self) {
-        self.shared.flush_gen.fetch_add(1, Ordering::SeqCst);
+        let next_gen = self.shared.flush_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut ring) = self.shared.ring.lock() {
             ring.clear();
+        }
+        // Queue a barrier marker so the decode thread discards any pre-switch packets already
+        // sitting in `packet_rx` before accepting packets from the newly attached session.
+        if self
+            .packet_tx
+            .try_send(SessionAudioPacket::FlushBarrier(next_gen))
+            .is_ok()
+        {
+            self.shared
+                .pending_barrier_gen
+                .fetch_max(next_gen, Ordering::SeqCst);
         }
     }
 }
@@ -299,6 +314,7 @@ struct AudioPacketDecoderState {
     decoded_pcm: Vec<f32>,
     resampled_pcm: Vec<f32>,
     last_seq: Option<u32>,
+    last_was_pcm: bool,
     seen_flush_gen: u64,
 }
 
@@ -311,12 +327,79 @@ impl AudioPacketDecoderState {
             decoded_pcm: Vec::with_capacity(2048),
             resampled_pcm: Vec::with_capacity(2560),
             last_seq: None,
+            last_was_pcm: false,
             seen_flush_gen: initial_flush_gen,
         })
     }
 
     fn reset_sequence(&mut self) {
         self.last_seq = None;
+    }
+
+    fn ingest_packet(
+        &mut self,
+        packet: &SessionAudioPacket,
+        flush_gen: u64,
+        target_rate: u32,
+        ring: &Mutex<AudioJitterRing>,
+    ) {
+        match packet {
+            SessionAudioPacket::FlushBarrier(barrier_gen) => {
+                if *barrier_gen > self.seen_flush_gen {
+                    self.seen_flush_gen = *barrier_gen;
+                }
+                if !self.last_was_pcm {
+                    let _ = self.decoder.reset();
+                }
+                self.resampler.reset();
+                self.last_seq = None;
+                // Clear ring inside the decode thread at the exact barrier boundary so any packet
+                // decoded concurrently with `clear_buffer()` cannot leak ahead of the new session.
+                if let Ok(mut guard) = ring.lock() {
+                    guard.clear();
+                }
+            }
+            SessionAudioPacket::Opus(frame) => {
+                let needs_reset = self.last_was_pcm || flush_gen != self.seen_flush_gen;
+                if needs_reset {
+                    self.seen_flush_gen = flush_gen;
+                    let _ = self.decoder.reset();
+                    self.resampler.reset();
+                    self.last_seq = None;
+                    self.last_was_pcm = false;
+                }
+                self.ingest_frame(frame, flush_gen, target_rate, ring);
+            }
+            SessionAudioPacket::PcmStereo48k { samples, .. } => {
+                if flush_gen != self.seen_flush_gen || !self.last_was_pcm {
+                    self.seen_flush_gen = flush_gen;
+                    self.resampler.reset();
+                    self.last_seq = None;
+                    self.last_was_pcm = true;
+                }
+                if target_rate != self.cur_out_rate {
+                    self.cur_out_rate = target_rate;
+                    self.resampler = LinearStereoResampler::new(AUDIO_SAMPLE_RATE, self.cur_out_rate);
+                }
+                if samples.len() < 2 {
+                    return;
+                }
+                if self.cur_out_rate == AUDIO_SAMPLE_RATE {
+                    if let Ok(mut guard) = ring.lock() {
+                        guard.push_stereo(samples);
+                    }
+                } else {
+                    self.resampled_pcm.clear();
+                    self.resampler
+                        .process_append(samples, &mut self.resampled_pcm);
+                    if !self.resampled_pcm.is_empty()
+                        && let Ok(mut guard) = ring.lock()
+                    {
+                        guard.push_stereo(&self.resampled_pcm);
+                    }
+                }
+            }
+        }
     }
 
     /// Decodes one incoming Opus frame (handling flush epochs, rate changes, and 1–2 packet PLC gaps)
@@ -389,9 +472,60 @@ impl AudioPacketDecoderState {
     }
 }
 
+fn process_audio_queue_packet(
+    packet: SessionAudioPacket,
+    state: &mut AudioPacketDecoderState,
+    shared: &SharedAudioPlayback,
+    packet_rx: &mut mpsc::Receiver<SessionAudioPacket>,
+) {
+    if let SessionAudioPacket::FlushBarrier(barrier_gen) = packet {
+        state.ingest_packet(
+            &SessionAudioPacket::FlushBarrier(barrier_gen),
+            barrier_gen,
+            shared.output_rate.load(Ordering::Acquire) as u32,
+            &shared.ring,
+        );
+        return;
+    }
+    let flush_gen = shared.flush_gen.load(Ordering::Acquire);
+    let barrier_gen = shared.pending_barrier_gen.load(Ordering::Acquire);
+    if state.seen_flush_gen < barrier_gen {
+        // Discard stale packets queued before the most recent session-switch / clear barrier.
+        return;
+    }
+    if state.seen_flush_gen < flush_gen {
+        // Barrier couldn't fit because the channel was completely full of old packets:
+        // drain queued backlog cleanly, reset codec/resampler/ring, and await fresh packets.
+        while let Ok(queued) = packet_rx.try_recv() {
+            if let SessionAudioPacket::FlushBarrier(g) = queued
+                && g >= flush_gen
+            {
+                break;
+            }
+        }
+        state.seen_flush_gen = flush_gen;
+        if !state.last_was_pcm {
+            let _ = state.decoder.reset();
+        }
+        state.reset_sequence();
+        state.resampler.reset();
+        if let Ok(mut guard) = shared.ring.lock() {
+            guard.clear();
+        }
+        return;
+    }
+    if !should_run_output(shared) {
+        state.reset_sequence();
+        return;
+    }
+
+    let target_rate = shared.output_rate.load(Ordering::Acquire) as u32;
+    state.ingest_packet(&packet, flush_gen, target_rate, &shared.ring);
+}
+
 fn run_audio_decode_loop(
     shared: Arc<SharedAudioPlayback>,
-    mut packet_rx: mpsc::Receiver<NativeAudioFrame>,
+    mut packet_rx: mpsc::Receiver<SessionAudioPacket>,
 ) {
     let mut state = match AudioPacketDecoderState::new(
         shared.output_rate.load(Ordering::Acquire) as u32,
@@ -404,18 +538,11 @@ fn run_audio_decode_loop(
         }
     };
 
-    while let Some(frame) = packet_rx.blocking_recv() {
+    while let Some(packet) = packet_rx.blocking_recv() {
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        if !should_run_output(&shared) {
-            state.reset_sequence();
-            continue;
-        }
-
-        let flush_gen = shared.flush_gen.load(Ordering::Acquire);
-        let target_rate = shared.output_rate.load(Ordering::Acquire) as u32;
-        state.ingest_frame(&frame, flush_gen, target_rate, &shared.ring);
+        process_audio_queue_packet(packet, &mut state, &shared, &mut packet_rx);
     }
 }
 
@@ -708,7 +835,7 @@ mod tests {
         }
         assert!(last_sample > 0.45, "expected ramped playback near 0.5, got {last_sample}");
 
-        // Pushing a huge 400 ms burst trims backlog back to <= max_samples (~160 ms) to cap latency.
+        // Pushing a huge 400 ms burst trims backlog back to <= max_samples (~320 ms) to cap latency.
         ring.push_stereo(&vec![0.4f32; 19_200 * 2]);
         assert!(
             ring.len_samples() <= (48_000 * JITTER_MAX_MS / 1000) * 2,
@@ -739,6 +866,7 @@ mod tests {
             active: AtomicBool::new(true),
             shutdown: AtomicBool::new(false),
             flush_gen: AtomicU64::new(1),
+            pending_barrier_gen: AtomicU64::new(1),
             output_rate: AtomicU64::new(48_000),
             device_broken: AtomicBool::new(false),
             wake: (Mutex::new(()), Condvar::new()),
@@ -859,5 +987,81 @@ mod tests {
         shared_ring.lock().unwrap().clear();
         dec_state.ingest_frame(&make_pkt(&mut enc, 22), 2, AUDIO_SAMPLE_RATE, &shared_ring);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
+
+        // Test Direct RDP 48 kHz PCM packet ingestion + 44.1 kHz resampling + seamless Opus switch
+        shared_ring.lock().unwrap().clear();
+        let pcm_pkt = SessionAudioPacket::PcmStereo48k {
+            seq: 1,
+            samples: Arc::from(vec![0.35f32; 960 * 2]),
+        };
+        dec_state.ingest_packet(&pcm_pkt, 2, AUDIO_SAMPLE_RATE, &shared_ring);
+        assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
+
+        // Resample 48 kHz PCM -> 44.1 kHz output cleanly
+        shared_ring.lock().unwrap().clear();
+        dec_state.ingest_packet(&pcm_pkt, 2, 44_100, &shared_ring);
+        let resampled_len = shared_ring.lock().unwrap().len_samples();
+        assert!(
+            (1700..=1820).contains(&resampled_len),
+            "expected ~1764 resampled samples at 44.1 kHz, got {resampled_len}"
+        );
+
+        // Switching back to Opus resets sequence cleanly without spurious PLC
+        shared_ring.lock().unwrap().clear();
+        let opus_pkt = SessionAudioPacket::Opus(make_pkt(&mut enc, 50));
+        dec_state.ingest_packet(&opus_pkt, 2, AUDIO_SAMPLE_RATE, &shared_ring);
+        assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
+
+        // FlushBarrier & full-queue fallback drain (via real `process_audio_queue_packet`)
+        let shared = Arc::new(SharedAudioPlayback {
+            muted: AtomicBool::new(false),
+            volume_percent: AtomicU8::new(100),
+            active: AtomicBool::new(true),
+            shutdown: AtomicBool::new(false),
+            flush_gen: AtomicU64::new(2),
+            pending_barrier_gen: AtomicU64::new(2),
+            output_rate: AtomicU64::new(u64::from(AUDIO_SAMPLE_RATE)),
+            device_broken: AtomicBool::new(false),
+            wake: (Mutex::new(()), Condvar::new()),
+            ring: Mutex::new(AudioJitterRing::new(AUDIO_SAMPLE_RATE)),
+        });
+        // Seed ring with a mid-decode stale Tab A frame to verify FlushBarrier clears it too
+        shared.ring.lock().unwrap().push_stereo(&vec![0.9f32; 960 * 2]);
+        let (tx, mut rx) = mpsc::channel(8);
+        let stale_tab_a = SessionAudioPacket::PcmStereo48k {
+            seq: 1,
+            samples: Arc::from(vec![0.9f32; 960 * 2]),
+        };
+        let fresh_tab_b = SessionAudioPacket::PcmStereo48k {
+            seq: 2,
+            samples: Arc::from(vec![-0.25f32; 960 * 2]),
+        };
+        tx.try_send(stale_tab_a).unwrap();
+        tx.try_send(SessionAudioPacket::FlushBarrier(2)).unwrap();
+        tx.try_send(fresh_tab_b).unwrap();
+        drop(tx);
+        let mut loop_state = AudioPacketDecoderState::new(AUDIO_SAMPLE_RATE, 1).unwrap();
+        while let Some(pkt) = rx.blocking_recv() {
+            process_audio_queue_packet(pkt, &mut loop_state, &shared, &mut rx);
+        }
+        {
+            let mut ring = shared.ring.lock().unwrap();
+            assert_eq!(ring.len_samples(), 1920, "only Tab B packet should survive barrier");
+            ring.push_stereo(&vec![-0.25f32; 960 * 2]); // reach prebuffer
+            let [l, _] = ring.next_stereo_frame(1.0);
+            assert!(l < 0.0, "expected negative Tab B sample, got {l}");
+        }
+
+        // Full-queue fallback drain (flush_gen > pending_barrier_gen): discards backlog & clears ring
+        shared.flush_gen.store(3, Ordering::SeqCst);
+        let (tx2, mut rx2) = mpsc::channel(4);
+        tx2.try_send(SessionAudioPacket::Opus(make_pkt(&mut enc, 100))).unwrap();
+        tx2.try_send(SessionAudioPacket::Opus(make_pkt(&mut enc, 101))).unwrap();
+        drop(tx2);
+        while let Some(pkt) = rx2.blocking_recv() {
+            process_audio_queue_packet(pkt, &mut loop_state, &shared, &mut rx2);
+        }
+        assert_eq!(loop_state.seen_flush_gen, 3);
+        assert_eq!(shared.ring.lock().unwrap().len_samples(), 0);
     }
 }

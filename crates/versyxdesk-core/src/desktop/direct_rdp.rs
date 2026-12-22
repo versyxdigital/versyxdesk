@@ -1,3 +1,8 @@
+use crate::desktop::audio::{
+    AUDIO_SAMPLE_RATE, LinearStereoResampler, SessionAudioPacket, decode_pcm_bytes_to_f32,
+    is_block_silent, mix_to_stereo_f32,
+};
+use crate::desktop::direct_native::AudioSinkSlot;
 use crate::types::{HostConfig, RdpSecurity, RgbaFrame};
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
@@ -12,21 +17,28 @@ use ironrdp_connector::{
     ClientConnector, Config, ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials,
     DesktopSize, Sequence, ServerName,
 };
-use ironrdp_pdu::ironrdp_core::{AsAny, WriteBuf};
+use ironrdp_pdu::ironrdp_core::{AsAny, WriteBuf, impl_as_any};
 use ironrdp_displaycontrol::client::DisplayControlClient;
-use ironrdp_dvc::DrdynvcClient;
+use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition, Operation, Scancode, WheelRotations};
-use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::gcc::{ChannelName, ConnectionType, KeyboardType};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::PduResult;
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler, RdpsndDvc, RdpsndDvcState};
+use ironrdp_rdpsnd::codec::AudioDecoder as RdpsndAudioDecoder;
+use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, QualityMode, VolumePdu, WaveFormat};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed, single_sequence_step};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -37,6 +49,24 @@ const MAX_RDP_WIDTH: u16 = 7680;
 const MAX_RDP_HEIGHT: u16 = 4320;
 const MAX_RDP_CLIPBOARD_RAW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RDP_CLIPBOARD_UTF8_BYTES: usize = 1024 * 1024;
+/// Hard cap on any single incoming RDPSND wave payload (prevents OOM from malformed servers).
+pub const MAX_RDP_AUDIO_WAVE_BYTES: usize = 256 * 1024;
+/// Hard cap on reassembled RDPSND SVC/DVC channel messages (256 KiB wave + MS-RDPEA headers).
+pub const MAX_RDP_AUDIO_CHANNEL_MSG_BYTES: usize = MAX_RDP_AUDIO_WAVE_BYTES + 1024;
+/// Hard cap on decoded audio duration per wave PDU (1.0 s), preventing codec decompression and
+/// 8 kHz -> 48 kHz upsampling CPU/memory amplification on untrusted RDP servers.
+const MAX_RDP_AUDIO_BLOCK_SECS: u32 = 1;
+/// Chunk size for pushing decoded 48 kHz stereo PCM into the shared audio jitter ring (40 ms = 1920 stereo frames).
+const RDP_AUDIO_CHUNK_INTERLEAVED_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * 40 / 1000) * 2;
+/// Floor playback latency reported in RDPSND WaveConfirm PDUs so servers pace blocks smoothly.
+const RDP_AUDIO_PLAYBACK_LATENCY: Duration = Duration::from_millis(40);
+/// Upper bound on reported playback latency per confirmed wave block.
+const RDP_AUDIO_MAX_REPORTED_LATENCY: Duration = Duration::from_millis(250);
+/// Hard cap on output interleaved stereo `f32` samples at 48 kHz per wave PDU (`48_000 * 2` = 1.0 s stereo).
+const MAX_RDP_AUDIO_RESAMPLED_SAMPLES: usize =
+    (AUDIO_SAMPLE_RATE as usize) * (MAX_RDP_AUDIO_BLOCK_SECS as usize) * 2;
+/// High-water mark above which handler scratch buffers shrink back to avoid retaining burst capacity.
+const RDP_AUDIO_SCRATCH_SHRINK_CAP: usize = 32_768;
 
 #[derive(Debug, Clone)]
 pub enum DirectRdpEvent {
@@ -44,6 +74,8 @@ pub enum DirectRdpEvent {
         width: u32,
         height: u32,
         name: String,
+        audio_supported: bool,
+        audio_allowed: bool,
     },
     Frame(Arc<RgbaFrame>),
     Resize {
@@ -51,6 +83,12 @@ pub enum DirectRdpEvent {
         height: u32,
     },
     Clipboard(String),
+    AudioStatus {
+        supported: bool,
+        allowed: bool,
+        active: bool,
+        message: Option<String>,
+    },
     Error(String),
     Closed,
 }
@@ -68,6 +106,8 @@ enum RdpOutbound {
 pub struct DirectRdpHandle {
     tx: mpsc::UnboundedSender<RdpOutbound>,
     shutdown_tx: watch::Sender<bool>,
+    audio_channel_enabled: bool,
+    audio_streaming: Arc<AtomicBool>,
 }
 
 impl DirectRdpHandle {
@@ -89,6 +129,14 @@ impl DirectRdpHandle {
 
     pub fn send_resize(&self, width: u32, height: u32) {
         let _ = self.tx.send(RdpOutbound::Resize { width, height });
+    }
+
+    /// Toggles local decoding/playback of incoming RDPSND wave blocks in O(1) without tearing down
+    /// the RDP virtual channel. Returns `false` if RDPSND was disabled in host settings at connect.
+    pub fn set_audio_enabled(&self, enabled: bool) -> bool {
+        let effective = enabled && self.audio_channel_enabled;
+        self.audio_streaming.store(effective, Ordering::SeqCst);
+        self.audio_channel_enabled
     }
 
     pub fn close(&self) {
@@ -339,22 +387,737 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 }
 
 pub fn connect_direct_rdp(host: HostConfig) -> (DirectRdpHandle, mpsc::Receiver<DirectRdpEvent>) {
+    connect_direct_rdp_with_audio(host, false, None)
+}
+
+pub fn connect_direct_rdp_with_audio(
+    host: HostConfig,
+    initial_audio: bool,
+    audio_sink: Option<AudioSinkSlot>,
+) -> (DirectRdpHandle, mpsc::Receiver<DirectRdpEvent>) {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<RdpOutbound>();
     let (ev_tx, ev_rx) = mpsc::channel::<DirectRdpEvent>(RDP_EVENT_CHANNEL_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let audio_channel_enabled = host.enable_audio.unwrap_or(true);
+    let audio_streaming = Arc::new(AtomicBool::new(initial_audio && audio_channel_enabled));
     let handle = DirectRdpHandle {
         tx: out_tx,
         shutdown_tx,
+        audio_channel_enabled,
+        audio_streaming: audio_streaming.clone(),
     };
 
     tokio::spawn(async move {
-        if let Err(err) = run_rdp_session(host, out_rx, ev_tx.clone(), shutdown_rx).await {
+        if let Err(err) = run_rdp_session(
+            host,
+            out_rx,
+            ev_tx.clone(),
+            shutdown_rx,
+            audio_channel_enabled,
+            audio_streaming,
+            audio_sink,
+        )
+        .await
+        {
             let _ = ev_tx.send(DirectRdpEvent::Error(err)).await;
         }
         let _ = ev_tx.send(DirectRdpEvent::Closed).await;
     });
 
     (handle, ev_rx)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpAudioChannelKind {
+    Dvc,
+    Svc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RdpAudioChannelState {
+    Idle,
+    Negotiated,
+    Incompatible,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdpAudioStatusSnapshot {
+    pub supported: bool,
+    pub allowed: bool,
+    pub active: bool,
+    pub message: Option<String>,
+}
+
+/// Coalesced per-channel tracker keeping DVC (`AUDIO_PLAYBACK_DVC`) and static `rdpsnd` isolated
+/// so an idle/closed secondary channel can never clobber an active negotiated audio channel.
+#[derive(Debug)]
+struct RdpAudioChannelTracker {
+    audio_channel_enabled: bool,
+    streaming_enabled: Arc<AtomicBool>,
+    dvc: RdpAudioChannelState,
+    svc: RdpAudioChannelState,
+}
+
+impl RdpAudioChannelTracker {
+    fn new(audio_channel_enabled: bool, streaming_enabled: Arc<AtomicBool>) -> Self {
+        Self {
+            audio_channel_enabled,
+            streaming_enabled,
+            dvc: RdpAudioChannelState::Idle,
+            svc: RdpAudioChannelState::Idle,
+        }
+    }
+
+    fn set_channel_state(
+        &mut self,
+        channel: RdpAudioChannelKind,
+        state: RdpAudioChannelState,
+    ) -> RdpAudioStatusSnapshot {
+        match channel {
+            RdpAudioChannelKind::Dvc => self.dvc = state,
+            RdpAudioChannelKind::Svc => self.svc = state,
+        }
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> RdpAudioStatusSnapshot {
+        if !self.audio_channel_enabled {
+            self.streaming_enabled.store(false, Ordering::SeqCst);
+            return RdpAudioStatusSnapshot {
+                supported: true,
+                allowed: false,
+                active: false,
+                message: Some(
+                    "Audio disabled in RDP host settings. Enable Audio in Edit Host and reconnect."
+                        .into(),
+                ),
+            };
+        }
+        if self.dvc == RdpAudioChannelState::Negotiated
+            || self.svc == RdpAudioChannelState::Negotiated
+        {
+            return RdpAudioStatusSnapshot {
+                supported: true,
+                allowed: true,
+                active: true,
+                message: None,
+            };
+        }
+        if self.dvc == RdpAudioChannelState::Incompatible
+            || self.svc == RdpAudioChannelState::Incompatible
+        {
+            // Keep `streaming_enabled` untouched here: incompatible channels cannot decode audio,
+            // and preserving the user's intent allows a fallback channel (e.g. DVC Incompatible ->
+            // static SVC Negotiated) to resume audio automatically without staying stuck muted.
+            return RdpAudioStatusSnapshot {
+                supported: false,
+                allowed: false,
+                active: false,
+                message: Some("Remote RDP server offered no supported audio formats.".into()),
+            };
+        }
+        RdpAudioStatusSnapshot {
+            supported: true,
+            allowed: true,
+            active: false,
+            message: None,
+        }
+    }
+}
+
+/// Bounded `SvcProcessor` wrapper enforcing `MAX_RDP_AUDIO_CHANNEL_MSG_BYTES` on static `rdpsnd`
+/// wire reassembly before `ironrdp-rdpsnd` decodes any PDU.
+#[derive(Debug)]
+pub struct BoundedRdpsndSvc(Rdpsnd);
+
+impl BoundedRdpsndSvc {
+    pub fn new(inner: Rdpsnd) -> Self {
+        Self(inner)
+    }
+}
+
+impl_as_any!(BoundedRdpsndSvc);
+
+impl SvcProcessor for BoundedRdpsndSvc {
+    fn channel_name(&self) -> ChannelName {
+        self.0.channel_name()
+    }
+
+    fn compression_condition(&self) -> CompressionCondition {
+        self.0.compression_condition()
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES)
+    }
+
+    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.0.process(payload)
+    }
+}
+
+impl SvcClientProcessor for BoundedRdpsndSvc {}
+
+/// Bounded `DvcProcessor` wrapper enforcing `MAX_RDP_AUDIO_CHANNEL_MSG_BYTES` on `AUDIO_PLAYBACK_DVC`
+/// and `AUDIO_PLAYBACK_LOSSY_DVC`, while tracking real DVC channel close events cleanly.
+#[derive(Debug)]
+pub struct BoundedRdpsndDvc {
+    inner: RdpsndDvc,
+    lossy: bool,
+    tracker: Arc<Mutex<RdpAudioChannelTracker>>,
+    status_tx: watch::Sender<Option<RdpAudioStatusSnapshot>>,
+}
+
+impl BoundedRdpsndDvc {
+    fn new(
+        inner: RdpsndDvc,
+        lossy: bool,
+        tracker: Arc<Mutex<RdpAudioChannelTracker>>,
+        status_tx: watch::Sender<Option<RdpAudioStatusSnapshot>>,
+    ) -> Self {
+        Self {
+            inner,
+            lossy,
+            tracker,
+            status_tx,
+        }
+    }
+}
+
+impl_as_any!(BoundedRdpsndDvc);
+
+impl DvcProcessor for BoundedRdpsndDvc {
+    fn channel_name(&self) -> &str {
+        self.inner.channel_name()
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES)
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        self.inner.start(channel_id)
+    }
+
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        self.inner.process(channel_id, payload)
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        self.inner.close(channel_id);
+        if !self.lossy
+            && let Ok(mut guard) = self.tracker.lock()
+        {
+            let snap = guard.set_channel_state(RdpAudioChannelKind::Dvc, RdpAudioChannelState::Closed);
+            self.status_tx.send_replace(Some(snap));
+        }
+    }
+}
+
+impl DvcClientProcessor for BoundedRdpsndDvc {}
+
+/// Returns whether VersyxDesk can decode the given MS-RDPEA [`AudioFormat`] in pure Rust.
+pub fn rdp_audio_format_supported(format: &AudioFormat) -> bool {
+    if format.n_channels == 0
+        || format.n_channels > 8
+        || !(8_000..=192_000).contains(&format.n_samples_per_sec)
+    {
+        return false;
+    }
+    if format.format == WaveFormat::IEEE_FLOAT {
+        return format.bits_per_sample == 32
+            && format.n_block_align == format.n_channels.saturating_mul(4);
+    }
+    RdpsndAudioDecoder::supports(format)
+}
+
+/// Computes the maximum wire payload bytes allowed for one `MAX_RDP_AUDIO_BLOCK_SECS` (1.0 s)
+/// wave block under `format`, bounding codec decompression and resampler work *before* decoding.
+pub fn max_rdp_wave_input_bytes_for_format(format: &AudioFormat) -> usize {
+    if !rdp_audio_format_supported(format) {
+        return 0;
+    }
+    let max_frames = (format.n_samples_per_sec as usize)
+        .saturating_mul(MAX_RDP_AUDIO_BLOCK_SECS as usize);
+    let channels = usize::from(format.n_channels);
+    let max_samples = max_frames.saturating_mul(channels);
+    let raw_limit = match format.format {
+        WaveFormat::PCM if format.bits_per_sample == 16 => max_samples.saturating_mul(2),
+        WaveFormat::PCM if format.bits_per_sample == 8 => max_samples,
+        WaveFormat::IEEE_FLOAT if format.bits_per_sample == 32 => max_samples.saturating_mul(4),
+        WaveFormat::ALAW | WaveFormat::MULAW => max_samples,
+        WaveFormat::GSM610 => {
+            // GSM 6.10 encodes 320 mono samples per 65-byte block.
+            let max_blocks = max_frames.div_ceil(320);
+            max_blocks.saturating_mul(65)
+        }
+        WaveFormat::ADPCM | WaveFormat::DVI_ADPCM => {
+            // 4-bit ADPCM expands at most ~2 samples per byte (minus per-block headers).
+            let block_align = usize::from(format.n_block_align).max(1);
+            let approx_bytes = max_samples.div_ceil(2).max(block_align);
+            approx_bytes
+                .div_ceil(block_align)
+                .saturating_mul(block_align)
+        }
+        _ => 0,
+    };
+    raw_limit.min(MAX_RDP_AUDIO_WAVE_BYTES)
+}
+
+fn rdp_audio_format_priority(format: &AudioFormat) -> (u8, u8, u32, u8) {
+    let (codec_rank, pcm_tiebreak) = match format.format {
+        WaveFormat::PCM if format.bits_per_sample == 16 => (5, 2),
+        WaveFormat::IEEE_FLOAT if format.bits_per_sample == 32 => (5, 1),
+        WaveFormat::ADPCM | WaveFormat::DVI_ADPCM => (4, 0),
+        WaveFormat::PCM if format.bits_per_sample == 8 => (3, 0),
+        WaveFormat::ALAW | WaveFormat::MULAW => (2, 0),
+        WaveFormat::GSM610 => (1, 0),
+        _ => (0, 0),
+    };
+    let channel_rank = match format.n_channels {
+        2 => 2,
+        1 => 1,
+        _ => 0,
+    };
+    let rate_rank = match format.n_samples_per_sec {
+        48_000 => 6,
+        44_100 => 5,
+        96_000 | 192_000 => 4,
+        32_000 => 3,
+        22_050 => 2,
+        r => u32::from(r >= 16_000),
+    };
+    (codec_rank, channel_rank, rate_rank, pcm_tiebreak)
+}
+
+/// Filters and ranks server-offered RDPSND formats so the highest-fidelity mutually supported
+/// pure-Rust decodable format is preferred first.
+pub fn select_rdp_audio_formats(server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
+    let mut supported: Vec<AudioFormat> = server_formats
+        .iter()
+        .filter(|fmt| rdp_audio_format_supported(fmt))
+        .cloned()
+        .collect();
+    supported.sort_by_key(|a| std::cmp::Reverse(rdp_audio_format_priority(a)));
+    let mut deduped: Vec<AudioFormat> = Vec::with_capacity(supported.len());
+    for fmt in supported {
+        if !deduped.iter().any(|existing| existing == &fmt) {
+            deduped.push(fmt);
+        }
+    }
+    deduped
+}
+
+/// Default PCM wave formats advertised if `get_formats()` is queried outside `choose_formats()`.
+pub fn default_rdp_audio_formats() -> Vec<AudioFormat> {
+    let make_pcm16 = |rate: u32, channels: u16| {
+        let block_align = channels * 2;
+        AudioFormat {
+            format: WaveFormat::PCM,
+            n_channels: channels,
+            n_samples_per_sec: rate,
+            n_avg_bytes_per_sec: rate * u32::from(block_align),
+            n_block_align: block_align,
+            bits_per_sample: 16,
+            data: None,
+        }
+    };
+    vec![
+        make_pcm16(48_000, 2),
+        make_pcm16(44_100, 2),
+        make_pcm16(22_050, 2),
+        make_pcm16(48_000, 1),
+        make_pcm16(44_100, 1),
+    ]
+}
+
+#[derive(Debug)]
+enum ActiveRdpAudioDecoder {
+    IronRdp(RdpsndAudioDecoder),
+    IeeeFloat32,
+}
+
+/// Pure-Rust `ironrdp-rdpsnd` playback handler decoding negotiated RDP audio wave blocks directly
+/// into 48 kHz interleaved stereo `f32` PCM and forwarding them to VersyxDesk's shared audio sink.
+pub struct VersyxRdpsndHandler {
+    channel: RdpAudioChannelKind,
+    fallback_formats: Vec<AudioFormat>,
+    sink: AudioSinkSlot,
+    streaming_enabled: Arc<AtomicBool>,
+    seq: Arc<AtomicU32>,
+    tracker: Arc<Mutex<RdpAudioChannelTracker>>,
+    status_tx: watch::Sender<Option<RdpAudioStatusSnapshot>>,
+    active_decoder: Option<(AudioFormat, ActiveRdpAudioDecoder)>,
+    resampler: Option<(u32, LinearStereoResampler)>,
+    pcm_i16: Vec<i16>,
+    pcm_f32: Vec<f32>,
+    stereo_f32: Vec<f32>,
+    resampled_f32: Vec<f32>,
+    muted_gap: bool,
+    last_block_latency: Duration,
+}
+
+impl std::fmt::Debug for VersyxRdpsndHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersyxRdpsndHandler")
+            .field("channel", &self.channel)
+            .field("formats", &self.fallback_formats.len())
+            .field(
+                "streaming_enabled",
+                &self.streaming_enabled.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl VersyxRdpsndHandler {
+    fn new(
+        channel: RdpAudioChannelKind,
+        sink: AudioSinkSlot,
+        streaming_enabled: Arc<AtomicBool>,
+        seq: Arc<AtomicU32>,
+        tracker: Arc<Mutex<RdpAudioChannelTracker>>,
+        status_tx: watch::Sender<Option<RdpAudioStatusSnapshot>>,
+    ) -> Self {
+        Self {
+            channel,
+            fallback_formats: default_rdp_audio_formats(),
+            sink,
+            streaming_enabled,
+            seq,
+            tracker,
+            status_tx,
+            active_decoder: None,
+            resampler: None,
+            pcm_i16: Vec::with_capacity(4096),
+            pcm_f32: Vec::with_capacity(4096),
+            stereo_f32: Vec::with_capacity(4096),
+            resampled_f32: Vec::with_capacity(4096),
+            muted_gap: false,
+            last_block_latency: RDP_AUDIO_PLAYBACK_LATENCY,
+        }
+    }
+
+    /// Public constructor for unit & integration tests verifying RDPSND wave decoding and status tracking.
+    pub fn for_test(
+        sink: AudioSinkSlot,
+        streaming_enabled: Arc<AtomicBool>,
+    ) -> (Self, watch::Receiver<Option<RdpAudioStatusSnapshot>>) {
+        let tracker = Arc::new(Mutex::new(RdpAudioChannelTracker::new(
+            true,
+            streaming_enabled.clone(),
+        )));
+        let (status_tx, status_rx) = watch::channel(None);
+        let handler = Self::new(
+            RdpAudioChannelKind::Dvc,
+            sink,
+            streaming_enabled,
+            Arc::new(AtomicU32::new(1)),
+            tracker,
+            status_tx,
+        );
+        (handler, status_rx)
+    }
+
+    /// Public constructor creating a linked `(DVC, SVC)` handler pair sharing one channel tracker
+    /// for unit testing dual-channel isolation without a live RDP socket.
+    pub fn for_dual_channel_test(
+        sink: AudioSinkSlot,
+        streaming_enabled: Arc<AtomicBool>,
+    ) -> (Self, Self, watch::Receiver<Option<RdpAudioStatusSnapshot>>) {
+        let tracker = Arc::new(Mutex::new(RdpAudioChannelTracker::new(
+            true,
+            streaming_enabled.clone(),
+        )));
+        let (status_tx, status_rx) = watch::channel(None);
+        let seq = Arc::new(AtomicU32::new(1));
+        let dvc = Self::new(
+            RdpAudioChannelKind::Dvc,
+            sink.clone(),
+            streaming_enabled.clone(),
+            seq.clone(),
+            tracker.clone(),
+            status_tx.clone(),
+        );
+        let svc = Self::new(
+            RdpAudioChannelKind::Svc,
+            sink,
+            streaming_enabled,
+            seq,
+            tracker,
+            status_tx,
+        );
+        (dvc, svc, status_rx)
+    }
+
+    /// Public helper constructing bounded `(DVC reliable, DVC lossy, SVC)` channels backed by one
+    /// shared channel tracker for integration tests (wire limits, DVC close, fallback recovery).
+    pub fn build_bounded_test_channels(
+        sink: AudioSinkSlot,
+        streaming_enabled: Arc<AtomicBool>,
+    ) -> (
+        BoundedRdpsndDvc,
+        BoundedRdpsndDvc,
+        BoundedRdpsndSvc,
+        watch::Receiver<Option<RdpAudioStatusSnapshot>>,
+    ) {
+        let tracker = Arc::new(Mutex::new(RdpAudioChannelTracker::new(
+            true,
+            streaming_enabled.clone(),
+        )));
+        let (status_tx, status_rx) = watch::channel(None);
+        let seq = Arc::new(AtomicU32::new(1));
+        let dvc_h = Self::new(
+            RdpAudioChannelKind::Dvc,
+            sink.clone(),
+            streaming_enabled.clone(),
+            seq.clone(),
+            tracker.clone(),
+            status_tx.clone(),
+        );
+        let svc_h = Self::new(
+            RdpAudioChannelKind::Svc,
+            sink,
+            streaming_enabled,
+            seq,
+            tracker.clone(),
+            status_tx.clone(),
+        );
+        let dvc_state = RdpsndDvcState::new(Box::new(dvc_h)).with_quality_mode(QualityMode::High);
+        let dvc_reliable = BoundedRdpsndDvc::new(
+            dvc_state.channel(),
+            false,
+            tracker.clone(),
+            status_tx.clone(),
+        );
+        let dvc_lossy = BoundedRdpsndDvc::new(dvc_state.lossy_channel(), true, tracker, status_tx);
+        let svc = BoundedRdpsndSvc::new(
+            Rdpsnd::new(Box::new(svc_h)).with_quality_mode(QualityMode::High),
+        );
+        (dvc_reliable, dvc_lossy, svc, status_rx)
+    }
+
+    fn shrink_scratch_if_bloated(&mut self) {
+        if self.pcm_i16.capacity() > RDP_AUDIO_SCRATCH_SHRINK_CAP {
+            self.pcm_i16.clear();
+            self.pcm_i16.shrink_to(RDP_AUDIO_SCRATCH_SHRINK_CAP);
+        }
+        if self.pcm_f32.capacity() > RDP_AUDIO_SCRATCH_SHRINK_CAP {
+            self.pcm_f32.clear();
+            self.pcm_f32.shrink_to(RDP_AUDIO_SCRATCH_SHRINK_CAP);
+        }
+        if self.stereo_f32.capacity() > RDP_AUDIO_SCRATCH_SHRINK_CAP {
+            self.stereo_f32.clear();
+            self.stereo_f32.shrink_to(RDP_AUDIO_SCRATCH_SHRINK_CAP);
+        }
+        if self.resampled_f32.capacity() > RDP_AUDIO_SCRATCH_SHRINK_CAP {
+            self.resampled_f32.clear();
+            self.resampled_f32.shrink_to(RDP_AUDIO_SCRATCH_SHRINK_CAP);
+        }
+    }
+}
+
+impl RdpsndClientHandler for VersyxRdpsndHandler {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.fallback_formats
+    }
+
+    fn choose_formats(&self, server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
+        let chosen = select_rdp_audio_formats(server_formats);
+        let next_state = if chosen.is_empty() {
+            RdpAudioChannelState::Incompatible
+        } else {
+            RdpAudioChannelState::Negotiated
+        };
+        if let Ok(mut guard) = self.tracker.lock() {
+            let snap = guard.set_channel_state(self.channel, next_state);
+            self.status_tx.send_replace(Some(snap));
+        }
+        chosen
+    }
+
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
+        if data.is_empty() || !rdp_audio_format_supported(format) {
+            return;
+        }
+        let max_input_bytes = max_rdp_wave_input_bytes_for_format(format);
+        if max_input_bytes == 0 || data.len() > max_input_bytes {
+            tracing::debug!(
+                bytes = data.len(),
+                max_input_bytes,
+                "Dropping oversized RDPSND wave block"
+            );
+            return;
+        }
+        // Ensure a negotiated channel state is published if a server starts streaming waves.
+        if let Ok(mut guard) = self.tracker.lock() {
+            let cur = match self.channel {
+                RdpAudioChannelKind::Dvc => guard.dvc,
+                RdpAudioChannelKind::Svc => guard.svc,
+            };
+            if cur != RdpAudioChannelState::Negotiated {
+                let snap = guard.set_channel_state(self.channel, RdpAudioChannelState::Negotiated);
+                self.status_tx.send_replace(Some(snap));
+            }
+        }
+        // Muted or background session: drop in O(1) while marking `muted_gap` so stateful codecs
+        // (GSM 6.10) and resampler phase reset cleanly on unmute.
+        if !self.streaming_enabled.load(Ordering::Acquire) {
+            self.muted_gap = true;
+            self.last_block_latency = Duration::ZERO;
+            return;
+        }
+        if self.muted_gap {
+            self.muted_gap = false;
+            self.active_decoder = None;
+            self.resampler = None;
+        }
+
+        let needs_new_decoder = self
+            .active_decoder
+            .as_ref()
+            .is_none_or(|(prev_fmt, _)| prev_fmt != format);
+        if needs_new_decoder {
+            let dec = if format.format == WaveFormat::IEEE_FLOAT {
+                ActiveRdpAudioDecoder::IeeeFloat32
+            } else {
+                match RdpsndAudioDecoder::new(format) {
+                    Ok(d) => ActiveRdpAudioDecoder::IronRdp(d),
+                    Err(err) => {
+                        tracing::debug!("Failed initializing RDPSND decoder for {format:?}: {err}");
+                        return;
+                    }
+                }
+            };
+            self.active_decoder = Some((format.clone(), dec));
+        }
+
+        let max_src_samples = (format.n_samples_per_sec as usize)
+            .saturating_mul(MAX_RDP_AUDIO_BLOCK_SECS as usize)
+            .saturating_mul(usize::from(format.n_channels));
+
+        self.pcm_f32.clear();
+        match self.active_decoder.as_mut().map(|(_, d)| d) {
+            Some(ActiveRdpAudioDecoder::IeeeFloat32) => {
+                if decode_pcm_bytes_to_f32(&data, 32, true, &mut self.pcm_f32).is_err() {
+                    return;
+                }
+                if self.pcm_f32.len() > max_src_samples {
+                    let align = usize::from(format.n_channels).max(1);
+                    self.pcm_f32.truncate((max_src_samples / align) * align);
+                }
+            }
+            Some(ActiveRdpAudioDecoder::IronRdp(decoder)) => {
+                self.pcm_i16.clear();
+                if let Err(err) = decoder.decode(&data, &mut self.pcm_i16) {
+                    tracing::debug!("Dropping malformed RDPSND wave block: {err}");
+                    self.shrink_scratch_if_bloated();
+                    return;
+                }
+                if self.pcm_i16.len() > max_src_samples {
+                    let align = usize::from(format.n_channels).max(1);
+                    self.pcm_i16.truncate((max_src_samples / align) * align);
+                }
+                self.pcm_f32.reserve(self.pcm_i16.len());
+                for &s in &self.pcm_i16 {
+                    self.pcm_f32.push((f32::from(s) / 32768.0).clamp(-1.0, 1.0));
+                }
+            }
+            None => return,
+        }
+
+        if self.pcm_f32.is_empty() {
+            return;
+        }
+
+        mix_to_stereo_f32(
+            &self.pcm_f32,
+            usize::from(format.n_channels),
+            &mut self.stereo_f32,
+        );
+        if self.stereo_f32.len() < 2 {
+            return;
+        }
+
+        let src_rate = format.n_samples_per_sec;
+        let output_stereo: &[f32] = if src_rate == AUDIO_SAMPLE_RATE {
+            // Reset any prior non-48k resampler so switching 44.1k -> 48k -> 44.1k starts clean.
+            self.resampler = None;
+            let cap = (self.stereo_f32.len().min(MAX_RDP_AUDIO_RESAMPLED_SAMPLES)) & !1;
+            &self.stereo_f32[..cap]
+        } else {
+            let needs_new_resampler = self
+                .resampler
+                .as_ref()
+                .is_none_or(|(prev_rate, _)| *prev_rate != src_rate);
+            if needs_new_resampler {
+                self.resampler = Some((
+                    src_rate,
+                    LinearStereoResampler::new(src_rate, AUDIO_SAMPLE_RATE),
+                ));
+            }
+            self.resampled_f32.clear();
+            if let Some((_, ref mut resampler)) = self.resampler {
+                resampler.process_append(&self.stereo_f32, &mut self.resampled_f32);
+            }
+            if self.resampled_f32.len() > MAX_RDP_AUDIO_RESAMPLED_SAMPLES {
+                let cap = MAX_RDP_AUDIO_RESAMPLED_SAMPLES & !1;
+                self.resampled_f32.truncate(cap);
+            }
+            &self.resampled_f32
+        };
+
+        let usable = output_stereo.len() & !1;
+        if usable == 0 {
+            return;
+        }
+
+        let block_ms = ((usable / 2) as u64).saturating_mul(1000) / u64::from(AUDIO_SAMPLE_RATE);
+        self.last_block_latency = Duration::from_millis(block_ms)
+            .clamp(RDP_AUDIO_PLAYBACK_LATENCY, RDP_AUDIO_MAX_REPORTED_LATENCY);
+
+        if !is_block_silent(&output_stereo[..usable]) {
+            // Split large wave blocks into <= 40 ms chunks so the shared AudioJitterRing stays smooth.
+            for chunk in output_stereo[..usable].chunks(RDP_AUDIO_CHUNK_INTERLEAVED_SAMPLES) {
+                let chunk_usable = chunk.len() & !1;
+                if chunk_usable == 0 {
+                    continue;
+                }
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                self.sink.try_push(SessionAudioPacket::PcmStereo48k {
+                    seq,
+                    samples: Arc::from(&chunk[..chunk_usable]),
+                });
+            }
+        }
+
+        self.shrink_scratch_if_bloated();
+    }
+
+    fn playback_latency(&self) -> Duration {
+        if self.streaming_enabled.load(Ordering::Relaxed) {
+            self.last_block_latency
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+
+    fn close(&mut self) {
+        // MS-RDPEA sends SNDC_CLOSE between individual sound clips as well as on teardown.
+        // Reset stateful codecs & resampler so the next sound starts click-free without marking
+        // the negotiated audio channel itself unavailable (real DVC teardown is tracked in
+        // `BoundedRdpsndDvc::close`).
+        self.active_decoder = None;
+        self.resampler = None;
+        self.muted_gap = false;
+        self.last_block_latency = RDP_AUDIO_PLAYBACK_LATENCY;
+        self.shrink_scratch_if_bloated();
+    }
 }
 
 struct NoopNetworkClient;
@@ -563,7 +1326,7 @@ fn build_rdp_config(host: &HostConfig) -> Result<Config, String> {
         hardware_id: None,
         request_data: None,
         autologon: !username.is_empty(),
-        enable_audio_playback: false,
+        enable_audio_playback: host.enable_audio.unwrap_or(true),
         enable_audio_capture: false,
         performance_flags: perf,
         license_cache: None,
@@ -581,12 +1344,21 @@ async fn run_rdp_session(
     mut out_rx: mpsc::UnboundedReceiver<RdpOutbound>,
     ev_tx: mpsc::Sender<DirectRdpEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
+    audio_channel_enabled: bool,
+    audio_streaming: Arc<AtomicBool>,
+    audio_sink: Option<AudioSinkSlot>,
 ) -> Result<(), String> {
     let config = build_rdp_config(&host)?;
     let addr = format!("{}:{}", host.hostname, host.port);
     tracing::info!("Direct RDP connecting to {addr}...");
 
     let (clip_cmd_tx, mut clip_cmd_rx) = mpsc::unbounded_channel::<ClipCmd>();
+    let (audio_status_tx, mut audio_status_rx) =
+        watch::channel::<Option<RdpAudioStatusSnapshot>>(None);
+    let audio_tracker = Arc::new(Mutex::new(RdpAudioChannelTracker::new(
+        audio_channel_enabled,
+        audio_streaming.clone(),
+    )));
     let local_clipboard = Arc::new(Mutex::new(String::new()));
     let clip_backend = AgentCliprdrBackend {
         cmd_tx: clip_cmd_tx,
@@ -599,6 +1371,10 @@ async fn run_rdp_session(
         CertificateValidation::Strict
     };
 
+    let rdpsnd_sink = audio_sink.unwrap_or_default();
+    let rdpsnd_seq = Arc::new(AtomicU32::new(1));
+    let rdpsnd_clock_origin = Instant::now();
+
     let handshake_fut = async {
         let tcp = TcpStream::connect((host.hostname.as_str(), host.port))
             .await
@@ -608,12 +1384,54 @@ async fn run_rdp_session(
             .local_addr()
             .map_err(|e| format!("Failed to get local address: {e}"))?;
 
+        let mut drdynvc = DrdynvcClient::new()
+            .with_max_transport_message_size(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES + 4096)
+            .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        if audio_channel_enabled {
+            let dvc_handler = VersyxRdpsndHandler::new(
+                RdpAudioChannelKind::Dvc,
+                rdpsnd_sink.clone(),
+                audio_streaming.clone(),
+                rdpsnd_seq.clone(),
+                audio_tracker.clone(),
+                audio_status_tx.clone(),
+            );
+            let dvc_state = RdpsndDvcState::new(Box::new(dvc_handler))
+                .with_quality_mode(QualityMode::High)
+                .with_clock(Box::new(move || rdpsnd_clock_origin.elapsed()));
+            drdynvc = drdynvc
+                .with_dynamic_channel(BoundedRdpsndDvc::new(
+                    dvc_state.channel(),
+                    false,
+                    audio_tracker.clone(),
+                    audio_status_tx.clone(),
+                ))
+                .with_dynamic_channel(BoundedRdpsndDvc::new(
+                    dvc_state.lossy_channel(),
+                    true,
+                    audio_tracker.clone(),
+                    audio_status_tx.clone(),
+                ));
+        }
+
         let mut connector = ClientConnector::new(config, client_addr)
-            .with_static_channel(
-                DrdynvcClient::new()
-                    .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
-            )
+            .with_static_channel(drdynvc)
             .with_static_channel(CliprdrClient::new(Box::new(clip_backend)));
+        if audio_channel_enabled {
+            let svc_handler = VersyxRdpsndHandler::new(
+                RdpAudioChannelKind::Svc,
+                rdpsnd_sink.clone(),
+                audio_streaming.clone(),
+                rdpsnd_seq.clone(),
+                audio_tracker.clone(),
+                audio_status_tx.clone(),
+            );
+            connector = connector.with_static_channel(BoundedRdpsndSvc::new(
+                Rdpsnd::new(Box::new(svc_handler))
+                    .with_quality_mode(QualityMode::High)
+                    .with_clock(Box::new(move || rdpsnd_clock_origin.elapsed())),
+            ));
+        }
 
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -718,6 +1536,8 @@ async fn run_rdp_session(
             width: u32::from(width),
             height: u32::from(height),
             name: host.name.clone(),
+            audio_supported: true,
+            audio_allowed: audio_channel_enabled,
         })
         .await
         .is_err()
@@ -1172,6 +1992,21 @@ async fn run_rdp_session(
                         if ev_tx.send(DirectRdpEvent::Clipboard(text)).await.is_err() {
                             break 'session;
                         }
+                    }
+                }
+            }
+
+            Ok(()) = audio_status_rx.changed() => {
+                let maybe_snap = audio_status_rx.borrow_and_update().clone();
+                if let Some(snap) = maybe_snap {
+                    let ev = DirectRdpEvent::AudioStatus {
+                        supported: snap.supported,
+                        allowed: snap.allowed,
+                        active: snap.active,
+                        message: snap.message,
+                    };
+                    if ev_tx.send(ev).await.is_err() {
+                        break 'session;
                     }
                 }
             }

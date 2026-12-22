@@ -2005,6 +2005,16 @@ async fn direct_native_tls_end_to_end_live_session() {
                         power_actions_supported: false,
                         power_actions_allowed: false,
                         host_mac_address: None,
+                        display_resize_supported: false,
+                        display_resize_allowed: false,
+                        headless_display: None,
+                        privacy_curtain_supported: false,
+                        privacy_curtain_allowed: false,
+                        privacy_curtain_active: false,
+                        privacy_curtain_local_input_locked: false,
+                        video_h264_supported: false,
+                        video_hevc_supported: false,
+                        video_encoder_name: None,
                     }),
                 )
                 .await
@@ -2049,6 +2059,16 @@ async fn direct_native_tls_end_to_end_live_session() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -2254,7 +2274,11 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::ClipboardImage(_)
             | DirectNativeEvent::Telemetry(_)
             | DirectNativeEvent::HostUpdateStatus(_)
-            | DirectNativeEvent::MonitorFrame { .. } => {}
+            | DirectNativeEvent::DisplayModeUpdate { .. }
+            | DirectNativeEvent::MonitorFrame { .. }
+            | DirectNativeEvent::ApprovalPending { .. }
+            | DirectNativeEvent::PrivacyCurtainStatus(_)
+            | DirectNativeEvent::VideoCodecStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::Closed => break,
         }
@@ -2419,6 +2443,16 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -4469,6 +4503,16 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         power_actions_supported: false,
         power_actions_allowed: false,
         host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        privacy_curtain_supported: false,
+        privacy_curtain_allowed: false,
+        privacy_curtain_active: false,
+        privacy_curtain_local_input_locked: false,
+        video_h264_supported: false,
+        video_hevc_supported: false,
+        video_encoder_name: None,
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4540,6 +4584,17 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         power_actions_supported: false,
         power_actions_allowed: false,
         host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        display_mode_modified: false,
+        privacy_curtain_supported: false,
+        privacy_curtain_allowed: false,
+        privacy_curtain_active: false,
+        privacy_curtain_local_input_locked: false,
+        approval_pending: None,
+        video_codec_supported: false,
+        video_codec: None,
         remote_update: None,
         reconnect: None,
     };
@@ -4668,6 +4723,16 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -5004,7 +5069,36 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         mac_address: None,
         wol_broadcast: None,
     });
-    assert_eq!(rdp_host.enable_audio, Some(false));
+    assert_eq!(rdp_host.enable_audio, Some(true));
+
+    let vnc_host = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "My VNC PC".into(),
+        description: None,
+        protocol: Some(HostProtocol::Vnc),
+        hostname: "192.0.2.52".into(),
+        port: Some(5900),
+        username: None,
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: None,
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    assert_eq!(vnc_host.enable_audio, Some(false));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -5124,6 +5218,16 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -5252,6 +5356,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         .await
         .unwrap()
         .unwrap();
+    let got_audio = got_audio.as_opus().expect("expected Opus audio packet");
     assert_eq!(got_audio.seq, 1);
     let mut dec = NativeAudioDecoder::new().unwrap();
     let mut decoded_pcm = Vec::new();
@@ -5427,6 +5532,16 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -5550,7 +5665,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(frame.seq, 7);
+    assert_eq!(frame.seq(), 7);
 
     let deadline_active = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
@@ -5612,7 +5727,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(frame_upgraded.seq, 7);
+    assert_eq!(frame_upgraded.seq(), 7);
 
     // Dispose detaches sink and rejects subsequent attach/set calls
     session.dispose();
@@ -5966,6 +6081,16 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         power_actions_supported: false,
                         power_actions_allowed: false,
                         host_mac_address: None,
+                        display_resize_supported: false,
+                        display_resize_allowed: false,
+                        headless_display: None,
+                        privacy_curtain_supported: false,
+                        privacy_curtain_allowed: false,
+                        privacy_curtain_active: false,
+                        privacy_curtain_local_input_locked: false,
+                        video_h264_supported: false,
+                        video_hevc_supported: false,
+                        video_encoder_name: None,
                     }),
                 )
                 .await
@@ -6015,6 +6140,16 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -6440,6 +6575,16 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -6678,6 +6823,17 @@ fn milestone2_json_camel_case_wire_contract() {
         power_actions_supported: false,
         power_actions_allowed: false,
         host_mac_address: None,
+        display_resize_supported: false,
+        display_resize_allowed: false,
+        headless_display: None,
+        display_mode_modified: false,
+        privacy_curtain_supported: false,
+        privacy_curtain_allowed: false,
+        privacy_curtain_active: false,
+        privacy_curtain_local_input_locked: false,
+        approval_pending: None,
+        video_codec_supported: false,
+        video_codec: None,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -6999,6 +7155,16 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -7587,6 +7753,16 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -8115,6 +8291,16 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await;
@@ -8315,6 +8501,16 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -8581,6 +8777,16 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -9771,6 +9977,16 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10048,6 +10264,16 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10125,6 +10351,16 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10552,6 +10788,16 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -10832,6 +11078,16 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
                     power_actions_supported: false,
                     power_actions_allowed: false,
                     host_mac_address: None,
+                    display_resize_supported: false,
+                    display_resize_allowed: false,
+                    headless_display: None,
+                    privacy_curtain_supported: false,
+                    privacy_curtain_allowed: false,
+                    privacy_curtain_active: false,
+                    privacy_curtain_local_input_locked: false,
+                    video_h264_supported: false,
+                    video_hevc_supported: false,
+                    video_encoder_name: None,
                 }),
             )
             .await
@@ -11178,6 +11434,16 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -13259,6 +13525,16 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -13775,6 +14051,16 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -14178,6 +14464,16 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
             }),
         )
         .await
@@ -15047,6 +15343,16 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                         power_actions_supported: supported,
                         power_actions_allowed: allowed,
                         host_mac_address: mac,
+                        display_resize_supported: false,
+                        display_resize_allowed: false,
+                        headless_display: None,
+                        privacy_curtain_supported: false,
+                        privacy_curtain_allowed: false,
+                        privacy_curtain_active: false,
+                        privacy_curtain_local_input_locked: false,
+                        video_h264_supported: false,
+                        video_hevc_supported: false,
+                        video_encoder_name: None,
                     }),
                 )
                 .await
@@ -15404,5 +15710,1910 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
     assert!(!authed_err.contains(SECRET_TOK));
     auth_task.abort();
 }
+
+#[test]
+fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
+    use ironrdp_pdu::ironrdp_core::WriteBuf;
+    use ironrdp_rdpsnd::client::RdpsndClientHandler;
+    use ironrdp_rdpsnd::codec::AudioEncoder as RdpsndAudioEncoder;
+    use ironrdp_rdpsnd::pdu::{
+        AudioFormat, ServerAudioFormatPdu, ServerAudioOutputPdu, TrainingPdu, Version, Wave2Pdu,
+        WaveFormat,
+    };
+    use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
+    use ironrdp_dvc::DvcProcessor as _;
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use versyxdesk_core::desktop::direct_native::AudioSinkSlot;
+    use versyxdesk_core::desktop::direct_rdp::{
+        MAX_RDP_AUDIO_CHANNEL_MSG_BYTES, MAX_RDP_AUDIO_WAVE_BYTES, VersyxRdpsndHandler,
+        default_rdp_audio_formats, max_rdp_wave_input_bytes_for_format, rdp_audio_format_supported,
+        select_rdp_audio_formats,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::types::HostProtocol;
+
+    let make_pcm16 = |rate: u32, channels: u16| AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: channels,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * u32::from(channels * 2),
+        n_block_align: channels * 2,
+        bits_per_sample: 16,
+        data: None,
+    };
+    let make_mulaw = |rate: u32, channels: u16| AudioFormat {
+        format: WaveFormat::MULAW,
+        n_channels: channels,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * u32::from(channels),
+        n_block_align: channels,
+        bits_per_sample: 8,
+        data: None,
+    };
+    let make_float32 = |rate: u32, channels: u16| AudioFormat {
+        format: WaveFormat::IEEE_FLOAT,
+        n_channels: channels,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * u32::from(channels * 4),
+        n_block_align: channels * 4,
+        bits_per_sample: 32,
+        data: None,
+    };
+    let ima_adpcm_stereo = AudioFormat {
+        format: WaveFormat::DVI_ADPCM,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 44_100,
+        n_block_align: 512,
+        bits_per_sample: 4,
+        data: None,
+    };
+    let gsm610_8k = AudioFormat {
+        format: WaveFormat::GSM610,
+        n_channels: 1,
+        n_samples_per_sec: 8_000,
+        n_avg_bytes_per_sec: 1_625,
+        n_block_align: 65,
+        bits_per_sample: 0,
+        data: Some(320u16.to_le_bytes().to_vec()),
+    };
+    let unsupported_aac = AudioFormat {
+        format: WaveFormat::AAC_MS,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 16_000,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    };
+    let invalid_zero_rate = AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: 2,
+        n_samples_per_sec: 0,
+        n_avg_bytes_per_sec: 0,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    };
+
+    // 1. Default format list is non-empty and all entries are supported
+    let defaults = default_rdp_audio_formats();
+    assert!(!defaults.is_empty());
+    assert!(defaults.iter().all(rdp_audio_format_supported));
+    assert!(rdp_audio_format_supported(&ima_adpcm_stereo));
+    assert!(rdp_audio_format_supported(&gsm610_8k));
+
+    // 2. Format selection filters unsupported/invalid codecs, deduplicates, and ranks 48k > 44.1k > 96k > 22.05k
+    assert!(!rdp_audio_format_supported(&unsupported_aac));
+    assert!(!rdp_audio_format_supported(&invalid_zero_rate));
+    let pcm48 = make_pcm16(48_000, 2);
+    let pcm96 = make_pcm16(96_000, 2);
+    let pcm22 = make_pcm16(22_050, 2);
+    let pcm44_mono = make_pcm16(44_100, 1);
+    let mulaw8 = make_mulaw(8_000, 1);
+    let float48 = make_float32(48_000, 2);
+    let chosen = select_rdp_audio_formats(&[
+        unsupported_aac.clone(),
+        mulaw8.clone(),
+        pcm22.clone(),
+        pcm96.clone(),
+        pcm44_mono.clone(),
+        pcm48.clone(),
+        pcm48.clone(), // duplicate
+        float48.clone(),
+        invalid_zero_rate.clone(),
+    ]);
+    assert_eq!(chosen.len(), 6);
+    assert_eq!(chosen[0], pcm48);
+    assert_eq!(chosen[1], float48);
+    assert_eq!(chosen[2], pcm96);
+    assert_eq!(chosen[3], pcm22);
+    assert_eq!(chosen[4], pcm44_mono);
+    assert_eq!(chosen[5], mulaw8);
+
+    // 3. Pre-decode byte caps prevent GSM610 / 8 kHz upsampling amplification bombs
+    assert!(
+        max_rdp_wave_input_bytes_for_format(&gsm610_8k) <= 2_000,
+        "8 kHz GSM610 1-sec cap should be <= 2000 bytes, got {}",
+        max_rdp_wave_input_bytes_for_format(&gsm610_8k)
+    );
+    assert_eq!(max_rdp_wave_input_bytes_for_format(&mulaw8), 8_000);
+    assert_eq!(max_rdp_wave_input_bytes_for_format(&unsupported_aac), 0);
+
+    // 4. Wave decoding (48 kHz PCM16 stereo) emits exact normalized stereo f32 chunks into AudioSinkSlot
+    let sink = AudioSinkSlot::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    sink.attach(tx);
+    let streaming = Arc::new(AtomicBool::new(true));
+    let (mut handler, status_rx) = VersyxRdpsndHandler::for_test(sink.clone(), streaming.clone());
+    assert!(!handler.playback_latency().is_zero());
+
+    let mut wave_bytes = Vec::with_capacity(960 * 4);
+    for _ in 0..960 {
+        wave_bytes.extend_from_slice(&16_384i16.to_le_bytes()); // L ≈ +0.5
+        wave_bytes.extend_from_slice(&(-16_384i16).to_le_bytes()); // R ≈ -0.5
+    }
+    handler.wave(&pcm48, 100, Cow::Borrowed(&wave_bytes));
+    let pkt = rx.try_recv().expect("expected decoded 48 kHz PCM packet");
+    let (seq, samples) = pkt.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert_eq!(seq, 1);
+    assert_eq!(samples.len(), 960 * 2);
+    assert!((samples[0] - 0.5).abs() < 0.01);
+    assert!((samples[1] + 0.5).abs() < 0.01);
+    assert!(status_rx.borrow().as_ref().is_some_and(|s| s.active && s.supported && s.allowed));
+
+    // 5. 44.1 kHz mono PCM16 upmixes to stereo and resamples cleanly to 48 kHz
+    let mut mono44_bytes = Vec::with_capacity(441 * 2);
+    for _ in 0..441 {
+        mono44_bytes.extend_from_slice(&8_192i16.to_le_bytes()); // ≈ +0.25
+    }
+    handler.wave(&pcm44_mono, 110, Cow::Borrowed(&mono44_bytes));
+    let pkt_resamp = rx.try_recv().expect("expected resampled packet");
+    let (_, resamp_samples) = pkt_resamp.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert!(
+        (900..=1020).contains(&resamp_samples.len()),
+        "expected ~960 resampled stereo samples, got {}",
+        resamp_samples.len()
+    );
+    assert!((resamp_samples[0] - 0.25).abs() < 0.02);
+    assert!((resamp_samples[1] - 0.25).abs() < 0.02);
+
+    // 6. IMA (DVI) ADPCM stereo wave block encodes & decodes cleanly
+    let mut adpcm_enc = RdpsndAudioEncoder::new(&ima_adpcm_stereo).unwrap();
+    let mut src_adpcm_pcm = Vec::with_capacity(2048);
+    for i in 0..1024 {
+        let v = if (i / 16) % 2 == 0 { 12_000i16 } else { -12_000i16 };
+        src_adpcm_pcm.push(v);
+        src_adpcm_pcm.push(v);
+    }
+    let mut adpcm_bytes = Vec::new();
+    adpcm_enc.encode(&src_adpcm_pcm, &mut adpcm_bytes);
+    assert!(!adpcm_bytes.is_empty());
+    handler.wave(&ima_adpcm_stereo, 115, Cow::Borrowed(&adpcm_bytes));
+    let pkt_adpcm = rx.try_recv().expect("expected decoded IMA ADPCM packet");
+    let (_, adpcm_out) = pkt_adpcm.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert!(!adpcm_out.is_empty());
+    while rx.try_recv().is_ok() {}
+
+    // 7. 32-bit IEEE float PCM decodes cleanly
+    let mut float_bytes = Vec::with_capacity(480 * 8);
+    for _ in 0..480 {
+        float_bytes.extend_from_slice(&0.4f32.to_le_bytes());
+        float_bytes.extend_from_slice(&(-0.3f32).to_le_bytes());
+    }
+    handler.wave(&float48, 120, Cow::Borrowed(&float_bytes));
+    let pkt_f32 = rx.try_recv().expect("expected IEEE float packet");
+    let (_, f32_samples) = pkt_f32.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert_eq!(f32_samples.len(), 480 * 2);
+    assert!((f32_samples[0] - 0.4).abs() < 1e-4);
+    assert!((f32_samples[1] + 0.3).abs() < 1e-4);
+
+    // 8. G.711 mu-law decodes & resamples cleanly from 8 kHz mono -> 48 kHz stereo,
+    // and oversized 8 kHz mu-law (> 1 s = 8000 bytes) is dropped BEFORE resampling!
+    let mulaw_bytes = vec![0x20u8; 80]; // ~10 ms at 8 kHz
+    handler.wave(&mulaw8, 130, Cow::Borrowed(&mulaw_bytes));
+    let pkt_mulaw = rx.try_recv().expect("expected decoded mu-law packet");
+    let (_, mulaw_samples) = pkt_mulaw.as_pcm_stereo_48k().expect("expected PcmStereo48k");
+    assert!(mulaw_samples.len() >= 800);
+    let oversized_mulaw = vec![0x20u8; 16_000]; // 2 seconds > 1s cap
+    handler.wave(&mulaw8, 131, Cow::Owned(oversized_mulaw));
+    assert!(rx.try_recv().is_err(), "oversized 8 kHz mu-law block must be dropped pre-decode");
+
+    // 9. Silent blocks are suppressed (zero noise pushed)
+    let silent_bytes = vec![0u8; 960 * 4];
+    handler.wave(&pcm48, 140, Cow::Borrowed(&silent_bytes));
+    assert!(rx.try_recv().is_err(), "silent wave block should be suppressed");
+
+    // 10. Oversized (> MAX_RDP_AUDIO_WAVE_BYTES), GSM610 bomb, and unsupported formats are rejected
+    let huge = vec![0x10u8; MAX_RDP_AUDIO_WAVE_BYTES + 4];
+    handler.wave(&pcm48, 150, Cow::Owned(huge));
+    assert!(rx.try_recv().is_err(), "oversized wave PDU must be rejected");
+    let gsm_bomb = vec![0xD0u8; 65 * 100]; // 100 blocks = 4 seconds > 1s cap
+    handler.wave(&gsm610_8k, 155, Cow::Owned(gsm_bomb));
+    assert!(rx.try_recv().is_err(), "oversized GSM610 block must be rejected pre-decode");
+    handler.wave(&unsupported_aac, 160, Cow::Borrowed(&wave_bytes));
+    assert!(rx.try_recv().is_err(), "unsupported codec must be rejected");
+
+    // 11. Muted handler drops wave blocks in O(1) and reports zero latency, then recovers cleanly
+    streaming.store(false, Ordering::SeqCst);
+    handler.wave(&pcm48, 170, Cow::Borrowed(&wave_bytes));
+    assert!(handler.playback_latency().is_zero());
+    assert!(rx.try_recv().is_err(), "muted handler must drop wave packets");
+    streaming.store(true, Ordering::SeqCst);
+    handler.wave(&pcm48, 175, Cow::Borrowed(&wave_bytes));
+    assert!(rx.try_recv().is_ok(), "unmuted handler must resume cleanly");
+
+    // 12. Bounded DVC/SVC channel limits, close semantics, standalone Incompatible -> SVC fallback,
+    // and full ironrdp-rdpsnd PDU state machine (Formats -> Training -> Wave2 -> Close)
+    let (mut dvc_chan, dvc_lossy, mut svc_chan, dual_status_rx) =
+        VersyxRdpsndHandler::build_bounded_test_channels(sink.clone(), streaming.clone());
+    assert_eq!(dvc_chan.max_message_size(), Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES));
+    assert_eq!(dvc_lossy.max_message_size(), Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES));
+    assert_eq!(svc_chan.max_message_size(), Some(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES));
+
+    let encode_server_pdu = |pdu: ServerAudioOutputPdu<'_>| -> Vec<u8> {
+        let mut buf = WriteBuf::new();
+        ironrdp_pdu::ironrdp_core::encode_buf(&pdu, &mut buf).unwrap();
+        buf.into_inner()
+    };
+
+    // Standalone DVC Incompatible reports supported=false without clobbering user streaming intent,
+    // and subsequent static SVC negotiation recovers cleanly to supported=true, allowed=true, active=true!
+    let bad_fmt_pdu = encode_server_pdu(ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+        version: Version::V8,
+        formats: vec![unsupported_aac.clone()],
+    }));
+    dvc_chan.start(1).unwrap();
+    let _ = dvc_chan.process(1, &bad_fmt_pdu).unwrap();
+    assert!(
+        dual_status_rx
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| !s.supported && !s.allowed && !s.active)
+    );
+    assert!(
+        streaming.load(Ordering::Acquire),
+        "transient DVC Incompatible must preserve streaming intent for SVC fallback"
+    );
+
+    let fmt_pdu = encode_server_pdu(ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+        version: Version::V8,
+        formats: vec![unsupported_aac.clone(), pcm48.clone()],
+    }));
+    let svc_replies = svc_chan.process(&fmt_pdu).unwrap();
+    assert_eq!(svc_replies.len(), 2, "expected ClientAudioFormat + QualityMode on SVC fallback");
+    assert!(dual_status_rx.borrow().as_ref().is_some_and(|s| s.supported && s.allowed && s.active));
+
+    // Now test reliable DVC negotiation, Training, Wave2/WaveConfirm, lossy Wave2, SNDC_CLOSE,
+    // lossy close (does not deactivate), and reliable DVC close (returns cleanly to Standby when SVC closed).
+    let (mut dvc_chan2, mut dvc_lossy2, mut svc_chan2, status_rx2) =
+        VersyxRdpsndHandler::build_bounded_test_channels(sink.clone(), streaming.clone());
+    dvc_chan2.start(1).unwrap();
+    let fmt_replies = dvc_chan2.process(1, &fmt_pdu).unwrap();
+    assert_eq!(fmt_replies.len(), 2);
+    assert!(status_rx2.borrow().as_ref().is_some_and(|s| s.supported && s.allowed && s.active));
+
+    let train_pdu = encode_server_pdu(ServerAudioOutputPdu::Training(TrainingPdu {
+        timestamp: 42,
+        data: vec![1, 2, 3, 4],
+    }));
+    let train_replies = dvc_chan2.process(1, &train_pdu).unwrap();
+    assert_eq!(train_replies.len(), 1, "expected TrainingConfirm reply");
+
+    let wave2_pdu = encode_server_pdu(ServerAudioOutputPdu::Wave2(Wave2Pdu {
+        timestamp: 100,
+        format_no: 0,
+        block_no: 1,
+        audio_timestamp: 100,
+        data: Cow::Borrowed(&wave_bytes),
+    }));
+    let wave_replies = dvc_chan2.process(1, &wave2_pdu).unwrap();
+    assert_eq!(wave_replies.len(), 1, "expected WaveConfirm reply on reliable DVC");
+    assert!(rx.try_recv().is_ok());
+
+    let lossy_replies = dvc_lossy2.process(2, &wave2_pdu).unwrap();
+    assert!(lossy_replies.is_empty(), "lossy DVC must not send WaveConfirm");
+    assert!(rx.try_recv().is_ok());
+
+    // Inter-sound SNDC_CLOSE resets decoder cleanly without dropping DVC active status
+    let close_pdu = encode_server_pdu(ServerAudioOutputPdu::Close);
+    let _ = dvc_chan2.process(1, &close_pdu).unwrap();
+    assert!(
+        status_rx2.borrow().as_ref().is_some_and(|s| s.active),
+        "inter-sound SNDC_CLOSE must not flip negotiated RDP audio back to Standby"
+    );
+
+    // Secondary SVC channel receiving only unsupported formats MUST NOT clobber active DVC channel
+    let _ = svc_chan2.process(&bad_fmt_pdu).unwrap();
+    assert!(
+        status_rx2.borrow().as_ref().is_some_and(|s| s.supported && s.allowed && s.active),
+        "inactive SVC negotiation failure must not overwrite live DVC channel"
+    );
+
+    // Closing lossy DVC must NOT drop reliable DVC active state; closing reliable DVC clears it
+    dvc_lossy2.close(2);
+    assert!(status_rx2.borrow().as_ref().is_some_and(|s| s.active));
+    dvc_chan2.close(1);
+    assert!(
+        status_rx2.borrow().as_ref().is_some_and(|s| !s.active),
+        "closing reliable DVC must transition out of active state"
+    );
+
+    // Verify StaticVirtualChannel enforces BoundedRdpsndSvc::max_message_size on oversized wire chunks
+    let mut wrapped_svc = StaticVirtualChannel::new(svc_chan2);
+    let mut oversized_chunk = Vec::with_capacity(8 + 64);
+    let declared_len: u32 = (MAX_RDP_AUDIO_CHANNEL_MSG_BYTES as u32) + 16;
+    oversized_chunk.extend_from_slice(&declared_len.to_le_bytes());
+    oversized_chunk.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // CHANNEL_FLAG_FIRST
+    oversized_chunk.extend_from_slice(&[0u8; 64]);
+    assert!(
+        wrapped_svc.process(&oversized_chunk).is_err(),
+        "StaticVirtualChannel must reject RDPSND chunks exceeding MAX_RDP_AUDIO_CHANNEL_MSG_BYTES"
+    );
+
+    // 13. ConfigStore defaults new RDP hosts to enable_audio=Some(true) while preserving explicit Some(false)
+    let tmp = std::env::temp_dir().join(format!("versyxdesk-m9p1-cfg-{}", uuid::Uuid::new_v4()));
+    let store = ConfigStore::new_at(tmp.clone());
+    let tpl_rdp = store
+        .list_hosts()
+        .into_iter()
+        .find(|h| h.protocol == HostProtocol::Rdp)
+        .expect("default RDP template host");
+    assert_eq!(tpl_rdp.enable_audio, Some(true));
+
+    let rdp_default = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "RDP Default Audio".into(),
+        description: None,
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "198.51.100.10".into(),
+        port: Some(3389),
+        username: Some("demo".into()),
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: None,
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    assert_eq!(rdp_default.enable_audio, Some(true));
+
+    let rdp_opt_out = store.upsert_host(UpsertHostInput {
+        id: None,
+        name: "RDP Audio Off".into(),
+        description: None,
+        protocol: Some(HostProtocol::Rdp),
+        hostname: "198.51.100.11".into(),
+        port: Some(3389),
+        username: Some("demo".into()),
+        password: None,
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+    });
+    assert_eq!(rdp_opt_out.enable_audio, Some(false));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn display_mode_wire_protocol_validation_sanitization_and_closest_mode_picker() {
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, ClientAuthPayload, DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
+        DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload,
+        DisplayModeResponsePayload, HeadlessDisplayStatus, MAX_DISPLAY_MODES_PER_RESPONSE,
+        NativeMessage, pick_closest_display_mode, read_native_message, write_native_message,
+    };
+
+    // 1. Legacy handshake JSON defaults cleanly to false/None
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(serde_json::json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "Legacy",
+        "preferredQuality": 80
+    }))
+    .unwrap();
+    assert!(!legacy_auth.display_mode_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Host",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1280,
+        "height": 720
+    }))
+    .unwrap();
+    assert!(!legacy_res.display_resize_supported);
+    assert!(!legacy_res.display_resize_allowed);
+    assert!(legacy_res.headless_display.is_none());
+
+    // 2. Request roundtrip & bounds validation (verifies exact wire tag 0x32)
+    let valid_req = DisplayModeRequestPayload {
+        request_id: 42,
+        op: DisplayModeOp::ApplyMode {
+            monitor_index: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: Some(60),
+            dpi_scale_pct: Some(125),
+            auto_restore_on_disconnect: true,
+        },
+    };
+    let mut wire_req = Vec::new();
+    write_native_message(&mut wire_req, &NativeMessage::DisplayModeRequest(valid_req.clone()))
+        .await
+        .expect("encode DisplayModeRequest");
+    assert_eq!(wire_req[4], 0x32);
+    let mut req_cur = std::io::Cursor::new(wire_req);
+    match read_native_message(&mut req_cur)
+        .await
+        .expect("decode DisplayModeRequest")
+    {
+        NativeMessage::DisplayModeRequest(decoded) => assert_eq!(decoded, valid_req),
+        other => panic!("unexpected message: {other:?}"),
+    }
+
+    // Reject out-of-bounds resolution, invalid DPI, and invalid monitor index
+    for bad in [
+        DisplayModeRequestPayload {
+            request_id: 1,
+            op: DisplayModeOp::ApplyMode {
+                monitor_index: 0,
+                width: 640,
+                height: 480,
+                refresh_hz: Some(60),
+                dpi_scale_pct: None,
+                auto_restore_on_disconnect: true,
+            },
+        },
+        DisplayModeRequestPayload {
+            request_id: 2,
+            op: DisplayModeOp::ApplyMode {
+                monitor_index: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: Some(60),
+                dpi_scale_pct: Some(133),
+                auto_restore_on_disconnect: true,
+            },
+        },
+        DisplayModeRequestPayload {
+            request_id: 3,
+            op: DisplayModeOp::QueryModes { monitor_index: 99 },
+        },
+    ] {
+        assert!(bad.validated().is_err());
+    }
+
+    // 3. Response sanitization caps mode list, filters invalid entries, strips control chars
+    let mut oversized_modes = Vec::new();
+    oversized_modes.push(DisplayModeEntry {
+        width: 320,
+        height: 200,
+        refresh_hz: 60,
+    });
+    for i in 0..40u32 {
+        oversized_modes.push(DisplayModeEntry {
+            width: 1000 + i * 20,
+            height: 700 + i * 10,
+            refresh_hz: 60,
+        });
+    }
+    let raw_resp = DisplayModeResponsePayload {
+        request_id: 42,
+        ok: true,
+        monitor_index: 0,
+        current_mode: Some(DisplayModeEntry {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }),
+        current_dpi_scale_pct: Some(125),
+        supported_modes: oversized_modes,
+        modified: true,
+        awaiting_confirm: true,
+        confirm_timeout_secs: 999,
+        resize_allowed: Some(true),
+        headless_status: Some(HeadlessDisplayStatus {
+            has_physical_monitor: false,
+            vdd_detected: true,
+            vdd_name: Some("Virtual\x07 Display\nDriver".into()),
+            virtual_monitor_active: true,
+        }),
+        message: Some("Applied\r\nOK".into()),
+        error: None,
+        code: Some(DisplayModeErrorCode::PolicyDisabled),
+    };
+    let mut wire_resp = Vec::new();
+    write_native_message(&mut wire_resp, &NativeMessage::DisplayModeResponse(raw_resp))
+        .await
+        .expect("encode resp");
+    assert_eq!(wire_resp[4], 0x42);
+    let mut resp_cur = std::io::Cursor::new(wire_resp);
+    match read_native_message(&mut resp_cur).await.expect("decode resp") {
+        NativeMessage::DisplayModeResponse(dec) => {
+            assert_eq!(dec.supported_modes.len(), MAX_DISPLAY_MODES_PER_RESPONSE);
+            assert!(dec.supported_modes.iter().all(|m| m.is_valid()));
+            assert_eq!(dec.confirm_timeout_secs, 60);
+            assert_eq!(
+                dec.headless_status.as_ref().and_then(|h| h.vdd_name.as_deref()),
+                Some("Virtual DisplayDriver")
+            );
+            assert_eq!(dec.message.as_deref(), Some("AppliedOK"));
+            assert_eq!(DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, 15);
+        }
+        other => panic!("unexpected message: {other:?}"),
+    }
+
+    // 4. Closest display mode picker favors exact/near match + higher refresh rate on ties
+    let modes = vec![
+        DisplayModeEntry { width: 3840, height: 2160, refresh_hz: 60 },
+        DisplayModeEntry { width: 2560, height: 1440, refresh_hz: 144 },
+        DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 60 },
+        DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 120 },
+        DisplayModeEntry { width: 1600, height: 900, refresh_hz: 60 },
+        DisplayModeEntry { width: 1280, height: 720, refresh_hz: 60 },
+    ];
+    assert_eq!(
+        pick_closest_display_mode(&modes, 1900, 1020),
+        Some(DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 120 })
+    );
+    assert_eq!(
+        pick_closest_display_mode(&modes, 1440, 810),
+        Some(DisplayModeEntry { width: 1600, height: 900, refresh_hz: 60 })
+    );
+}
+
+#[tokio::test]
+async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, DisplayModeEntry, DisplayModeOp, DisplayModeResponsePayload,
+        HeadlessDisplayStatus, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-disp-mode-tls-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let token = "VXD-DEMO-DISP-2026";
+
+    // Case 1: Modern host supporting dynamic display resize + unsolicited revert notice
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acc_c = acceptor.clone();
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_c.accept(tcp).await.unwrap();
+        let nonce = [7u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(auth.display_mode_capable);
+        assert!(verify_client_auth_hmac(
+            token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac = compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Headless-VDD".into(),
+                host_version: "0.1.17".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1920,
+                height: 1080,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
+                display_resize_supported: true,
+                display_resize_allowed: true,
+                headless_display: Some(HeadlessDisplayStatus {
+                    has_physical_monitor: false,
+                    vdd_detected: true,
+                    vdd_name: Some("Virtual Display Driver (VDD)".into()),
+                    virtual_monitor_active: true,
+                }),
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let modes = vec![
+            DisplayModeEntry { width: 2560, height: 1440, refresh_hz: 60 },
+            DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 60 },
+            DisplayModeEntry { width: 1280, height: 720, refresh_hz: 60 },
+        ];
+        loop {
+            let Ok(msg) = read_native_message(&mut tls).await else {
+                break;
+            };
+            match msg {
+                NativeMessage::Ping(ts) => {
+                    let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                }
+                NativeMessage::DisplayModeRequest(req) => match req.op {
+                    DisplayModeOp::QueryModes { monitor_index } => {
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                                request_id: req.request_id,
+                                ok: true,
+                                monitor_index,
+                                current_mode: Some(modes[1]),
+                                current_dpi_scale_pct: Some(100),
+                                supported_modes: modes.clone(),
+                                modified: false,
+                                awaiting_confirm: false,
+                                confirm_timeout_secs: 0,
+                                resize_allowed: Some(true),
+                                headless_status: None,
+                                message: None,
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                    }
+                    DisplayModeOp::ApplyMode {
+                        monitor_index,
+                        width,
+                        height,
+                        refresh_hz,
+                        dpi_scale_pct,
+                        ..
+                    } => {
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                                request_id: req.request_id,
+                                ok: true,
+                                monitor_index,
+                                current_mode: Some(DisplayModeEntry {
+                                    width,
+                                    height,
+                                    refresh_hz: refresh_hz.unwrap_or(60),
+                                }),
+                                current_dpi_scale_pct: dpi_scale_pct.or(Some(100)),
+                                supported_modes: modes.clone(),
+                                modified: true,
+                                awaiting_confirm: true,
+                                confirm_timeout_secs: 15,
+                                resize_allowed: Some(true),
+                                headless_status: None,
+                                message: Some("Applied".into()),
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                        // Emit unsolicited rollback notice (request_id = 0) shortly after so the
+                        // client observes both the ApplyMode reply and the async auto-revert.
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::DisplayModeResponse(DisplayModeResponsePayload {
+                                request_id: 0,
+                                ok: true,
+                                monitor_index,
+                                current_mode: Some(modes[1]),
+                                current_dpi_scale_pct: Some(100),
+                                supported_modes: modes.clone(),
+                                modified: false,
+                                awaiting_confirm: false,
+                                confirm_timeout_secs: 0,
+                                resize_allowed: Some(true),
+                                headless_status: None,
+                                message: Some("Reverted on timeout".into()),
+                                error: None,
+                                code: None,
+                            }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+
+    let host_cfg = HostConfig {
+        id: "host-disp-test".into(),
+        name: "Headless-VDD".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let sess = DesktopSession::new(host_cfg, None, None);
+    let mut ev_rx = sess.subscribe_events();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !sess.get_info().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let info = sess.get_info();
+    assert!(info.connected);
+    assert!(info.display_resize_supported);
+    assert!(info.display_resize_allowed);
+    assert!(
+        info.headless_display
+            .as_ref()
+            .is_some_and(|h| h.virtual_monitor_active && h.vdd_detected)
+    );
+
+    let queried = sess.query_display_modes(0).await.expect("query modes");
+    assert!(queried.ok);
+    assert_eq!(queried.supported_modes.len(), 3);
+
+    let applied = sess
+        .apply_display_mode(0, 1280, 720, Some(60), Some(125), true)
+        .await
+        .expect("apply mode");
+    assert!(applied.ok);
+    assert!(applied.awaiting_confirm);
+    assert!(applied.modified);
+
+    // Wait for unsolicited DisplayModeUpdate (request_id == 0) rollback event
+    let mut saw_unsolicited_revert = false;
+    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl2 {
+        if let Ok(Ok(SessionStreamEvent::DisplayModeUpdate { response })) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), ev_rx.recv()).await
+            && response.request_id == 0
+            && !response.awaiting_confirm
+            && !response.modified
+        {
+            saw_unsolicited_revert = true;
+            break;
+        }
+    }
+    assert!(saw_unsolicited_revert);
+    assert!(!sess.get_info().display_mode_modified);
+
+    sess.dispose();
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&cert_dir);
+
+    // Verify MCP tools strictly never expose display resize controls
+    let mcp_tools = versyxdesk_core::mcp::mcp_tool_definitions();
+    let arr = mcp_tools.as_array().expect("mcp tools array");
+    assert!(
+        !arr.iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("display_mode"))
+    );
+}
+
+#[tokio::test]
+async fn privacy_curtain_and_knock_wire_codec_bounds_and_legacy_compat() {
+    use versyxdesk_core::desktop::native_proto::{
+        AuthPendingPayload, AuthResultPayload, ClientAuthPayload, KNOCK_APPROVAL_TIMEOUT_SECS,
+        MAX_AUTH_PENDING_BYTES, MAX_PRIVACY_CURTAIN_REQUEST_BYTES,
+        MAX_PRIVACY_CURTAIN_STATUS_BYTES, NativeMessage, PrivacyCurtainRequestPayload,
+        PrivacyCurtainStatusPayload, read_native_message, write_native_message,
+    };
+
+    // 1. AuthPending roundtrip + strict zero-metadata assertion + timeout sanitization
+    let pending = AuthPendingPayload {
+        timeout_secs: KNOCK_APPROVAL_TIMEOUT_SECS,
+        pending_id: 7,
+    };
+    let pending_json = serde_json::to_value(&pending).expect("serialize AuthPending");
+    let pending_obj = pending_json.as_object().expect("JSON object");
+    assert_eq!(pending_obj.len(), 2);
+    assert!(pending_obj.contains_key("timeoutSecs"));
+    assert!(pending_obj.contains_key("pendingId"));
+    for forbidden in [
+        "hostName",
+        "hostVersion",
+        "monitors",
+        "width",
+        "height",
+        "serverHmac",
+        "headlessDisplay",
+    ] {
+        assert!(
+            !pending_obj.contains_key(forbidden),
+            "AuthPending must never leak {forbidden}: {pending_json}"
+        );
+    }
+
+    let mut wire = Vec::new();
+    write_native_message(&mut wire, &NativeMessage::AuthPending(pending.clone()))
+        .await
+        .expect("write AuthPending");
+    assert_eq!(wire[4], 0x41);
+    let mut cursor = std::io::Cursor::new(wire);
+    match read_native_message(&mut cursor)
+        .await
+        .expect("read AuthPending")
+    {
+        NativeMessage::AuthPending(decoded) => assert_eq!(decoded, pending),
+        other => panic!("expected AuthPending, got {other:?}"),
+    }
+
+    // Timeout sanitization clamps extreme values
+    assert_eq!(
+        AuthPendingPayload {
+            timeout_secs: 999,
+            pending_id: 1,
+        }
+        .sanitized()
+        .timeout_secs,
+        120
+    );
+    assert_eq!(
+        AuthPendingPayload {
+            timeout_secs: 0,
+            pending_id: 1,
+        }
+        .sanitized()
+        .timeout_secs,
+        5
+    );
+
+    // 2. PrivacyCurtainRequest & PrivacyCurtainStatus roundtrips + sanitization
+    let req = PrivacyCurtainRequestPayload {
+        enabled: true,
+        lock_local_input: true,
+    };
+    let mut req_wire = Vec::new();
+    write_native_message(&mut req_wire, &NativeMessage::PrivacyCurtainRequest(req))
+        .await
+        .expect("write PrivacyCurtainRequest");
+    assert_eq!(req_wire[4], 0x33);
+    let mut cursor = std::io::Cursor::new(req_wire);
+    match read_native_message(&mut cursor)
+        .await
+        .expect("read PrivacyCurtainRequest")
+    {
+        NativeMessage::PrivacyCurtainRequest(decoded) => assert_eq!(decoded, req),
+        other => panic!("expected PrivacyCurtainRequest, got {other:?}"),
+    }
+
+    let status = PrivacyCurtainStatusPayload {
+        active: true,
+        local_input_locked: true,
+        allowed: true,
+        message: Some("Privacy Curtain active.".into()),
+        error: None,
+    };
+    let mut st_wire = Vec::new();
+    write_native_message(&mut st_wire, &NativeMessage::PrivacyCurtainStatus(status.clone()))
+        .await
+        .expect("write PrivacyCurtainStatus");
+    assert_eq!(st_wire[4], 0x43);
+    let mut cursor = std::io::Cursor::new(st_wire);
+    match read_native_message(&mut cursor)
+        .await
+        .expect("read PrivacyCurtainStatus")
+    {
+        NativeMessage::PrivacyCurtainStatus(decoded) => assert_eq!(decoded, status),
+        other => panic!("expected PrivacyCurtainStatus, got {other:?}"),
+    }
+
+    // Inactive curtain always clears local_input_locked during sanitization
+    let sanitized_inactive = PrivacyCurtainStatusPayload {
+        active: false,
+        local_input_locked: true,
+        allowed: true,
+        message: Some("Line1\r\nLine2".into()),
+        error: Some("Err\u{202E}X".into()),
+    }
+    .sanitized();
+    assert!(!sanitized_inactive.local_input_locked);
+    assert!(!sanitized_inactive.message.unwrap().contains('\r'));
+    assert!(!sanitized_inactive.error.unwrap().contains('\u{202E}'));
+
+    // 3. Oversized frames rejected for 0x33, 0x41, 0x43
+    for (tag, limit) in [
+        (0x33u8, MAX_PRIVACY_CURTAIN_REQUEST_BYTES),
+        (0x41u8, MAX_AUTH_PENDING_BYTES),
+        (0x43u8, MAX_PRIVACY_CURTAIN_STATUS_BYTES),
+    ] {
+        let mut bad = Vec::new();
+        let frame_len = (limit + 2) as u32; // 1 byte tag + (limit + 1) bytes payload
+        bad.extend_from_slice(&frame_len.to_be_bytes());
+        bad.push(tag);
+        bad.resize(5 + limit + 1, b' ');
+        let mut cursor = std::io::Cursor::new(bad);
+        assert!(
+            read_native_message(&mut cursor).await.is_err(),
+            "oversized tag 0x{tag:02x} (> {limit} B) must fail"
+        );
+    }
+
+    // 4. Legacy serde compatibility (v0.1.16 ClientAuth & AuthResult missing M9 Phase 3 fields)
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "LegacyClient",
+        "preferredQuality": 80
+    }))
+    .expect("legacy ClientAuth");
+    assert!(!legacy_auth.privacy_curtain_capable);
+    assert!(!legacy_auth.auth_pending_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "LegacyHost",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080
+    }))
+    .expect("legacy AuthResult");
+    assert!(!legacy_res.privacy_curtain_supported);
+    assert!(!legacy_res.privacy_curtain_allowed);
+    assert!(!legacy_res.privacy_curtain_active);
+    assert!(!legacy_res.privacy_curtain_local_input_locked);
+}
+
+#[tokio::test]
+async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthPendingPayload, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        PrivacyCurtainStatusPayload, ServerHelloPayload, build_server_tls_config,
+        cert_sha256_bytes, compute_server_auth_hmac, load_or_generate_host_cert,
+        read_native_message, verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::{
+        DesktopSession, is_non_recoverable_disconnect_error,
+    };
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    // 1. Verify non-recoverable disconnect classification suppresses auto-reconnect on exact Knock errors
+    for err in [
+        "Connection denied by host owner.",
+        "Connection approval timed out on host.",
+        "Connection approval timed out on remote host.",
+        "Host approval queue is full. Try again shortly.",
+        "A connection from this address is already pending approval on the host.",
+        "Host requires interactive approval (Knock to Connect). Upgrade VersyxDesk client to v0.1.17+.",
+    ] {
+        assert!(
+            is_non_recoverable_disconnect_error(err),
+            "expected non-recoverable error for: {err}"
+        );
+    }
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m9-p3-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-KNOCK-CURTAIN-TEST";
+
+    let make_host_cfg = |id: &str| HostConfig {
+        id: id.into(),
+        name: "Attended-Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Scenario A: Knock -> AuthPending -> Owner Approves -> Privacy Curtain toggle + unsolicited off
+    let (approve_tx, approve_rx) = tokio::sync::oneshot::channel::<()>();
+    let acc_a = acceptor.clone();
+    let sha_a = cert_sha256;
+    let tok_a = token.to_string();
+    let server_a = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_a.accept(tcp).await.unwrap();
+        let nonce = [0x51u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(auth.auth_pending_capable);
+        assert!(auth.privacy_curtain_capable);
+        assert!(verify_client_auth_hmac(
+            &tok_a,
+            &sha_a,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthPending(AuthPendingPayload {
+                timeout_secs: 30,
+                pending_id: 1,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let _ = approve_rx.await;
+        let server_hmac = compute_server_auth_hmac(&tok_a, &sha_a, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Attended-Host".into(),
+                host_version: "0.1.17".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1920,
+                height: 1080,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: true,
+                privacy_curtain_allowed: true,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        loop {
+            let Ok(msg) = read_native_message(&mut tls).await else {
+                break;
+            };
+            match msg {
+                NativeMessage::Ping(ts) => {
+                    let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                }
+                NativeMessage::PrivacyCurtainRequest(req) => {
+                    let _ = write_native_message(
+                        &mut tls,
+                        &NativeMessage::PrivacyCurtainStatus(PrivacyCurtainStatusPayload {
+                            active: req.enabled,
+                            local_input_locked: req.enabled && req.lock_local_input,
+                            allowed: true,
+                            message: Some("Curtain updated.".into()),
+                            error: None,
+                        }),
+                    )
+                    .await;
+                    if req.enabled {
+                        // Simulate host emergency-escape unsolicited status broadcast
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let _ = write_native_message(
+                            &mut tls,
+                            &NativeMessage::PrivacyCurtainStatus(PrivacyCurtainStatusPayload {
+                                active: false,
+                                local_input_locked: false,
+                                allowed: true,
+                                message: Some("Disabled locally via Ctrl+Alt+Esc.".into()),
+                                error: None,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+        listener
+    });
+
+    let sess_a = DesktopSession::new(make_host_cfg("host-knock-a"), None, None);
+    let mut ev_rx = sess_a.subscribe_events();
+    let dl_pending = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sess_a.get_info().approval_pending.is_none() && tokio::time::Instant::now() < dl_pending {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let pending_info = sess_a.get_info();
+    assert!(!pending_info.connected);
+    assert_eq!(
+        pending_info
+            .approval_pending
+            .as_ref()
+            .map(|p| p.timeout_secs),
+        Some(30)
+    );
+
+    // Owner approves knock
+    let _ = approve_tx.send(());
+    let dl_conn = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !sess_a.get_info().connected && tokio::time::Instant::now() < dl_conn {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let conn_info = sess_a.get_info();
+    assert!(conn_info.connected);
+    assert!(conn_info.approval_pending.is_none());
+    assert!(conn_info.privacy_curtain_supported);
+    assert!(conn_info.privacy_curtain_allowed);
+
+    // Enable Privacy Curtain & observe both active=true and unsolicited escape active=false
+    sess_a
+        .set_privacy_curtain(true, true)
+        .expect("send privacy curtain request");
+    let mut saw_active = false;
+    let mut saw_escaped = false;
+    let dl_curtain = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl_curtain && !(saw_active && saw_escaped) {
+        if let Ok(Ok(SessionStreamEvent::PrivacyCurtainStatus { status })) =
+            tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+        {
+            if status.active && status.local_input_locked {
+                saw_active = true;
+            } else if saw_active && !status.active && !status.local_input_locked {
+                saw_escaped = true;
+            }
+        }
+    }
+    assert!(saw_active, "must receive active=true curtain status");
+    assert!(saw_escaped, "must receive unsolicited escape active=false status");
+    assert!(!sess_a.get_info().privacy_curtain_active);
+
+    sess_a.dispose();
+    let listener = server_a.await.expect("server_a finished");
+
+    // Scenario B: Knock -> AuthPending -> Owner Denies -> No auto-reconnect
+    let acc_b = acceptor.clone();
+    let server_b = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_b.accept(tcp).await.unwrap();
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce: [0x52u8; 32],
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = read_native_message(&mut tls).await.unwrap();
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthPending(AuthPendingPayload {
+                timeout_secs: 30,
+                pending_id: 2,
+            }),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: false,
+                message: "Connection denied by host owner.".into(),
+                server_hmac: [0u8; 32],
+                host_name: String::new(),
+                host_version: String::new(),
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: false,
+                video_hevc_supported: false,
+                video_encoder_name: None,
+            }),
+        )
+        .await
+        .unwrap();
+        listener
+    });
+
+    let sess_b = DesktopSession::new(make_host_cfg("host-knock-b"), None, None);
+    let dl_b = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < dl_b {
+        if sess_b
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("Connection denied by host owner"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        sess_b
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("Connection denied by host owner")),
+        "client should surface knock denial error"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let info_b = sess_b.get_info();
+    assert!(!info_b.connected);
+    assert!(info_b.approval_pending.is_none());
+    assert!(
+        info_b.reconnect.is_none(),
+        "knock denial must NOT schedule auto-reconnect"
+    );
+    sess_b.dispose();
+    let listener = server_b.await.expect("server_b finished");
+
+    // Scenario C: Knock -> AuthPending -> Client cancels via dispose() promptly
+    let acc_c = acceptor.clone();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_c = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_c.accept(tcp).await.unwrap();
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce: [0x53u8; 32],
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = read_native_message(&mut tls).await.unwrap();
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthPending(AuthPendingPayload {
+                timeout_secs: 30,
+                pending_id: 3,
+            }),
+        )
+        .await
+        .unwrap();
+        // Wait for client cancel / EOF
+        let _ = read_native_message(&mut tls).await;
+        let _ = eof_tx.send(());
+    });
+
+    let sess_c = DesktopSession::new(make_host_cfg("host-knock-c"), None, None);
+    let dl_c = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sess_c.get_info().approval_pending.is_none() && tokio::time::Instant::now() < dl_c {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(sess_c.get_info().approval_pending.is_some());
+    sess_c.dispose();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), eof_rx)
+            .await
+            .is_ok(),
+        "disposing pending knock session must close TLS stream immediately"
+    );
+    let _ = server_c.await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
+
+    // 2. Verify MCP tools strictly never expose privacy curtain or knock bypass controls
+    let mcp_tools = versyxdesk_core::mcp::mcp_tool_definitions();
+    let arr = mcp_tools.as_array().expect("mcp tools array");
+    for forbidden_substr in ["curtain", "knock", "approve_connection"] {
+        assert!(
+            !arr.iter().any(|t| {
+                t["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(forbidden_substr)
+            }),
+            "MCP must never expose {forbidden_substr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn video_codec_wire_codec_bounds_sanitization_and_legacy_compat() {
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, ClientAuthPayload, MAX_VIDEO_CODEC_CONFIG_BYTES,
+        MAX_VIDEO_CODEC_STATUS_BYTES, MAX_VIDEO_FRAME_BYTES, NativeMessage, NativeVideoFrame,
+        VIDEO_MAX_BITRATE_KBPS, VIDEO_MIN_BITRATE_KBPS, VideoCodecConfigPayload, VideoCodecMode,
+        VideoCodecStatusPayload, encode_native_payload, read_native_message, write_native_message,
+    };
+
+    // 1. VideoCodecConfig (0x34) roundtrip + sanitization
+    let cfg = VideoCodecConfigPayload {
+        mode: VideoCodecMode::H264,
+        max_bitrate_kbps: 10_000,
+        lossless_text_refinement: true,
+    };
+    let mut cfg_wire = Vec::new();
+    write_native_message(&mut cfg_wire, &NativeMessage::VideoCodecConfig(cfg))
+        .await
+        .expect("write VideoCodecConfig");
+    assert_eq!(cfg_wire[4], 0x34);
+    let mut cursor = std::io::Cursor::new(cfg_wire);
+    match read_native_message(&mut cursor).await.expect("read config") {
+        NativeMessage::VideoCodecConfig(decoded) => assert_eq!(decoded, cfg),
+        other => panic!("expected VideoCodecConfig, got {other:?}"),
+    }
+
+    assert_eq!(
+        VideoCodecConfigPayload {
+            mode: VideoCodecMode::Auto,
+            max_bitrate_kbps: 100,
+            lossless_text_refinement: false,
+        }
+        .sanitized()
+        .max_bitrate_kbps,
+        VIDEO_MIN_BITRATE_KBPS
+    );
+    assert_eq!(
+        VideoCodecConfigPayload {
+            mode: VideoCodecMode::Auto,
+            max_bitrate_kbps: 999_999,
+            lossless_text_refinement: true,
+        }
+        .sanitized()
+        .max_bitrate_kbps,
+        VIDEO_MAX_BITRATE_KBPS
+    );
+
+    // 2. VideoFrame (0x44) binary roundtrip for H264 & HEVC + bounds rejections
+    let vf = NativeVideoFrame {
+        seq: 42,
+        monitor_index: 0,
+        width: 1920,
+        height: 1080,
+        codec: ActiveVideoCodec::Hevc,
+        is_keyframe: true,
+        bitrate_kbps: 12_000,
+        data: vec![0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C],
+    };
+    let mut vf_wire = Vec::new();
+    write_native_message(&mut vf_wire, &NativeMessage::VideoFrame(vf.clone()))
+        .await
+        .expect("write VideoFrame");
+    assert_eq!(vf_wire[4], 0x44);
+    let mut cursor = std::io::Cursor::new(vf_wire);
+    match read_native_message(&mut cursor).await.expect("read vf") {
+        NativeMessage::VideoFrame(decoded) => assert_eq!(decoded, vf),
+        other => panic!("expected VideoFrame, got {other:?}"),
+    }
+
+    // Reject Tiles codec, empty payload, oversized payload, and zero dimensions
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            codec: ActiveVideoCodec::Tiles,
+            ..vf.clone()
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            data: Vec::new(),
+            ..vf.clone()
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            width: 0,
+            ..vf.clone()
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_native_payload(&NativeMessage::VideoFrame(NativeVideoFrame {
+            data: vec![0u8; MAX_VIDEO_FRAME_BYTES + 1],
+            ..vf
+        }))
+        .is_err()
+    );
+
+    // 3. VideoCodecStatus (0x45) roundtrip + sanitization + badge labels
+    assert_eq!(ActiveVideoCodec::Hevc.badge_label(true), "HEVC HW");
+    assert_eq!(ActiveVideoCodec::H264.badge_label(true), "H.264 HW");
+    assert_eq!(ActiveVideoCodec::H264.badge_label(false), "H.264");
+    assert_eq!(ActiveVideoCodec::Tiles.badge_label(true), "LZ4");
+
+    let status = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::H264,
+        hardware_accelerated: true,
+        encoder_name: Some("NVIDIA H.264 Encoder MFT".into()),
+        target_bitrate_kbps: 10_500,
+        lossless_text_refinement: true,
+        h264_supported: true,
+        hevc_supported: false,
+        message: Some("Switched to H.264 HW".into()),
+    };
+    let mut st_wire = Vec::new();
+    write_native_message(&mut st_wire, &NativeMessage::VideoCodecStatus(status.clone()))
+        .await
+        .expect("write VideoCodecStatus");
+    assert_eq!(st_wire[4], 0x45);
+    let mut cursor = std::io::Cursor::new(st_wire);
+    match read_native_message(&mut cursor).await.expect("read status") {
+        NativeMessage::VideoCodecStatus(decoded) => assert_eq!(decoded, status),
+        other => panic!("expected VideoCodecStatus, got {other:?}"),
+    }
+
+    let clean_tiles = VideoCodecStatusPayload {
+        active_codec: ActiveVideoCodec::Tiles,
+        hardware_accelerated: true,
+        encoder_name: Some("Bad\r\nName\u{202E}".into()),
+        target_bitrate_kbps: 999_999,
+        lossless_text_refinement: true,
+        h264_supported: false,
+        hevc_supported: false,
+        message: None,
+    }
+    .sanitized();
+    assert!(!clean_tiles.hardware_accelerated);
+    assert_eq!(clean_tiles.target_bitrate_kbps, VIDEO_MAX_BITRATE_KBPS);
+    assert!(!clean_tiles.encoder_name.unwrap().contains('\r'));
+
+    // 4. Oversized JSON frames rejected for 0x34 and 0x45
+    for (tag, limit) in [
+        (0x34u8, MAX_VIDEO_CODEC_CONFIG_BYTES),
+        (0x45u8, MAX_VIDEO_CODEC_STATUS_BYTES),
+    ] {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&((limit + 2) as u32).to_be_bytes());
+        bad.push(tag);
+        bad.resize(5 + limit + 1, b' ');
+        let mut cursor = std::io::Cursor::new(bad);
+        assert!(read_native_message(&mut cursor).await.is_err());
+    }
+
+    // 5. Legacy v0.1.16 ClientAuth & AuthResult deserialize safely without M9 Phase 4 fields
+    let legacy_auth: ClientAuthPayload = serde_json::from_value(json!({
+        "hmacSha256": vec![1u8; 32],
+        "clientNonce": vec![2u8; 32],
+        "clientName": "Legacy",
+        "preferredQuality": 80
+    }))
+    .unwrap();
+    assert!(!legacy_auth.video_h264_capable);
+    assert!(!legacy_auth.video_hevc_capable);
+
+    let legacy_res: AuthResultPayload = serde_json::from_value(json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![3u8; 32],
+        "hostName": "Legacy",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080
+    }))
+    .unwrap();
+    assert!(!legacy_res.video_h264_supported);
+    assert!(!legacy_res.video_hevc_supported);
+    assert!(legacy_res.video_encoder_name.is_none());
+}
+
+#[tokio::test]
+async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo, SessionStreamEvent};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m9-p4-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-VIDEO-CODEC-TEST";
+
+    let acc_srv = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_srv.accept(tcp).await.unwrap();
+        let nonce = [0x71u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac = compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Media-Host".into(),
+                host_version: "0.1.17".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1920,
+                height: 1080,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: false,
+                power_actions_allowed: false,
+                host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: true,
+                video_hevc_supported: false,
+                video_encoder_name: Some("Mock H.264 HW MFT".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        loop {
+            let Ok(msg) = read_native_message(&mut tls).await else {
+                break;
+            };
+            match msg {
+                NativeMessage::Ping(ts) => {
+                    let _ = write_native_message(&mut tls, &NativeMessage::Pong(ts)).await;
+                }
+                NativeMessage::VideoCodecConfig(cfg) => {
+                    let active_codec = match cfg.mode {
+                        VideoCodecMode::Tiles => ActiveVideoCodec::Tiles,
+                        _ => ActiveVideoCodec::H264,
+                    };
+                    let _ = write_native_message(
+                        &mut tls,
+                        &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                            active_codec,
+                            hardware_accelerated: active_codec != ActiveVideoCodec::Tiles,
+                            encoder_name: Some("Mock H.264 HW MFT".into()),
+                            target_bitrate_kbps: if active_codec == ActiveVideoCodec::Tiles {
+                                0
+                            } else {
+                                cfg.effective_max_bitrate_kbps()
+                            },
+                            lossless_text_refinement: cfg.lossless_text_refinement,
+                            h264_supported: true,
+                            hevc_supported: false,
+                            message: None,
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let host_cfg = HostConfig {
+        id: "host-video-e2e".into(),
+        name: "Media-Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let sess = DesktopSession::new(host_cfg, None, None);
+    let mut ev_rx = sess.subscribe_events();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !sess.get_info().connected && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let info = sess.get_info();
+    assert!(info.connected);
+
+    if info.video_codec_supported {
+        sess.set_video_codec_config(VideoCodecConfigPayload {
+            mode: VideoCodecMode::H264,
+            max_bitrate_kbps: 10_000,
+            lossless_text_refinement: true,
+        })
+        .expect("send VideoCodecConfig");
+
+        let mut saw_h264 = false;
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl2 {
+            if let Ok(Ok(SessionStreamEvent::VideoCodecStatus { status })) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+                && status.active_codec == ActiveVideoCodec::H264
+                && status.target_bitrate_kbps == 10_000
+            {
+                saw_h264 = true;
+                break;
+            }
+        }
+        assert!(saw_h264, "client should receive updated H.264 VideoCodecStatus");
+        assert_eq!(
+            sess.get_info()
+                .video_codec
+                .as_ref()
+                .map(|v| (v.active_codec, v.target_bitrate_kbps)),
+            Some((ActiveVideoCodec::H264, 10_000))
+        );
+    }
+
+    sess.dispose();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
 
 

@@ -331,6 +331,33 @@ pub fn service_lacks_m8_audit_ipc(
     )
 }
 
+/// Minimum `SYSTEM` service version that supports Milestone 9 IPC features
+/// (`PermissionKind::DisplayResize`, `HostSnapshot.headless_display`, Privacy Curtain, Knock to Connect — `v0.1.17`).
+pub fn service_lacks_m9_ipc(
+    is_remote: bool,
+    service_reachable: bool,
+    snapshot_host_version: &str,
+    card_version: &str,
+) -> bool {
+    if detect_service_version_mismatch(
+        is_remote,
+        service_reachable,
+        snapshot_host_version,
+        card_version,
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let min_m9_ver = SemVer {
+        major: 0,
+        minor: 1,
+        patch: 17,
+        pre: Vec::new(),
+    };
+    SemVer::parse(snapshot_host_version).is_none_or(|v| v < min_m9_ver)
+}
+
 /// Computes the effective current version to compare against GitHub Releases.
 ///
 /// In reachable `RemoteIpc` mode, compares against `min(card_ver, service_ver)` when both parse
@@ -2840,5 +2867,17 @@ mod tests {
             build_relaunch_args(&[], true),
             vec![OsString::from("--minimized")]
         );
+    }
+
+    #[test]
+    fn service_lacks_m9_ipc_gates_only_pre_0_1_17_mismatched_services() {
+        assert!(!service_lacks_m9_ipc(false, true, "0.1.16", "0.1.17"));
+        assert!(!service_lacks_m9_ipc(true, false, "0.1.16", "0.1.17"));
+        assert!(!service_lacks_m9_ipc(true, true, "0.1.16", "0.1.16"));
+        assert!(service_lacks_m9_ipc(true, true, "", "0.1.17"));
+        assert!(service_lacks_m9_ipc(true, true, "0.1.16", "0.1.17"));
+        assert!(service_lacks_m9_ipc(true, true, "0.1.16", "0.2.0"));
+        assert!(!service_lacks_m9_ipc(true, true, "0.1.17", "0.2.0"));
+        assert!(!service_lacks_m9_ipc(true, true, "0.1.17", "0.1.17"));
     }
 }

@@ -1,12 +1,16 @@
+use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::native_proto::{
-    ClientAuthPayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
+    ActiveVideoCodec, ClientAuthPayload, DisplayModeOp, DisplayModeRequestPayload,
+    DisplayModeResponsePayload, FileChunkPayload, FileListRequestPayload, FileListResponsePayload,
     FileTransferBeginPayload, FileTransferCancelPayload, FileTransferEventPayload,
-    FrameDecodeScratch, HostInstallMode, HostTelemetryPayload, HostUpdateRequestPayload,
-    HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES, MAX_CONCURRENT_FILE_TRANSFERS,
-    MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH, MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES,
-    MAX_SUBSCRIBED_MONITORS, NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeAudioFrame,
-    NativeClipboardImage, NativeMessage, PowerActionKind, PowerActionRequestPayload,
-    PowerActionResultPayload, RemoteCursorShape, SubscribeMonitorsPayload,
+    FrameDecodeScratch, HeadlessDisplayStatus, HostInstallMode, HostTelemetryPayload,
+    HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CHUNKED_FILE_BYTES,
+    MAX_CONCURRENT_FILE_TRANSFERS, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
+    MAX_NATIVE_PACKET_BYTES, MAX_PREAUTH_PACKET_BYTES, MAX_SUBSCRIBED_MONITORS,
+    NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage, NativeMessage,
+    PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
+    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RemoteCursorShape,
+    SubscribeMonitorsPayload, VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
     compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
@@ -14,6 +18,9 @@ use crate::desktop::native_proto::{
 };
 use crate::desktop::power::parse_and_normalize_mac;
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
+use crate::desktop::video_codec::{
+    DecodedVideoFrameMeta, MfVideoDecoder, probe_client_video_capabilities,
+};
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
@@ -47,13 +54,14 @@ fn normalize_audio_status_message(raw: Option<String>) -> Option<String> {
     }
 }
 
-/// Lock-minimal, swappable low-latency sink for incoming `NativeAudioFrame` packets.
+/// Lock-minimal, swappable low-latency sink for incoming audio packets (`NativeAudioFrame` Opus or
+/// `DirectRdp` decoded 48 kHz stereo PCM).
 /// Detached/headless sessions leave the slot empty so audio frames drop in O(1) without blocking video.
 /// Optionally gated by `(active_conn_id, expected_conn_id)` so a closing connection during `reconnect()`
 /// can never interleave stale audio packets with the replacement connection.
 #[derive(Clone, Default)]
 pub struct AudioSinkSlot {
-    inner: Arc<Mutex<Option<mpsc::Sender<NativeAudioFrame>>>>,
+    inner: Arc<Mutex<Option<mpsc::Sender<SessionAudioPacket>>>>,
     conn_gate: Option<(Arc<AtomicU64>, u64)>,
 }
 
@@ -71,7 +79,7 @@ impl AudioSinkSlot {
         }
     }
 
-    pub fn attach(&self, tx: mpsc::Sender<NativeAudioFrame>) {
+    pub fn attach(&self, tx: mpsc::Sender<SessionAudioPacket>) {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = Some(tx);
         }
@@ -83,7 +91,7 @@ impl AudioSinkSlot {
         }
     }
 
-    pub fn try_push(&self, frame: NativeAudioFrame) {
+    pub fn try_push(&self, frame: impl Into<SessionAudioPacket>) {
         if let Some((ref active, expected)) = self.conn_gate
             && active.load(Ordering::Acquire) != expected
         {
@@ -92,7 +100,7 @@ impl AudioSinkSlot {
         if let Ok(guard) = self.inner.lock()
             && let Some(ref tx) = *guard
         {
-            let _ = tx.try_send(frame);
+            let _ = tx.try_send(frame.into());
         }
     }
 }
@@ -160,6 +168,9 @@ fn normalize_host_install_mode(raw: Option<&str>) -> Option<HostInstallMode> {
 
 #[derive(Debug, Clone)]
 pub enum DirectNativeEvent {
+    ApprovalPending {
+        timeout_secs: u32,
+    },
     Ready {
         width: u32,
         height: u32,
@@ -183,6 +194,16 @@ pub enum DirectNativeEvent {
         power_actions_supported: bool,
         power_actions_allowed: bool,
         host_mac_address: Option<String>,
+        display_resize_supported: bool,
+        display_resize_allowed: bool,
+        headless_display: Option<HeadlessDisplayStatus>,
+        privacy_curtain_supported: bool,
+        privacy_curtain_allowed: bool,
+        privacy_curtain_active: bool,
+        privacy_curtain_local_input_locked: bool,
+        video_h264_supported: bool,
+        video_hevc_supported: bool,
+        video_encoder_name: Option<String>,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -210,6 +231,12 @@ pub enum DirectNativeEvent {
         active: bool,
         message: Option<String>,
     },
+    DisplayModeUpdate {
+        seq: u64,
+        response: DisplayModeResponsePayload,
+    },
+    PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
+    VideoCodecStatus(VideoCodecStatusPayload),
     Error(String),
     Closed,
 }
@@ -251,12 +278,16 @@ enum NativeOutbound {
     FileTransferBegin(FileTransferBeginPayload),
     FileTransferCancel(FileTransferCancelPayload),
     PowerActionRequest(PowerActionRequestPayload),
+    DisplayModeRequest(DisplayModeRequestPayload),
+    PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
+    VideoCodecConfig(VideoCodecConfigPayload),
     Close,
 }
 
 const MAX_PENDING_UI_TREE_REQUESTS: usize = 4;
 const MAX_PENDING_FILE_LIST_REQUESTS: usize = 4;
 const MAX_PENDING_POWER_REQUESTS: usize = 2;
+const MAX_PENDING_DISPLAY_REQUESTS: usize = 4;
 const CLIENT_BULK_CHUNK_QUEUE_CAPACITY: usize = 2;
 const CLIENT_TRANSFER_SINK_CAPACITY: usize = 8;
 
@@ -270,6 +301,8 @@ pub enum FileTransferWireMessage {
 type PendingUiReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<UiTreeResponsePayload>>>>;
 type PendingFileListReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<FileListResponsePayload>>>>;
 type PendingPowerReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<PowerActionResultPayload>>>>;
+type PendingDisplayReqMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<(u64, DisplayModeResponsePayload)>>>>;
 type TransferSinkMap = Arc<Mutex<HashMap<u64, mpsc::Sender<FileTransferWireMessage>>>>;
 
 struct PendingUiReqGuard {
@@ -314,6 +347,20 @@ impl Drop for PendingPowerReqGuard {
     }
 }
 
+struct PendingDisplayReqGuard {
+    map: PendingDisplayReqMap,
+    request_id: u64,
+}
+
+impl Drop for PendingDisplayReqGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
 /// RAII guard unregistering a chunked transfer wire sink when the transfer task finishes or cancels.
 pub struct TransferSinkGuard {
     map: TransferSinkMap,
@@ -339,12 +386,17 @@ pub struct DirectNativeHandle {
     file_transfer_v2_supported: Arc<AtomicBool>,
     max_chunked_file_bytes: Arc<AtomicU64>,
     power_actions_supported: Arc<AtomicBool>,
+    display_resize_supported: Arc<AtomicBool>,
+    privacy_curtain_supported: Arc<AtomicBool>,
+    video_codec_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
     next_file_list_req_id: Arc<AtomicU64>,
     pending_file_list_reqs: PendingFileListReqMap,
     next_power_req_id: Arc<AtomicU64>,
     pending_power_reqs: PendingPowerReqMap,
+    next_display_req_id: Arc<AtomicU64>,
+    pending_display_reqs: PendingDisplayReqMap,
     active_transfer_sinks: TransferSinkMap,
 }
 
@@ -647,6 +699,85 @@ impl DirectNativeHandle {
         }
     }
 
+    /// Sends a human-initiated dynamic display mode/DPI request (`0x32`) to a `v0.1.17+` host.
+    /// Returns `(wire_seq, response)` so callers never let a late-waking oneshot reply overwrite
+    /// a newer unsolicited host rollback/restore event.
+    /// Legacy hosts (`<= v0.1.16`) never receive `0x32` and return a clear upgrade message.
+    pub async fn request_display_mode(
+        &self,
+        op: DisplayModeOp,
+        timeout: Duration,
+    ) -> Result<(u64, DisplayModeResponsePayload), String> {
+        if !self.display_resize_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support dynamic display resizing (upgrade VersyxDesk Host to v0.1.17+)."
+                    .into(),
+            );
+        }
+        let request_id = self.next_display_req_id.fetch_add(1, Ordering::Relaxed);
+        let validated = DisplayModeRequestPayload { request_id, op }.validated()?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending_display_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_DISPLAY_REQUESTS {
+                return Err("Too many concurrent display mode requests in flight.".into());
+            }
+            map.insert(request_id, resp_tx);
+        }
+        let _guard = PendingDisplayReqGuard {
+            map: self.pending_display_reqs.clone(),
+            request_id,
+        };
+        self.tx
+            .send(NativeOutbound::DisplayModeRequest(validated))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())?;
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(_)) => Err("Connection closed while awaiting display mode response.".into()),
+            Err(_) => Err("Timed out waiting for remote display mode response.".into()),
+        }
+    }
+
+    /// Toggles Privacy Curtain Mode (`0x33`) on a `v0.1.17+` Versyx Native host.
+    /// Legacy hosts (`<= v0.1.16`) never receive `0x33`.
+    pub fn set_privacy_curtain(
+        &self,
+        enabled: bool,
+        lock_local_input: bool,
+    ) -> Result<(), String> {
+        if !self.privacy_curtain_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support Privacy Curtain Mode (upgrade VersyxDesk Host to v0.1.17+)."
+                    .into(),
+            );
+        }
+        self.tx
+            .send(NativeOutbound::PrivacyCurtainRequest(
+                PrivacyCurtainRequestPayload {
+                    enabled,
+                    lock_local_input: enabled && lock_local_input,
+                },
+            ))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
+    /// Updates the session's adaptive video codec mode, bitrate ceiling, and lossless text
+    /// refinement setting (`0x34 VideoCodecConfig`). Legacy hosts (`<= v0.1.16`) never receive `0x34`.
+    pub fn set_video_codec_config(&self, config: VideoCodecConfigPayload) -> Result<(), String> {
+        if !self.video_codec_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support adaptive H.264/HEVC video streaming (upgrade VersyxDesk Host to v0.1.17+)."
+                    .into(),
+            );
+        }
+        self.tx
+            .send(NativeOutbound::VideoCodecConfig(config.sanitized()))
+            .map_err(|_| "Versyx Native connection is closed.".to_string())
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -683,12 +814,17 @@ pub fn connect_direct_native_with_sinks(
     let file_transfer_v2_supported = Arc::new(AtomicBool::new(false));
     let max_chunked_file_bytes = Arc::new(AtomicU64::new(0));
     let power_actions_supported = Arc::new(AtomicBool::new(false));
+    let display_resize_supported = Arc::new(AtomicBool::new(false));
+    let privacy_curtain_supported = Arc::new(AtomicBool::new(false));
+    let video_codec_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_file_list_req_id = Arc::new(AtomicU64::new(1));
     let pending_file_list_reqs: PendingFileListReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_power_req_id = Arc::new(AtomicU64::new(1));
     let pending_power_reqs: PendingPowerReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let next_display_req_id = Arc::new(AtomicU64::new(1));
+    let pending_display_reqs: PendingDisplayReqMap = Arc::new(Mutex::new(HashMap::new()));
     let active_transfer_sinks: TransferSinkMap = Arc::new(Mutex::new(HashMap::new()));
 
     let loop_ui_supported = ui_automation_supported.clone();
@@ -696,9 +832,14 @@ pub fn connect_direct_native_with_sinks(
     let loop_ft2_supported = file_transfer_v2_supported.clone();
     let loop_max_chunked = max_chunked_file_bytes.clone();
     let loop_power_supported = power_actions_supported.clone();
+    let loop_display_supported = display_resize_supported.clone();
+    let loop_curtain_supported = privacy_curtain_supported.clone();
+    let loop_video_supported = video_codec_supported.clone();
+    let loop_out_tx = out_tx.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
     let loop_pending_file_list = pending_file_list_reqs.clone();
     let loop_pending_power = pending_power_reqs.clone();
+    let loop_pending_display = pending_display_reqs.clone();
     let loop_transfer_sinks = active_transfer_sinks.clone();
     tokio::spawn(async move {
         if let Err(err) = run_direct_native_loop(
@@ -715,9 +856,14 @@ pub fn connect_direct_native_with_sinks(
             loop_ft2_supported.clone(),
             loop_max_chunked.clone(),
             loop_power_supported.clone(),
+            loop_display_supported.clone(),
+            loop_curtain_supported.clone(),
+            loop_video_supported.clone(),
+            loop_out_tx.clone(),
             loop_pending_ui.clone(),
             loop_pending_file_list.clone(),
             loop_pending_power.clone(),
+            loop_pending_display.clone(),
             loop_transfer_sinks.clone(),
         )
         .await
@@ -730,6 +876,9 @@ pub fn connect_direct_native_with_sinks(
         loop_ft2_supported.store(false, Ordering::Release);
         loop_max_chunked.store(0, Ordering::Release);
         loop_power_supported.store(false, Ordering::Release);
+        loop_display_supported.store(false, Ordering::Release);
+        loop_curtain_supported.store(false, Ordering::Release);
+        loop_video_supported.store(false, Ordering::Release);
         loop_pending_ui
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -739,6 +888,10 @@ pub fn connect_direct_native_with_sinks(
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         loop_pending_power
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        loop_pending_display
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -759,12 +912,17 @@ pub fn connect_direct_native_with_sinks(
             file_transfer_v2_supported,
             max_chunked_file_bytes,
             power_actions_supported,
+            display_resize_supported,
+            privacy_curtain_supported,
+            video_codec_supported,
             next_ui_req_id,
             pending_ui_reqs,
             next_file_list_req_id,
             pending_file_list_reqs,
             next_power_req_id,
             pending_power_reqs,
+            next_display_req_id,
+            pending_display_reqs,
             active_transfer_sinks,
         },
         ev_rx,
@@ -786,9 +944,14 @@ async fn run_direct_native_loop(
     file_transfer_v2_supported_flag: Arc<AtomicBool>,
     max_chunked_file_bytes_slot: Arc<AtomicU64>,
     power_actions_supported_flag: Arc<AtomicBool>,
+    display_resize_supported_flag: Arc<AtomicBool>,
+    privacy_curtain_supported_flag: Arc<AtomicBool>,
+    video_codec_supported_flag: Arc<AtomicBool>,
+    internal_out_tx: mpsc::UnboundedSender<NativeOutbound>,
     pending_ui_reqs: PendingUiReqMap,
     pending_file_list_reqs: PendingFileListReqMap,
     pending_power_reqs: PendingPowerReqMap,
+    pending_display_reqs: PendingDisplayReqMap,
     active_transfer_sinks: TransferSinkMap,
 ) -> Result<(), String> {
     let port = if host.port == 0 {
@@ -882,6 +1045,10 @@ async fn run_direct_native_loop(
     let mut client_nonce = [0u8; 32];
     rand::rng().fill_bytes(&mut client_nonce);
     let proof = compute_client_auth_hmac(secret, &server_cert_sha256, &hello.nonce, &client_nonce);
+    // Lazily probe Windows Media Foundation decoder MFTs off the async executor (cached per process).
+    let client_video_caps = tokio::task::spawn_blocking(|| probe_client_video_capabilities().clone())
+        .await
+        .unwrap_or_default();
     write_native_message(
         &mut writer,
         &NativeMessage::ClientAuth(ClientAuthPayload {
@@ -899,20 +1066,59 @@ async fn run_direct_native_loop(
             multi_monitor_capable: true,
             file_transfer_v2_capable: true,
             power_actions_capable: true,
+            display_mode_capable: true,
+            privacy_curtain_capable: true,
+            auth_pending_capable: true,
+            video_h264_capable: client_video_caps.h264_decoder,
+            video_hevc_capable: client_video_caps.hevc_decoder,
         }),
     )
     .await?;
 
-    // 3. Read AuthResult & verify mutual server proof (post-auth host metadata lives here)
-    let auth = match tokio::time::timeout(
-        Duration::from_secs(10),
-        read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
-    )
-    .await
-    .map_err(|_| "Timed out waiting for authentication response".to_string())??
-    {
-        NativeMessage::AuthResult(r) => r,
-        other => return Err(format!("Expected AuthResult, got {other:?}")),
+    // 3. Read optional single `0x41 AuthPending` (Attended Knock-to-Connect) then `0x03 AuthResult`
+    //    & verify mutual server proof (post-auth host metadata lives strictly in AuthResult).
+    let mut saw_auth_pending = false;
+    let mut auth_read_timeout = Duration::from_secs(10);
+    let auth = loop {
+        let next_msg = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), writer.shutdown()).await;
+                    return Ok(());
+                }
+                continue;
+            }
+            res = tokio::time::timeout(
+                auth_read_timeout,
+                read_native_message_with_limit(&mut reader, MAX_PREAUTH_PACKET_BYTES * 8),
+            ) => {
+                res.map_err(|_| {
+                    if saw_auth_pending {
+                        "Connection approval timed out on remote host.".to_string()
+                    } else {
+                        "Timed out waiting for authentication response".to_string()
+                    }
+                })??
+            }
+        };
+        match next_msg {
+            NativeMessage::AuthPending(pending) if !saw_auth_pending => {
+                saw_auth_pending = true;
+                let clean = pending.sanitized();
+                auth_read_timeout = Duration::from_secs(u64::from(clean.timeout_secs) + 10);
+                let _ = ev_tx
+                    .send(DirectNativeEvent::ApprovalPending {
+                        timeout_secs: clean.timeout_secs,
+                    })
+                    .await;
+            }
+            NativeMessage::AuthPending(_) => {
+                return Err("Host sent unexpected duplicate AuthPending packet.".into());
+            }
+            NativeMessage::AuthResult(r) => break r,
+            other => return Err(format!("Expected AuthResult, got {other:?}")),
+        }
     };
     if !auth.ok {
         let msg = auth.message.trim();
@@ -966,11 +1172,42 @@ async fn run_direct_native_loop(
         .host_mac_address
         .as_deref()
         .and_then(|raw| parse_and_normalize_mac(raw).ok().map(|(_, canon)| canon));
+    let host_display_resize_supported = auth.display_resize_supported;
+    let host_display_resize_allowed = auth.display_resize_supported && auth.display_resize_allowed;
+    let host_headless_display = auth.headless_display.map(HeadlessDisplayStatus::sanitized);
+    let host_privacy_curtain_supported = auth.privacy_curtain_supported;
+    let host_privacy_curtain_allowed =
+        auth.privacy_curtain_supported && auth.privacy_curtain_allowed;
+    let host_privacy_curtain_active =
+        auth.privacy_curtain_supported && auth.privacy_curtain_active;
+    let host_privacy_curtain_local_input_locked =
+        host_privacy_curtain_active && auth.privacy_curtain_local_input_locked;
+    let host_video_h264_supported = auth.video_h264_supported && client_video_caps.h264_decoder;
+    let host_video_hevc_supported = auth.video_hevc_supported && client_video_caps.hevc_decoder;
+    let host_video_codec_supported = host_video_h264_supported || host_video_hevc_supported;
+    let host_video_encoder_name = auth.video_encoder_name.as_deref().and_then(|s| {
+        let cleaned: String = s
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
     max_chunked_file_bytes_slot.store(host_max_chunked_file_bytes, Ordering::Release);
     power_actions_supported_flag.store(host_power_actions_supported, Ordering::Release);
+    display_resize_supported_flag.store(host_display_resize_supported, Ordering::Release);
+    privacy_curtain_supported_flag.store(host_privacy_curtain_supported, Ordering::Release);
+    video_codec_supported_flag.store(host_video_codec_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1038,6 +1275,16 @@ async fn run_direct_native_loop(
             power_actions_supported: host_power_actions_supported,
             power_actions_allowed: host_power_actions_allowed,
             host_mac_address,
+            display_resize_supported: host_display_resize_supported,
+            display_resize_allowed: host_display_resize_allowed,
+            headless_display: host_headless_display,
+            privacy_curtain_supported: host_privacy_curtain_supported,
+            privacy_curtain_allowed: host_privacy_curtain_allowed,
+            privacy_curtain_active: host_privacy_curtain_active,
+            privacy_curtain_local_input_locked: host_privacy_curtain_local_input_locked,
+            video_h264_supported: host_video_h264_supported,
+            video_hevc_supported: host_video_hevc_supported,
+            video_encoder_name: host_video_encoder_name,
         })
         .await;
 
@@ -1218,6 +1465,24 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::PowerActionRequest(req)
                             }
+                            NativeOutbound::DisplayModeRequest(req) => {
+                                if !host_display_resize_supported {
+                                    continue;
+                                }
+                                NativeMessage::DisplayModeRequest(req)
+                            }
+                            NativeOutbound::PrivacyCurtainRequest(req) => {
+                                if !host_privacy_curtain_supported {
+                                    continue;
+                                }
+                                NativeMessage::PrivacyCurtainRequest(req)
+                            }
+                            NativeOutbound::VideoCodecConfig(cfg) => {
+                                if !host_video_codec_supported {
+                                    continue;
+                                }
+                                NativeMessage::VideoCodecConfig(cfg)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -1262,6 +1527,7 @@ async fn run_direct_native_loop(
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
     let reader_pending_file_list = pending_file_list_reqs.clone();
     let reader_pending_power = pending_power_reqs.clone();
+    let reader_pending_display = pending_display_reqs.clone();
     let reader_transfer_sinks = active_transfer_sinks.clone();
     let reader_primary_mon = active_primary_mon.clone();
     let reader_subscribed_set = subscribed_monitors_set.clone();
@@ -1280,6 +1546,10 @@ async fn run_direct_native_loop(
         let mut has_completed_window = false;
         let mut last_rtt_ms: Option<u32> = None;
         let mut last_host_tel: Option<HostTelemetryPayload> = None;
+        let mut next_display_wire_seq: u64 = 0;
+        let mut video_decoder_worker: Option<VideoDecodeWorker> = None;
+        let mut consecutive_video_decode_errs: u32 = 0;
+        let mut video_fallback_requested = false;
 
         loop {
             let next_msg = match tokio::time::timeout(
@@ -1543,6 +1813,131 @@ async fn run_direct_native_loop(
                         }
                     }
                 }
+                NativeMessage::DisplayModeResponse(resp) => {
+                    if host_display_resize_supported {
+                        next_display_wire_seq = next_display_wire_seq.saturating_add(1);
+                        let wire_seq = next_display_wire_seq;
+                        let clean = resp.sanitized();
+                        let waiter = if clean.request_id != 0 {
+                            reader_pending_display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&clean.request_id)
+                        } else {
+                            None
+                        };
+                        if let Some(tx) = waiter {
+                            let _ = tx.send((wire_seq, clean));
+                        } else {
+                            let _ = reader_ev_tx
+                                .send(DirectNativeEvent::DisplayModeUpdate {
+                                    seq: wire_seq,
+                                    response: clean,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                NativeMessage::PrivacyCurtainStatus(status) => {
+                    if host_privacy_curtain_supported {
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::PrivacyCurtainStatus(status.sanitized()))
+                            .await;
+                    }
+                }
+                NativeMessage::VideoCodecStatus(status) => {
+                    if host_video_codec_supported {
+                        let mut clean = status.sanitized();
+                        clean.h264_supported &= host_video_h264_supported;
+                        clean.hevc_supported &= host_video_hevc_supported;
+                        if clean.active_codec != ActiveVideoCodec::Tiles {
+                            video_fallback_requested = false;
+                            consecutive_video_decode_errs = 0;
+                        }
+                        let _ = reader_ev_tx
+                            .send(DirectNativeEvent::VideoCodecStatus(clean))
+                            .await;
+                    }
+                }
+                NativeMessage::VideoFrame(vf) => {
+                    let primary_mon = reader_primary_mon.load(Ordering::SeqCst);
+                    if !host_video_codec_supported
+                        || (host_multi_monitor_supported && vf.monitor_index != primary_mon)
+                    {
+                        continue;
+                    }
+                    let worker = match video_decoder_worker.as_ref() {
+                        Some(w) => w,
+                        None => match VideoDecodeWorker::spawn() {
+                            Ok(w) => video_decoder_worker.insert(w),
+                            Err(err) => {
+                                tracing::warn!("Failed spawning video decoder worker: {err}");
+                                if !video_fallback_requested {
+                                    video_fallback_requested = true;
+                                    let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
+                                        VideoCodecConfigPayload {
+                                            mode: VideoCodecMode::Tiles,
+                                            max_bitrate_kbps: 0,
+                                            lossless_text_refinement: true,
+                                        },
+                                    ));
+                                }
+                                continue;
+                            }
+                        },
+                    };
+                    let rgba_in = std::mem::take(&mut rgba_buf);
+                    let (decode_res, returned_buf) = worker
+                        .decode_frame(vf.codec, vf.width, vf.height, vf.data, rgba_in)
+                        .await;
+                    rgba_buf = returned_buf;
+                    match decode_res {
+                        Ok(Some(meta)) => {
+                            consecutive_video_decode_errs = 0;
+                            cur_w = meta.width;
+                            cur_h = meta.height;
+                            frame_seq += 1;
+                            win_frames = win_frames.saturating_add(1);
+                            if let Ok(permit) = reader_ev_tx.try_reserve() {
+                                let frame = Arc::new(RgbaFrame {
+                                    width: cur_w,
+                                    height: cur_h,
+                                    data: Arc::new(rgba_buf.clone()),
+                                    seq: frame_seq,
+                                });
+                                permit.send(DirectNativeEvent::Frame(frame));
+                            }
+                        }
+                        Ok(None) => {
+                            // Decoder buffered SPS/PPS priming packet; wait for next access unit.
+                        }
+                        Err(err) => {
+                            consecutive_video_decode_errs =
+                                consecutive_video_decode_errs.saturating_add(1);
+                            tracing::warn!(
+                                "Media Foundation video decode error (#{consecutive_video_decode_errs}): {err}"
+                            );
+                            if consecutive_video_decode_errs == 1 {
+                                let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
+                            } else if consecutive_video_decode_errs >= 5 && !video_fallback_requested
+                            {
+                                video_fallback_requested = true;
+                                video_decoder_worker = None;
+                                tracing::warn!(
+                                    "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
+                                );
+                                let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
+                                    VideoCodecConfigPayload {
+                                        mode: VideoCodecMode::Tiles,
+                                        max_bitrate_kbps: 0,
+                                        lossless_text_refinement: true,
+                                    },
+                                ));
+                                let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
+                            }
+                        }
+                    }
+                }
                 NativeMessage::Pong(echo_us) => {
                     let now_us = conn_epoch.elapsed().as_micros() as u64;
                     if let Some(rtt) = consume_matching_pong_rtt(&reader_last_ping_us, echo_us, now_us) {
@@ -1642,6 +2037,97 @@ fn consume_matching_pong_rtt(last_ping_us: &AtomicU64, echo_us: u64, now_us: u64
     Some((delta_us.saturating_add(500) / 1000).clamp(1, 60_000) as u32)
 }
 
+type VideoDecodeReply = (Result<Option<DecodedVideoFrameMeta>, String>, Vec<u8>);
+
+struct VideoDecodeJob {
+    codec: ActiveVideoCodec,
+    width: u32,
+    height: u32,
+    annex_b: Vec<u8>,
+    rgba_buf: Vec<u8>,
+    reply: oneshot::Sender<VideoDecodeReply>,
+}
+
+/// Dedicated OS thread owning a Media Foundation `MfVideoDecoder` so COM/MF thread affinity is
+/// preserved, Tokio async workers never block on video decoding, and zero threads exist in Tile
+/// mode or at idle. Dropping the sender terminates the worker thread cleanly without blocking.
+struct VideoDecodeWorker {
+    tx: mpsc::Sender<VideoDecodeJob>,
+}
+
+impl VideoDecodeWorker {
+    fn spawn() -> Result<Self, String> {
+        let (tx, mut rx) = mpsc::channel::<VideoDecodeJob>(1);
+        std::thread::Builder::new()
+            .name("versyxdesk-mf-video-dec".into())
+            .spawn(move || {
+                let mut decoder: Option<MfVideoDecoder> = None;
+                let mut active_dims: (u32, u32) = (0, 0);
+                while let Some(mut job) = rx.blocking_recv() {
+                    let need_reinit = match decoder.as_ref() {
+                        Some(d) => d.codec() != job.codec || active_dims != (job.width, job.height),
+                        None => true,
+                    };
+                    if need_reinit {
+                        decoder = None;
+                        match MfVideoDecoder::new(job.codec, job.width, job.height) {
+                            Ok(d) => {
+                                active_dims = (job.width, job.height);
+                                decoder = Some(d);
+                            }
+                            Err(err) => {
+                                let _ = job.reply.send((Err(err), job.rgba_buf));
+                                continue;
+                            }
+                        }
+                    }
+                    let res = if let Some(ref mut d) = decoder {
+                        d.decode_access_unit(&job.annex_b, job.width, job.height, &mut job.rgba_buf)
+                    } else {
+                        Err("Video decoder unavailable".into())
+                    };
+                    if res.is_err() {
+                        // Drop broken MFT so the next keyframe re-initializes cleanly.
+                        decoder = None;
+                        active_dims = (0, 0);
+                    }
+                    let _ = job.reply.send((res, job.rgba_buf));
+                }
+            })
+            .map_err(|e| format!("Failed spawning video decoder thread: {e}"))?;
+        Ok(Self { tx })
+    }
+
+    async fn decode_frame(
+        &self,
+        codec: ActiveVideoCodec,
+        width: u32,
+        height: u32,
+        annex_b: Vec<u8>,
+        rgba_buf: Vec<u8>,
+    ) -> (Result<Option<DecodedVideoFrameMeta>, String>, Vec<u8>) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job = VideoDecodeJob {
+            codec,
+            width,
+            height,
+            annex_b,
+            rgba_buf,
+            reply: reply_tx,
+        };
+        if let Err(err) = self.tx.send(job).await {
+            return (
+                Err("Video decoder worker channel closed".into()),
+                err.0.rgba_buf,
+            );
+        }
+        match reply_rx.await {
+            Ok(pair) => pair,
+            Err(_) => (Err("Video decoder worker exited unexpectedly".into()), Vec::new()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1716,7 +2202,7 @@ mod tests {
         };
 
         conn1.try_push(make_frame(1));
-        assert_eq!(rx.try_recv().unwrap().seq, 1);
+        assert_eq!(rx.try_recv().unwrap().seq(), 1);
 
         // Advance active_conn to 2 (simulating reconnect): conn1 frames MUST be dropped immediately.
         active_conn.store(2, Ordering::SeqCst);
@@ -1724,7 +2210,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         conn2.try_push(make_frame(3));
-        assert_eq!(rx.try_recv().unwrap().seq, 3);
+        assert_eq!(rx.try_recv().unwrap().seq(), 3);
     }
 
     #[test]

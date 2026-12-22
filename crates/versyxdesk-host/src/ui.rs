@@ -1,6 +1,9 @@
 use crate::assets::{HostAssets, HostIcon};
 use crate::audit::{self, SessionAuditEntry, SessionAuditOutcome};
-use crate::ipc::{self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PermissionKind};
+use crate::ipc::{
+    self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PendingKnockDto,
+    PermissionKind,
+};
 use crate::service::{self, ServiceState};
 use crate::tray::{self, TrayAction, TrayHandle};
 use crate::update_ui::{
@@ -491,6 +494,8 @@ pub(crate) struct HostCardView {
     pub(crate) service_busy: Option<ServiceBusyOp>,
     log_opening: bool,
     ipc_poller_started: bool,
+    fast_ipc_poll: Arc<AtomicBool>,
+    seen_knock_ids: std::collections::HashSet<u64>,
 
     tray: TrayHandle,
     hwnd: Arc<AtomicIsize>,
@@ -516,6 +521,7 @@ pub(crate) struct HostCardView {
     active_tab: HostCardTab,
     clear_audit_armed_until: Option<Instant>,
     open_menu: Option<FooterMenu>,
+    vdd_guide_expanded: bool,
     copied: Option<(CopiedField, Instant)>,
     toast: Option<ToastMsg>,
 }
@@ -635,6 +641,8 @@ impl HostCardView {
 
         let is_post_update = launch_ctx.is_post_update;
         let update_prefs = update_ui::load_update_prefs(&launch_ctx.data_dir);
+        let initial_fast_poll = initial_snapshot.require_approval_to_connect
+            || !initial_snapshot.pending_knocks.is_empty();
         let mut view = Self {
             backend,
             snapshot: initial_snapshot,
@@ -643,6 +651,8 @@ impl HostCardView {
             service_busy: None,
             log_opening: false,
             ipc_poller_started: false,
+            fast_ipc_poll: Arc::new(AtomicBool::new(initial_fast_poll)),
+            seen_knock_ids: std::collections::HashSet::new(),
             tray,
             hwnd,
             quitting,
@@ -665,6 +675,7 @@ impl HostCardView {
             active_tab: HostCardTab::Overview,
             clear_audit_armed_until: None,
             open_menu: None,
+            vdd_guide_expanded: false,
             copied: None,
             toast: if is_post_update {
                 Some(ToastMsg {
@@ -696,9 +707,12 @@ impl HostCardView {
         self.ipc_poller_started = true;
         let weak = cx.entity().downgrade();
         let hidden = self.hidden_in_tray.clone();
+        let fast_poll = self.fast_ipc_poll.clone();
         cx.spawn(async move |_, cx| {
             loop {
-                let sleep_ms = if hidden.load(Ordering::Relaxed) {
+                let sleep_ms = if hidden.load(Ordering::Relaxed)
+                    && !fast_poll.load(Ordering::Relaxed)
+                {
                     3500
                 } else {
                     1200
@@ -937,6 +951,7 @@ impl HostCardView {
 
     fn close_footer_menu(&mut self, cx: &mut Context<Self>) {
         if self.open_menu.take().is_some() {
+            self.vdd_guide_expanded = false;
             cx.notify();
         }
     }
@@ -950,6 +965,7 @@ impl HostCardView {
             return true;
         }
         if self.open_menu.take().is_some() {
+            self.vdd_guide_expanded = false;
             cx.notify();
             return true;
         }
@@ -979,8 +995,19 @@ impl HostCardView {
 
     fn update_tray_tooltip(&self) {
         let has_clients = !self.snapshot.clients.is_empty();
+        let has_knocks = !self.snapshot.pending_knocks.is_empty();
         let tip = if self.backend.is_unreachable() {
             format!("VersyxDesk Host · {}", self.service_state.label())
+        } else if has_knocks {
+            format!(
+                "VersyxDesk Host · {} incoming connection request{} awaiting approval",
+                self.snapshot.pending_knocks.len(),
+                if self.snapshot.pending_knocks.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
         } else if has_clients {
             if self.snapshot.clients.len() == 1 {
                 let c = &self.snapshot.clients[0];
@@ -1007,6 +1034,19 @@ impl HostCardView {
     }
 
     fn apply_snapshot(&mut self, snapshot: HostSnapshot, cx: &mut Context<Self>) {
+        let has_new_knock = snapshot
+            .pending_knocks
+            .iter()
+            .any(|k| !self.seen_knock_ids.contains(&k.knock_id));
+        self.seen_knock_ids = snapshot
+            .pending_knocks
+            .iter()
+            .map(|k| k.knock_id)
+            .collect();
+        self.fast_ipc_poll.store(
+            snapshot.require_approval_to_connect || !snapshot.pending_knocks.is_empty(),
+            Ordering::Relaxed,
+        );
         self.snapshot = snapshot;
         self.snapshot_at = Instant::now();
         // If an update was previously advertised or staged and the running service/card now
@@ -1034,7 +1074,13 @@ impl HostCardView {
             self.sync_tray_update_status();
         }
         self.update_tray_tooltip();
-        if !self.hidden_in_tray.load(Ordering::Relaxed) {
+        if has_new_knock {
+            self.active_tab = HostCardTab::Overview;
+            self.open_menu = None;
+            self.hidden_in_tray.store(false, Ordering::SeqCst);
+            tray::restore_and_flash_window_async(self.hwnd.load(Ordering::Acquire));
+            cx.notify();
+        } else if !self.hidden_in_tray.load(Ordering::Relaxed) {
             cx.notify();
         }
     }
@@ -1220,6 +1266,42 @@ impl HostCardView {
                     false,
                 )
             }
+            PermissionKind::DisplayResize => {
+                let next = !self.snapshot.allow_display_resize;
+                (
+                    next,
+                    if next {
+                        "Dynamic display resize enabled"
+                    } else {
+                        "Dynamic display resize disabled"
+                    },
+                    false,
+                )
+            }
+            PermissionKind::PrivacyCurtain => {
+                let next = !self.snapshot.allow_privacy_curtain;
+                (
+                    next,
+                    if next {
+                        "Privacy Curtain Mode allowed"
+                    } else {
+                        "Privacy Curtain Mode disabled"
+                    },
+                    false,
+                )
+            }
+            PermissionKind::RequireApproval => {
+                let next = !self.snapshot.require_approval_to_connect;
+                (
+                    next,
+                    if next {
+                        "Knock to Connect approval enabled"
+                    } else {
+                        "Knock to Connect approval disabled"
+                    },
+                    false,
+                )
+            }
             PermissionKind::PauseScreen => {
                 let next = !self.snapshot.pause_screen;
                 (
@@ -1300,6 +1382,76 @@ impl HostCardView {
                         })
                         .detach();
                     }
+                    PermissionKind::DisplayResize => {
+                        shared.allow_display_resize.store(next, Ordering::SeqCst);
+                        let notice = shared.display_manager.build_policy_update_notice(next);
+                        let _ = shared.display_mode_event_tx.send(notice);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            if let Err(err) = res {
+                                tracing::warn!("Failed persisting allowDisplayResize={next}: {err}");
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_menu = None;
+                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    PermissionKind::PrivacyCurtain => {
+                        shared.allow_privacy_curtain.store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.apply_privacy_curtain_policy(next) })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                this.sync_local_state(cx);
+                                if let Err(err) = res {
+                                    tracing::warn!(
+                                        "Failed persisting allowPrivacyCurtain={next}: {err}"
+                                    );
+                                    this.open_menu = None;
+                                    this.show_toast(
+                                        format!("Failed saving setting: {err}"),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    PermissionKind::RequireApproval => {
+                        shared
+                            .require_approval_to_connect
+                            .store(next, Ordering::SeqCst);
+                        let shared_bg = shared.clone();
+                        let weak = cx.entity().downgrade();
+                        cx.spawn(async move |_, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move { shared_bg.persist_policy_from_atomics() })
+                                .await;
+                            if let Err(err) = res {
+                                tracing::warn!(
+                                    "Failed persisting requireApprovalToConnect={next}: {err}"
+                                );
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_menu = None;
+                                    this.show_toast(format!("Failed saving setting: {err}"), true, cx);
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     PermissionKind::PauseScreen => shared.set_pause_screen(next),
                 }
                 self.sync_local_state(cx);
@@ -1344,6 +1496,21 @@ impl HostCardView {
                     );
                     return;
                 }
+                if matches!(
+                    kind,
+                    PermissionKind::DisplayResize
+                        | PermissionKind::PrivacyCurtain
+                        | PermissionKind::RequireApproval
+                ) && self.service_lacks_m9_ipc()
+                {
+                    self.open_menu = None;
+                    self.show_toast(
+                        "Update the SYSTEM service to change this setting",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
                 self.dispatch_remote_mutation(
                     IpcRequest::SetPermission { kind, value: next },
                     Some((toast_text.to_string(), is_warn)),
@@ -1380,14 +1547,84 @@ impl HostCardView {
     fn disconnect_all(&mut self, cx: &mut Context<Self>) {
         match &self.backend {
             HostBackend::Local(shared) => {
-                shared.disconnect_all_clients();
-                self.show_toast("Disconnected remote client(s)", false, cx);
-                self.sync_local_state(cx);
+                let shared_bg = shared.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor()
+                        .spawn(async move { shared_bg.disconnect_all_clients() })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.show_toast("Disconnected remote client(s)", false, cx);
+                        this.sync_local_state(cx);
+                    });
+                })
+                .detach();
             }
             HostBackend::RemoteIpc { .. } => {
                 self.dispatch_remote_mutation(
                     IpcRequest::DisconnectAll,
                     Some(("Disconnected remote client(s)".to_string(), false)),
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn respond_knock(&mut self, knock_id: u64, approve: bool, cx: &mut Context<Self>) {
+        let label = if approve {
+            "Approved incoming connection"
+        } else {
+            "Denied incoming connection"
+        };
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let handled = shared.respond_to_pending_knock(knock_id, approve);
+                self.sync_local_state(cx);
+                if handled {
+                    self.show_toast(label, !approve, cx);
+                } else {
+                    self.show_toast("Connection request already expired", true, cx);
+                }
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::RespondKnock { knock_id, approve },
+                    None,
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn disable_privacy_curtain(&mut self, cx: &mut Context<Self>) {
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let disabled = cx
+                        .background_executor()
+                        .spawn(async move {
+                            shared_bg.disable_privacy_curtain_now(
+                                "Privacy Curtain disabled by host owner.",
+                            )
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.sync_local_state(cx);
+                        if disabled {
+                            this.show_toast("Disabled Privacy Curtain", false, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::DisablePrivacyCurtain,
+                    Some(("Disabled Privacy Curtain".to_string(), false)),
                     false,
                     cx,
                 );
@@ -1925,6 +2162,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_m8_audit_ipc(&self) -> bool {
         update_ui::service_lacks_m8_audit_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_m9_ipc(&self) -> bool {
+        update_ui::service_lacks_m9_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -2880,7 +3126,10 @@ impl HostCardView {
                 .iter()
                 .any(|e| e.outcome == SessionAuditOutcome::Active);
         if !self.hidden_in_tray.load(Ordering::Relaxed)
-            && (need_repaint || !self.snapshot.clients.is_empty() || has_live_activity)
+            && (need_repaint
+                || !self.snapshot.clients.is_empty()
+                || !self.snapshot.pending_knocks.is_empty()
+                || has_live_activity)
         {
             cx.notify();
         }
@@ -3223,6 +3472,284 @@ impl Render for HostCardView {
                                                 .child(banner),
                                         )
                                     })
+                                    // ---- ACTIVE PRIVACY CURTAIN STATUS STRIP ----
+                                    .when(
+                                        !unreachable && self.snapshot.privacy_curtain_active,
+                                        |col| {
+                                            let locked =
+                                                self.snapshot.privacy_curtain_local_input_locked;
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .px(px(16.))
+                                                    .pt(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .px(px(10.))
+                                                            .py(px(7.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(amber_bg())
+                                                            .border_1()
+                                                            .border_color(amber_border())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(1.))
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .truncate()
+                                                                            .text_size(px(11.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(amber_text())
+                                                                            .child(if locked {
+                                                                                "Privacy Curtain Active · Input Locked"
+                                                                            } else {
+                                                                                "Privacy Curtain Active"
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .truncate()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(
+                                                                                text_secondary(),
+                                                                            )
+                                                                            .child(
+                                                                                "Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks locally",
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("host-disable-curtain-btn")
+                                                                    .flex_none()
+                                                                    .h(px(24.))
+                                                                    .px(px(8.))
+                                                                    .rounded(px(RADIUS_XS))
+                                                                    .bg(bg_card())
+                                                                    .border_1()
+                                                                    .border_color(border_hairline())
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(bg_card_hover())
+                                                                            .border_color(
+                                                                                border_strong(),
+                                                                            )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.disable_privacy_curtain(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .text_size(px(11.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(text_white())
+                                                                    .child("Disable"),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    // ---- ATTENDED "KNOCK TO CONNECT" APPROVAL CARD(S) ----
+                                    .when(
+                                        !unreachable && !self.snapshot.pending_knocks.is_empty(),
+                                        |col| {
+                                            let knocks: Vec<PendingKnockDto> =
+                                                self.snapshot.pending_knocks.clone();
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .px(px(16.))
+                                                    .pt(px(8.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.))
+                                                    .children(knocks.into_iter().map(|k| {
+                                                        let kid = k.knock_id;
+                                                        let rem = k
+                                                            .remaining_secs
+                                                            .saturating_sub(delta_secs)
+                                                            .max(1);
+                                                        div()
+                                                            .w_full()
+                                                            .p(px(10.))
+                                                            .rounded(px(RADIUS_MD))
+                                                            .bg(amber_bg())
+                                                            .border_1()
+                                                            .border_color(amber_border())
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(7.))
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap(px(8.))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(amber_text())
+                                                                            .child(
+                                                                                "INCOMING CONNECTION",
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(amber_text())
+                                                                            .child(format!("{rem}s")),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(1.))
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .truncate()
+                                                                            .text_size(px(12.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(text_white())
+                                                                            .child(k.client_name),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .truncate()
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_size(px(11.))
+                                                                            .text_color(
+                                                                                text_secondary(),
+                                                                            )
+                                                                            .child(
+                                                                                peer_ip_display(
+                                                                                    &k.peer,
+                                                                                )
+                                                                                .to_string(),
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.))
+                                                                    .child(
+                                                                        div()
+                                                                            .id((
+                                                                                "knock-approve-btn",
+                                                                                kid,
+                                                                            ))
+                                                                            .flex_1()
+                                                                            .h(px(26.))
+                                                                            .rounded(px(RADIUS_SM))
+                                                                            .bg(live_bg())
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                live_border(),
+                                                                            )
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(rgba(
+                                                                                    0x16a34a38,
+                                                                                ))
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    this.respond_knock(
+                                                                                        kid,
+                                                                                        true,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .text_size(px(11.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(live_text())
+                                                                            .child("Approve"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id((
+                                                                                "knock-deny-btn",
+                                                                                kid,
+                                                                            ))
+                                                                            .flex_1()
+                                                                            .h(px(26.))
+                                                                            .rounded(px(RADIUS_SM))
+                                                                            .bg(rose_bg())
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                rose_border(),
+                                                                            )
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(rose_bg_hover())
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    this.respond_knock(
+                                                                                        kid,
+                                                                                        false,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .text_size(px(11.5))
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(rose_text())
+                                                                            .child("Deny"),
+                                                                    ),
+                                                            )
+                                                    })),
+                                            )
+                                        },
+                                    )
                                     // ---- CONNECTION SECTION ----
                                     .child(
                                         div()
@@ -4774,10 +5301,47 @@ impl HostCardView {
         let allow_remote_update = self.snapshot.allow_remote_update;
         let allow_discovery = self.snapshot.allow_discovery;
         let allow_power_actions = self.snapshot.allow_power_actions;
+        let allow_display_resize = self.snapshot.allow_display_resize;
+        let allow_privacy_curtain = self.snapshot.allow_privacy_curtain;
+        let require_approval = self.snapshot.require_approval_to_connect;
         let m4_ipc_unsupported = self.service_lacks_m4_ipc();
         let m8_power_ipc_unsupported = self.service_lacks_m8_power_ipc();
+        let m9_ipc_unsupported = self.service_lacks_m9_ipc();
         let host_policy_disabled = unreachable || m4_ipc_unsupported;
         let power_policy_disabled = unreachable || m8_power_ipc_unsupported;
+        let m9_policy_disabled = unreachable || m9_ipc_unsupported;
+        let headless_info = self.snapshot.headless_display.as_ref();
+        let vdd_badge: (&str, Hsla, Hsla) = if m9_ipc_unsupported || unreachable {
+            ("—", bg_field(), text_dim())
+        } else if let Some(h) = headless_info {
+            if h.virtual_monitor_active {
+                ("VDD Active", live_bg(), live_text())
+            } else if h.vdd_detected {
+                ("VDD Ready", bg_field(), text_secondary())
+            } else if h.has_physical_monitor {
+                ("Physical", bg_field(), text_dim())
+            } else {
+                ("Headless", amber_bg(), amber_text())
+            }
+        } else {
+            ("Physical", bg_field(), text_dim())
+        };
+        let vdd_subtitle = if let Some(h) = headless_info {
+            if let Some(ref name) = h.vdd_name {
+                if h.virtual_monitor_active {
+                    format!("{name} · active")
+                } else {
+                    format!("{name} · installed")
+                }
+            } else if !h.has_physical_monitor {
+                "No physical monitor · Click for VDD guide".to_string()
+            } else {
+                "Physical GPU · Click for headless VDD setup".to_string()
+            }
+        } else {
+            "Click for headless Virtual Display guide".to_string()
+        };
+        let vdd_guide_expanded = self.vdd_guide_expanded;
         let busy = self.service_busy;
         let any_disabled = busy.is_some() || self.is_installing_update();
         let can_start = unreachable
@@ -4792,18 +5356,31 @@ impl HostCardView {
             .absolute()
             .bottom(px(36.))
             .right(px(16.))
-            .w(px(256.))
+            .w(px(268.))
+            .max_h(px(CARD_HEIGHT - 84.))
+            .min_h(px(0.))
             .rounded(px(RADIUS_MD))
             .bg(bg_elevated())
             .border_1()
             .border_color(border_hairline())
             .shadow_lg()
-            .p(px(5.))
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("popover-host-settings-scroll")
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(5.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
             // Row 1: Auto-check updates toggle
             .child(
                 div()
@@ -4957,6 +5534,293 @@ impl HostCardView {
                         unreachable,
                     )),
             )
+            // Row 2c: Opt-in dynamic display resolution & DPI matching policy (default Off)
+            .child(
+                div()
+                    .id("settings-allow-display-resize")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::DisplayResize, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if m9_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("Dynamic display resize"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m9_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m9_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Resolution & DPI matching (opt-in)"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_display_resize && !m9_ipc_unsupported,
+                        m9_ipc_unsupported,
+                        unreachable,
+                    )),
+            )
+            // Row 2c2: Opt-in Privacy Curtain Mode policy (default Off)
+            .child(
+                div()
+                    .id("settings-allow-privacy-curtain")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::PrivacyCurtain, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if m9_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("Privacy Curtain"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m9_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m9_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Blank screen + local input lock (opt-in)"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        allow_privacy_curtain && !m9_ipc_unsupported,
+                        m9_ipc_unsupported,
+                        unreachable,
+                    )),
+            )
+            // Row 2c3: Opt-in Attended "Knock to Connect" policy (default Off)
+            .child(
+                div()
+                    .id("settings-require-approval")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .when(!unreachable, |row| {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(bg_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_permission(PermissionKind::RequireApproval, cx);
+                            }))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if m9_policy_disabled {
+                                        text_dim()
+                                    } else {
+                                        text_primary()
+                                    })
+                                    .child("Knock to Connect"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(if m9_ipc_unsupported {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(if m9_ipc_unsupported {
+                                        "Update SYSTEM service"
+                                    } else {
+                                        "Require Approve/Deny to connect (opt-in)"
+                                    }),
+                            ),
+                    )
+                    .child(toggle_switch(
+                        require_approval && !m9_ipc_unsupported,
+                        m9_ipc_unsupported,
+                        unreachable,
+                    )),
+            )
+            // Row 2d: Headless / Windows Virtual Display Driver (VDD) status & quick-setup hint
+            .child(
+                div()
+                    .id("settings-headless-vdd")
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.vdd_guide_expanded = !this.vdd_guide_expanded;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_primary())
+                                    .child("Headless / Virtual Display"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(text_dim())
+                                    .child(vdd_subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(RADIUS_XS))
+                            .bg(vdd_badge.1)
+                            .font_family(MONO_FONT)
+                            .text_size(px(9.5))
+                            .text_color(vdd_badge.2)
+                            .child(vdd_badge.0),
+                    ),
+            )
+            .when(vdd_guide_expanded, |col| {
+                const VDD_GUIDE_TEXT: &str = "Headless Windows Virtual Display Setup:\n1. Install a signed Windows Indirect Display Driver (e.g. Virtual Display Driver / MikeTheTech VDD or Parsec VDD).\n2. Enable 1 virtual monitor in Windows Display Settings (or the VDD companion tool).\n3. Enable \"Dynamic display resize\" above so VersyxDesk can match your client window resolution on demand and restore on disconnect.";
+                col.child(
+                    div()
+                        .mx(px(4.))
+                        .mb(px(4.))
+                        .p(px(8.))
+                        .rounded(px(RADIUS_SM))
+                        .bg(bg_field())
+                        .border_1()
+                        .border_color(border_subtle())
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .text_color(text_secondary())
+                                .child("For monitorless PCs, install a Windows Virtual Display Driver (MikeTheTech VDD or Parsec VDD). VersyxDesk detects active virtual monitors automatically and matches resolution when Dynamic display resize is enabled."),
+                        )
+                        .child(
+                            div()
+                                .id("settings-copy-vdd-guide")
+                                .w_full()
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(RADIUS_XS))
+                                .bg(bg_card())
+                                .border_1()
+                                .border_color(border_hairline())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_primary())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(bg_hover()).text_color(text_white()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        VDD_GUIDE_TEXT.to_string(),
+                                    ));
+                                    this.show_toast("Copied Virtual Display setup guide", false, cx);
+                                }))
+                                .child("Copy setup guide"),
+                        ),
+                )
+            })
             // Row 3: Zero-idle-CPU LAN mDNS discovery policy (default On)
             .child(
                 div()
@@ -5232,6 +6096,8 @@ impl HostCardView {
                                 "Quit VersyxDesk Host"
                             }),
                     ),
+            ),
+            ),
             )
     }
 
@@ -5555,16 +6421,21 @@ fn render_audit_entry_card(
             border_hairline(),
             text_muted(),
         ),
-        SessionAuditOutcome::HostDisconnected => (
+        SessionAuditOutcome::HostDisconnected | SessionAuditOutcome::ApprovalTimedOut => (
             amber_text(),
             border_subtle(),
             amber_bg(),
             amber_border(),
             amber_text(),
         ),
-        SessionAuditOutcome::AuthRejected | SessionAuditOutcome::Error => (
+        SessionAuditOutcome::AuthRejected
+        | SessionAuditOutcome::ApprovalDenied
+        | SessionAuditOutcome::Error => (
             rose_text(),
-            if entry.outcome == SessionAuditOutcome::AuthRejected {
+            if matches!(
+                entry.outcome,
+                SessionAuditOutcome::AuthRejected | SessionAuditOutcome::ApprovalDenied
+            ) {
                 rose_border()
             } else {
                 border_subtle()
@@ -5593,14 +6464,24 @@ fn render_audit_entry_card(
     let right_metric = if entry.outcome == SessionAuditOutcome::AuthRejected {
         let attempts = entry.attempt_count.max(1);
         format!("{attempts} attempt{}", if attempts == 1 { "" } else { "s" })
+    } else if matches!(
+        entry.outcome,
+        SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
+    ) {
+        "Knock".to_string()
     } else if is_live {
         format_elapsed_secs(entry.duration_secs.saturating_add(delta_secs))
     } else {
         format_elapsed_secs(entry.duration_secs)
     };
 
-    let right_metric_color = if entry.outcome == SessionAuditOutcome::AuthRejected {
+    let right_metric_color = if matches!(
+        entry.outcome,
+        SessionAuditOutcome::AuthRejected | SessionAuditOutcome::ApprovalDenied
+    ) {
         rose_text()
+    } else if entry.outcome == SessionAuditOutcome::ApprovalTimedOut {
+        amber_text()
     } else if is_live {
         live_text()
     } else {

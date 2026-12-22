@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
+use versyxdesk_core::desktop::native_proto::HeadlessDisplayStatus;
 use versyxdesk_core::types::MonitorInfo;
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\VersyxDeskHostControl";
@@ -29,7 +30,19 @@ pub enum PermissionKind {
     RemoteUpdate,
     Discovery,
     PowerActions,
+    DisplayResize,
+    PrivacyCurtain,
+    RequireApproval,
     PauseScreen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingKnockDto {
+    pub knock_id: u64,
+    pub client_name: String,
+    pub peer: String,
+    pub remaining_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +82,20 @@ pub struct HostSnapshot {
     #[serde(default)]
     pub allow_power_actions: bool,
     #[serde(default)]
+    pub allow_display_resize: bool,
+    #[serde(default)]
+    pub allow_privacy_curtain: bool,
+    #[serde(default)]
+    pub privacy_curtain_active: bool,
+    #[serde(default)]
+    pub privacy_curtain_local_input_locked: bool,
+    #[serde(default)]
+    pub require_approval_to_connect: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_knocks: Vec<PendingKnockDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_display: Option<HeadlessDisplayStatus>,
+    #[serde(default)]
     pub remote_update_eligible: bool,
     #[serde(default)]
     pub listen_is_loopback: bool,
@@ -99,6 +126,7 @@ impl HostSnapshot {
             .map(|g| g.clone())
             .unwrap_or_else(|_| "Default".to_string());
 
+        let curtain_snap = shared.curtain_manager.snapshot();
         Self {
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             host_name: shared.host_name.clone(),
@@ -118,6 +146,19 @@ impl HostSnapshot {
             allow_remote_update: shared.allow_remote_update.load(Ordering::Relaxed),
             allow_discovery: shared.allow_discovery.load(Ordering::Relaxed),
             allow_power_actions: shared.allow_power_actions.load(Ordering::Relaxed),
+            allow_display_resize: shared.allow_display_resize.load(Ordering::Relaxed),
+            allow_privacy_curtain: shared.allow_privacy_curtain.load(Ordering::Relaxed),
+            privacy_curtain_active: curtain_snap.active,
+            privacy_curtain_local_input_locked: curtain_snap.local_input_locked,
+            require_approval_to_connect: shared
+                .require_approval_to_connect
+                .load(Ordering::Relaxed),
+            pending_knocks: shared.pending_knocks_snapshot(),
+            headless_display: shared
+                .headless_display
+                .read()
+                .ok()
+                .map(|g| g.clone()),
             remote_update_eligible: shared.remote_update_eligible,
             listen_is_loopback: shared.listen_addr.ip().is_loopback(),
             pause_screen: shared.pause_screen.load(Ordering::Relaxed),
@@ -160,6 +201,11 @@ pub enum IpcRequest {
     RotateToken,
     DisconnectAll,
     ClearAuditHistory,
+    RespondKnock {
+        knock_id: u64,
+        approve: bool,
+    },
+    DisablePrivacyCurtain,
     ReadLog {
         #[serde(default)]
         max_bytes: usize,
@@ -232,6 +278,9 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 PermissionKind::RemoteUpdate => shared.set_allow_remote_update(value),
                 PermissionKind::Discovery => shared.set_allow_discovery(value),
                 PermissionKind::PowerActions => shared.set_allow_power_actions(value),
+                PermissionKind::DisplayResize => shared.set_allow_display_resize(value),
+                PermissionKind::PrivacyCurtain => shared.set_allow_privacy_curtain(value),
+                PermissionKind::RequireApproval => shared.set_require_approval_to_connect(value),
                 PermissionKind::PauseScreen => shared.set_pause_screen(value),
             }
             shared.ui_notify.notify_waiters();
@@ -269,6 +318,32 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                 message: format!("Failed clearing connection history: {err}"),
             },
         },
+        IpcRequest::RespondKnock { knock_id, approve } => {
+            let handled = shared.respond_to_pending_knock(knock_id, approve);
+            IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if !handled {
+                    "Connection request already expired or cancelled".into()
+                } else if approve {
+                    "Approved incoming connection".into()
+                } else {
+                    "Denied incoming connection".into()
+                }),
+            }
+        }
+        IpcRequest::DisablePrivacyCurtain => {
+            let disabled = shared.disable_privacy_curtain_now(
+                "Privacy Curtain disabled by host owner.",
+            );
+            IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if disabled {
+                    "Disabled Privacy Curtain".into()
+                } else {
+                    "Privacy Curtain is already off".into()
+                }),
+            }
+        }
         IpcRequest::ReadLog { max_bytes } => match read_log_tail(&shared.log_path, max_bytes) {
             Ok((content, truncated)) => IpcResponse::Log {
                 content,
@@ -1648,5 +1723,144 @@ mod tests {
             }
             other => panic!("expected State response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dispatch_ipc_request_toggles_display_resize_and_handles_legacy_snapshot() {
+        let fixture = SharedHostState::new_test_fixture();
+        let snap0 = HostSnapshot::from_shared(&fixture);
+        assert!(!snap0.allow_display_resize);
+
+        let req = IpcRequest::SetPermission {
+            kind: PermissionKind::DisplayResize,
+            value: true,
+        };
+        let wire = encode_framed_json(&req, MAX_IPC_REQUEST_BYTES).expect("encode display resize");
+        let decoded: IpcRequest =
+            decode_framed_json(&wire, MAX_IPC_REQUEST_BYTES).expect("decode display resize");
+        match dispatch_ipc_request(&fixture, decoded) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(snapshot.allow_display_resize);
+                assert!(fixture.allow_display_resize.load(Ordering::Acquire));
+            }
+            other => panic!("expected State response, got {other:?}"),
+        }
+
+        // Legacy v0.1.16 snapshot JSON missing allowDisplayResize & headlessDisplay deserializes cleanly
+        let mut legacy_val = serde_json::to_value(&snap0).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("allowDisplayResize");
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("headlessDisplay");
+        let legacy_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert!(!legacy_snap.allow_display_resize);
+        assert!(legacy_snap.headless_display.is_none());
+    }
+
+    #[test]
+    fn dispatch_ipc_request_handles_privacy_curtain_and_knock_controls() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let fixture = SharedHostState::new_test_fixture();
+        let snap0 = HostSnapshot::from_shared(&fixture);
+        assert!(!snap0.allow_privacy_curtain);
+        assert!(!snap0.privacy_curtain_active);
+        assert!(!snap0.privacy_curtain_local_input_locked);
+        assert!(!snap0.require_approval_to_connect);
+        assert!(snap0.pending_knocks.is_empty());
+
+        // Toggle PrivacyCurtain & RequireApproval via framed IPC
+        for (kind, expect_curtain, expect_knock) in [
+            (PermissionKind::PrivacyCurtain, true, false),
+            (PermissionKind::RequireApproval, true, true),
+        ] {
+            let req = IpcRequest::SetPermission { kind, value: true };
+            let wire = encode_framed_json(&req, MAX_IPC_REQUEST_BYTES).expect("encode perm");
+            let decoded: IpcRequest =
+                decode_framed_json(&wire, MAX_IPC_REQUEST_BYTES).expect("decode perm");
+            match dispatch_ipc_request(&fixture, decoded) {
+                IpcResponse::State { snapshot, .. } => {
+                    assert_eq!(snapshot.allow_privacy_curtain, expect_curtain);
+                    assert_eq!(snapshot.require_approval_to_connect, expect_knock);
+                }
+                other => panic!("expected State, got {other:?}"),
+            }
+        }
+
+        // Enqueue a pending knock and approve it via RespondKnock IPC
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44)), 54321);
+        let (knock_id, mut decision_rx) = fixture
+            .pending_knocks
+            .lock()
+            .unwrap()
+            .enqueue(peer, "Laptop-A".into(), std::time::Duration::from_secs(30))
+            .expect("enqueue knock");
+        let snap_pending = HostSnapshot::from_shared(&fixture);
+        assert_eq!(snap_pending.pending_knocks.len(), 1);
+        assert_eq!(snap_pending.pending_knocks[0].knock_id, knock_id);
+        assert_eq!(snap_pending.pending_knocks[0].client_name, "Laptop-A");
+
+        let resp_req = IpcRequest::RespondKnock {
+            knock_id,
+            approve: true,
+        };
+        let wire = encode_framed_json(&resp_req, MAX_IPC_REQUEST_BYTES).expect("encode respond");
+        let decoded: IpcRequest =
+            decode_framed_json(&wire, MAX_IPC_REQUEST_BYTES).expect("decode respond");
+        match dispatch_ipc_request(&fixture, decoded) {
+            IpcResponse::State { snapshot, message } => {
+                assert!(snapshot.pending_knocks.is_empty());
+                assert!(message.as_deref().unwrap_or("").contains("Approved"));
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+        assert_eq!(decision_rx.try_recv(), Ok(true));
+
+        // Responding again to an already-consumed knock returns State with fresh snapshot & expiry notice
+        match dispatch_ipc_request(
+            &fixture,
+            IpcRequest::RespondKnock {
+                knock_id,
+                approve: true,
+            },
+        ) {
+            IpcResponse::State { snapshot, message } => {
+                assert!(snapshot.pending_knocks.is_empty());
+                assert!(message.as_deref().unwrap_or("").contains("expired"));
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+
+        // DisablePrivacyCurtain IPC roundtrip
+        let dis_req = IpcRequest::DisablePrivacyCurtain;
+        let wire = encode_framed_json(&dis_req, MAX_IPC_REQUEST_BYTES).expect("encode disable");
+        let decoded: IpcRequest =
+            decode_framed_json(&wire, MAX_IPC_REQUEST_BYTES).expect("decode disable");
+        match dispatch_ipc_request(&fixture, decoded) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(!snapshot.privacy_curtain_active);
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+
+        // Legacy v0.1.16 snapshot JSON missing M9 Phase 3 fields deserializes safely
+        let mut legacy_val = serde_json::to_value(&snap0).unwrap();
+        for key in [
+            "allowPrivacyCurtain",
+            "privacyCurtainActive",
+            "privacyCurtainLocalInputLocked",
+            "requireApprovalToConnect",
+            "pendingKnocks",
+        ] {
+            legacy_val.as_object_mut().unwrap().remove(key);
+        }
+        let legacy_snap: HostSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert!(!legacy_snap.allow_privacy_curtain);
+        assert!(!legacy_snap.require_approval_to_connect);
+        assert!(legacy_snap.pending_knocks.is_empty());
     }
 }

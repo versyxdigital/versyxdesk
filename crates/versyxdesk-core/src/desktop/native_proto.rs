@@ -61,6 +61,42 @@ pub const MAX_NATIVE_HOST_UPDATE_STATUS_BYTES: usize = 4 * 1024;
 pub const MAX_POWER_ACTION_REQUEST_BYTES: usize = 256;
 /// Maximum JSON bytes permitted in a single `0x40 PowerActionResult` packet.
 pub const MAX_POWER_ACTION_RESULT_BYTES: usize = 1024;
+/// Maximum JSON bytes permitted in a single `0x32 DisplayModeRequest` packet.
+pub const MAX_DISPLAY_MODE_REQUEST_BYTES: usize = 512;
+/// Maximum JSON bytes permitted in a single `0x42 DisplayModeResponse` packet.
+pub const MAX_DISPLAY_MODE_RESPONSE_BYTES: usize = 8 * 1024;
+/// Maximum JSON bytes permitted in a single `0x33 PrivacyCurtainRequest` packet.
+pub const MAX_PRIVACY_CURTAIN_REQUEST_BYTES: usize = 128;
+/// Maximum JSON bytes permitted in a single `0x41 AuthPending` packet.
+pub const MAX_AUTH_PENDING_BYTES: usize = 256;
+/// Maximum JSON bytes permitted in a single `0x43 PrivacyCurtainStatus` packet.
+pub const MAX_PRIVACY_CURTAIN_STATUS_BYTES: usize = 512;
+/// Default Attended "Knock to Connect" approval timeout in seconds.
+pub const KNOCK_APPROVAL_TIMEOUT_SECS: u32 = 30;
+/// Maximum JSON bytes permitted in a single `0x34 VideoCodecConfig` packet.
+pub const MAX_VIDEO_CODEC_CONFIG_BYTES: usize = 256;
+/// Maximum binary Annex-B payload bytes permitted in a single `0x44 VideoFrame` packet.
+pub const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum JSON bytes permitted in a single `0x45 VideoCodecStatus` packet.
+pub const MAX_VIDEO_CODEC_STATUS_BYTES: usize = 512;
+/// Minimum Adaptive Bitrate target in kbps (1.5 Mbps).
+pub const VIDEO_MIN_BITRATE_KBPS: u32 = 1_500;
+/// Default Auto bitrate ceiling in kbps (15 Mbps).
+pub const VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS: u32 = 15_000;
+/// Maximum user-configurable bitrate ceiling in kbps (50 Mbps).
+pub const VIDEO_MAX_BITRATE_KBPS: u32 = 50_000;
+/// Maximum discrete supported display modes returned in one `0x42 DisplayModeResponse`.
+pub const MAX_DISPLAY_MODES_PER_RESPONSE: usize = 32;
+/// Minimum safe resolution width/height allowed for dynamic display resizing.
+pub const DISPLAY_MODE_MIN_WIDTH: u32 = 800;
+pub const DISPLAY_MODE_MIN_HEIGHT: u32 = 600;
+/// Maximum safe resolution width/height allowed for dynamic display resizing.
+pub const DISPLAY_MODE_MAX_WIDTH: u32 = 7680;
+pub const DISPLAY_MODE_MAX_HEIGHT: u32 = 4320;
+/// Default rollback confirmation timeout (seconds) after applying a new remote display mode.
+pub const DISPLAY_MODE_CONFIRM_TIMEOUT_SECS: u32 = 15;
+/// Supported Windows DPI scaling percentages for dynamic display scaling.
+pub const SUPPORTED_DPI_SCALE_PRESETS: [u32; 5] = [100, 125, 150, 175, 200];
 /// Protocol-level cap on any single `0x15 AudioFrame` payload (leaves headroom for future codecs;
 /// Opus packets are further capped at `audio::MAX_AUDIO_OPUS_PACKET_BYTES` = 4,000 bytes).
 pub const MAX_NATIVE_AUDIO_PACKET_BYTES: usize = 16 * 1024;
@@ -124,8 +160,16 @@ const TAG_FILE_TRANSFER_BEGIN: u8 = 0x2E;
 const TAG_FILE_CHUNK_UPLOAD: u8 = 0x2F;
 const TAG_FILE_TRANSFER_CANCEL: u8 = 0x30;
 const TAG_POWER_ACTION_REQUEST: u8 = 0x31;
-// Placed at 0x40 (skipping 0x20..=0x3F client->host range) so it never collides with TAG_MOUSE_EVENT (0x20).
+const TAG_DISPLAY_MODE_REQUEST: u8 = 0x32;
+const TAG_PRIVACY_CURTAIN_REQUEST: u8 = 0x33;
+const TAG_VIDEO_CODEC_CONFIG: u8 = 0x34;
+// Placed at 0x40..=0x5F (skipping 0x20..=0x3F client->host range) so host->client tags never collide.
 const TAG_POWER_ACTION_RESULT: u8 = 0x40;
+const TAG_AUTH_PENDING: u8 = 0x41;
+const TAG_DISPLAY_MODE_RESPONSE: u8 = 0x42;
+const TAG_PRIVACY_CURTAIN_STATUS: u8 = 0x43;
+const TAG_VIDEO_FRAME: u8 = 0x44;
+const TAG_VIDEO_CODEC_STATUS: u8 = 0x45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -976,6 +1020,26 @@ pub struct ClientAuthPayload {
     /// Omitted (defaults to `false`) on legacy `<= v0.1.15` clients.
     #[serde(default)]
     pub power_actions_capable: bool,
+    /// True on clients that understand `0x32 DisplayModeRequest` and `0x42 DisplayModeResponse`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub display_mode_capable: bool,
+    /// True on clients that understand `0x33 PrivacyCurtainRequest` and `0x43 PrivacyCurtainStatus`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub privacy_curtain_capable: bool,
+    /// True on clients that understand `0x41 AuthPending` during Attended "Knock to Connect".
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub auth_pending_capable: bool,
+    /// True on clients that can decode `0x44 VideoFrame` H.264 Annex-B streams via Media Foundation.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub video_h264_capable: bool,
+    /// True on clients that have an HEVC (H.265) decoder MFT available for `0x44 VideoFrame`.
+    /// Omitted (defaults to `false`) on legacy `<= v0.1.16` clients.
+    #[serde(default)]
+    pub video_hevc_capable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1050,6 +1114,36 @@ pub struct AuthResultPayload {
     /// configuration. Strictly post-auth (NEVER disclosed in `ServerHello`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_mac_address: Option<String>,
+    /// Post-auth dynamic display resolution/DPI capability (`0x32`/`0x42`, defaults to false on `<= v0.1.16` hosts).
+    #[serde(default)]
+    pub display_resize_supported: bool,
+    /// Whether the host owner has opted into remote display resizing (`allowDisplayResize`, default false).
+    #[serde(default)]
+    pub display_resize_allowed: bool,
+    /// Optional post-auth headless / Virtual Display Driver (VDD) status. Strictly post-auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_display: Option<HeadlessDisplayStatus>,
+    /// Post-auth Privacy Curtain capability (`0x33`/`0x43`, defaults to false on `<= v0.1.16` hosts).
+    #[serde(default)]
+    pub privacy_curtain_supported: bool,
+    /// Whether the host owner has opted into Privacy Curtain Mode (`allowPrivacyCurtain`, default false).
+    #[serde(default)]
+    pub privacy_curtain_allowed: bool,
+    /// Whether Privacy Curtain blackout overlay is currently active on the host.
+    #[serde(default)]
+    pub privacy_curtain_active: bool,
+    /// Whether physical local mouse/keyboard suppression is currently active alongside the curtain.
+    #[serde(default)]
+    pub privacy_curtain_local_input_locked: bool,
+    /// Post-auth H.264 video codec capability (`0x34`/`0x44`/`0x45`, defaults to false on `<= v0.1.16`).
+    #[serde(default)]
+    pub video_h264_supported: bool,
+    /// Post-auth hardware-only HEVC (H.265) video encoder capability (defaults to false).
+    #[serde(default)]
+    pub video_hevc_supported: bool,
+    /// Optional sanitized display name of the host's active/preferred video encoder MFT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_encoder_name: Option<String>,
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).
@@ -1353,10 +1447,483 @@ impl PowerActionResultPayload {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Discrete supported display mode on a Windows monitor (`0x42 DisplayModeResponse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeEntry {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+impl DisplayModeEntry {
+    pub fn is_valid(self) -> bool {
+        (DISPLAY_MODE_MIN_WIDTH..=DISPLAY_MODE_MAX_WIDTH).contains(&self.width)
+            && (DISPLAY_MODE_MIN_HEIGHT..=DISPLAY_MODE_MAX_HEIGHT).contains(&self.height)
+            && (24..=360).contains(&self.refresh_hz)
+    }
+}
+
+/// Post-auth Windows physical vs. Virtual Display Driver (VDD / Indirect Display Driver) status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadlessDisplayStatus {
+    #[serde(default)]
+    pub has_physical_monitor: bool,
+    #[serde(default)]
+    pub vdd_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_name: Option<String>,
+    #[serde(default)]
+    pub virtual_monitor_active: bool,
+}
+
+impl HeadlessDisplayStatus {
+    pub fn sanitized(self) -> Self {
+        Self {
+            has_physical_monitor: self.has_physical_monitor,
+            vdd_detected: self.vdd_detected,
+            vdd_name: sanitize_update_text(self.vdd_name, 96),
+            virtual_monitor_active: self.virtual_monitor_active,
+        }
+    }
+}
+
+/// Human-initiated dynamic display mode & DPI operations (`0x32`).
+/// Strictly excluded from MCP tools and autonomous AI Co-Pilot runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DisplayModeOp {
+    QueryModes {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+    ApplyMode {
+        #[serde(default)]
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_hz: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dpi_scale_pct: Option<u32>,
+        #[serde(default = "default_true_bool")]
+        auto_restore_on_disconnect: bool,
+    },
+    ConfirmMode {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+    RevertPending {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+    RestoreOriginal {
+        #[serde(default)]
+        monitor_index: u32,
+    },
+}
+
+impl DisplayModeOp {
+    pub fn monitor_index(&self) -> u32 {
+        match *self {
+            Self::QueryModes { monitor_index }
+            | Self::ApplyMode { monitor_index, .. }
+            | Self::ConfirmMode { monitor_index }
+            | Self::RevertPending { monitor_index }
+            | Self::RestoreOriginal { monitor_index } => monitor_index,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeRequestPayload {
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub op: DisplayModeOp,
+}
+
+impl DisplayModeRequestPayload {
+    pub fn validated(self) -> Result<Self, String> {
+        if self.op.monitor_index() > 31 {
+            return Err(format!(
+                "Display monitor index {} out of range (max 31).",
+                self.op.monitor_index()
+            ));
+        }
+        if let DisplayModeOp::ApplyMode {
+            width,
+            height,
+            refresh_hz,
+            dpi_scale_pct,
+            ..
+        } = self.op
+        {
+            if !(DISPLAY_MODE_MIN_WIDTH..=DISPLAY_MODE_MAX_WIDTH).contains(&width)
+                || !(DISPLAY_MODE_MIN_HEIGHT..=DISPLAY_MODE_MAX_HEIGHT).contains(&height)
+            {
+                return Err(format!(
+                    "Requested resolution {width}×{height} is outside safe bounds ({DISPLAY_MODE_MIN_WIDTH}×{DISPLAY_MODE_MIN_HEIGHT}..={DISPLAY_MODE_MAX_WIDTH}×{DISPLAY_MODE_MAX_HEIGHT})."
+                ));
+            }
+            if let Some(hz) = refresh_hz
+                && !(24..=360).contains(&hz)
+            {
+                return Err(format!(
+                    "Requested refresh rate {hz} Hz is outside safe bounds (24..=360 Hz)."
+                ));
+            }
+            if let Some(dpi) = dpi_scale_pct
+                && !SUPPORTED_DPI_SCALE_PRESETS.contains(&dpi)
+            {
+                return Err(format!(
+                    "Unsupported DPI scale {dpi}% (supported: 100%, 125%, 150%, 175%, 200%)."
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayModeErrorCode {
+    PolicyDisabled,
+    UnsupportedMode,
+    MonitorNotFound,
+    Busy,
+    NoOriginalMode,
+    OsFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayModeResponsePayload {
+    /// Matches `DisplayModeRequestPayload::request_id`, or `0` for unsolicited host notices
+    /// (e.g. automatic 15-second rollback timeout or restore event).
+    #[serde(default)]
+    pub request_id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub monitor_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mode: Option<DisplayModeEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_dpi_scale_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_modes: Vec<DisplayModeEntry>,
+    #[serde(default)]
+    pub modified: bool,
+    #[serde(default)]
+    pub awaiting_confirm: bool,
+    #[serde(default)]
+    pub confirm_timeout_secs: u32,
+    /// Optional authoritative live policy state (`allowDisplayResize`) from the host so client UI
+    /// updates immediately if the owner toggles Host Card Settings mid-session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_status: Option<HeadlessDisplayStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<DisplayModeErrorCode>,
+}
+
+impl DisplayModeResponsePayload {
+    pub fn sanitized(self) -> Self {
+        let supported_modes: Vec<DisplayModeEntry> = self
+            .supported_modes
+            .into_iter()
+            .filter(|m| m.is_valid())
+            .take(MAX_DISPLAY_MODES_PER_RESPONSE)
+            .collect();
+        let current_mode = self.current_mode.filter(|m| m.is_valid());
+        let current_dpi_scale_pct = self
+            .current_dpi_scale_pct
+            .filter(|d| (50..=500).contains(d));
+        Self {
+            request_id: self.request_id,
+            ok: self.ok,
+            monitor_index: self.monitor_index.min(31),
+            current_mode,
+            current_dpi_scale_pct,
+            supported_modes,
+            modified: self.modified,
+            awaiting_confirm: self.awaiting_confirm,
+            confirm_timeout_secs: self.confirm_timeout_secs.min(60),
+            resize_allowed: self.resize_allowed,
+            headless_status: self.headless_status.map(HeadlessDisplayStatus::sanitized),
+            message: sanitize_update_text(self.message, 200),
+            error: sanitize_update_text(self.error, 240),
+            code: self.code,
+        }
+    }
+}
+
+/// Picks the closest supported discrete display mode for a desired client viewport target
+/// `(target_w, target_h)`, minimizing relative dimension error + aspect ratio deviation and
+/// preferring higher refresh rate & higher pixel count on ties.
+pub fn pick_closest_display_mode(
+    modes: &[DisplayModeEntry],
+    target_w: u32,
+    target_h: u32,
+) -> Option<DisplayModeEntry> {
+    let tw = target_w.clamp(DISPLAY_MODE_MIN_WIDTH, DISPLAY_MODE_MAX_WIDTH) as f64;
+    let th = target_h.clamp(DISPLAY_MODE_MIN_HEIGHT, DISPLAY_MODE_MAX_HEIGHT) as f64;
+    let target_aspect = tw / th;
+
+    modes
+        .iter()
+        .copied()
+        .filter(|m| m.is_valid())
+        .min_by(|a, b| {
+            let score = |m: DisplayModeEntry| -> u64 {
+                let w = m.width as f64;
+                let h = m.height as f64;
+                let dim_err = ((w - tw).abs() / tw) + ((h - th).abs() / th);
+                let aspect_err = ((w / h) - target_aspect).abs();
+                let combined = (dim_err + 0.35 * aspect_err).max(0.0);
+                (combined * 1_000_000.0).round().min(u64::MAX as f64) as u64
+            };
+            score(*a)
+                .cmp(&score(*b))
+                .then_with(|| b.refresh_hz.cmp(&a.refresh_hz))
+                .then_with(|| {
+                    (u64::from(b.width) * u64::from(b.height))
+                        .cmp(&(u64::from(a.width) * u64::from(a.height)))
+                })
+        })
+}
+
+/// Post-HMAC Attended "Knock to Connect" pending approval notice (`0x41`).
+/// Strictly carries ZERO host metadata (no host name, monitors, resolutions, or MAC) until the
+/// host owner clicks Approve and `0x03 AuthResult { ok: true, ... }` is transmitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthPendingPayload {
+    pub timeout_secs: u32,
+    #[serde(default)]
+    pub pending_id: u64,
+}
+
+impl AuthPendingPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            timeout_secs: self.timeout_secs.clamp(5, 120),
+            pending_id: self.pending_id,
+        }
+    }
+}
+
+/// Human-only Privacy Curtain toggle request (`0x33`).
+/// Strictly excluded from MCP tools and autonomous AI Co-Pilot runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyCurtainRequestPayload {
+    pub enabled: bool,
+    /// When true, also suppresses physical non-injected local mouse & keyboard input while
+    /// permitting remote injected `SendInput` (Ctrl+Alt+Del and Ctrl+Alt+Esc always escape).
+    #[serde(default)]
+    pub lock_local_input: bool,
+}
+
+/// Authoritative host Privacy Curtain status update (`0x43`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyCurtainStatusPayload {
+    pub active: bool,
+    #[serde(default)]
+    pub local_input_locked: bool,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl PrivacyCurtainStatusPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            active: self.active,
+            local_input_locked: self.active && self.local_input_locked,
+            allowed: self.allowed,
+            message: sanitize_update_text(self.message, 200),
+            error: sanitize_update_text(self.error, 240),
+        }
+    }
+}
+
+/// Requested video transport mode sent by client (`0x34 VideoCodecConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecMode {
+    #[default]
+    Auto,
+    Tiles,
+    H264,
+    Hevc,
+}
+
+/// Currently active video transport codec reported by host (`0x45 VideoCodecStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveVideoCodec {
+    #[default]
+    Tiles,
+    H264,
+    Hevc,
+}
+
+impl ActiveVideoCodec {
+    pub fn wire_id(self) -> u8 {
+        match self {
+            Self::Tiles => 0,
+            Self::H264 => 1,
+            Self::Hevc => 2,
+        }
+    }
+
+    pub fn from_video_wire_id(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::H264),
+            2 => Some(Self::Hevc),
+            _ => None,
+        }
+    }
+
+    pub fn badge_label(self, hardware_accelerated: bool) -> &'static str {
+        match (self, hardware_accelerated) {
+            (Self::Hevc, true) => "HEVC HW",
+            (Self::Hevc, false) => "HEVC",
+            (Self::H264, true) => "H.264 HW",
+            (Self::H264, false) => "H.264",
+            (Self::Tiles, _) => "LZ4",
+        }
+    }
+}
+
+fn default_lossless_text_refinement() -> bool {
+    true
+}
+
+/// Client-to-host video codec preference & bitrate ceiling (`0x34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCodecConfigPayload {
+    #[serde(default)]
+    pub mode: VideoCodecMode,
+    /// Bitrate ceiling in kbps (`0` = Auto [up to 15 Mbps]; otherwise clamped to 1,500..=50,000).
+    #[serde(default)]
+    pub max_bitrate_kbps: u32,
+    /// When true, emits a 100% lossless LZ4 RGB444 refresh ~180 ms after motion stops so text
+    /// stays razor-sharp with zero YUV 4:2:0 chroma subsampling blur.
+    #[serde(default = "default_lossless_text_refinement")]
+    pub lossless_text_refinement: bool,
+}
+
+impl Default for VideoCodecConfigPayload {
+    fn default() -> Self {
+        Self {
+            mode: VideoCodecMode::Auto,
+            max_bitrate_kbps: 0,
+            lossless_text_refinement: true,
+        }
+    }
+}
+
+impl VideoCodecConfigPayload {
+    pub fn sanitized(self) -> Self {
+        let max_bitrate_kbps = if self.max_bitrate_kbps == 0 {
+            0
+        } else {
+            self.max_bitrate_kbps
+                .clamp(VIDEO_MIN_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS)
+        };
+        Self {
+            mode: self.mode,
+            max_bitrate_kbps,
+            lossless_text_refinement: self.lossless_text_refinement,
+        }
+    }
+
+    pub fn effective_max_bitrate_kbps(self) -> u32 {
+        if self.max_bitrate_kbps == 0 {
+            VIDEO_DEFAULT_AUTO_MAX_BITRATE_KBPS
+        } else {
+            self.max_bitrate_kbps
+                .clamp(VIDEO_MIN_BITRATE_KBPS, VIDEO_MAX_BITRATE_KBPS)
+        }
+    }
+}
+
+/// Host-to-client authoritative video codec status & telemetry (`0x45`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCodecStatusPayload {
+    #[serde(default)]
+    pub active_codec: ActiveVideoCodec,
+    #[serde(default)]
+    pub hardware_accelerated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_name: Option<String>,
+    #[serde(default)]
+    pub target_bitrate_kbps: u32,
+    #[serde(default = "default_lossless_text_refinement")]
+    pub lossless_text_refinement: bool,
+    #[serde(default)]
+    pub h264_supported: bool,
+    #[serde(default)]
+    pub hevc_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl VideoCodecStatusPayload {
+    pub fn sanitized(self) -> Self {
+        Self {
+            active_codec: self.active_codec,
+            hardware_accelerated: self.hardware_accelerated
+                && self.active_codec != ActiveVideoCodec::Tiles,
+            encoder_name: sanitize_update_text(self.encoder_name, 80),
+            target_bitrate_kbps: self.target_bitrate_kbps.min(VIDEO_MAX_BITRATE_KBPS),
+            lossless_text_refinement: self.lossless_text_refinement,
+            h264_supported: self.h264_supported,
+            hevc_supported: self.hevc_supported,
+            message: sanitize_update_text(self.message, 200),
+        }
+    }
+}
+
+/// Binary H.264 / HEVC Annex-B access unit delivered over `0x44 VideoFrame`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeVideoFrame {
+    pub seq: u64,
+    pub monitor_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub codec: ActiveVideoCodec,
+    pub is_keyframe: bool,
+    pub bitrate_kbps: u32,
+    pub data: Vec<u8>,
+}
+
+const VIDEO_FRAME_HEADER_BYTES: usize = 26;
+const VIDEO_FRAME_FLAG_KEYFRAME: u8 = 0x01;
+
 #[derive(Debug, Clone)]
 pub enum NativeMessage {
     ServerHello(ServerHelloPayload),
     ClientAuth(ClientAuthPayload),
+    AuthPending(AuthPendingPayload),
     AuthResult(AuthResultPayload),
     FrameUpdate(NativeFrameUpdate),
     MonitorsChanged(MonitorsChangedPayload),
@@ -1375,6 +1942,10 @@ pub enum NativeMessage {
     FileChunkData(FileChunkPayload),
     FileTransferEvent(FileTransferEventPayload),
     PowerActionResult(PowerActionResultPayload),
+    DisplayModeResponse(DisplayModeResponsePayload),
+    PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
+    VideoFrame(NativeVideoFrame),
+    VideoCodecStatus(VideoCodecStatusPayload),
     MouseEvent {
         x: i32,
         y: i32,
@@ -1412,6 +1983,9 @@ pub enum NativeMessage {
     FileChunkUpload(FileChunkPayload),
     FileTransferCancel(FileTransferCancelPayload),
     PowerActionRequest(PowerActionRequestPayload),
+    DisplayModeRequest(DisplayModeRequestPayload),
+    PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
+    VideoCodecConfig(VideoCodecConfigPayload),
 }
 
 /// Computes raw 32-byte SHA-256 digest of a DER-encoded TLS certificate for channel binding.
@@ -2094,6 +2668,93 @@ pub fn encode_native_payload(msg: &NativeMessage) -> Result<(u8, Vec<u8>), Strin
             }
             Ok((TAG_POWER_ACTION_RESULT, bytes))
         }
+        NativeMessage::DisplayModeRequest(p) => {
+            let clean = p.clone().validated()?;
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_DISPLAY_MODE_REQUEST_BYTES {
+                return Err("DisplayModeRequest exceeds 512 B limit".into());
+            }
+            Ok((TAG_DISPLAY_MODE_REQUEST, bytes))
+        }
+        NativeMessage::DisplayModeResponse(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_DISPLAY_MODE_RESPONSE_BYTES {
+                return Err("DisplayModeResponse exceeds 8 KiB limit".into());
+            }
+            Ok((TAG_DISPLAY_MODE_RESPONSE, bytes))
+        }
+        NativeMessage::AuthPending(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_AUTH_PENDING_BYTES {
+                return Err("AuthPending exceeds 256 B limit".into());
+            }
+            Ok((TAG_AUTH_PENDING, bytes))
+        }
+        NativeMessage::PrivacyCurtainRequest(p) => {
+            let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_PRIVACY_CURTAIN_REQUEST_BYTES {
+                return Err("PrivacyCurtainRequest exceeds 128 B limit".into());
+            }
+            Ok((TAG_PRIVACY_CURTAIN_REQUEST, bytes))
+        }
+        NativeMessage::PrivacyCurtainStatus(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_PRIVACY_CURTAIN_STATUS_BYTES {
+                return Err("PrivacyCurtainStatus exceeds 512 B limit".into());
+            }
+            Ok((TAG_PRIVACY_CURTAIN_STATUS, bytes))
+        }
+        NativeMessage::VideoCodecConfig(p) => {
+            let clean = p.sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_VIDEO_CODEC_CONFIG_BYTES {
+                return Err("VideoCodecConfig exceeds 256 B limit".into());
+            }
+            Ok((TAG_VIDEO_CODEC_CONFIG, bytes))
+        }
+        NativeMessage::VideoCodecStatus(p) => {
+            let clean = p.clone().sanitized();
+            let bytes = serde_json::to_vec(&clean).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_VIDEO_CODEC_STATUS_BYTES {
+                return Err("VideoCodecStatus exceeds 512 B limit".into());
+            }
+            Ok((TAG_VIDEO_CODEC_STATUS, bytes))
+        }
+        NativeMessage::VideoFrame(vf) => {
+            if vf.codec == ActiveVideoCodec::Tiles {
+                return Err("VideoFrame must specify H264 or HEVC codec".into());
+            }
+            if vf.width == 0
+                || vf.height == 0
+                || vf.width > MAX_NATIVE_FB_WIDTH
+                || vf.height > MAX_NATIVE_FB_HEIGHT
+            {
+                return Err("VideoFrame dimensions out of bounds".into());
+            }
+            if vf.data.is_empty() || vf.data.len() > MAX_VIDEO_FRAME_BYTES {
+                return Err(format!(
+                    "VideoFrame payload size {} out of bounds (1..={MAX_VIDEO_FRAME_BYTES})",
+                    vf.data.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(VIDEO_FRAME_HEADER_BYTES + vf.data.len());
+            out.extend_from_slice(&vf.seq.to_be_bytes());
+            out.extend_from_slice(&vf.monitor_index.to_be_bytes());
+            out.extend_from_slice(&vf.width.to_be_bytes());
+            out.extend_from_slice(&vf.height.to_be_bytes());
+            out.push(vf.codec.wire_id());
+            out.push(if vf.is_keyframe {
+                VIDEO_FRAME_FLAG_KEYFRAME
+            } else {
+                0
+            });
+            out.extend_from_slice(&vf.bitrate_kbps.min(VIDEO_MAX_BITRATE_KBPS).to_be_bytes());
+            out.extend_from_slice(&vf.data);
+            Ok((TAG_VIDEO_FRAME, out))
+        }
         NativeMessage::Ping(ts) => Ok((TAG_PING, ts.to_be_bytes().to_vec())),
         NativeMessage::SetAudio(enabled) => Ok((TAG_SET_AUDIO, vec![u8::from(*enabled)])),
         NativeMessage::UiTreeRequest(p) => {
@@ -2710,6 +3371,95 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
             let payload: PowerActionResultPayload = serde_json::from_slice(data)
                 .map_err(|e| format!("Invalid PowerActionResult: {e}"))?;
             Ok(NativeMessage::PowerActionResult(payload.sanitized()))
+        }
+        TAG_DISPLAY_MODE_REQUEST => {
+            if data.len() > MAX_DISPLAY_MODE_REQUEST_BYTES {
+                return Err("DisplayModeRequest exceeds 512 B limit".into());
+            }
+            let payload: DisplayModeRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid DisplayModeRequest: {e}"))?;
+            Ok(NativeMessage::DisplayModeRequest(payload.validated()?))
+        }
+        TAG_DISPLAY_MODE_RESPONSE => {
+            if data.len() > MAX_DISPLAY_MODE_RESPONSE_BYTES {
+                return Err("DisplayModeResponse exceeds 8 KiB limit".into());
+            }
+            let payload: DisplayModeResponsePayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid DisplayModeResponse: {e}"))?;
+            Ok(NativeMessage::DisplayModeResponse(payload.sanitized()))
+        }
+        TAG_AUTH_PENDING => {
+            if data.len() > MAX_AUTH_PENDING_BYTES {
+                return Err("AuthPending exceeds 256 B limit".into());
+            }
+            let payload: AuthPendingPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid AuthPending: {e}"))?;
+            Ok(NativeMessage::AuthPending(payload.sanitized()))
+        }
+        TAG_PRIVACY_CURTAIN_REQUEST => {
+            if data.len() > MAX_PRIVACY_CURTAIN_REQUEST_BYTES {
+                return Err("PrivacyCurtainRequest exceeds 128 B limit".into());
+            }
+            let payload: PrivacyCurtainRequestPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid PrivacyCurtainRequest: {e}"))?;
+            Ok(NativeMessage::PrivacyCurtainRequest(payload))
+        }
+        TAG_PRIVACY_CURTAIN_STATUS => {
+            if data.len() > MAX_PRIVACY_CURTAIN_STATUS_BYTES {
+                return Err("PrivacyCurtainStatus exceeds 512 B limit".into());
+            }
+            let payload: PrivacyCurtainStatusPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid PrivacyCurtainStatus: {e}"))?;
+            Ok(NativeMessage::PrivacyCurtainStatus(payload.sanitized()))
+        }
+        TAG_VIDEO_CODEC_CONFIG => {
+            if data.len() > MAX_VIDEO_CODEC_CONFIG_BYTES {
+                return Err("VideoCodecConfig exceeds 256 B limit".into());
+            }
+            let payload: VideoCodecConfigPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid VideoCodecConfig: {e}"))?;
+            Ok(NativeMessage::VideoCodecConfig(payload.sanitized()))
+        }
+        TAG_VIDEO_CODEC_STATUS => {
+            if data.len() > MAX_VIDEO_CODEC_STATUS_BYTES {
+                return Err("VideoCodecStatus exceeds 512 B limit".into());
+            }
+            let payload: VideoCodecStatusPayload = serde_json::from_slice(data)
+                .map_err(|e| format!("Invalid VideoCodecStatus: {e}"))?;
+            Ok(NativeMessage::VideoCodecStatus(payload.sanitized()))
+        }
+        TAG_VIDEO_FRAME => {
+            if data.len() <= VIDEO_FRAME_HEADER_BYTES
+                || data.len() > VIDEO_FRAME_HEADER_BYTES + MAX_VIDEO_FRAME_BYTES
+            {
+                return Err("VideoFrame length out of bounds".into());
+            }
+            let seq = u64::from_be_bytes(data[0..8].try_into().unwrap());
+            let monitor_index = u32::from_be_bytes(data[8..12].try_into().unwrap());
+            let width = u32::from_be_bytes(data[12..16].try_into().unwrap());
+            let height = u32::from_be_bytes(data[16..20].try_into().unwrap());
+            if width == 0
+                || height == 0
+                || width > MAX_NATIVE_FB_WIDTH
+                || height > MAX_NATIVE_FB_HEIGHT
+            {
+                return Err("VideoFrame dimensions out of bounds".into());
+            }
+            let codec = ActiveVideoCodec::from_video_wire_id(data[20])
+                .ok_or_else(|| format!("Invalid VideoFrame codec id {}", data[20]))?;
+            let is_keyframe = (data[21] & VIDEO_FRAME_FLAG_KEYFRAME) != 0;
+            let bitrate_kbps =
+                u32::from_be_bytes(data[22..26].try_into().unwrap()).min(VIDEO_MAX_BITRATE_KBPS);
+            Ok(NativeMessage::VideoFrame(NativeVideoFrame {
+                seq,
+                monitor_index,
+                width,
+                height,
+                codec,
+                is_keyframe,
+                bitrate_kbps,
+                data: data[VIDEO_FRAME_HEADER_BYTES..].to_vec(),
+            }))
         }
         other => Err(format!("Unknown native message tag 0x{other:02x}")),
     }

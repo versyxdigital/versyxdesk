@@ -36,7 +36,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
     │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ui_tree (UIA/redaction),
-    │   │   │                          # ocr (WinRT Windows.Media.Ocr), direct_native, direct_rdp, direct_vnc, sandbox,
+    │   │   │                          # ocr (WinRT Windows.Media.Ocr), video_codec (Win MF H.264/HEVC + BT.709 NV12),
+    │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
     │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), keysyms, protocol, visual_diff,
     │   │   │                          # guardrails, session_manager
@@ -51,8 +52,10 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   └── tests/engine_tests.rs      # Unit & integration test suite
     ├── versyxdesk-host/               # Zero-config Windows streaming agent (versyxdesk-host.exe)
     │   └── src/                       # main, assets, audio (WASAPI loopback), audit (session audit ring),
-    │                                  # capture (DXGI+GDI), discovery (IOCP mDNS responder), input (SendInput),
-    │                                  # ui_automation (COM MTA IUIAutomation), clipboard (text+PNG),
+    │                                  # capture (DXGI+GDI), curtain (WDA_EXCLUDEFROMCAPTURE + LL input filter),
+    │                                  # discovery (IOCP mDNS responder), display (dynamic mode/DPI + VDD detect),
+    │                                  # input (SendInput), ui_automation (COM MTA IUIAutomation),
+    │                                  # video_encode (Win MF H.264/HW-HEVC + ABR), clipboard (text+PNG),
     │                                  # telemetry (CPU/RAM), desktop_switch, service, ipc, tray, ui, update_ui
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
@@ -132,11 +135,16 @@ These invariants were established from real bugs discovered during live Windows 
    Always set `creation_flags(0x0800_0000)` on spawned child processes (CLI harnesses, `taskkill`, PowerShell) so console windows never flash on screen. Use `cx.open_url(url)` instead of `cmd.exe /c start` so `&` in OAuth query strings is never truncated.
 9. **Versyx Native v2 security invariants (`native_proto.rs` & `versyxdesk-host`):**
    - Strictly enforce TLS 1.3 (never allow TLS 1.2 or plaintext downgrade).
-   - Never disclose host name, monitor list, or resolutions in `ServerHello` prior to successful HMAC-SHA256 client authentication (`AuthResultPayload` carries post-auth metadata).
-   - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, and filename/junction/reparse-tag sanitization + SHA-256 integrity on all file transfers (max 25 MiB legacy single-shot, max 2 GiB chunked v2, zero path traversal or `SYSTEM` junction escape).
-10. **Local HTTP/MCP server security (`server/mod.rs`):**
+   - Never disclose host name, monitor list, resolutions, or MAC address in `ServerHello` or `0x41 AuthPending` prior to successful HMAC-SHA256 client authentication + Knock approval (`AuthResultPayload` carries post-auth metadata only when `ok == true`).
+   - Enforce `MAX_PREAUTH_PACKET_BYTES` (8 KB) before auth, constant-time HMAC verification (`subtle::ConstantTimeEq`), per-IP rate limiting / lockout, post-HMAC Knock-to-Connect gating (denying pending knocks immediately on token rotation), and filename/junction/reparse-tag sanitization + SHA-256 integrity on all file transfers (max 25 MiB legacy single-shot, max 2 GiB chunked v2, zero path traversal or `SYSTEM` junction escape).
+   - Keep destructive/host-physical capabilities strictly opt-in (default `false` in `host.json`) and strictly human-only (never exposed via MCP or autonomous AI): Remote Updates (`allow_remote_update`), Remote Power (`allow_power_actions`), Dynamic Display Resize (`allow_display_resize`, non-registry `ChangeDisplaySettingsExW` with `CDS_TEST` validation + 15s revert + disconnect auto-restore), Privacy Curtain (`allow_privacy_curtain`, fail-closed `WDA_EXCLUDEFROMCAPTURE` verified via `GetWindowDisplayAffinity` + unconditional `Ctrl+Alt+Del` & local `Ctrl+Alt+Esc` escape), and Attended Knock to Connect (`require_approval_to_connect`).
+10. **Windows Media Foundation COM drop-order & non-blocking async MFT invariants (`video_codec.rs` & `video_encode.rs`):**
+    - In any struct owning COM/Media Foundation interfaces (`IMFTransform`, `ICodecAPI`, `IMFMediaEventGenerator`) alongside `MfRuntimeGuard` (`MFShutdown()` + `CoUninitialize()`), `_mf: MfRuntimeGuard` **MUST ALWAYS be the last declared field** so Rust drops COM interfaces *before* shutting down MF/COM (otherwise teardown triggers `STATUS_ACCESS_VIOLATION`).
+    - Never call blocking `IMFMediaEventGenerator::GetEvent(0)` on async GPU MFTs; always track `METransformNeedInput` tokens (`pending_need_input`), drain `METransformHaveOutput` immediately while waiting with a bounded non-blocking timeout (80 ms), and never discard `METransformNeedInput` during output draining so NVIDIA/QSV/AMF async MFTs run hardware-accelerated without `MF_E_NOTACCEPTING` and stalled GPU drivers fall back cleanly (`HEVC HW → H.264 HW → H.264 SW → LZ4/JPEG Tiles`).
+    - Keep `VideoDecodeWorker` on a dedicated lazy OS thread (zero threads in Tile mode or idle) and never drop encoded H.264/HEVC P-frames silently on full channels.
+11. **Local HTTP/MCP server security (`server/mod.rs`):**
     Preserve `security_guard_middleware` (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth).
-11. **Secrets, ACLs & Config Hygiene:**
+12. **Secrets, ACLs & Config Hygiene:**
     - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP passwords, or real private IPs/hostnames.
     - Always mask secrets in `ConfigStore::get_sanitized_config()` and host public views.
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.

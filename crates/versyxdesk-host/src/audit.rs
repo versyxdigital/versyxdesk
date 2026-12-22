@@ -18,6 +18,7 @@ pub const MAX_AUDIT_POWER_ACTIONS: usize = 16;
 
 const MAX_AUDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_AUTH_REJECTED_ENTRIES: usize = 10;
+const MAX_KNOCK_REJECTED_ENTRIES: usize = 10;
 const AUTH_REJECT_COALESCE_WINDOW_SECS: i64 = 60;
 const AUTH_REJECT_NOTIFY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_AUTH_REJECT_TRACKED_IPS: usize = 64;
@@ -35,6 +36,8 @@ pub enum SessionAuditOutcome {
     HostShutdown,
     HostPowerSleep,
     AuthRejected,
+    ApprovalDenied,
+    ApprovalTimedOut,
     Error,
 }
 
@@ -53,6 +56,8 @@ impl SessionAuditOutcome {
                     "Auth failed"
                 }
             }
+            Self::ApprovalDenied => "Denied",
+            Self::ApprovalTimedOut => "Timed out",
             Self::Error => "Dropped",
         }
     }
@@ -317,12 +322,19 @@ impl AuditLog {
                 clean
             })
             .collect();
-        // Enforce auth-rejection cap on loaded files too.
+        // Enforce auth-rejection & knock-rejection caps on loaded files too.
         let mut seen_rejected = 0usize;
+        let mut seen_knock_rejected = 0usize;
         entries.retain(|e| {
             if e.outcome == SessionAuditOutcome::AuthRejected {
                 seen_rejected += 1;
                 seen_rejected <= MAX_AUTH_REJECTED_ENTRIES
+            } else if matches!(
+                e.outcome,
+                SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
+            ) {
+                seen_knock_rejected += 1;
+                seen_knock_rejected <= MAX_KNOCK_REJECTED_ENTRIES
             } else {
                 true
             }
@@ -705,6 +717,71 @@ impl AuditLog {
         self.last_auth_reject_emit.insert(peer_ip, now);
     }
 
+    /// Records an Attended "Knock to Connect" rejection (owner denied or 30s timeout).
+    /// Capped at `MAX_KNOCK_REJECTED_ENTRIES` so repeated knocks can never evict real sessions.
+    pub fn record_knock_rejected(
+        &mut self,
+        peer_ip: IpAddr,
+        client_name: &str,
+        timed_out: bool,
+    ) {
+        let now_iso = now_utc_iso();
+        let peer_str = sanitize_audit_text(&peer_ip.to_string(), MAX_PEER_IP_CHARS, "unknown");
+        let clean_name = sanitize_audit_text(client_name, MAX_CLIENT_NAME_CHARS, "client");
+        let outcome = if timed_out {
+            SessionAuditOutcome::ApprovalTimedOut
+        } else {
+            SessionAuditOutcome::ApprovalDenied
+        };
+
+        let knock_count = self
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.outcome,
+                    SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
+                )
+            })
+            .count();
+        if knock_count >= MAX_KNOCK_REJECTED_ENTRIES
+            && let Some(oldest_idx) = self.entries.iter().rposition(|e| {
+                matches!(
+                    e.outcome,
+                    SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
+                )
+            })
+        {
+            self.entries.remove(oldest_idx);
+        }
+
+        let id = self.alloc_id();
+        self.entries.insert(
+            0,
+            SessionAuditEntry {
+                id,
+                client_name: clean_name,
+                peer_ip: peer_str,
+                connected_at_iso: now_iso.clone(),
+                disconnected_at_iso: Some(now_iso),
+                duration_secs: 0,
+                outcome,
+                files_received: Vec::new(),
+                files_sent: Vec::new(),
+                extra_files_received: 0,
+                extra_files_sent: 0,
+                bytes_received: 0,
+                bytes_sent: 0,
+                power_actions: Vec::new(),
+                extra_power_actions: 0,
+                attempt_count: 1,
+                locked_out: false,
+            },
+        );
+        self.trim_ring();
+        self.revision = self.revision.saturating_add(1);
+    }
+
     pub fn snapshot_recent(&self, limit: usize) -> Vec<SessionAuditEntry> {
         let cap = limit.min(MAX_AUDIT_ENTRIES);
         self.entries
@@ -818,6 +895,11 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
                 attempts,
                 if attempts == 1 { "" } else { "s" }
             ));
+        } else if matches!(
+            entry.outcome,
+            SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
+        ) {
+            out.push_str(&format!("- [{}] {} ({}) | {}\n", ts, name, ip, outcome));
         } else {
             out.push_str(&format!(
                 "- [{}] {} ({}) | {} | duration {}\n",
@@ -1226,5 +1308,83 @@ mod tests {
             let _ = std::fs::remove_dir(&junc_dir);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn knock_rejected_audit_entries_format_cap_and_preserve_real_sessions() {
+        let mut log = AuditLog::default();
+        let real_id = log.record_session_start("Workstation", IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
+        log.record_session_end(real_id, 42, SessionAuditOutcome::Closed);
+
+        for i in 0..(MAX_KNOCK_REJECTED_ENTRIES + 4) {
+            log.record_knock_rejected(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i + 1) as u8)),
+                &format!("Knocker-{i}"),
+                i % 2 == 1,
+            );
+        }
+
+        let snap = log.snapshot_recent(50);
+        let knock_rows: Vec<_> = snap
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.outcome,
+                    SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
+                )
+            })
+            .collect();
+        assert_eq!(knock_rows.len(), MAX_KNOCK_REJECTED_ENTRIES);
+        assert!(
+            snap.iter().any(|e| e.id == real_id && e.outcome == SessionAuditOutcome::Closed),
+            "knock rejections must never evict real sessions"
+        );
+        assert_eq!(SessionAuditOutcome::ApprovalDenied.label(false), "Denied");
+        assert_eq!(SessionAuditOutcome::ApprovalTimedOut.label(false), "Timed out");
+
+        let plain = format_plain_audit_summary("Office-PC", &snap);
+        assert!(plain.contains("| Denied\n"), "plain summary: {plain}");
+        assert!(plain.contains("| Timed out\n"), "plain summary: {plain}");
+
+        // Verify load_from_dir also clamps oversized knock-rejection lists on disk
+        let dir = temp_test_dir("knock-cap-load");
+        let mut persisted_entries = Vec::new();
+        for i in 0..15u64 {
+            persisted_entries.push(SessionAuditEntry {
+                id: 100 + i,
+                client_name: format!("K-{i}"),
+                peer_ip: format!("203.0.113.{}", i + 1),
+                connected_at_iso: "2026-01-01T00:00:00Z".into(),
+                disconnected_at_iso: Some("2026-01-01T00:00:00Z".into()),
+                duration_secs: 0,
+                outcome: if i % 2 == 0 {
+                    SessionAuditOutcome::ApprovalDenied
+                } else {
+                    SessionAuditOutcome::ApprovalTimedOut
+                },
+                files_received: Vec::new(),
+                files_sent: Vec::new(),
+                extra_files_received: 0,
+                extra_files_sent: 0,
+                bytes_received: 0,
+                bytes_sent: 0,
+                power_actions: Vec::new(),
+                extra_power_actions: 0,
+                attempt_count: 1,
+                locked_out: false,
+            });
+        }
+        let persisted = PersistedAuditLog {
+            next_id: 200,
+            entries: persisted_entries,
+        };
+        std::fs::write(
+            dir.join(AUDIT_HISTORY_FILENAME),
+            serde_json::to_vec(&persisted).unwrap(),
+        )
+        .unwrap();
+        let loaded = AuditLog::load_from_dir(&dir);
+        assert_eq!(loaded.snapshot_recent(50).len(), MAX_KNOCK_REJECTED_ENTRIES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

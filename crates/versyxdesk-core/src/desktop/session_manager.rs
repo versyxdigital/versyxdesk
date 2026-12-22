@@ -1,18 +1,22 @@
 use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
+use crate::desktop::audio::SessionAudioPacket;
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
     connect_direct_native_with_sinks,
 };
 use crate::desktop::native_proto::{
-    FILE_CHUNK_SIZE, FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload,
-    FileTransferDirection, FileTransferPhase, HostInstallMode, HostUpdatePhase,
+    DisplayModeErrorCode, DisplayModeOp, DisplayModeResponsePayload, FILE_CHUNK_SIZE,
+    FileChunkPayload, FileListResponsePayload, FileTransferBeginPayload, FileTransferDirection,
+    FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
-    NativeAudioFrame, NativeClipboardImage, PowerActionKind, PowerActionResultPayload,
-    RemoteCursorShape, cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
+    NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
+    cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
     validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
-use crate::desktop::direct_rdp::{DirectRdpEvent, DirectRdpHandle, connect_direct_rdp};
+use crate::desktop::direct_rdp::{
+    DirectRdpEvent, DirectRdpHandle, connect_direct_rdp_with_audio,
+};
 use crate::desktop::direct_vnc::{DirectVncEvent, DirectVncHandle, connect_direct_vnc};
 use crate::desktop::dvr_cache::{
     CachedFrameFile, DVR_HIGH_RES_JPEG_QUALITY, DVR_HIGH_RES_MAX_HEIGHT, DVR_HIGH_RES_MAX_WIDTH,
@@ -39,12 +43,14 @@ use crate::store::config::CONFIG_STORE;
 use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
-    ActionSource, CapturedScreenshot, ClipboardImageMeta, ControlMode, DesktopAction,
+    ActionSource, ApprovalPendingStatus, CapturedScreenshot, ClipboardImageMeta, ControlMode,
+    DesktopAction,
     FileTransferProgressInfo, FileTransferState, HostConfig, HostProtocol, McpActivityRecord,
     McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton, NewlineMode,
     ReconnectStatus, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
     SessionStreamEvent, SessionTelemetry, TimelineActionHighlight, TimelineFrame,
-    TransferredFileInfo, TypeMethod, VisualWaitMode, VisualWaitOptions, VisualWaitResult,
+    TransferredFileInfo, TypeMethod, VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions,
+    VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -156,6 +162,11 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
         "reached maximum of",
         "max authenticated clients",
         "disconnected by host",
+        "connection denied by host",
+        "approval timed out",
+        "requires interactive approval",
+        "approval queue is full",
+        "already pending approval",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -283,6 +294,7 @@ impl TransportHandle {
                 h.set_audio_enabled(enabled);
                 true
             }
+            TransportHandle::Rdp(h) => h.set_audio_enabled(enabled),
             _ => false,
         }
     }
@@ -534,6 +546,18 @@ struct SessionMutableState {
     pub power_actions_supported: bool,
     pub power_actions_allowed: bool,
     pub host_mac_address: Option<String>,
+    pub display_resize_supported: bool,
+    pub display_resize_allowed: bool,
+    pub headless_display: Option<HeadlessDisplayStatus>,
+    pub display_mode_modified: bool,
+    pub display_mode_state_seq: u64,
+    pub privacy_curtain_supported: bool,
+    pub privacy_curtain_allowed: bool,
+    pub privacy_curtain_active: bool,
+    pub privacy_curtain_local_input_locked: bool,
+    pub approval_pending: Option<ApprovalPendingStatus>,
+    pub video_codec_supported: bool,
+    pub video_codec: Option<VideoCodecStatusPayload>,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -628,6 +652,18 @@ impl DesktopSession {
                 power_actions_supported: false,
                 power_actions_allowed: false,
                 host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                display_mode_modified: false,
+                display_mode_state_seq: 0,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                approval_pending: None,
+                video_codec_supported: false,
+                video_codec: None,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -848,6 +884,17 @@ impl DesktopSession {
             power_actions_supported: st.power_actions_supported,
             power_actions_allowed: st.power_actions_allowed,
             host_mac_address: st.host_mac_address.clone(),
+            display_resize_supported: st.display_resize_supported,
+            display_resize_allowed: st.display_resize_allowed,
+            headless_display: st.headless_display.clone(),
+            display_mode_modified: st.display_mode_modified,
+            privacy_curtain_supported: st.privacy_curtain_supported,
+            privacy_curtain_allowed: st.privacy_curtain_allowed,
+            privacy_curtain_active: st.privacy_curtain_active,
+            privacy_curtain_local_input_locked: st.privacy_curtain_local_input_locked,
+            approval_pending: st.approval_pending.clone(),
+            video_codec_supported: st.video_codec_supported,
+            video_codec: st.video_codec.clone(),
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
@@ -1042,6 +1089,18 @@ impl DesktopSession {
             st.power_actions_supported = false;
             st.power_actions_allowed = false;
             st.host_mac_address = None;
+            st.display_resize_supported = false;
+            st.display_resize_allowed = false;
+            st.headless_display = None;
+            st.display_mode_modified = false;
+            st.display_mode_state_seq = 0;
+            st.privacy_curtain_supported = false;
+            st.privacy_curtain_allowed = false;
+            st.privacy_curtain_active = false;
+            st.privacy_curtain_local_input_locked = false;
+            st.approval_pending = None;
+            st.video_codec_supported = false;
+            st.video_codec = None;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1104,6 +1163,18 @@ impl DesktopSession {
                 st.power_actions_supported = false;
                 st.power_actions_allowed = false;
                 st.host_mac_address = None;
+                st.display_resize_supported = false;
+                st.display_resize_allowed = false;
+                st.headless_display = None;
+                st.display_mode_modified = false;
+                st.display_mode_state_seq = 0;
+                st.privacy_curtain_supported = false;
+                st.privacy_curtain_allowed = false;
+                st.privacy_curtain_active = false;
+                st.privacy_curtain_local_input_locked = false;
+                st.approval_pending = None;
+                st.video_codec_supported = false;
+                st.video_codec = None;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1199,7 +1270,7 @@ impl DesktopSession {
     /// Headless or detached sessions leave the sink empty and keep remote audio off (0% host overhead).
     pub fn attach_audio_sink(
         &self,
-        tx: mpsc::Sender<NativeAudioFrame>,
+        tx: mpsc::Sender<SessionAudioPacket>,
         stream_enabled: bool,
     ) {
         if self.disposed.load(Ordering::Acquire) {
@@ -1217,7 +1288,8 @@ impl DesktopSession {
         self.set_audio_streaming(false);
     }
 
-    /// Enables or disables live remote audio streaming for this session (sends `0x27 SetAudio` on Native).
+    /// Enables or disables live remote audio streaming for this session (sends `0x27 SetAudio` on Native
+    /// or toggles O(1) RDPSND audio consumption on Direct RDP).
     pub fn set_audio_streaming(&self, enabled: bool) {
         if self.disposed.load(Ordering::Acquire) {
             self.audio_sink.detach();
@@ -1226,19 +1298,26 @@ impl DesktopSession {
         }
         let connected_without_audio = {
             let st = self.state.lock().unwrap();
-            st.connected && !st.audio_supported
+            st.connected && (!st.audio_supported || (self.host.protocol == HostProtocol::Rdp && !st.audio_allowed))
         };
-        let effective =
-            enabled && self.host.protocol == HostProtocol::Native && !connected_without_audio;
-        let prev = {
-            // Synchronize with `connect_direct_native_transport` under `transport_handle` so
-            // `initial_audio` and `SetAudio` can never lose an update during connect/reconnect.
+        let protocol_supports_audio =
+            matches!(self.host.protocol, HostProtocol::Native | HostProtocol::Rdp);
+        let effective = enabled && protocol_supports_audio && !connected_without_audio;
+        let (prev, effective) = {
+            // Synchronize with `connect_direct_native_transport` / `connect_direct_rdp_transport`
+            // under `transport_handle` so `initial_audio` and `SetAudio` can never lose an update
+            // during connect/reconnect, and clamp `effective` if an RDP handle disabled RDPSND.
             let th = self.transport_handle.lock().unwrap();
-            let prev = self.audio_streaming.swap(effective, Ordering::SeqCst);
-            if let Some((_, ref handle)) = *th {
-                handle.set_audio_enabled(effective);
-            }
-            prev
+            let applied = match *th {
+                Some((_, ref handle)) if effective => handle.set_audio_enabled(true),
+                Some((_, ref handle)) => {
+                    handle.set_audio_enabled(false);
+                    false
+                }
+                None => effective,
+            };
+            let prev = self.audio_streaming.swap(applied, Ordering::SeqCst);
+            (prev, applied)
         };
         if prev != effective {
             self.broadcast_event(SessionStreamEvent::SessionUpdate {
@@ -1737,6 +1816,30 @@ impl DesktopSession {
                     break;
                 }
                 match ev {
+                    DirectNativeEvent::ApprovalPending { timeout_secs } => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                let clamped = timeout_secs.clamp(5, 120);
+                                let expires_at_ms = Utc::now().timestamp_millis()
+                                    + i64::from(clamped) * 1000;
+                                st.approval_pending = Some(ApprovalPendingStatus {
+                                    timeout_secs: clamped,
+                                    expires_at_ms,
+                                });
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::Ready {
                         width,
                         height,
@@ -1759,6 +1862,16 @@ impl DesktopSession {
                         power_actions_supported,
                         power_actions_allowed,
                         host_mac_address,
+                        display_resize_supported,
+                        display_resize_allowed,
+                        headless_display,
+                        privacy_curtain_supported,
+                        privacy_curtain_allowed,
+                        privacy_curtain_active,
+                        privacy_curtain_local_input_locked,
+                        video_h264_supported,
+                        video_hevc_supported,
+                        video_encoder_name,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1804,6 +1917,36 @@ impl DesktopSession {
                                 st.power_actions_allowed =
                                     power_actions_supported && power_actions_allowed;
                                 st.host_mac_address = host_mac_address;
+                                st.display_resize_supported = display_resize_supported;
+                                st.display_resize_allowed =
+                                    display_resize_supported && display_resize_allowed;
+                                st.headless_display = headless_display;
+                                st.display_mode_modified = false;
+                                st.display_mode_state_seq = 0;
+                                st.privacy_curtain_supported = privacy_curtain_supported;
+                                st.privacy_curtain_allowed =
+                                    privacy_curtain_supported && privacy_curtain_allowed;
+                                st.privacy_curtain_active =
+                                    privacy_curtain_supported && privacy_curtain_active;
+                                st.privacy_curtain_local_input_locked =
+                                    st.privacy_curtain_active && privacy_curtain_local_input_locked;
+                                st.approval_pending = None;
+                                st.video_codec_supported =
+                                    video_h264_supported || video_hevc_supported;
+                                st.video_codec = if st.video_codec_supported {
+                                    Some(VideoCodecStatusPayload {
+                                        active_codec: crate::desktop::native_proto::ActiveVideoCodec::Tiles,
+                                        hardware_accelerated: false,
+                                        encoder_name: video_encoder_name,
+                                        target_bitrate_kbps: 0,
+                                        lossless_text_refinement: true,
+                                        h264_supported: video_h264_supported,
+                                        hevc_supported: video_hevc_supported,
+                                        message: None,
+                                    })
+                                } else {
+                                    None
+                                };
                                 if !multi_monitor_supported {
                                     st.subscribed_monitors.clear();
                                 }
@@ -2046,6 +2189,94 @@ impl DesktopSession {
                             session: Box::new(sess.get_info()),
                         });
                     }
+                    DirectNativeEvent::DisplayModeUpdate { seq, response: resp } => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.display_resize_supported
+                            {
+                                None
+                            } else {
+                                if seq > st.display_mode_state_seq {
+                                    st.display_mode_state_seq = seq;
+                                    st.display_mode_modified = resp.modified;
+                                    if let Some(allowed) = resp.resize_allowed {
+                                        st.display_resize_allowed = allowed;
+                                    } else if resp.code == Some(DisplayModeErrorCode::PolicyDisabled)
+                                    {
+                                        st.display_resize_allowed = false;
+                                    }
+                                    if let Some(ref headless) = resp.headless_status {
+                                        st.headless_display = Some(headless.clone());
+                                    }
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            if let Some(ref msg) = resp.message
+                                && !msg.is_empty()
+                            {
+                                sess.broadcast_event(SessionStreamEvent::AgentHud {
+                                    text: msg.clone(),
+                                    kind: "info".into(),
+                                    timestamp: Utc::now().timestamp_millis(),
+                                });
+                            }
+                            sess.broadcast_event(SessionStreamEvent::DisplayModeUpdate {
+                                response: Box::new(resp),
+                            });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::PrivacyCurtainStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.privacy_curtain_supported
+                            {
+                                None
+                            } else {
+                                st.privacy_curtain_allowed = status.allowed;
+                                st.privacy_curtain_active = status.active;
+                                st.privacy_curtain_local_input_locked =
+                                    status.active && status.local_input_locked;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::PrivacyCurtainStatus {
+                                status,
+                            });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::VideoCodecStatus(status) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.video_codec_supported
+                            {
+                                None
+                            } else {
+                                st.video_codec = Some(status.clone());
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
+                            sess.broadcast_event(SessionStreamEvent::VideoCodecStatus { status });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectNativeEvent::Error(err) => {
                         tracing::warn!("Direct Native session {} error: {err}", sess.id);
                         let maybe_info = {
@@ -2057,6 +2288,7 @@ impl DesktopSession {
                             }
                             st.connected = false;
                             st.connecting = false;
+                            st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
                                 && !sess.reconnect_cancelled.load(Ordering::Acquire)
@@ -2239,6 +2471,7 @@ impl DesktopSession {
                             }
                             st.connected = false;
                             st.connecting = false;
+                            st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
                                 && !sess.reconnect_cancelled.load(Ordering::Acquire)
@@ -2281,7 +2514,10 @@ impl DesktopSession {
                 return;
             }
             let prev = th.take();
-            let (handle, ev_rx) = connect_direct_rdp(rdp_host);
+            let initial_audio = self.audio_streaming.load(Ordering::Acquire);
+            let scoped_sink = self.audio_sink.scoped(self.active_conn_id.clone(), conn_id);
+            let (handle, ev_rx) =
+                connect_direct_rdp_with_audio(rdp_host, initial_audio, Some(scoped_sink));
             *th = Some((conn_id, TransportHandle::Rdp(handle)));
             (ev_rx, prev)
         };
@@ -2299,7 +2535,13 @@ impl DesktopSession {
                     break;
                 }
                 match ev {
-                    DirectRdpEvent::Ready { width, height, .. } => {
+                    DirectRdpEvent::Ready {
+                        width,
+                        height,
+                        audio_supported,
+                        audio_allowed,
+                        ..
+                    } => {
                         let Some(info) = ({
                             let mut st = sess.state.lock().unwrap();
                             if sess.disposed.load(Ordering::Acquire)
@@ -2316,6 +2558,20 @@ impl DesktopSession {
                                 st.height = height;
                                 st.connected = true;
                                 st.connecting = false;
+                                st.audio_supported = audio_supported;
+                                st.audio_allowed = audio_allowed;
+                                st.audio_active = false;
+                                st.audio_status_message = if !audio_allowed {
+                                    Some(
+                                        "Audio disabled in RDP host settings. Enable Audio in Edit Host and reconnect."
+                                            .into(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                if !audio_allowed {
+                                    sess.audio_streaming.store(false, Ordering::SeqCst);
+                                }
                                 st.last_error = None;
                                 st.reconnect = None;
                                 st.reconnect_attempt = 0;
@@ -2351,6 +2607,48 @@ impl DesktopSession {
                             break;
                         }
                     }
+                    DirectRdpEvent::AudioStatus {
+                        supported,
+                        allowed,
+                        active,
+                        message,
+                    } => {
+                        // Only force-disable `audio_streaming` when RDP audio is explicitly
+                        // disallowed by config (`supported && !allowed`); keep user streaming
+                        // intent intact across transient dual-channel `Incompatible` so a fallback
+                        // from DVC -> static SVC resumes audio automatically without staying muted.
+                        let disable_audio = supported && !allowed;
+                        let maybe_info = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                            {
+                                None
+                            } else {
+                                st.audio_supported = supported;
+                                st.audio_allowed = allowed;
+                                st.audio_active = active;
+                                st.audio_status_message = message;
+                                if disable_audio {
+                                    sess.audio_streaming.store(false, Ordering::SeqCst);
+                                }
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if disable_audio {
+                            let th = sess.transport_handle.lock().unwrap();
+                            if let Some((cid, ref handle)) = *th
+                                && cid == conn_id
+                            {
+                                handle.set_audio_enabled(false);
+                            }
+                        }
+                        if let Some(info) = maybe_info {
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
                     DirectRdpEvent::Error(err) => {
                         tracing::warn!("Direct RDP session {} error: {err}", sess.id);
                         let maybe_info = {
@@ -2362,6 +2660,7 @@ impl DesktopSession {
                             }
                             st.connected = false;
                             st.connecting = false;
+                            st.approval_pending = None;
                             st.last_error = Some(err.clone());
                             let will_auto_reconnect = sess.ever_connected.load(Ordering::Acquire)
                                 && !sess.reconnect_cancelled.load(Ordering::Acquire)
@@ -4780,6 +5079,249 @@ impl DesktopSession {
         }
     }
 
+    async fn send_display_mode_request(
+        &self,
+        op: DisplayModeOp,
+        timeout: Duration,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(
+                "Dynamic display resolution matching is only supported for Versyx Native sessions."
+                    .into(),
+            );
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err("Session is not currently connected to a remote host.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected to a remote host.".into());
+            }
+            if !st.display_resize_supported {
+                return Err(
+                    "Remote host does not support dynamic display resizing (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                );
+            }
+        }
+        let (wire_seq, resp_raw) = handle.request_display_mode(op, timeout).await?;
+        let mut resp = resp_raw.sanitized();
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            if !self.disposed.load(Ordering::Acquire)
+                && self.active_conn_id.load(Ordering::SeqCst) == handle_conn_id
+            {
+                if wire_seq > st.display_mode_state_seq {
+                    st.display_mode_state_seq = wire_seq;
+                    st.display_mode_modified = resp.modified;
+                    if let Some(allowed) = resp.resize_allowed {
+                        st.display_resize_allowed = allowed;
+                    } else if resp.code == Some(DisplayModeErrorCode::PolicyDisabled) {
+                        st.display_resize_allowed = false;
+                    }
+                    if let Some(ref headless) = resp.headless_status {
+                        st.headless_display = Some(headless.clone());
+                    }
+                    Some(self.build_session_info_locked(&st))
+                } else {
+                    // A newer unsolicited host event (e.g. rollback/restore) already superseded
+                    // this reply on the TLS stream; reflect authoritative newer state without
+                    // regressing `SessionState` or popping a stale Keep/Revert banner.
+                    resp.modified = st.display_mode_modified;
+                    resp.awaiting_confirm = false;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+        Ok(resp)
+    }
+
+    /// Queries supported resolutions, active DPI scale, and headless/VDD status for a remote monitor.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn query_display_modes(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::QueryModes { monitor_index },
+            Duration::from_secs(6),
+        )
+        .await
+    }
+
+    /// Applies a dynamic non-registry display resolution and/or DPI scale on the remote Native host
+    /// with a 15-second confirmation window and optional auto-restore on disconnect.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn apply_display_mode(
+        &self,
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        refresh_hz: Option<u32>,
+        dpi_scale_pct: Option<u32>,
+        auto_restore_on_disconnect: bool,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::ApplyMode {
+                monitor_index,
+                width,
+                height,
+                refresh_hz,
+                dpi_scale_pct,
+                auto_restore_on_disconnect,
+            },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// Confirms the most recently applied remote display resolution/DPI mode (cancels 15s rollback).
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn confirm_display_mode(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::ConfirmMode { monitor_index },
+            Duration::from_secs(6),
+        )
+        .await
+    }
+
+    /// Reverts ONLY the currently unconfirmed pending display mode back to the last confirmed mode
+    /// (preserving any earlier confirmed pre-session baseline). Falls back to restoring the
+    /// baseline if the pending change was the first resize of the session.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn revert_pending_display_mode(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::RevertPending { monitor_index },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// Restores the remote monitor's pre-session original resolution and DPI scale.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub async fn restore_display_mode(
+        &self,
+        monitor_index: u32,
+    ) -> Result<DisplayModeResponsePayload, String> {
+        self.send_display_mode_request(
+            DisplayModeOp::RestoreOriginal { monitor_index },
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// Toggles Privacy Curtain Mode (`0x33`) on a connected Versyx Native `v0.1.17+` host.
+    /// Strictly human-only — never exposed as an MCP tool.
+    pub fn set_privacy_curtain(
+        &self,
+        enabled: bool,
+        lock_local_input: bool,
+    ) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(
+                "Privacy Curtain Mode is only supported for Versyx Native sessions.".into(),
+            );
+        }
+        // Respect lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err("Session is not currently connected to a remote host.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected to a remote host.".into());
+            }
+            if !st.privacy_curtain_supported {
+                return Err(
+                    "Remote host does not support Privacy Curtain Mode (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                );
+            }
+            if enabled && !st.privacy_curtain_allowed {
+                return Err(
+                    "Privacy Curtain is disabled on this host. Enable \"Privacy Curtain\" in Host Card Settings."
+                        .into(),
+                );
+            }
+        }
+        handle.set_privacy_curtain(enabled, lock_local_input)
+    }
+
+    /// Updates adaptive video codec mode, bitrate ceiling, and lossless text polish (`0x34`).
+    pub fn set_video_codec_config(
+        &self,
+        config: crate::desktop::native_proto::VideoCodecConfigPayload,
+    ) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is closed.".into());
+        }
+        if self.host.protocol != HostProtocol::Native {
+            return Err(
+                "Adaptive video codec selection is only supported for Versyx Native sessions."
+                    .into(),
+            );
+        }
+        // Lock ordering invariant: read `transport_handle` BEFORE `state`.
+        let (handle_conn_id, handle) = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref() {
+                Some((cid, TransportHandle::Native(h))) => (*cid, h.clone()),
+                _ => return Err("Session is not currently connected to a remote host.".into()),
+            }
+        };
+        {
+            let st = self.state.lock().unwrap();
+            if self.disposed.load(Ordering::Acquire)
+                || !st.connected
+                || self.active_conn_id.load(Ordering::SeqCst) != handle_conn_id
+            {
+                return Err("Session is not currently connected to a remote host.".into());
+            }
+            if !st.video_codec_supported {
+                return Err(
+                    "Remote host does not support adaptive H.264/HEVC video streaming (upgrade VersyxDesk Host to v0.1.17+)."
+                        .into(),
+                );
+            }
+        }
+        handle.set_video_codec_config(config)
+    }
+
     /// Cancels an active chunked upload or download and notifies the remote host (`0x30`).
     pub fn cancel_transfer(&self, transfer_id: u64) -> bool {
         let signalled = {
@@ -6024,6 +6566,18 @@ impl DesktopSession {
             st.power_actions_supported = false;
             st.power_actions_allowed = false;
             st.host_mac_address = None;
+            st.display_resize_supported = false;
+            st.display_resize_allowed = false;
+            st.headless_display = None;
+            st.display_mode_modified = false;
+            st.display_mode_state_seq = 0;
+            st.privacy_curtain_supported = false;
+            st.privacy_curtain_allowed = false;
+            st.privacy_curtain_active = false;
+            st.privacy_curtain_local_input_locked = false;
+            st.approval_pending = None;
+            st.video_codec_supported = false;
+            st.video_codec = None;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;

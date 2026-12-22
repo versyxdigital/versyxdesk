@@ -57,7 +57,21 @@ pub fn audio_ui_status(
             detail: None,
         };
     }
+    let is_rdp = info.protocol == HostProtocol::Rdp;
     if !info.audio_supported {
+        if is_rdp {
+            return AudioUiSummary {
+                badge: "Unavailable",
+                tone: AudioUiTone::Warn,
+                is_audible: false,
+                legacy_host: false,
+                detail: Some(
+                    info.audio_status_message
+                        .clone()
+                        .unwrap_or_else(|| "Remote RDP server did not enable audio redirection.".into()),
+                ),
+            };
+        }
         return AudioUiSummary {
             badge: "Host < v0.1.7",
             tone: AudioUiTone::Warn,
@@ -71,15 +85,17 @@ pub fn audio_ui_status(
     }
     if !info.audio_allowed {
         return AudioUiSummary {
-            badge: "Blocked on host",
+            badge: if is_rdp { "Disabled" } else { "Blocked on host" },
             tone: AudioUiTone::Warn,
             is_audible: false,
             legacy_host: false,
-            detail: Some(
-                info.audio_status_message.clone().unwrap_or_else(|| {
+            detail: Some(info.audio_status_message.clone().unwrap_or_else(|| {
+                if is_rdp {
+                    "Enable Audio in Edit Host and reconnect to open RDP audio playback.".to_string()
+                } else {
                     "Re-enable System audio in the remote VersyxDesk Host card.".to_string()
-                }),
-            ),
+                }
+            })),
         };
     }
     if !muted && volume_percent == 0 {
@@ -88,8 +104,13 @@ pub fn audio_ui_status(
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
-            detail: (!info.audio_streaming)
-                .then(|| "Audio stream paused — zero audio bandwidth used at 0% volume.".into()),
+            detail: (!info.audio_streaming).then(|| {
+                if is_rdp {
+                    "RDP audio playback silenced at 0% volume.".into()
+                } else {
+                    "Audio stream paused — zero audio bandwidth used at 0% volume.".into()
+                }
+            }),
         };
     }
     if muted || !info.audio_streaming {
@@ -98,7 +119,11 @@ pub fn audio_ui_status(
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
-            detail: Some("Audio stream paused — zero audio bandwidth used while muted.".into()),
+            detail: Some(if is_rdp {
+                "RDP audio playback muted locally.".into()
+            } else {
+                "Audio stream paused — zero audio bandwidth used while muted.".into()
+            }),
         };
     }
     if !info.audio_active {
@@ -112,20 +137,64 @@ pub fn audio_ui_status(
             };
         }
         return AudioUiSummary {
-            badge: "Starting…",
+            badge: if is_rdp { "Standby" } else { "Starting…" },
             tone: AudioUiTone::Muted,
             is_audible: false,
             legacy_host: false,
-            detail: Some("Waiting for remote Windows audio capture to start…".into()),
+            detail: Some(if is_rdp {
+                "RDPSND channel ready — waiting for remote Windows RDP audio…".into()
+            } else {
+                "Waiting for remote Windows audio capture to start…".into()
+            }),
         };
     }
     AudioUiSummary {
-        badge: "48 kHz Opus",
+        badge: if is_rdp { "RDP Audio" } else { "48 kHz Opus" },
         tone: AudioUiTone::Live,
         is_audible: true,
         legacy_host: false,
         detail: None,
     }
+}
+
+/// Returns whether the TopBar audio popover should show interactive mute/volume controls.
+pub fn audio_popover_controls_enabled(
+    info: Option<&SessionInfo>,
+    audio_ui: &AudioUiSummary,
+) -> bool {
+    if audio_ui.legacy_host {
+        return false;
+    }
+    info.is_none_or(|i| {
+        !i.connected || (i.audio_supported && (i.protocol != HostProtocol::Rdp || i.audio_allowed))
+    })
+}
+
+/// Computes the TopBar audio split-button icon state (`true` = speaker on, `false` = crossed-out muted)
+/// and hover tooltip text consistently across Native and Direct RDP states.
+pub fn audio_topbar_button_presentation(
+    audio_ui: &AudioUiSummary,
+    volume_percent: u8,
+) -> (bool, String) {
+    let show_speaker_icon = audio_ui.is_audible
+        || matches!(audio_ui.badge, "Connecting…" | "Starting…" | "Standby");
+    let tip_text = if audio_ui.legacy_host {
+        "Remote host update needed for audio (v0.1.7+)".to_string()
+    } else if audio_ui.tone == AudioUiTone::Warn {
+        format!(
+            "Remote audio {} — click for details",
+            audio_ui.badge.to_ascii_lowercase()
+        )
+    } else if audio_ui.is_audible {
+        format!("Mute remote audio ({volume_percent}%)")
+    } else if audio_ui.badge == "Standby" {
+        "Remote audio: Standby — click to mute".to_string()
+    } else if matches!(audio_ui.badge, "Connecting…" | "Starting…") {
+        format!("Remote audio: {}", audio_ui.badge)
+    } else {
+        format!("Unmute remote audio ({})", audio_ui.badge)
+    };
+    (show_speaker_icon, tip_text)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,8 +422,10 @@ pub fn render_session_tabbar(
     let is_home = wb.active_session_id.is_none();
     let active_sid = wb.active_session_id.as_deref();
     let active_audio_live = active_info.is_some_and(|i| {
-        i.protocol == HostProtocol::Native
+        matches!(i.protocol, HostProtocol::Native | HostProtocol::Rdp)
             && i.connected
+            && i.audio_supported
+            && i.audio_allowed
             && i.audio_active
             && i.audio_streaming
             && !wb.is_active_audio_effectively_muted()
@@ -464,7 +535,7 @@ pub fn render_session_tabbar(
                     let sid_close = sess.id.clone();
                     let dot_color = if sess.connected {
                         theme::signal_live()
-                    } else if sess.reconnect.is_some() {
+                    } else if sess.reconnect.is_some() || sess.approval_pending.is_some() {
                         theme::amber_400()
                     } else {
                         theme::rose_400()
@@ -885,9 +956,89 @@ pub fn render_topbar(
                                     .text_size(px(theme::TEXT_XS))
                                     .text_color(text_col)
                                     .child(label),
+                            )
+                            .when_some(
+                                (!ultra_tight_bar
+                                    && active_info
+                                        .is_some_and(|i| i.connected && i.video_codec_supported))
+                                .then(|| active_info.and_then(|i| i.video_codec.as_ref()))
+                                .flatten(),
+                                |pill, vc| {
+                                    let badge = vc.active_codec.badge_label(vc.hardware_accelerated);
+                                    pill.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(4.5))
+                                            .py(px(1.))
+                                            .rounded(px(theme::RADIUS_XS))
+                                            .bg(if vc.hardware_accelerated {
+                                                theme::signal_live_bg()
+                                            } else {
+                                                theme::bg_pill()
+                                            })
+                                            .font_family(theme::MONO_FONT)
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(if vc.hardware_accelerated {
+                                                theme::signal_live_text()
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .child(badge),
+                                    )
+                                },
                             ),
                     )
-                }),
+                })
+                // Subtle Privacy Curtain Active indicator pill (click to disable)
+                .when(
+                    active_info.is_some_and(|i| i.connected && i.privacy_curtain_active),
+                    |left| {
+                        let locked = active_info
+                            .is_some_and(|i| i.privacy_curtain_local_input_locked);
+                        left.child(toolbar_sep(ultra_tight_bar)).child(
+                            div()
+                                .id("tb-privacy-curtain")
+                                .flex_none()
+                                .h(px(CTRL_HEIGHT))
+                                .px(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::amber_bg())
+                                .border_1()
+                                .border_color(theme::amber_border())
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xf59e0b36)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(if locked {
+                                        "Privacy Curtain active (local input locked) · Click to disable"
+                                    } else {
+                                        "Privacy Curtain active · Click to disable"
+                                    })
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_privacy_curtain_enabled(false, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(theme::amber_400()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::amber_300())
+                                        .child("Curtain"),
+                                ),
+                        )
+                    },
+                ),
         )
         // ---------------- DRAG SPACER #1 (Native Windows Title Bar Drag & Snap) ----------------
         .child(
@@ -1271,9 +1422,11 @@ pub fn render_topbar(
                                     )
                                 })
                         })
-                        // Native Remote System Audio split control ([🔊 • | ▾])
+                        // Remote System Audio split control ([🔊 • | ▾]) for Versyx Native and Direct RDP
                         .when(
-                            active_info.is_some_and(|i| i.protocol == HostProtocol::Native),
+                            active_info.is_some_and(|i| {
+                                matches!(i.protocol, HostProtocol::Native | HostProtocol::Rdp)
+                            }),
                             |r| {
                                 let audio_ui = audio_ui_status(
                                     active_info,
@@ -1281,7 +1434,12 @@ pub fn render_topbar(
                                     wb.audio_volume_percent,
                                 );
                                 let open_popover_on_click = audio_ui.tone == AudioUiTone::Warn;
-                                let icon = if audio_ui.is_audible {
+                                let (show_speaker_icon, tip_text) =
+                                    audio_topbar_button_presentation(
+                                        &audio_ui,
+                                        wb.audio_volume_percent,
+                                    );
+                                let icon = if show_speaker_icon {
                                     VersyxIcon::Volume2
                                 } else {
                                     VersyxIcon::VolumeX
@@ -1290,20 +1448,6 @@ pub fn render_topbar(
                                     AudioUiTone::Live => theme::text_white(),
                                     AudioUiTone::Warn => theme::amber_300(),
                                     AudioUiTone::Muted => theme::text_muted(),
-                                };
-                                let tip_text = if audio_ui.legacy_host {
-                                    "Remote host update needed for audio (v0.1.7+)".to_string()
-                                } else if audio_ui.tone == AudioUiTone::Warn {
-                                    format!(
-                                        "Remote audio {} — click for details",
-                                        audio_ui.badge.to_ascii_lowercase()
-                                    )
-                                } else if audio_ui.is_audible {
-                                    format!("Mute remote audio ({}%)", wb.audio_volume_percent)
-                                } else if matches!(audio_ui.badge, "Connecting…" | "Starting…") {
-                                    format!("Remote audio: {}", audio_ui.badge)
-                                } else {
-                                    format!("Unmute remote audio ({})", audio_ui.badge)
                                 };
                                 r.child(
                                     div()
@@ -2561,7 +2705,72 @@ pub fn render_topbar_popovers(
                                     ))
                                 },
                             )
-                            .when(
+                    .when_some(
+                        info.video_codec.as_ref().filter(|_| info.video_codec_supported),
+                        |sec, vc| {
+                            let codec_lbl = vc.active_codec.badge_label(vc.hardware_accelerated);
+                            let br_lbl = if vc.target_bitrate_kbps > 0 {
+                                format!("{:.1} Mbps", vc.target_bitrate_kbps as f32 / 1000.0)
+                            } else {
+                                "Lossless".to_string()
+                            };
+                            let enc_sub = vc
+                                .encoder_name
+                                .clone()
+                                .unwrap_or_else(|| "Windows Media Foundation".to_string());
+                            sec.child(
+                                div()
+                                    .pt(px(4.))
+                                    .border_t_1()
+                                    .border_color(theme::border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_muted())
+                                                    .child("VIDEO CODEC"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(if vc.hardware_accelerated {
+                                                        theme::signal_live_text()
+                                                    } else {
+                                                        theme::text_primary()
+                                                    })
+                                                    .child(format!("{codec_lbl} · {br_lbl}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child(if vc.lossless_text_refinement
+                                                && vc.active_codec
+                                                    != versyxdesk_core::types::ActiveVideoCodec::Tiles
+                                            {
+                                                format!("{enc_sub} · Lossless text polish on")
+                                            } else {
+                                                enc_sub
+                                            }),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(
                                 info.connected
                                     && tel.host_cpu_percent.is_none()
                                     && info.telemetry_supported,
@@ -2963,7 +3172,9 @@ pub fn render_topbar_popovers(
         let audio_ui = audio_ui_status(active_info, wb.audio_muted, wb.audio_volume_percent);
         let pct = wb.audio_volume_percent.min(100);
         let effective_muted = wb.audio_muted
-            || active_info.is_some_and(|i| i.protocol == HostProtocol::Native && !i.audio_streaming);
+            || active_info.is_some_and(|i| {
+                matches!(i.protocol, HostProtocol::Native | HostProtocol::Rdp) && !i.audio_streaming
+            });
         let fill_frac = if effective_muted {
             0.0f32
         } else {
@@ -3009,11 +3220,13 @@ pub fn render_topbar_popovers(
                                 .gap(px(6.))
                                 .min_w_0()
                                 .child(
-                                    Icon::new(if audio_ui.is_audible {
-                                        VersyxIcon::Volume2
-                                    } else {
-                                        VersyxIcon::VolumeX
-                                    })
+                                    Icon::new(
+                                        if audio_topbar_button_presentation(&audio_ui, pct).0 {
+                                            VersyxIcon::Volume2
+                                        } else {
+                                            VersyxIcon::VolumeX
+                                        },
+                                    )
                                     .size(px(13.5))
                                     .text_color(theme::text_primary())
                                     .flex_none(),
@@ -3041,7 +3254,7 @@ pub fn render_topbar_popovers(
                                 .child(audio_ui.badge),
                         ),
                 )
-                .when(!audio_ui.legacy_host, |col| {
+                .when(audio_popover_controls_enabled(active_info, &audio_ui), |col| {
                     col.child(
                         div()
                             .flex()
@@ -4730,7 +4943,10 @@ pub fn render_topbar_popovers(
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioUiTone, audio_ui_status};
+    use super::{
+        AudioUiTone, audio_popover_controls_enabled, audio_topbar_button_presentation,
+        audio_ui_status,
+    };
     use versyxdesk_core::types::{
         ControlMode, HostProtocol, McpApprovalMode, MonitorPreset, SessionInfo,
     };
@@ -4779,6 +4995,17 @@ mod tests {
             power_actions_supported: false,
             power_actions_allowed: false,
             host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         }
@@ -4862,12 +5089,62 @@ mod tests {
         assert_eq!(start_ui.tone, AudioUiTone::Muted);
         assert!(!start_ui.is_audible);
 
-        // Connecting
+        // Direct RDP audio states: Live ("RDP Audio"), Standby, Muted, Disabled, Unavailable
+        let mut rdp_info = make_native_session_info();
+        rdp_info.protocol = HostProtocol::Rdp;
+        let rdp_live = audio_ui_status(Some(&rdp_info), false, 80);
+        assert_eq!(rdp_live.badge, "RDP Audio");
+        assert_eq!(rdp_live.tone, AudioUiTone::Live);
+        assert!(rdp_live.is_audible);
+        assert!(audio_popover_controls_enabled(Some(&rdp_info), &rdp_live));
+
+        let mut rdp_standby = rdp_info.clone();
+        rdp_standby.audio_active = false;
+        let standby_ui = audio_ui_status(Some(&rdp_standby), false, 80);
+        assert_eq!(standby_ui.badge, "Standby");
+        assert_eq!(standby_ui.tone, AudioUiTone::Muted);
+        assert!(!standby_ui.is_audible);
+        let (standby_speaker, standby_tip) = audio_topbar_button_presentation(&standby_ui, 80);
+        assert!(standby_speaker, "unmuted Standby should show speaker icon, not muted X");
+        assert!(standby_tip.contains("Standby") && standby_tip.contains("mute"));
+        assert!(audio_popover_controls_enabled(Some(&rdp_standby), &standby_ui));
+
+        let rdp_muted = audio_ui_status(Some(&rdp_info), true, 80);
+        assert_eq!(rdp_muted.badge, "Muted");
+        assert!(!rdp_muted.is_audible);
+        let (muted_speaker, muted_tip) = audio_topbar_button_presentation(&rdp_muted, 80);
+        assert!(!muted_speaker);
+        assert!(muted_tip.contains("Unmute"));
+
+        let mut rdp_disabled = rdp_info.clone();
+        rdp_disabled.audio_allowed = false;
+        rdp_disabled.audio_active = false;
+        let dis_ui = audio_ui_status(Some(&rdp_disabled), false, 80);
+        assert_eq!(dis_ui.badge, "Disabled");
+        assert_eq!(dis_ui.tone, AudioUiTone::Warn);
+        assert!(!dis_ui.legacy_host);
+        assert!(!dis_ui.is_audible);
+        assert!(!audio_popover_controls_enabled(Some(&rdp_disabled), &dis_ui));
+
+        let mut rdp_unavail = rdp_info.clone();
+        rdp_unavail.audio_supported = false;
+        let unavail_rdp = audio_ui_status(Some(&rdp_unavail), false, 80);
+        assert_eq!(unavail_rdp.badge, "Unavailable");
+        assert_eq!(unavail_rdp.tone, AudioUiTone::Warn);
+        assert!(!unavail_rdp.legacy_host);
+        assert!(!unavail_rdp.is_audible);
+        assert!(!audio_popover_controls_enabled(Some(&rdp_unavail), &unavail_rdp));
+
+        // Connecting (controls remain available for pre-connect mute/volume adjustment)
         let mut connecting = make_native_session_info();
         connecting.connected = false;
+        connecting.audio_supported = false;
+        connecting.audio_allowed = false;
         let conn = audio_ui_status(Some(&connecting), false, 80);
         assert_eq!(conn.tone, AudioUiTone::Muted);
         assert!(!conn.is_audible);
+        assert!(audio_popover_controls_enabled(Some(&connecting), &conn));
+        assert!(audio_topbar_button_presentation(&conn, 80).0);
     }
 
     #[test]

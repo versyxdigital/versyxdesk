@@ -4,8 +4,8 @@ use crate::theme;
 use versyxdesk_core::desktop::guardrails::normalize_hotkey_signature;
 use versyxdesk_core::desktop::keysyms::WINDOWS_SHORTCUTS;
 use versyxdesk_core::desktop::native_proto::{
-    FileTransferDirection, HostInstallMode, HostUpdatePhase, HostUpdateStatusPayload,
-    PowerActionKind,
+    DisplayModeEntry, FileTransferDirection, HostInstallMode, HostUpdatePhase,
+    HostUpdateStatusPayload, PowerActionKind, SUPPORTED_DPI_SCALE_PRESETS,
 };
 use versyxdesk_core::types::{FileTransferState, HostProtocol, SessionInfo};
 use versyxdesk_core::updater::SemVer;
@@ -31,6 +31,132 @@ const REMOTE_HOST_UPDATE_OPT_IN_GUIDANCE: &str =
     "Enable \"Allow remote updates\" in the remote Host Card Settings (⚙) menu for 1-click remote updates.";
 const REMOTE_POWER_OPT_IN_GUIDANCE: &str =
     "Disabled on host. Enable \"Remote power actions\" in the remote Host Card Settings (⚙) menu to allow Lock, Sleep, or Restart.";
+const REMOTE_DISPLAY_OPT_IN_GUIDANCE: &str =
+    "Disabled on host. Enable \"Dynamic display resize\" in the remote Host Card Settings (⚙) menu to match resolution or DPI.";
+const REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE: &str =
+    "Disabled on host. Enable \"Privacy Curtain\" in the remote Host Card Settings (⚙) menu to blank physical host displays during remote sessions.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodecUiState {
+    Disconnected,
+    LegacyHost,
+    Ready,
+}
+
+pub fn video_codec_ui_state(info: Option<&SessionInfo>) -> Option<VideoCodecUiState> {
+    let info = info?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+    if !info.connected {
+        return Some(VideoCodecUiState::Disconnected);
+    }
+    if !info.video_codec_supported {
+        return Some(VideoCodecUiState::LegacyHost);
+    }
+    Some(VideoCodecUiState::Ready)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyCurtainUiState {
+    Disconnected,
+    LegacyHost,
+    DisabledOnHost,
+    Ready,
+}
+
+pub fn privacy_curtain_ui_state(info: Option<&SessionInfo>) -> Option<PrivacyCurtainUiState> {
+    let info = info?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+    if !info.connected {
+        return Some(PrivacyCurtainUiState::Disconnected);
+    }
+    if !info.privacy_curtain_supported {
+        return Some(PrivacyCurtainUiState::LegacyHost);
+    }
+    if !info.privacy_curtain_allowed {
+        return Some(PrivacyCurtainUiState::DisabledOnHost);
+    }
+    Some(PrivacyCurtainUiState::Ready)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayResizeUiState {
+    Disconnected,
+    LegacyHost,
+    DisabledOnHost,
+    Ready,
+}
+
+pub fn display_resize_ui_state(info: Option<&SessionInfo>) -> Option<DisplayResizeUiState> {
+    let info = info?;
+    if info.protocol != HostProtocol::Native {
+        return None;
+    }
+    if !info.connected {
+        return Some(DisplayResizeUiState::Disconnected);
+    }
+    if !info.display_resize_supported {
+        return Some(DisplayResizeUiState::LegacyHost);
+    }
+    if !info.display_resize_allowed {
+        return Some(DisplayResizeUiState::DisabledOnHost);
+    }
+    Some(DisplayResizeUiState::Ready)
+}
+
+/// Selects up to `max_presets` well-spaced resolution presets from `supported`, always keeping
+/// `current` and common 16:9 / 16:10 targets (`4K`, `1440p`, `1080p`, `900p`, `720p`) visible even
+/// when a monitor advertises 20+ intermediate modes.
+pub fn select_display_mode_presets(
+    supported: &[DisplayModeEntry],
+    current: Option<DisplayModeEntry>,
+    max_presets: usize,
+) -> Vec<DisplayModeEntry> {
+    if supported.len() <= max_presets {
+        return supported.to_vec();
+    }
+    const COMMON: [(u32, u32); 8] = [
+        (3840, 2160),
+        (2560, 1440),
+        (1920, 1200),
+        (1920, 1080),
+        (1600, 900),
+        (1440, 900),
+        (1366, 768),
+        (1280, 720),
+    ];
+    let mut out: Vec<DisplayModeEntry> = Vec::with_capacity(max_presets);
+    let mut push_unique = |m: DisplayModeEntry| {
+        if out.len() < max_presets && !out.iter().any(|e| e.width == m.width && e.height == m.height)
+        {
+            out.push(m);
+        }
+    };
+    if let Some(cur) = current
+        && let Some(&found) = supported
+            .iter()
+            .find(|m| m.width == cur.width && m.height == cur.height)
+    {
+        push_unique(found);
+    }
+    for &(w, h) in &COMMON {
+        if let Some(&found) = supported.iter().find(|m| m.width == w && m.height == h) {
+            push_unique(found);
+        }
+    }
+    for &m in supported {
+        push_unique(m);
+    }
+    out.sort_by(|a, b| {
+        let pa = u64::from(a.width) * u64::from(a.height);
+        let pb = u64::from(b.width) * u64::from(b.height);
+        pb.cmp(&pa).then_with(|| b.width.cmp(&a.width))
+    });
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemotePowerUiState {
@@ -1451,6 +1577,879 @@ pub fn render_controls_tab(
                                         )
                                 })),
                         ))
+                })
+                // ---------------- 3a. DISPLAY & RESOLUTION (NATIVE ONLY) ----------------
+                .when_some(display_resize_ui_state(active_info), |col, disp_state| {
+                    let active_sid = active_info.as_ref().map(|i| i.id.clone());
+                    let active_mon_idx = active_info
+                        .as_ref()
+                        .map(|i| i.active_monitor_index)
+                        .unwrap_or(0);
+                    let active_w = active_info.as_ref().map(|i| i.width).unwrap_or(0);
+                    let active_h = active_info.as_ref().map(|i| i.height).unwrap_or(0);
+                    let headless = active_info
+                        .as_ref()
+                        .and_then(|i| i.headless_display.clone());
+                    let vdd_active = headless
+                        .as_ref()
+                        .is_some_and(|h| h.virtual_monitor_active);
+                    let vdd_name = headless
+                        .as_ref()
+                        .and_then(|h| h.vdd_name.clone())
+                        .unwrap_or_else(|| "Virtual Display".to_string());
+                    let cached = active_sid
+                        .as_ref()
+                        .and_then(|sid| wb.display_modes_cache.get(&(sid.clone(), active_mon_idx)));
+                    let loading_modes = active_sid
+                        .as_ref()
+                        .is_some_and(|sid| wb.display_modes_loading.contains(&(sid.clone(), active_mon_idx)));
+                    let in_flight = active_sid
+                        .as_deref()
+                        .is_some_and(|sid| wb.is_display_mode_in_flight_for(sid));
+                    let modified = active_info.as_ref().is_some_and(|i| i.display_mode_modified)
+                        || cached.is_some_and(|c| c.modified);
+                    let cur_mode = cached.and_then(|c| c.current_mode);
+                    let cur_dpi = cached.and_then(|c| c.current_dpi_scale_pct);
+                    let supported_modes = cached
+                        .map(|c| c.supported_modes.clone())
+                        .unwrap_or_default();
+
+                    let (badge_label, badge_bg, badge_fg) = match disp_state {
+                        DisplayResizeUiState::Ready => {
+                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
+                        }
+                        DisplayResizeUiState::DisabledOnHost => {
+                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
+                        }
+                        DisplayResizeUiState::LegacyHost => {
+                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
+                        }
+                        DisplayResizeUiState::Disconnected => {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        }
+                    };
+
+                    let header_badges = div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(vdd_active, |row| {
+                            let tip_name = vdd_name.clone();
+                            row.child(
+                                div()
+                                    .id("ctrl-vdd-badge")
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(theme::RADIUS_XS))
+                                    .bg(theme::sky_bg())
+                                    .font_family(theme::MONO_FONT)
+                                    .text_size(px(theme::TEXT_2XS))
+                                    .text_color(theme::sky_300())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(format!("Virtual display active: {tip_name}"))
+                                            .build(window, cx)
+                                    })
+                                    .child("VDD"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(badge_fg)
+                                .child(badge_label),
+                        )
+                        .into_any_element();
+
+                    col.child(section_card(
+                        "Display & Resolution",
+                        Some(header_badges),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(disp_state == DisplayResizeUiState::Disconnected, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Connect to match remote display resolution & DPI."),
+                                )
+                            })
+                            .when(disp_state == DisplayResizeUiState::LegacyHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Upgrade VersyxDesk Host to v0.1.17+ for dynamic resolution & DPI matching."),
+                                )
+                            })
+                            .when(disp_state == DisplayResizeUiState::DisabledOnHost, |inner| {
+                                inner
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::amber_bg())
+                                            .border_1()
+                                            .border_color(theme::amber_border())
+                                            .text_size(px(theme::TEXT_XS))
+                                            .text_color(theme::amber_300())
+                                            .child(REMOTE_DISPLAY_OPT_IN_GUIDANCE),
+                                    )
+                                    .when(vdd_active, |box_col| {
+                                        box_col.child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(theme::TEXT_2XS))
+                                                .text_color(theme::sky_300())
+                                                .child(format!("Virtual Display detected: {vdd_name}")),
+                                        )
+                                    })
+                            })
+                            .when(disp_state == DisplayResizeUiState::Ready, |inner| {
+                                let mode_summary = match (cur_mode, cur_dpi) {
+                                    (Some(m), Some(dpi)) => {
+                                        format!("{}×{} · {} Hz · {dpi}% DPI", m.width, m.height, m.refresh_hz)
+                                    }
+                                    (Some(m), None) => {
+                                        format!("{}×{} · {} Hz", m.width, m.height, m.refresh_hz)
+                                    }
+                                    (None, Some(dpi)) if active_w > 0 && active_h > 0 => {
+                                        format!("{active_w}×{active_h} · {dpi}% DPI")
+                                    }
+                                    (None, None) if active_w > 0 && active_h > 0 => {
+                                        format!("{active_w}×{active_h}")
+                                    }
+                                    _ => "Active display".to_string(),
+                                };
+                                let preset_modes =
+                                    select_display_mode_presets(&supported_modes, cur_mode, 8);
+                                inner
+                                    // Status & refresh row
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(theme::text_secondary())
+                                                    .child(mode_summary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ctrl-disp-refresh")
+                                                    .flex_none()
+                                                    .h(px(22.))
+                                                    .px(px(6.))
+                                                    .rounded(px(theme::RADIUS_XS))
+                                                    .bg(theme::bg_pill())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(if loading_modes {
+                                                        theme::text_dim()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .when(!loading_modes && !in_flight, |btn| {
+                                                        btn.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_pill_hover())
+                                                                    .text_color(theme::text_white())
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.refresh_remote_display_modes(cx);
+                                                            }))
+                                                    })
+                                                    .child(if loading_modes { "…" } else { "Refresh" }),
+                                            ),
+                                    )
+                                    // Match Window + Restore Original buttons
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("ctrl-disp-match-window")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h(px(28.))
+                                                    .px(px(8.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(theme::btn_elevated_bg())
+                                                    .border_1()
+                                                    .border_color(theme::border_strong())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(if in_flight {
+                                                        theme::text_dim()
+                                                    } else {
+                                                        theme::text_white()
+                                                    })
+                                                    .when(!in_flight, |btn| {
+                                                        btn.cursor_pointer()
+                                                            .hover(|s| s.bg(theme::btn_elevated_hover()))
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.match_viewport_display_resolution(
+                                                                    window, cx,
+                                                                );
+                                                            }))
+                                                    })
+                                                    .child(if in_flight {
+                                                        "Applying…"
+                                                    } else {
+                                                        "Match Window"
+                                                    }),
+                                            )
+                                            .when(modified, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("ctrl-disp-restore")
+                                                        .flex_none()
+                                                        .h(px(28.))
+                                                        .px(px(9.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(theme::amber_bg())
+                                                        .border_1()
+                                                        .border_color(theme::amber_border())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(theme::TEXT_XS))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if in_flight {
+                                                            theme::text_dim()
+                                                        } else {
+                                                            theme::amber_300()
+                                                        })
+                                                        .when(!in_flight, |btn| {
+                                                            btn.cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(rgba(0xf59e0b36))
+                                                                        .text_color(theme::amber_200())
+                                                                })
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.restore_remote_display_mode(cx);
+                                                                }))
+                                                        })
+                                                        .child("Restore"),
+                                                )
+                                            }),
+                                    )
+                                    // Resolution presets strip
+                                    .when(!preset_modes.is_empty(), |box_col| {
+                                        box_col.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.))
+                                                .children(preset_modes.into_iter().enumerate().map(
+                                                    |(ix, mode)| {
+                                                        let is_cur = cur_mode
+                                                            .map(|c| {
+                                                                c.width == mode.width
+                                                                    && c.height == mode.height
+                                                            })
+                                                            .unwrap_or(
+                                                                active_w == mode.width
+                                                                    && active_h == mode.height,
+                                                            );
+                                                        div()
+                                                            .id(("ctrl-disp-mode", ix))
+                                                            .px(px(7.))
+                                                            .py(px(3.))
+                                                            .rounded(px(theme::RADIUS_SM))
+                                                            .bg(if is_cur {
+                                                                theme::bg_tab_active()
+                                                            } else {
+                                                                theme::bg_input()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if is_cur {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_hairline()
+                                                            })
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(if is_cur {
+                                                                theme::text_white()
+                                                            } else if in_flight {
+                                                                theme::text_dim()
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            })
+                                                            .when(!in_flight && !is_cur, |pill| {
+                                                                pill.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.apply_remote_display_mode(
+                                                                                mode.width,
+                                                                                mode.height,
+                                                                                Some(mode.refresh_hz),
+                                                                                None,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(format!(
+                                                                "{}×{}",
+                                                                mode.width, mode.height
+                                                            ))
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    // DPI scale preset buttons (100% - 200%)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .font_family(theme::MONO_FONT)
+                                                    .text_size(px(theme::TEXT_2XS))
+                                                    .text_color(theme::text_dim())
+                                                    .child("DPI"),
+                                            )
+                                            .children(
+                                                SUPPORTED_DPI_SCALE_PRESETS
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(ix, dpi)| {
+                                                        let is_cur = cur_dpi == Some(dpi);
+                                                        div()
+                                                            .id(("ctrl-disp-dpi", ix))
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .h(px(22.))
+                                                            .rounded(px(theme::RADIUS_XS))
+                                                            .bg(if is_cur {
+                                                                theme::bg_tab_active()
+                                                            } else {
+                                                                theme::bg_input()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if is_cur {
+                                                                theme::border_strong()
+                                                            } else {
+                                                                theme::border_hairline()
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .font_family(theme::MONO_FONT)
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(if is_cur {
+                                                                theme::text_white()
+                                                            } else if in_flight {
+                                                                theme::text_dim()
+                                                            } else {
+                                                                theme::text_secondary()
+                                                            })
+                                                            .when(!in_flight && !is_cur, |btn| {
+                                                                btn.cursor_pointer()
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_pill_hover())
+                                                                            .text_color(
+                                                                                theme::text_white(),
+                                                                            )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.apply_remote_dpi_scale(
+                                                                                dpi, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(format!("{dpi}%"))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child("Dynamic non-registry apply · 15s Keep/Revert · Auto-restores on disconnect."),
+                                    )
+                            }),
+                    ))
+                })
+                // ---------------- 3a2. PRIVACY CURTAIN (NATIVE ONLY) ----------------
+                .when_some(privacy_curtain_ui_state(active_info), |col, curtain_state| {
+                    let is_active = active_info.is_some_and(|i| i.privacy_curtain_active);
+                    let local_locked =
+                        active_info.is_some_and(|i| i.privacy_curtain_local_input_locked);
+                    let lock_checked = if is_active {
+                        local_locked
+                    } else {
+                        wb.active_privacy_curtain_lock_local_input()
+                    };
+                    let (badge_label, badge_bg, badge_fg) = match curtain_state {
+                        PrivacyCurtainUiState::Ready if is_active => {
+                            ("Active", theme::amber_bg(), theme::amber_300())
+                        }
+                        PrivacyCurtainUiState::Ready => {
+                            ("Enabled", theme::signal_live_bg(), theme::signal_live_text())
+                        }
+                        PrivacyCurtainUiState::DisabledOnHost => {
+                            ("Disabled on Host", theme::amber_bg(), theme::amber_300())
+                        }
+                        PrivacyCurtainUiState::LegacyHost => {
+                            ("Legacy Host", theme::bg_pill(), theme::text_muted())
+                        }
+                        PrivacyCurtainUiState::Disconnected => {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        }
+                    };
+                    col.child(section_card(
+                        "Privacy Curtain",
+                        Some(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(badge_fg)
+                                .child(badge_label)
+                                .into_any_element(),
+                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(curtain_state == PrivacyCurtainUiState::Disconnected, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Connect to blank remote physical monitor(s) during your session."),
+                                )
+                            })
+                            .when(curtain_state == PrivacyCurtainUiState::LegacyHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Upgrade VersyxDesk Host to v0.1.17+ for Privacy Curtain Mode."),
+                                )
+                            })
+                            .when(curtain_state == PrivacyCurtainUiState::DisabledOnHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::amber_bg())
+                                        .border_1()
+                                        .border_color(theme::amber_border())
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::amber_300())
+                                        .child(REMOTE_PRIVACY_CURTAIN_OPT_IN_GUIDANCE),
+                                )
+                            })
+                            .when(curtain_state == PrivacyCurtainUiState::Ready, |inner| {
+                                inner
+                                    .child(
+                                        div()
+                                            .id("ctrl-curtain-toggle")
+                                            .w_full()
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(if is_active {
+                                                theme::amber_bg()
+                                            } else {
+                                                theme::btn_elevated_bg()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                theme::amber_border()
+                                            } else {
+                                                theme::border_strong()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(theme::TEXT_XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if is_active {
+                                                theme::amber_300()
+                                            } else {
+                                                theme::text_white()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if is_active {
+                                                    s.bg(rgba(0xf59e0b36))
+                                                        .text_color(theme::amber_200())
+                                                } else {
+                                                    s.bg(theme::btn_elevated_hover())
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_privacy_curtain(cx);
+                                            }))
+                                            .child(if is_active {
+                                                "Disable Privacy Curtain"
+                                            } else {
+                                                "Enable Privacy Curtain"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Checkbox::new("ctrl-curtain-lock-input")
+                                                    .label("Also lock local keyboard & mouse")
+                                                    .checked(lock_checked)
+                                                    .on_click(cx.listener(
+                                                        |this, checked: &bool, _, cx| {
+                                                            this.set_privacy_curtain_lock_local_input(
+                                                                *checked, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child("Blanks physical host monitor(s) while streaming at 60 FPS · Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks locally · Human-only."),
+                                    )
+                            }),
+                    ))
+                })
+                // ---------------- 3a3. ADAPTIVE VIDEO CODEC (NATIVE ONLY) ----------------
+                .when_some(video_codec_ui_state(active_info), |col, codec_state| {
+                    use versyxdesk_core::types::{ActiveVideoCodec, VideoCodecMode};
+
+                    let vstat = active_info.and_then(|i| i.video_codec.as_ref());
+                    let active_codec = vstat
+                        .map(|v| v.active_codec)
+                        .unwrap_or(ActiveVideoCodec::Tiles);
+                    let hw_accel = vstat.is_some_and(|v| v.hardware_accelerated);
+                    let h264_avail = vstat.is_some_and(|v| v.h264_supported);
+                    let hevc_avail = vstat.is_some_and(|v| v.hevc_supported);
+                    let target_kbps = vstat.map(|v| v.target_bitrate_kbps).unwrap_or(0);
+                    let encoder_name = vstat.and_then(|v| v.encoder_name.clone());
+                    let vcfg = wb.active_video_codec_config();
+                    let cur_mode = vcfg.mode;
+                    let cur_ceil = vcfg.max_bitrate_kbps;
+                    let polish_checked = vstat
+                        .map(|v| v.lossless_text_refinement)
+                        .unwrap_or(vcfg.lossless_text_refinement);
+
+                    let (badge_label, badge_bg, badge_fg) = match codec_state {
+                        VideoCodecUiState::Ready => {
+                            let lbl = active_codec.badge_label(hw_accel);
+                            if hw_accel {
+                                (lbl, theme::signal_live_bg(), theme::signal_live_text())
+                            } else {
+                                (lbl, theme::bg_pill(), theme::text_primary())
+                            }
+                        }
+                        VideoCodecUiState::LegacyHost => {
+                            ("LZ4 Tiles", theme::bg_pill(), theme::text_muted())
+                        }
+                        VideoCodecUiState::Disconnected => {
+                            ("Disconnected", theme::bg_pill(), theme::text_dim())
+                        }
+                    };
+
+                    col.child(section_card(
+                        "Video Codec",
+                        Some(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(badge_bg)
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(badge_fg)
+                                .child(badge_label)
+                                .into_any_element(),
+                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when(codec_state == VideoCodecUiState::Disconnected, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Connect to configure adaptive H.264 / HEVC hardware streaming & lossless text polish."),
+                                )
+                            })
+                            .when(codec_state == VideoCodecUiState::LegacyHost, |inner| {
+                                inner.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .text_color(theme::text_dim())
+                                        .child("Streaming lossless LZ4/JPEG tiles. Upgrade VersyxDesk Host to v0.1.17+ for Media Foundation H.264 / HW HEVC."),
+                                )
+                            })
+                            .when(codec_state == VideoCodecUiState::Ready, |inner| {
+                                let mode_options: [(&str, VideoCodecMode, bool, &'static str); 4] = [
+                                    ("Auto", VideoCodecMode::Auto, true, ""),
+                                    ("Tiles", VideoCodecMode::Tiles, true, ""),
+                                    (
+                                        "H.264",
+                                        VideoCodecMode::H264,
+                                        h264_avail,
+                                        "Requires an H.264 Media Foundation encoder on host and decoder on client",
+                                    ),
+                                    (
+                                        "HEVC HW",
+                                        VideoCodecMode::Hevc,
+                                        hevc_avail,
+                                        "Requires hardware HEVC encoder on host and HEVC decoder on client",
+                                    ),
+                                ];
+                                let bitrate_options: [(&str, u32); 4] = [
+                                    ("Auto", 0),
+                                    ("3M", 3_000),
+                                    ("10M", 10_000),
+                                    ("25M", 25_000),
+                                ];
+                                inner
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .children(mode_options.into_iter().enumerate().map(
+                                                |(idx, (lbl, mode_val, enabled, disabled_tip))| {
+                                                    let selected = cur_mode == mode_val;
+                                                    div()
+                                                        .id(("ctrl-vcodec-mode", idx))
+                                                        .flex_1()
+                                                        .h(px(26.))
+                                                        .rounded(px(theme::RADIUS_SM))
+                                                        .bg(if selected {
+                                                            theme::bg_selected()
+                                                        } else {
+                                                            theme::bg_pill()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            theme::border_strong()
+                                                        } else {
+                                                            theme::border_subtle()
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(theme::TEXT_2XS))
+                                                        .font_weight(if selected {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if !enabled {
+                                                            theme::text_dim()
+                                                        } else if selected {
+                                                            theme::text_white()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        })
+                                                        .when(enabled, |btn| {
+                                                            btn.cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(theme::bg_pill_hover())
+                                                                        .text_color(theme::text_white())
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.set_video_codec_mode(
+                                                                            mode_val, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .when(!enabled, |btn| {
+                                                            btn.tooltip(move |window, cx| {
+                                                                Tooltip::new(disabled_tip)
+                                                                    .build(window, cx)
+                                                            })
+                                                        })
+                                                        .child(lbl)
+                                                },
+                                            )),
+                                    )
+                                    .when(
+                                        cur_mode != VideoCodecMode::Tiles
+                                            && active_codec != ActiveVideoCodec::Tiles,
+                                        |inner2| {
+                                        inner2
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(theme::TEXT_2XS))
+                                                            .text_color(theme::text_muted())
+                                                            .child("Max Bitrate"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .children(bitrate_options.into_iter().map(
+                                                                |(lbl, kbps)| {
+                                                                    let selected = cur_ceil == kbps;
+                                                                    div()
+                                                                        .id(("ctrl-vcodec-br", kbps as usize))
+                                                                        .flex_1()
+                                                                        .h(px(22.))
+                                                                        .rounded(px(theme::RADIUS_XS))
+                                                                        .bg(if selected {
+                                                                            theme::bg_selected()
+                                                                        } else {
+                                                                            theme::bg_pill()
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if selected {
+                                                                            theme::border_strong()
+                                                                        } else {
+                                                                            theme::border_subtle()
+                                                                        })
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .font_family(theme::MONO_FONT)
+                                                                        .text_size(px(theme::TEXT_2XS))
+                                                                        .text_color(if selected {
+                                                                            theme::text_white()
+                                                                        } else {
+                                                                            theme::text_muted()
+                                                                        })
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(theme::bg_pill_hover())
+                                                                                .text_color(theme::text_white())
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.set_video_max_bitrate_kbps(
+                                                                                    kbps, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(lbl)
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        Checkbox::new("ctrl-vcodec-lossless-polish")
+                                                            .label("Lossless LZ4 text polish after motion")
+                                                            .checked(polish_checked)
+                                                            .on_click(cx.listener(
+                                                                |this, checked: &bool, _, cx| {
+                                                                    this.set_video_lossless_polish(
+                                                                        *checked, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(theme::TEXT_2XS))
+                                            .text_color(theme::text_dim())
+                                            .child(match (active_codec, encoder_name, target_kbps) {
+                                                (ActiveVideoCodec::Tiles, _, _) => {
+                                                    "Adaptive lossless LZ4 / JPEG dirty tiles active.".to_string()
+                                                }
+                                                (_, Some(name), kbps) if kbps > 0 => {
+                                                    format!(
+                                                        "{name} · {:.1} Mbps target",
+                                                        kbps as f32 / 1000.0
+                                                    )
+                                                }
+                                                (_, Some(name), _) => name,
+                                                (_, None, kbps) if kbps > 0 => {
+                                                    format!(
+                                                        "Adaptive video · {:.1} Mbps target",
+                                                        kbps as f32 / 1000.0
+                                                    )
+                                                }
+                                                _ => "Windows Media Foundation adaptive video active."
+                                                    .to_string(),
+                                            }),
+                                    )
+                            }),
+                    ))
                 })
                 // ---------------- 3b. REMOTE POWER (NATIVE ONLY) ----------------
                 .when_some(remote_power_ui_state(active_info), |col, power_state| {
@@ -3404,6 +4403,17 @@ mod tests {
             power_actions_supported: false,
             power_actions_allowed: false,
             host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         };
@@ -3758,6 +4768,17 @@ mod tests {
             power_actions_supported: false,
             power_actions_allowed: false,
             host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4007,5 +5028,305 @@ mod tests {
             remote_host_update_card_model(Some(&info), "0.1.10", Some("0.1.11"), None),
             None
         );
+    }
+
+    #[test]
+    fn display_resize_ui_state_maps_native_states_and_hides_non_native_protocols() {
+        use super::{DisplayResizeUiState, display_resize_ui_state};
+        let mut info = SessionInfo {
+            id: "sess-disp".into(),
+            host_id: "host-disp".into(),
+            host_name: "Dev-Box".into(),
+            host_version: Some("0.1.17".into()),
+            protocol: HostProtocol::Native,
+            width: 1920,
+            height: 1080,
+            connected: false,
+            browser_attached: false,
+            headless_ready: false,
+            control_mode: versyxdesk_core::types::ControlMode::Human,
+            mcp_approval_mode: versyxdesk_core::types::McpApprovalMode::Auto,
+            monitor_preset: versyxdesk_core::types::MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            remote_update_supported: true,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            cursor_shape_supported: true,
+            multi_monitor_supported: true,
+            subscribed_monitors: vec![0],
+            file_transfer_v2_supported: true,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: true,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
+            remote_update: None,
+            reconnect: None,
+        };
+
+        assert_eq!(display_resize_ui_state(None), None);
+        assert_eq!(
+            display_resize_ui_state(Some(&info)),
+            Some(DisplayResizeUiState::Disconnected)
+        );
+        info.connected = true;
+        assert_eq!(
+            display_resize_ui_state(Some(&info)),
+            Some(DisplayResizeUiState::LegacyHost)
+        );
+        info.display_resize_supported = true;
+        assert_eq!(
+            display_resize_ui_state(Some(&info)),
+            Some(DisplayResizeUiState::DisabledOnHost)
+        );
+        info.display_resize_allowed = true;
+        assert_eq!(
+            display_resize_ui_state(Some(&info)),
+            Some(DisplayResizeUiState::Ready)
+        );
+
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
+            info.protocol = proto;
+            assert_eq!(display_resize_ui_state(Some(&info)), None);
+        }
+    }
+
+    #[test]
+    fn select_display_mode_presets_and_match_window_target_handle_hidpi_and_4k_lists() {
+        use super::select_display_mode_presets;
+        use crate::state::compute_match_window_target;
+        use versyxdesk_core::desktop::native_proto::DisplayModeEntry;
+
+        // 1. HiDPI vs standard Match Window target calculation
+        assert_eq!(compute_match_window_target(1600.0, 900.0, 1.0), (1600, 900, None));
+        assert_eq!(
+            compute_match_window_target(1280.0, 720.0, 1.5),
+            (1920, 1080, Some(150))
+        );
+        assert_eq!(
+            compute_match_window_target(1920.0, 1080.0, 2.0),
+            (3840, 2160, Some(200))
+        );
+        assert_eq!(compute_match_window_target(400.0, 300.0, 1.0), (800, 600, None));
+
+        // 2. Preset selector preserves current + popular 1080p/720p modes on a 4K monitor with 16+ modes
+        let mut modes = vec![
+            DisplayModeEntry { width: 3840, height: 2160, refresh_hz: 60 },
+            DisplayModeEntry { width: 3200, height: 1800, refresh_hz: 60 },
+            DisplayModeEntry { width: 2880, height: 1620, refresh_hz: 60 },
+            DisplayModeEntry { width: 2560, height: 1600, refresh_hz: 60 },
+            DisplayModeEntry { width: 2560, height: 1440, refresh_hz: 144 },
+            DisplayModeEntry { width: 2048, height: 1536, refresh_hz: 60 },
+            DisplayModeEntry { width: 1920, height: 1440, refresh_hz: 60 },
+            DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 144 },
+            DisplayModeEntry { width: 1600, height: 900, refresh_hz: 60 },
+            DisplayModeEntry { width: 1280, height: 720, refresh_hz: 60 },
+        ];
+        let cur = Some(DisplayModeEntry { width: 2048, height: 1536, refresh_hz: 60 });
+        let selected = select_display_mode_presets(&modes, cur, 8);
+        assert_eq!(selected.len(), 8);
+        assert!(selected.iter().any(|m| m.width == 2048 && m.height == 1536));
+        assert!(selected.iter().any(|m| m.width == 1920 && m.height == 1080));
+        assert!(selected.iter().any(|m| m.width == 1280 && m.height == 720));
+        modes.truncate(4);
+        assert_eq!(select_display_mode_presets(&modes, None, 8).len(), 4);
+    }
+
+    #[test]
+    fn privacy_curtain_ui_state_maps_native_states_and_hides_non_native_protocols() {
+        use super::{PrivacyCurtainUiState, privacy_curtain_ui_state};
+
+        let mut info = SessionInfo {
+            id: "sess-curtain".into(),
+            host_id: "host-curtain".into(),
+            host_name: "Office-PC".into(),
+            host_version: Some("0.1.17".into()),
+            protocol: HostProtocol::Native,
+            width: 1920,
+            height: 1080,
+            connected: false,
+            browser_attached: false,
+            headless_ready: false,
+            control_mode: versyxdesk_core::types::ControlMode::Human,
+            mcp_approval_mode: versyxdesk_core::types::McpApprovalMode::Auto,
+            monitor_preset: versyxdesk_core::types::MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            remote_update_supported: true,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            cursor_shape_supported: true,
+            multi_monitor_supported: true,
+            subscribed_monitors: vec![0],
+            file_transfer_v2_supported: true,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: true,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: false,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: false,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
+            remote_update: None,
+            reconnect: None,
+        };
+
+        assert_eq!(privacy_curtain_ui_state(None), None);
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::Disconnected)
+        );
+        info.connected = true;
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::LegacyHost)
+        );
+        info.privacy_curtain_supported = true;
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::DisabledOnHost)
+        );
+        info.privacy_curtain_allowed = true;
+        assert_eq!(
+            privacy_curtain_ui_state(Some(&info)),
+            Some(PrivacyCurtainUiState::Ready)
+        );
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
+            info.protocol = proto;
+            assert_eq!(privacy_curtain_ui_state(Some(&info)), None);
+        }
+    }
+
+    #[test]
+    fn video_codec_ui_state_maps_native_states_and_hides_non_native_protocols() {
+        use super::{VideoCodecUiState, video_codec_ui_state};
+
+        let mut info = SessionInfo {
+            id: "sess-vc".into(),
+            host_id: "host-vc".into(),
+            host_name: "GPU-Rig".into(),
+            host_version: Some("0.1.17".into()),
+            protocol: HostProtocol::Native,
+            width: 2560,
+            height: 1440,
+            connected: false,
+            browser_attached: false,
+            headless_ready: false,
+            control_mode: versyxdesk_core::types::ControlMode::Human,
+            mcp_approval_mode: versyxdesk_core::types::McpApprovalMode::Auto,
+            monitor_preset: versyxdesk_core::types::MonitorPreset::Primary,
+            created_at: String::new(),
+            last_activity_at: String::new(),
+            clipboard_text: String::new(),
+            recorded_action_count: 0,
+            timeline_count: 0,
+            remote_monitors: Vec::new(),
+            active_monitor_index: 0,
+            audio_supported: true,
+            audio_allowed: true,
+            audio_active: false,
+            audio_streaming: false,
+            audio_status_message: None,
+            clipboard_image_supported: true,
+            clipboard_image: None,
+            telemetry_supported: true,
+            telemetry: None,
+            ui_automation_supported: true,
+            ui_automation_allowed: true,
+            remote_update_supported: true,
+            remote_update_allowed: false,
+            host_install_mode: None,
+            cursor_shape_supported: true,
+            multi_monitor_supported: true,
+            subscribed_monitors: vec![0],
+            file_transfer_v2_supported: true,
+            max_chunked_file_bytes: 0,
+            power_actions_supported: true,
+            power_actions_allowed: false,
+            host_mac_address: None,
+            display_resize_supported: true,
+            display_resize_allowed: false,
+            headless_display: None,
+            display_mode_modified: false,
+            privacy_curtain_supported: true,
+            privacy_curtain_allowed: false,
+            privacy_curtain_active: false,
+            privacy_curtain_local_input_locked: false,
+            approval_pending: None,
+            video_codec_supported: false,
+            video_codec: None,
+            remote_update: None,
+            reconnect: None,
+        };
+
+        assert_eq!(video_codec_ui_state(None), None);
+        assert_eq!(
+            video_codec_ui_state(Some(&info)),
+            Some(VideoCodecUiState::Disconnected)
+        );
+        info.connected = true;
+        assert_eq!(
+            video_codec_ui_state(Some(&info)),
+            Some(VideoCodecUiState::LegacyHost)
+        );
+        info.video_codec_supported = true;
+        assert_eq!(
+            video_codec_ui_state(Some(&info)),
+            Some(VideoCodecUiState::Ready)
+        );
+        for proto in [HostProtocol::Rdp, HostProtocol::Vnc, HostProtocol::Sandbox] {
+            info.protocol = proto;
+            assert_eq!(video_codec_ui_state(Some(&info)), None);
+        }
     }
 }

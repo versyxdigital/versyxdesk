@@ -1439,6 +1439,8 @@ pub struct SessionInfo {
     pub video_codec_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<VideoCodecStatusPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_decoder_diag: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribed_monitors: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

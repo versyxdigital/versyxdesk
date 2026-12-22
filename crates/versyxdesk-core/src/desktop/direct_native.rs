@@ -20,6 +20,7 @@ use crate::desktop::power::parse_and_normalize_mac;
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::desktop::video_codec::{
     DecodedVideoFrameMeta, MfVideoDecoder, probe_client_video_capabilities,
+    sample_mean_luma_rgba,
 };
 use crate::types::{HostConfig, MonitorInfo, RgbaFrame, SessionTelemetry};
 use rand::RngCore;
@@ -237,6 +238,7 @@ pub enum DirectNativeEvent {
     },
     PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
     VideoCodecStatus(VideoCodecStatusPayload),
+    DecoderDiag(String),
     Error(String),
     Closed,
 }
@@ -1550,6 +1552,10 @@ async fn run_direct_native_loop(
         let mut video_decoder_worker: Option<VideoDecodeWorker> = None;
         let mut consecutive_video_decode_errs: u32 = 0;
         let mut video_fallback_requested = false;
+        let mut last_decoder_base_diag: Option<String> = None;
+        let mut last_decoder_emitted: Option<String> = None;
+        let mut last_video_luma: Option<(f32, Instant)> = None;
+        let mut last_polish_delta: Option<String> = None;
 
         loop {
             let next_msg = match tokio::time::timeout(
@@ -1602,6 +1608,28 @@ async fn run_direct_native_loop(
                             &update,
                             &mut decode_scratch,
                         )?;
+                        // Compare sampled mean luma on full-screen polish frames vs the preceding
+                        // VideoFrame so client range mismatches (e.g. Δ±12) vs VRR flicker (Δ~0)
+                        // are immediately visible in Controls -> Video Codec.
+                        if is_full_screen_polish_update(&update)
+                            && let Some((v_luma, v_at)) = last_video_luma.take()
+                            && v_at.elapsed() <= Duration::from_secs(2)
+                            && let Some(l_luma) = sample_mean_luma_rgba(&rgba_buf, cur_w, cur_h)
+                        {
+                            let delta = l_luma - v_luma;
+                            let delta_str = format!("V:{v_luma:.1} L:{l_luma:.1} Δ{delta:+.1}");
+                            if let Some(ref base) = last_decoder_base_diag {
+                                let combined = format!("{base} · {delta_str}");
+                                if last_decoder_emitted.as_deref() != Some(combined.as_str())
+                                    && reader_ev_tx
+                                        .try_send(DirectNativeEvent::DecoderDiag(combined.clone()))
+                                        .is_ok()
+                                {
+                                    last_decoder_emitted = Some(combined);
+                                }
+                            }
+                            last_polish_delta = Some(delta_str);
+                        }
                         frame_seq += 1;
                         win_frames = win_frames.saturating_add(1);
                         // Check channel capacity BEFORE cloning the 8-33 MB RGBA buffer!
@@ -1853,6 +1881,11 @@ async fn run_direct_native_loop(
                         if clean.active_codec != ActiveVideoCodec::Tiles {
                             video_fallback_requested = false;
                             consecutive_video_decode_errs = 0;
+                        } else {
+                            last_decoder_base_diag = None;
+                            last_decoder_emitted = None;
+                            last_video_luma = None;
+                            last_polish_delta = None;
                         }
                         let _ = reader_ev_tx
                             .send(DirectNativeEvent::VideoCodecStatus(clean))
@@ -1887,15 +1920,36 @@ async fn run_direct_native_loop(
                         },
                     };
                     let rgba_in = std::mem::take(&mut rgba_buf);
-                    let (decode_res, returned_buf) = worker
+                    let (decode_res, returned_buf, diag_opt) = worker
                         .decode_frame(vf.codec, vf.width, vf.height, vf.data, rgba_in)
                         .await;
                     rgba_buf = returned_buf;
+                    if let Some(base) = diag_opt {
+                        let base_changed = last_decoder_base_diag.as_deref() != Some(base.as_str());
+                        if base_changed {
+                            let combined = match last_polish_delta.as_deref() {
+                                Some(d) => format!("{base} · {d}"),
+                                None => base.clone(),
+                            };
+                            last_decoder_base_diag = Some(base);
+                            if reader_ev_tx
+                                .try_send(DirectNativeEvent::DecoderDiag(combined.clone()))
+                                .is_ok()
+                            {
+                                last_decoder_emitted = Some(combined);
+                            } else {
+                                last_decoder_emitted = None;
+                            }
+                        }
+                    }
                     match decode_res {
                         Ok(Some(meta)) => {
                             consecutive_video_decode_errs = 0;
                             cur_w = meta.width;
                             cur_h = meta.height;
+                            if let Some(v_luma) = sample_mean_luma_rgba(&rgba_buf, cur_w, cur_h) {
+                                last_video_luma = Some((v_luma, Instant::now()));
+                            }
                             frame_seq += 1;
                             win_frames = win_frames.saturating_add(1);
                             if let Ok(permit) = reader_ev_tx.try_reserve() {
@@ -1923,6 +1977,10 @@ async fn run_direct_native_loop(
                             {
                                 video_fallback_requested = true;
                                 video_decoder_worker = None;
+                                last_decoder_base_diag = None;
+                                last_decoder_emitted = None;
+                                last_video_luma = None;
+                                last_polish_delta = None;
                                 tracing::warn!(
                                     "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
                                 );
@@ -2037,7 +2095,11 @@ fn consume_matching_pong_rtt(last_ping_us: &AtomicU64, echo_us: u64, now_us: u64
     Some((delta_us.saturating_add(500) / 1000).clamp(1, 60_000) as u32)
 }
 
-type VideoDecodeReply = (Result<Option<DecodedVideoFrameMeta>, String>, Vec<u8>);
+type VideoDecodeReply = (
+    Result<Option<DecodedVideoFrameMeta>, String>,
+    Vec<u8>,
+    Option<String>,
+);
 
 struct VideoDecodeJob {
     codec: ActiveVideoCodec,
@@ -2076,22 +2138,28 @@ impl VideoDecodeWorker {
                                 decoder = Some(d);
                             }
                             Err(err) => {
-                                let _ = job.reply.send((Err(err), job.rgba_buf));
+                                let _ = job.reply.send((Err(err), job.rgba_buf, None));
                                 continue;
                             }
                         }
                     }
-                    let res = if let Some(ref mut d) = decoder {
-                        d.decode_access_unit(&job.annex_b, job.width, job.height, &mut job.rgba_buf)
+                    let (res, diag) = if let Some(ref mut d) = decoder {
+                        let r = d.decode_access_unit(
+                            &job.annex_b,
+                            job.width,
+                            job.height,
+                            &mut job.rgba_buf,
+                        );
+                        (r, d.take_diag_if_changed())
                     } else {
-                        Err("Video decoder unavailable".into())
+                        (Err("Video decoder unavailable".into()), None)
                     };
                     if res.is_err() {
                         // Drop broken MFT so the next keyframe re-initializes cleanly.
                         decoder = None;
                         active_dims = (0, 0);
                     }
-                    let _ = job.reply.send((res, job.rgba_buf));
+                    let _ = job.reply.send((res, job.rgba_buf, diag));
                 }
             })
             .map_err(|e| format!("Failed spawning video decoder thread: {e}"))?;
@@ -2105,7 +2173,11 @@ impl VideoDecodeWorker {
         height: u32,
         annex_b: Vec<u8>,
         rgba_buf: Vec<u8>,
-    ) -> (Result<Option<DecodedVideoFrameMeta>, String>, Vec<u8>) {
+    ) -> (
+        Result<Option<DecodedVideoFrameMeta>, String>,
+        Vec<u8>,
+        Option<String>,
+    ) {
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = VideoDecodeJob {
             codec,
@@ -2119,13 +2191,35 @@ impl VideoDecodeWorker {
             return (
                 Err("Video decoder worker channel closed".into()),
                 err.0.rgba_buf,
+                None,
             );
         }
         match reply_rx.await {
             Ok(pair) => pair,
-            Err(_) => (Err("Video decoder worker exited unexpectedly".into()), Vec::new()),
+            Err(_) => (
+                Err("Video decoder worker exited unexpectedly".into()),
+                Vec::new(),
+                None,
+            ),
         }
     }
+}
+
+/// Returns `true` only when a `NativeFrameUpdate` covers the entire framebuffer via full-width
+/// strips (`x == 0`, `w == width`, and tile heights sum to `height`), ensuring partial full-width
+/// dirty updates (e.g. a taskbar tick or single terminal line) never trigger polish luma diffs.
+fn is_full_screen_polish_update(update: &crate::desktop::native_proto::NativeFrameUpdate) -> bool {
+    if update.width == 0 || update.height == 0 || update.tiles.is_empty() {
+        return false;
+    }
+    let mut covered_h = 0u64;
+    for t in &update.tiles {
+        if t.x != 0 || t.w != update.width || t.h == 0 {
+            return false;
+        }
+        covered_h = covered_h.saturating_add(u64::from(t.h));
+    }
+    covered_h == u64::from(update.height)
 }
 
 #[cfg(test)]
@@ -2232,5 +2326,41 @@ mod tests {
         assert_eq!(consume_matching_pong_rtt(&slot, 999_999, 250_000), None);
         // Sub-millisecond loopback rounds cleanly to 1 ms
         assert_eq!(consume_matching_pong_rtt(&slot, 200_000, 200_200), Some(1));
+    }
+
+    #[test]
+    fn is_full_screen_polish_update_rejects_partial_strips_and_accepts_full_coverage() {
+        use crate::desktop::native_proto::{DirtyTile, NativeFrameUpdate, TileEncoding};
+        let mk = |tiles: Vec<(u32, u32, u32, u32)>| NativeFrameUpdate {
+            seq: 1,
+            width: 1920,
+            height: 1080,
+            monitor_index: 0,
+            moves: Vec::new(),
+            tiles: tiles
+                .into_iter()
+                .map(|(x, y, w, h)| DirtyTile {
+                    x,
+                    y,
+                    w,
+                    h,
+                    encoding: TileEncoding::Lz4Rgba,
+                    payload: Vec::new(),
+                })
+                .collect(),
+        };
+        assert!(!super::is_full_screen_polish_update(&mk(vec![])));
+        // Partial full-width strip (e.g. taskbar/status bar) must NOT trigger polish diff
+        assert!(!super::is_full_screen_polish_update(&mk(vec![(0, 1040, 1920, 40)])));
+        // Non-zero x partial rect must NOT trigger polish diff
+        assert!(!super::is_full_screen_polish_update(&mk(vec![(64, 0, 1856, 1080)])));
+        // Full-height strips covering all 1080 rows DO qualify
+        assert!(super::is_full_screen_polish_update(&mk(vec![
+            (0, 0, 1920, 256),
+            (0, 256, 1920, 256),
+            (0, 512, 1920, 256),
+            (0, 768, 1920, 256),
+            (0, 1024, 1920, 56),
+        ])));
     }
 }

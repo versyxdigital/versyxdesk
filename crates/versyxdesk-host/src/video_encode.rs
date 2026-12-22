@@ -14,7 +14,8 @@ use versyxdesk_core::desktop::video_codec::{
 };
 
 /// Motion-idle debounce window before emitting a 100% lossless LZ4 RGB444 text polish frame.
-pub const LOSSLESS_REFINEMENT_DEBOUNCE: Duration = Duration::from_millis(180);
+/// Kept above natural typing/scrolling pause cadence so brief pauses don't strobe 4:2:0 ↔ 4:4:4.
+pub const LOSSLESS_REFINEMENT_DEBOUNCE: Duration = Duration::from_millis(750);
 
 /// Interval between Adaptive Bitrate (ABR) target evaluations.
 pub const ABR_EVAL_INTERVAL: Duration = Duration::from_millis(500);
@@ -107,7 +108,7 @@ fn clamp_ceiling(raw: u32) -> u32 {
     }
 }
 
-/// Pure-Rust debounce tracker that schedules exactly one lossless LZ4 RGB444 refresh ~180 ms
+/// Pure-Rust debounce tracker that schedules exactly one lossless LZ4 RGB444 refresh ~750 ms
 /// after motion pauses in H.264/HEVC mode, keeping code & UI text 100% pixel-exact while emitting
 /// zero idle traffic once refined.
 #[derive(Debug, Default, Clone)]
@@ -1197,18 +1198,18 @@ mod tests {
     }
 
     #[test]
-    fn lossless_refinement_tracker_debounces_180ms_and_fires_once_per_motion_burst() {
+    fn lossless_refinement_tracker_debounces_750ms_and_fires_once_per_motion_burst() {
         let mut tracker = LosslessRefinementTracker::new();
         let t0 = Instant::now();
         assert!(!tracker.should_emit_polish(t0, true));
 
         tracker.on_video_frame_sent(t0);
-        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(100), true));
-        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(200), false));
-        assert!(tracker.should_emit_polish(t0 + Duration::from_millis(185), true));
+        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(500), true));
+        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(800), false));
+        assert!(tracker.should_emit_polish(t0 + Duration::from_millis(760), true));
 
         tracker.on_polish_sent();
-        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(500), true));
+        assert!(!tracker.should_emit_polish(t0 + Duration::from_millis(1_200), true));
     }
 
     #[test]

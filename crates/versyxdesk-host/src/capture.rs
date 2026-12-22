@@ -266,13 +266,14 @@ impl DesktopCapturer {
 
     /// Captures the next changed desktop frame as raw BGRA8888 for Media Foundation H.264/HEVC
     /// encoding without intermediate full-frame heap copies. Skips `on_bgra` when no desktop
-    /// pixels changed (preserving zero-overhead idle ticks and triggering 180ms lossless polish).
+    /// pixels changed (preserving zero-overhead idle ticks and triggering 750ms lossless polish).
     ///
-    /// When `lossless_dirty_seq` is `Some(seq)`, small dirty updates (e.g. a blinking VS Code
-    /// caret, typed line, hover highlight, or small autocomplete popup `<= 6%` of screen area and
-    /// `<= 512 KiB` encoded LZ4, with zero move rects) are encoded directly as lossless LZ4 RGB444
-    /// tiles and returned as the second tuple element *without* invoking `on_bgra`, so 4:2:0 video
-    /// never washes out already-polished syntax-highlighted text.
+    /// When `lossless_dirty_seq` is `Some(seq)`, the capturer runs a fast `64×64` RGB-only
+    /// content diff against the previous captured frame (ignoring coarse DXGI bounding boxes,
+    /// `move_bytes`, and alpha noise). When `<= 35%` of screen area actually changed (and encoded
+    /// lossless LZ4 is `<= 512 KiB`), only the changed blocks are encoded as strictly lossless
+    /// LZ4 RGB444 tiles *without* invoking `on_bgra`, so 4:2:0 video never washes out static
+    /// syntax-highlighted text or colored UI icons elsewhere on screen.
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
@@ -1022,6 +1023,8 @@ pub struct DxgiCapturer {
     has_captured_once: bool,
     has_full_staging: bool,
     last_gdi_bootstrap_bgra: Option<Vec<u8>>,
+    hybrid_prev_bgra: Vec<u8>,
+    hybrid_diff_cooldown_until: Option<Instant>,
     need_keyframe: bool,
     empty_present_skips: u32,
 }
@@ -1102,6 +1105,8 @@ impl DxgiCapturer {
                 has_captured_once: false,
                 has_full_staging: false,
                 last_gdi_bootstrap_bgra: None,
+                hybrid_prev_bgra: Vec::new(),
+                hybrid_diff_cooldown_until: None,
                 need_keyframe: true,
                 empty_present_skips: 0,
             })
@@ -1581,6 +1586,8 @@ impl DxgiCapturer {
                     let h = self.monitor.height;
                     if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
                         self.has_captured_once = true;
+                        self.hybrid_prev_bgra.clear();
+                        self.hybrid_diff_cooldown_until = None;
                         on_bgra(&bgra, (w as usize) * 4, w, h, true);
                         if !self.has_full_staging {
                             self.last_gdi_bootstrap_bgra = Some(bgra);
@@ -1636,6 +1643,8 @@ impl DxgiCapturer {
                 && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
             {
                 self.has_captured_once = true;
+                self.hybrid_prev_bgra.clear();
+                self.hybrid_diff_cooldown_until = None;
                 on_bgra(&bgra, (w as usize) * 4, w, h, true);
                 if !self.has_full_staging {
                     self.last_gdi_bootstrap_bgra = Some(bgra);
@@ -1644,52 +1653,10 @@ impl DxgiCapturer {
             return Ok((cursor, None));
         }
 
-        // Collect DXGI dirty rects when hybrid small-region lossless LZ4 updates are enabled so
-        // tiny edits (VS Code blinking caret, typed line, hover) never overwrite crisp RGB444 text
-        // with a full-screen 4:2:0 video frame.
-        let mut small_dirty_rects = [(0u32, 0u32, 0u32, 0u32); HYBRID_SMALL_DIRTY_MAX_RECTS];
-        let mut small_dirty_len = 0usize;
-        let can_try_small_lossless = lossless_dirty_seq.is_some()
-            && !send_keyframe
-            && self.has_full_staging
-            && self.has_captured_once
-            && frame_info.TotalMetadataBufferSize > 0;
-        if can_try_small_lossless {
-            let mut move_bytes = 0u32;
-            let move_item_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-            let move_cap = (frame_info.TotalMetadataBufferSize as usize / move_item_sz).max(1);
-            if self.move_buf.len() < move_cap {
-                self.move_buf
-                    .resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
-            }
-            let move_res = unsafe {
-                self.duplication.GetFrameMoveRects(
-                    (self.move_buf.len() * move_item_sz) as u32,
-                    self.move_buf.as_mut_ptr(),
-                    &mut move_bytes,
-                )
-            };
-            if move_res.is_ok() && move_bytes == 0 {
-                let ok = collect_dxgi_dirty_rects(
-                    &self.duplication,
-                    frame_info.TotalMetadataBufferSize,
-                    w,
-                    h,
-                    &mut self.dirty_buf,
-                    Some(HYBRID_SMALL_DIRTY_MAX_RECTS),
-                    |x, y, rw, rh| {
-                        if small_dirty_len < HYBRID_SMALL_DIRTY_MAX_RECTS {
-                            small_dirty_rects[small_dirty_len] = (x, y, rw, rh);
-                            small_dirty_len += 1;
-                        }
-                    },
-                );
-                if !ok {
-                    small_dirty_len = 0;
-                }
-            }
-        }
-
+        // DXGI dirty-rect metadata is intentionally ignored on the hybrid video/lossless path:
+        // Electron/Chromium apps and floating telemetry overlays routinely report broad bounding
+        // rects or move rects even when < 1% of pixels changed, which would otherwise overwrite
+        // crisp RGB444 text with a full-screen 4:2:0 video frame followed by a 750ms polish flash.
         let desktop_tex: ID3D11Texture2D = resource
             .cast()
             .map_err(|e| CaptureError::ReinitRequired(format!("Cast ID3D11Texture2D failed: {e}")))?;
@@ -1749,20 +1716,55 @@ impl DxgiCapturer {
         self.has_captured_once = true;
         self.need_keyframe = false;
 
-        if let Some(seq) = lossless_dirty_seq
-            && small_dirty_len > 0
-            && let Some(update) = try_encode_small_dirty_lossless_lz4(
-                seq,
-                self.monitor.index,
-                bgra_slice,
-                row_pitch,
-                w,
-                h,
-                &small_dirty_rects[..small_dirty_len],
-                &mut self.encode_scratch,
-            )
-        {
-            return Ok((cursor, Some(update)));
+        if let Some(seq) = lossless_dirty_seq {
+            if send_keyframe {
+                self.hybrid_diff_cooldown_until = None;
+                copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
+            } else if !self
+                .hybrid_diff_cooldown_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                match diff_changed_blocks_rgb_64(
+                    &mut self.hybrid_prev_bgra,
+                    bgra_slice,
+                    row_pitch,
+                    w,
+                    h,
+                ) {
+                    DiffBlocksOutcome::Identical => {
+                        return Ok((cursor, None));
+                    }
+                    DiffBlocksOutcome::Small(rects) => {
+                        if let Some(update) = try_encode_small_dirty_lossless_lz4(
+                            seq,
+                            self.monitor.index,
+                            bgra_slice,
+                            row_pitch,
+                            w,
+                            h,
+                            &rects,
+                            &mut self.encode_scratch,
+                        ) {
+                            return Ok((cursor, Some(update)));
+                        }
+                    }
+                    DiffBlocksOutcome::Large => {
+                        // Avoid scanning/copying 33 MB per frame at 4K60 during sustained motion.
+                        self.hybrid_diff_cooldown_until =
+                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
+                    }
+                    DiffBlocksOutcome::BaselineInitialized => {}
+                }
+            }
+        } else {
+            self.hybrid_diff_cooldown_until = None;
+            if send_keyframe {
+                // Forced keyframe (`force_kf`) must never leave a stale pre-keyframe baseline.
+                self.hybrid_prev_bgra.clear();
+            } else if !self.hybrid_prev_bgra.is_empty() {
+                // Reclaim the 8–33 MB baseline buffer immediately when lossless text polish is off.
+                self.hybrid_prev_bgra = Vec::new();
+            }
         }
 
         on_bgra(bgra_slice, row_pitch, w, h, send_keyframe);
@@ -2222,24 +2224,31 @@ impl GdiCapturer {
         let had_prev = self.prev_bgra.len() == bgra_guard_slice.len() && !self.prev_bgra.is_empty();
         if !force_keyframe && had_prev {
             if let Some(seq) = lossless_dirty_seq {
-                let Some(bbox) = compute_diff_bbox_bgra(&self.prev_bgra, bgra_guard_slice, w, h)
-                else {
-                    return Ok((cursor, None));
-                };
-                self.prev_bgra.copy_from_slice(bgra_guard_slice);
-                if let Some(rect) = bbox
-                    && let Some(update) = try_encode_small_dirty_lossless_lz4(
-                        seq,
-                        self.monitor.index,
-                        &self.prev_bgra,
-                        stride,
-                        w,
-                        h,
-                        &[rect],
-                        &mut self.encode_scratch,
-                    )
-                {
-                    return Ok((cursor, Some(update)));
+                match diff_changed_blocks_rgb_64(
+                    &mut self.prev_bgra,
+                    bgra_guard_slice,
+                    stride,
+                    w,
+                    h,
+                ) {
+                    DiffBlocksOutcome::Identical => {
+                        return Ok((cursor, None));
+                    }
+                    DiffBlocksOutcome::Small(rects) => {
+                        if let Some(update) = try_encode_small_dirty_lossless_lz4(
+                            seq,
+                            self.monitor.index,
+                            &self.prev_bgra,
+                            stride,
+                            w,
+                            h,
+                            &rects,
+                            &mut self.encode_scratch,
+                        ) {
+                            return Ok((cursor, Some(update)));
+                        }
+                    }
+                    DiffBlocksOutcome::BaselineInitialized | DiffBlocksOutcome::Large => {}
                 }
                 on_bgra(&self.prev_bgra, stride, w, h, false);
                 return Ok((cursor, None));
@@ -2273,19 +2282,22 @@ impl GdiCapturer {
     }
 }
 
-/// Maximum fraction of screen area (6% ≈ 124k px on 1080p) eligible for hybrid lossless LZ4
-/// dirty-rect updates while Media Foundation video mode is active with lossless text refinement.
-const HYBRID_SMALL_DIRTY_MAX_AREA_PCT: u64 = 6;
-/// Maximum number of discrete DXGI dirty rects handled on the hybrid small-LZ4 fast path.
-const HYBRID_SMALL_DIRTY_MAX_RECTS: usize = 16;
-/// Maximum encoded LZ4 wire size (192 KiB) for a hybrid small-dirty update; noisier patches
-/// (e.g. an embedded photo/video clip inside <=6% area) fall straight through to H.264/HEVC.
-const HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES: usize = 192 * 1024;
+/// Maximum fraction of screen area (35% ≈ 725k px on 1080p) eligible for hybrid lossless LZ4
+/// content-diff updates while Media Foundation video mode is active with lossless text refinement.
+const HYBRID_SMALL_DIRTY_MAX_AREA_PCT: u64 = 35;
+/// Maximum number of coalesced dirty rects handled on the hybrid lossless LZ4 fast path.
+const HYBRID_SMALL_DIRTY_MAX_RECTS: usize = 24;
+/// Maximum encoded LZ4 wire size (512 KiB) for a hybrid lossless update; noisier patches
+/// (e.g. an embedded photo/video clip inside <=35% area) fall straight through to H.264/HEVC.
+const HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES: usize = 512 * 1024;
+/// Cooldown after a `Large` (> 35% changed) frame so sustained 4K60 video playback skips redundant
+/// CPU block-diffs and baseline copies while remaining well inside the 750 ms polish debounce.
+const HYBRID_LARGE_MOTION_COOLDOWN: Duration = Duration::from_millis(250);
 
-/// Attempts to encode small dirty UI updates (caret blink, typed line, hover, small popup) as
-/// strictly lossless LZ4 RGBA (`jpeg_quality = 100`) so YUV 4:2:0 video never washes out vivid
-/// ClearType syntax-highlighted text elsewhere on screen. Returns `None` if area > 6%,
-/// `rects` is empty / > 16, or encoded wire bytes exceed `192 KiB`.
+/// Attempts to encode small dirty UI updates (caret blink, typed line, hover, telemetry pill,
+/// spinner, small popup) as strictly lossless LZ4 RGBA (`jpeg_quality = 100`) so YUV 4:2:0 video
+/// never washes out static syntax-highlighted text or colored UI icons elsewhere on screen.
+/// Returns `None` if area > 35%, `rects` is empty / > 24, or encoded wire bytes exceed `512 KiB`.
 #[allow(clippy::too_many_arguments)]
 fn try_encode_small_dirty_lossless_lz4(
     seq: u64,
@@ -2361,72 +2373,158 @@ fn try_encode_small_dirty_lossless_lz4(
     })
 }
 
-/// Computes the tight bounding box of changed pixels between two tightly-packed BGRA frames:
-/// - `None`: frames are byte-identical (no update needed).
-/// - `Some(None)`: frames differ across `> HYBRID_SMALL_DIRTY_MAX_AREA_PCT` (use video codec).
-/// - `Some(Some((x, y, w, h)))`: tight small changed rect suitable for lossless LZ4 fast path.
-fn compute_diff_bbox_bgra(
-    prev: &[u8],
+/// Result of a `64×64` RGB-only content block diff against the previous captured frame.
+#[derive(Debug, PartialEq, Eq)]
+enum DiffBlocksOutcome {
+    /// `prev` was uninitialized or resized; it has now been populated from `curr`.
+    BaselineInitialized,
+    /// Zero visible RGB pixels changed (invisible alpha-byte noise is ignored).
+    Identical,
+    /// Changed blocks cover `<= HYBRID_SMALL_DIRTY_MAX_AREA_PCT`; `prev` is updated in place.
+    Small(Vec<(u32, u32, u32, u32)>),
+    /// Changed blocks exceed `HYBRID_SMALL_DIRTY_MAX_AREA_PCT`; `prev` is updated to match `curr`.
+    Large,
+}
+
+/// Copies a possibly row-padded BGRA8888 surface into a tightly-packed `w * h * 4` buffer.
+fn copy_bgra_compact(dst: &mut Vec<u8>, src: &[u8], src_stride: usize, w: u32, h: u32) {
+    let Some(compact_stride) = (w as usize).checked_mul(4) else {
+        return;
+    };
+    let Some(expected) = compact_stride.checked_mul(h as usize) else {
+        return;
+    };
+    if w == 0 || h == 0 || src_stride < compact_stride {
+        return;
+    }
+    let Some(src_need) = (h as usize - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(compact_stride))
+    else {
+        return;
+    };
+    if src.len() < src_need {
+        return;
+    }
+    dst.resize(expected, 0);
+    if src_stride == compact_stride {
+        dst.copy_from_slice(&src[..expected]);
+    } else {
+        for y in 0..h as usize {
+            let so = y * src_stride;
+            let doff = y * compact_stride;
+            dst[doff..doff + compact_stride].copy_from_slice(&src[so..so + compact_stride]);
+        }
+    }
+}
+
+/// Runs a fast `64×64` RGB-only content diff between a tightly-packed `prev` buffer and a
+/// (potentially row-padded) `curr` BGRA8888 surface, always keeping `prev` synchronized with `curr`.
+/// Coalesces adjacent changed blocks via `push_or_extend_vertical` + `coalesce_dirty_rects` so
+/// scattered tiny updates (e.g. blinking caret + floating CPU bar + Explorer hover) never collapse
+/// into a single full-screen bounding box.
+fn diff_changed_blocks_rgb_64(
+    prev: &mut Vec<u8>,
     curr: &[u8],
+    curr_stride: usize,
     w: u32,
     h: u32,
-) -> Option<Option<(u32, u32, u32, u32)>> {
-    let stride = (w as usize).checked_mul(4)?;
-    let expected = stride.checked_mul(h as usize)?;
-    if prev.len() < expected || curr.len() < expected || w == 0 || h == 0 {
-        return Some(None);
+) -> DiffBlocksOutcome {
+    let Some(compact_stride) = (w as usize).checked_mul(4) else {
+        return DiffBlocksOutcome::Large;
+    };
+    let Some(expected) = compact_stride.checked_mul(h as usize) else {
+        return DiffBlocksOutcome::Large;
+    };
+    if w == 0 || h == 0 || curr_stride < compact_stride {
+        return DiffBlocksOutcome::Large;
     }
-    let max_area = ((w as u64) * (h as u64) * HYBRID_SMALL_DIRTY_MAX_AREA_PCT) / 100;
-
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
-    let mut any = false;
-
-    for y in 0..h {
-        let row_off = (y as usize) * stride;
-        let pr = &prev[row_off..row_off + stride];
-        let cr = &curr[row_off..row_off + stride];
-        if pr == cr {
-            continue;
-        }
-        let mut row_left = w;
-        let mut row_right = 0u32;
-        for x in 0..w {
-            let xo = (x as usize) * 4;
-            if pr[xo..xo + 3] != cr[xo..xo + 3] {
-                row_left = x;
-                break;
-            }
-        }
-        if row_left == w {
-            continue;
-        }
-        for x in (row_left..w).rev() {
-            let xo = (x as usize) * 4;
-            if pr[xo..xo + 3] != cr[xo..xo + 3] {
-                row_right = x;
-                break;
-            }
-        }
-        if !any {
-            any = true;
-            min_y = y;
-        }
-        max_y = y;
-        min_x = min_x.min(row_left);
-        max_x = max_x.max(row_right);
-        let bw = (max_x - min_x + 1) as u64;
-        let bh = (max_y - min_y + 1) as u64;
-        if bw.saturating_mul(bh) > max_area {
-            return Some(None);
-        }
+    let Some(curr_need) = (h as usize - 1)
+        .checked_mul(curr_stride)
+        .and_then(|v| v.checked_add(compact_stride))
+    else {
+        return DiffBlocksOutcome::Large;
+    };
+    if curr.len() < curr_need {
+        return DiffBlocksOutcome::Large;
     }
-    if !any {
-        None
+    if prev.len() != expected {
+        copy_bgra_compact(prev, curr, curr_stride, w, h);
+        return DiffBlocksOutcome::BaselineInitialized;
+    }
+
+    const BLOCK: u32 = 64;
+    let screen_area = (w as u64).saturating_mul(h as u64).max(1);
+    let max_area = (screen_area.saturating_mul(HYBRID_SMALL_DIRTY_MAX_AREA_PCT)) / 100;
+    let mut changed_area = 0u64;
+    let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut exceeded = false;
+
+    let mut by = 0u32;
+    'outer: while by < h {
+        let bh = BLOCK.min(h - by);
+        let mut run_start: Option<u32> = None;
+        let mut bx = 0u32;
+        while bx < w {
+            let bw = BLOCK.min(w - bx);
+            let row_len = (bw as usize) * 4;
+            let mut block_changed = false;
+            for row in by..(by + bh) {
+                let p_off = (row as usize) * compact_stride + (bx as usize) * 4;
+                let c_off = (row as usize) * curr_stride + (bx as usize) * 4;
+                let pr = &prev[p_off..p_off + row_len];
+                let cr = &curr[c_off..c_off + row_len];
+                // Fast SIMD byte compare first; only scan RGB channels on rows that differ.
+                if pr != cr
+                    && pr
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(cr.as_chunks::<4>().0.iter())
+                        .any(|(p, c)| p[0..3] != c[0..3])
+                {
+                    block_changed = true;
+                    break;
+                }
+            }
+            if block_changed {
+                changed_area = changed_area.saturating_add((bw as u64) * (bh as u64));
+                if changed_area > max_area {
+                    exceeded = true;
+                    break 'outer;
+                }
+                for row in by..(by + bh) {
+                    let p_off = (row as usize) * compact_stride + (bx as usize) * 4;
+                    let c_off = (row as usize) * curr_stride + (bx as usize) * 4;
+                    prev[p_off..p_off + row_len].copy_from_slice(&curr[c_off..c_off + row_len]);
+                }
+                if run_start.is_none() {
+                    run_start = Some(bx);
+                }
+            } else if let Some(sx) = run_start.take() {
+                push_or_extend_vertical(&mut dirty_rects, sx, by, bx - sx, bh);
+            }
+            bx += bw;
+        }
+        if let Some(sx) = run_start {
+            push_or_extend_vertical(&mut dirty_rects, sx, by, w - sx, bh);
+        }
+        by += bh;
+    }
+
+    if exceeded {
+        copy_bgra_compact(prev, curr, curr_stride, w, h);
+        return DiffBlocksOutcome::Large;
+    }
+    if dirty_rects.is_empty() {
+        DiffBlocksOutcome::Identical
     } else {
-        Some(Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)))
+        DiffBlocksOutcome::Small(coalesce_dirty_rects(
+            dirty_rects,
+            HYBRID_SMALL_DIRTY_MAX_RECTS,
+            w,
+            h,
+        ))
     }
 }
 
@@ -2673,7 +2771,7 @@ mod tests {
             TileEncoding::Lz4Rgba | TileEncoding::RawRgba
         ));
 
-        // > 6% area (100×50 = 5,000 > 3,840) must fall through to H.264/HEVC (None)
+        // > 35% area (200×130 = 26,000 > 22,400) must fall through to H.264/HEVC (None)
         assert!(
             try_encode_small_dirty_lossless_lz4(
                 8,
@@ -2682,14 +2780,14 @@ mod tests {
                 stride,
                 w,
                 h,
-                &[(0, 0, 100, 50)],
+                &[(0, 0, 200, 130)],
                 &mut scratch,
             )
             .is_none()
         );
 
-        // > 16 rects must fall through
-        let many_rects: Vec<(u32, u32, u32, u32)> = (0..17).map(|i| (i * 2, 0, 1, 1)).collect();
+        // > 24 rects must fall through
+        let many_rects: Vec<(u32, u32, u32, u32)> = (0..25).map(|i| (i * 2, 0, 1, 1)).collect();
         assert!(
             try_encode_small_dirty_lossless_lz4(9, 0, &bgra, stride, w, h, &many_rects, &mut scratch)
                 .is_none()
@@ -2701,61 +2799,98 @@ mod tests {
                 .is_none()
         );
 
-        // Tight GDI diff bbox: identical -> None, small change -> tight rect, large -> Some(None)
-        let prev = bgra.clone();
-        assert_eq!(compute_diff_bbox_bgra(&prev, &bgra, w, h), None);
-        let mut small_curr = prev.clone();
-        let o = (45 * stride) + (62 * 4);
-        small_curr[o] = 0xFF;
+        // 64×64 RGB-only content diff: baseline -> identical -> alpha-only ignored -> scattered
+        // opposite-corner small rects stay discrete (never collapse into a 100% bbox!) -> large
+        let mut prev_blocks = Vec::new();
         assert_eq!(
-            compute_diff_bbox_bgra(&prev, &small_curr, w, h),
-            Some(Some((62, 45, 1, 1)))
+            diff_changed_blocks_rgb_64(&mut prev_blocks, &bgra, stride, w, h),
+            DiffBlocksOutcome::BaselineInitialized
         );
-        // Alpha-only differences must be ignored so GDI never treats invisible alpha noise as dirty
-        let mut alpha_only = prev.clone();
+        assert_eq!(
+            diff_changed_blocks_rgb_64(&mut prev_blocks, &bgra, stride, w, h),
+            DiffBlocksOutcome::Identical
+        );
+
+        // Alpha-only differences must be ignored
+        let mut alpha_only = bgra.clone();
+        let o = (45 * stride) + (62 * 4);
         alpha_only[o + 3] = 0x00;
-        assert_eq!(compute_diff_bbox_bgra(&prev, &alpha_only, w, h), None);
+        assert_eq!(
+            diff_changed_blocks_rgb_64(&mut prev_blocks, &alpha_only, stride, w, h),
+            DiffBlocksOutcome::Identical
+        );
 
-        let mut large_curr = prev.clone();
-        for y in 0..80usize {
-            let off = y * stride + 100 * 4;
-            large_curr[off] = 0xFF;
-        }
-        large_curr[0] = 0xFF;
-        assert_eq!(compute_diff_bbox_bgra(&prev, &large_curr, w, h), Some(None));
-
-        // Incompressible 320×240 patch on 1920×1080 (3.7% area <= 6%, ~300 KiB > 192 KiB wire cap)
-        // must reject the lossless LZ4 fast path and fall through to H.264/HEVC.
+        // Opposite-corner 1px changes on 1920×1080 produce 2 small 64×64 blocks (~0.4%), NOT 100%!
         let hd_w = 1920u32;
         let hd_h = 1080u32;
         let hd_stride = (hd_w as usize) * 4;
-        let mut hd_bgra = vec![0x1Eu8; hd_stride * (hd_h as usize)];
+        let hd_bgra = vec![0x1Eu8; hd_stride * (hd_h as usize)];
+        let mut hd_prev = hd_bgra.clone();
+        let mut hd_scattered = hd_bgra.clone();
+        hd_scattered[10 * hd_stride + 10 * 4] = 0xFF; // top-left block
+        hd_scattered[1040 * hd_stride + 1880 * 4] = 0xFF; // bottom-right block
+        match diff_changed_blocks_rgb_64(&mut hd_prev, &hd_scattered, hd_stride, hd_w, hd_h) {
+            DiffBlocksOutcome::Small(rects) => {
+                assert_eq!(rects.len(), 2, "opposite corners must stay discrete");
+                let total_px: u64 = rects.iter().map(|&(_, _, rw, rh)| rw as u64 * rh as u64).sum();
+                assert!(total_px < 10_000, "scattered corners should be ~8k px, got {total_px}");
+            }
+            other => panic!("expected Small(2 rects), got {other:?}"),
+        }
+        assert_eq!(
+            diff_changed_blocks_rgb_64(&mut hd_prev, &hd_scattered, hd_stride, hd_w, hd_h),
+            DiffBlocksOutcome::Identical,
+            "prev must stay synced after Small update"
+        );
+
+        // Row-padded DXGI stride works cleanly & >35% changed triggers Large while syncing prev
+        let padded_stride = stride + 64;
+        let mut padded_big = vec![0x1Eu8; padded_stride * (h as usize)];
+        for y in 0..h as usize {
+            for x in 0..160usize {
+                padded_big[y * padded_stride + x * 4] = 0xAA;
+            }
+        }
+        let mut small_prev = bgra.clone();
+        assert_eq!(
+            diff_changed_blocks_rgb_64(&mut small_prev, &padded_big, padded_stride, w, h),
+            DiffBlocksOutcome::Large
+        );
+        assert_eq!(
+            diff_changed_blocks_rgb_64(&mut small_prev, &padded_big, padded_stride, w, h),
+            DiffBlocksOutcome::Identical,
+            "prev must stay synced after Large update"
+        );
+
+        // Incompressible 512×320 patch on 1920×1080 (~7.9% area <= 35%, ~640 KiB > 512 KiB wire cap)
+        // must reject the lossless LZ4 fast path and fall through to H.264/HEVC.
+        let mut hd_noisy = hd_bgra;
         let mut rng: u32 = 0xA341_316C;
-        for y in 100..340usize {
-            for x in 100..420usize {
+        for y in 100..420usize {
+            for x in 100..612usize {
                 rng ^= rng << 13;
                 rng ^= rng >> 17;
                 rng ^= rng << 5;
                 let off = y * hd_stride + x * 4;
-                hd_bgra[off] = rng as u8;
-                hd_bgra[off + 1] = (rng >> 8) as u8;
-                hd_bgra[off + 2] = (rng >> 16) as u8;
-                hd_bgra[off + 3] = 0xFF;
+                hd_noisy[off] = rng as u8;
+                hd_noisy[off + 1] = (rng >> 8) as u8;
+                hd_noisy[off + 2] = (rng >> 16) as u8;
+                hd_noisy[off + 3] = 0xFF;
             }
         }
         assert!(
             try_encode_small_dirty_lossless_lz4(
                 11,
                 0,
-                &hd_bgra,
+                &hd_noisy,
                 hd_stride,
                 hd_w,
                 hd_h,
-                &[(100, 100, 320, 240)],
+                &[(100, 100, 512, 320)],
                 &mut scratch,
             )
             .is_none(),
-            "incompressible 320x240 patch (~300 KiB) should exceed 192 KiB wire cap"
+            "incompressible 512x320 patch (~640 KiB) should exceed 512 KiB wire cap"
         );
     }
 

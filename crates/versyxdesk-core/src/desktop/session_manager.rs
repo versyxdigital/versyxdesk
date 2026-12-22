@@ -558,6 +558,7 @@ struct SessionMutableState {
     pub approval_pending: Option<ApprovalPendingStatus>,
     pub video_codec_supported: bool,
     pub video_codec: Option<VideoCodecStatusPayload>,
+    pub video_decoder_diag: Option<String>,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -664,6 +665,7 @@ impl DesktopSession {
                 approval_pending: None,
                 video_codec_supported: false,
                 video_codec: None,
+                video_decoder_diag: None,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -895,6 +897,7 @@ impl DesktopSession {
             approval_pending: st.approval_pending.clone(),
             video_codec_supported: st.video_codec_supported,
             video_codec: st.video_codec.clone(),
+            video_decoder_diag: st.video_decoder_diag.clone(),
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
@@ -1101,6 +1104,7 @@ impl DesktopSession {
             st.approval_pending = None;
             st.video_codec_supported = false;
             st.video_codec = None;
+            st.video_decoder_diag = None;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1175,6 +1179,7 @@ impl DesktopSession {
                 st.approval_pending = None;
                 st.video_codec_supported = false;
                 st.video_codec = None;
+                st.video_decoder_diag = None;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1933,6 +1938,7 @@ impl DesktopSession {
                                 st.approval_pending = None;
                                 st.video_codec_supported =
                                     video_h264_supported || video_hevc_supported;
+                                st.video_decoder_diag = None;
                                 st.video_codec = if st.video_codec_supported {
                                     Some(VideoCodecStatusPayload {
                                         active_codec: crate::desktop::native_proto::ActiveVideoCodec::Tiles,
@@ -2266,12 +2272,38 @@ impl DesktopSession {
                             {
                                 None
                             } else {
+                                if status.active_codec
+                                    == crate::desktop::native_proto::ActiveVideoCodec::Tiles
+                                {
+                                    st.video_decoder_diag = None;
+                                }
                                 st.video_codec = Some(status.clone());
                                 Some(sess.build_session_info_locked(&st))
                             }
                         };
                         if let Some(info) = info_opt {
                             sess.broadcast_event(SessionStreamEvent::VideoCodecStatus { status });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::DecoderDiag(diag) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.video_codec_supported
+                            {
+                                None
+                            } else if st.video_decoder_diag.as_deref() != Some(diag.as_str()) {
+                                st.video_decoder_diag = Some(diag);
+                                Some(sess.build_session_info_locked(&st))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(info) = info_opt {
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                                 session: Box::new(info),
                             });
@@ -6578,6 +6610,7 @@ impl DesktopSession {
             st.approval_pending = None;
             st.video_codec_supported = false;
             st.video_codec = None;
+            st.video_decoder_diag = None;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;

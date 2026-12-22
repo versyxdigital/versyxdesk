@@ -8194,9 +8194,27 @@ fn run_capture_thread(
                     } else if let Some(tile_payload) = small_lossless_dirty {
                         consecutive_secure_reinits = 0;
                         paused_notice_sent = false;
+                        // Emit pending post-motion full-screen polish immediately once the 750ms
+                        // debounce expires even while tiny UI ticks (spinners / telemetry bars)
+                        // keep arriving on the lossless fast path — prevents indefinite 4:2:0 lag.
+                        let payload = if video_session.lossless_tracker.should_emit_polish(
+                            Instant::now(),
+                            video_session.lossless_text_refinement_enabled(),
+                        ) {
+                            video_session.lossless_tracker.on_polish_sent();
+                            match capturer.encode_last_frame_lossless_lz4(next_seq) {
+                                Some(polish) => {
+                                    has_emitted_full_frame = true;
+                                    polish
+                                }
+                                None => tile_payload,
+                            }
+                        } else {
+                            tile_payload
+                        };
                         frame_seq = next_seq;
                         if frame_tx
-                            .blocking_send(NativeMessage::FrameUpdate(tile_payload))
+                            .blocking_send(NativeMessage::FrameUpdate(payload))
                             .is_err()
                         {
                             break;

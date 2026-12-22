@@ -486,19 +486,22 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         suffix_hex
     );
     let tmp_path = target.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes)?;
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        // On Windows, `rename` may fail if target already exists; fall back to replace.
-        if target.exists() {
-            let _ = fs::remove_file(target);
-            if let Err(err2) = fs::rename(&tmp_path, target) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err2);
-            }
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = replace_file_atomically(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     Ok(())
 }
@@ -5357,6 +5360,28 @@ fn start_host_chunked_upload(
         let mut part_guard = HostPartFileGuard::new(part_path.clone(), raw_dir.clone());
         let mut file = tokio::fs::File::from_std(std_file);
 
+        // Re-check `allow_files` immediately after blocking staging (anti-TOCTOU, including 0-byte uploads).
+        if !shared_ref.allow_files.load(Ordering::Acquire) {
+            drop(file);
+            let _ = send_ctrl_or_shutdown(
+                &tx,
+                &mut sh,
+                NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Upload,
+                    phase: FileTransferPhase::Failed,
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("File transfers were disabled by the host.".into()),
+                }),
+            )
+            .await;
+            return;
+        }
+
         // Emit Accepted only after active_transfers slot & part file exist so chunk #0 can never race.
         if !send_ctrl_or_shutdown(
             &tx,
@@ -5701,6 +5726,28 @@ fn start_host_chunked_download(
         };
 
         let mut file = tokio::fs::File::from_std(std_file);
+
+        // Re-check `allow_files` immediately after blocking file open (anti-TOCTOU, including 0-byte downloads).
+        if !shared_ref.allow_files.load(Ordering::Acquire) {
+            drop(file);
+            let _ = send_ctrl_or_shutdown(
+                &c_tx,
+                &mut sh,
+                NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Download,
+                    phase: FileTransferPhase::Failed,
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("File transfers were disabled by the host.".into()),
+                }),
+            )
+            .await;
+            return;
+        }
 
         if !send_ctrl_or_shutdown(
             &c_tx,

@@ -4940,26 +4940,20 @@ impl DesktopSession {
             }
             cancels.insert(transfer_id, cancel_tx);
         }
-
-        let (mut wire_rx, sink_guard) = match handle.register_transfer_sink(transfer_id) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.transfer_cancels.lock().unwrap().remove(&transfer_id);
-                return Err(err);
-            }
+        let cancel_guard = TransferCancelGuard {
+            session: self.clone(),
+            transfer_id,
         };
 
-        if let Err(err) = handle.send_file_transfer_begin(FileTransferBeginPayload {
+        let (mut wire_rx, sink_guard) = handle.register_transfer_sink(transfer_id)?;
+
+        handle.send_file_transfer_begin(FileTransferBeginPayload {
             transfer_id,
             direction: FileTransferDirection::Upload,
             filename: clean_name.clone(),
             total_bytes,
             sha256: None,
-        }) {
-            drop(sink_guard);
-            self.transfer_cancels.lock().unwrap().remove(&transfer_id);
-            return Err(err);
-        }
+        })?;
 
         let initial = FileTransferProgressInfo {
             transfer_id,
@@ -4980,6 +4974,7 @@ impl DesktopSession {
         let sess = self.clone();
         let mut progress = initial.clone();
         tokio::spawn(async move {
+            let _cancel_guard = cancel_guard;
             let _sink_guard = sink_guard;
 
             let finish = |sess: &Arc<DesktopSession>,
@@ -5038,7 +5033,6 @@ impl DesktopSession {
                     .as_ref()
                     .map(|e| (format!("Upload failed ({clean_name}): {e}"), "warning"));
                 finish(&sess, &mut progress, st, err, hud);
-                sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                 return;
             }
 
@@ -5054,7 +5048,6 @@ impl DesktopSession {
                         Some(format!("Failed opening local file: {e}")),
                         Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
                     );
-                    sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                     return;
                 }
             };
@@ -5228,7 +5221,6 @@ impl DesktopSession {
                     "warning",
                 ));
                 finish(&sess, &mut progress, st, Some(msg), hud);
-                sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                 return;
             }
 
@@ -5290,7 +5282,6 @@ impl DesktopSession {
                                 "warning",
                             )),
                         );
-                        sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                         return;
                     };
                     let matched = host_sha.len() == local_sha_hex.len()
@@ -5306,7 +5297,6 @@ impl DesktopSession {
                                 "warning",
                             )),
                         );
-                        sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                         return;
                     }
                     if let Some(ref sp) = ev.saved_path
@@ -5354,7 +5344,6 @@ impl DesktopSession {
                     );
                 }
             }
-            sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
         });
 
         Ok(initial)
@@ -5406,26 +5395,20 @@ impl DesktopSession {
             }
             cancels.insert(transfer_id, cancel_tx);
         }
-
-        let (mut wire_rx, sink_guard) = match handle.register_transfer_sink(transfer_id) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.transfer_cancels.lock().unwrap().remove(&transfer_id);
-                return Err(err);
-            }
+        let cancel_guard = TransferCancelGuard {
+            session: self.clone(),
+            transfer_id,
         };
 
-        if let Err(err) = handle.send_file_transfer_begin(FileTransferBeginPayload {
+        let (mut wire_rx, sink_guard) = handle.register_transfer_sink(transfer_id)?;
+
+        handle.send_file_transfer_begin(FileTransferBeginPayload {
             transfer_id,
             direction: FileTransferDirection::Download,
             filename: clean_name.clone(),
             total_bytes: 0,
             sha256: None,
-        }) {
-            drop(sink_guard);
-            self.transfer_cancels.lock().unwrap().remove(&transfer_id);
-            return Err(err);
-        }
+        })?;
 
         let initial = FileTransferProgressInfo {
             transfer_id,
@@ -5446,6 +5429,7 @@ impl DesktopSession {
         let sess = self.clone();
         let mut progress = initial.clone();
         tokio::spawn(async move {
+            let _cancel_guard = cancel_guard;
             let _sink_guard = sink_guard;
 
             let finish = |sess: &Arc<DesktopSession>,
@@ -5541,7 +5525,6 @@ impl DesktopSession {
                             "warning",
                         )),
                     );
-                    sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                     return;
                 }
             };
@@ -5564,7 +5547,6 @@ impl DesktopSession {
                         Some(format!("Failed creating download temp file: {e}")),
                         Some((format!("Pull failed ({clean_name}): {e}"), "warning")),
                     );
-                    sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                     return;
                 }
             };
@@ -5684,7 +5666,6 @@ impl DesktopSession {
                             Some(format!("Failed flushing downloaded file: {e}")),
                             Some((format!("Pull failed ({clean_name}): {e}"), "warning")),
                         );
-                        sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                         return;
                     }
                     if !saw_eof || bytes_written != total_bytes {
@@ -5697,7 +5678,6 @@ impl DesktopSession {
                             )),
                             Some((format!("Pull incomplete: {clean_name}"), "warning")),
                         );
-                        sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                         return;
                     }
                     let local_sha_hex = hex_encode(&hasher.finalize());
@@ -5709,7 +5689,6 @@ impl DesktopSession {
                             Some("Host omitted SHA-256 digest on download completion.".into()),
                             Some((format!("Pull integrity error: {clean_name}"), "warning")),
                         );
-                        sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                         return;
                     };
                     let matched = host_sha.len() == local_sha_hex.len()
@@ -5722,7 +5701,6 @@ impl DesktopSession {
                             Some("SHA-256 checksum mismatch on downloaded file.".into()),
                             Some((format!("Pull checksum mismatch: {clean_name}"), "warning")),
                         );
-                        sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
                         return;
                     }
                     let dest_dir_commit = dest_dir.clone();
@@ -5782,7 +5760,6 @@ impl DesktopSession {
                     );
                 }
             }
-            sess.transfer_cancels.lock().unwrap().remove(&transfer_id);
         });
 
         Ok(initial)
@@ -6679,6 +6656,21 @@ pub fn commit_part_file_collision_safe(
         }
     }
     Err("Too many files with the same name in downloads folder.".into())
+}
+
+/// RAII guard ensuring an active chunked transfer slot in `DesktopSession::transfer_cancels` is
+/// always released on every normal return, early error return, cancellation, or task panic.
+struct TransferCancelGuard {
+    session: Arc<DesktopSession>,
+    transfer_id: u64,
+}
+
+impl Drop for TransferCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cancels) = self.session.transfer_cancels.lock() {
+            cancels.remove(&self.transfer_id);
+        }
+    }
 }
 
 struct TempPartFileGuard {

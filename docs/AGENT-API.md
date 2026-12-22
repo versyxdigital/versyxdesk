@@ -210,7 +210,7 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/sessions/{id}/files/upload` | Single-shot HTTP multipart upload (max `25 MiB` file, `36 MiB` request body limit; for `> 25 MiB` up to `2 GiB`, use GPUI drag-and-drop / `+ Upload` which streams directly from disk over Native v2 chunked transfers) |
 | `GET` | `/api/sessions/{id}/files/remote` | List regular non-symlink files inside the connected Native `v0.1.16+` host's `VersyxDesk Transfers` folder (max 256 entries, gated on host `allow_files`) |
 | `POST` | `/api/sessions/{id}/files/pull` | Start an authenticated SHA-256-verified Host → Client chunked download (`{ filename }`, max `2 GiB`) saved collision-safely into `%USERPROFILE%\Downloads\VersyxDesk\` (never accepts arbitrary local destination paths; returns `202 Accepted` with initial `FileTransferProgressInfo`) |
-| `GET` | `/api/sessions/{id}/transfers` | List active and recent chunked bidirectional file transfers (`FileTransferProgressInfo[]`; live updates also broadcast over `/ws/sessions/{id}` as `file_transfer_progress` events) |
+| `GET` | `/api/sessions/{id}/transfers` | List active and recent chunked bidirectional file transfers (`FileTransferProgressInfo[]`; live updates also broadcast over `/ws/events?sessionId={id}` as `file_transfer_progress` events) |
 | `POST` | `/api/sessions/{id}/transfers/{transferId}/cancel` | Cancel an active chunked upload or download and immediately clean up temporary `.vxd-part-*.tmp` files |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a locally staged file |
 

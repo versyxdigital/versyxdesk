@@ -125,7 +125,7 @@ pub struct HostConfig {
     /// Optional canonical MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN Magic Packets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
-    /// Optional IPv4 broadcast override for Wake-on-LAN (e.g. `192.168.1.255`; auto LAN when unset).
+    /// Optional IPv4 broadcast override for Wake-on-LAN (e.g. `192.0.2.255`; auto LAN when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wol_broadcast: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,7 +181,7 @@ pub struct HostPublicConfig {
     /// Optional canonical MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN Magic Packets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
-    /// Optional IPv4 broadcast override for Wake-on-LAN (e.g. `192.168.1.255`; auto LAN when unset).
+    /// Optional IPv4 broadcast override for Wake-on-LAN (e.g. `192.0.2.255`; auto LAN when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wol_broadcast: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

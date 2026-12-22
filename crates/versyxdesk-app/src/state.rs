@@ -1882,7 +1882,7 @@ impl VersyxDeskWorkbench {
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
                     if this.has_blocking_modal_or_popover()
                         || this.is_keyboard_grab_armed(window)
-                        || this.sessions.is_empty()
+                        || this.sessions.len() < 2
                     {
                         return false;
                     }
@@ -1890,9 +1890,10 @@ impl VersyxDeskWorkbench {
                     let Some(target_sid) = this.sessions.get(idx).map(|s| s.id.clone()) else {
                         return false;
                     };
-                    if this.active_session_id.as_deref() != Some(target_sid.as_str())
-                        && let Some(sess) = SESSION_MANAGER.get_session(&target_sid)
-                    {
+                    if this.active_session_id.as_deref() == Some(target_sid.as_str()) {
+                        return false;
+                    }
+                    if let Some(sess) = SESSION_MANAGER.get_session(&target_sid) {
                         this.attach_session(sess, window, cx);
                     }
                     this.suppressed_keyups.insert(key.to_string());

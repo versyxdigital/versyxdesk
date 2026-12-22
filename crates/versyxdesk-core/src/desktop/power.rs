@@ -93,7 +93,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Validates an optional Wake-on-LAN IPv4 broadcast address override (e.g. `192.168.1.255` or
+/// Validates an optional Wake-on-LAN IPv4 broadcast address override (e.g. `192.0.2.255` or
 /// `255.255.255.255`). Rejects unspecified (`0.0.0.0`), loopback (`127.0.0.0/8`), and multicast
 /// (`224.0.0.0/4`) addresses.
 pub fn validate_wol_broadcast(raw: &str) -> Result<Ipv4Addr, String> {
@@ -103,7 +103,7 @@ pub fn validate_wol_broadcast(raw: &str) -> Result<Ipv4Addr, String> {
     }
     let ip: Ipv4Addr = trimmed
         .parse()
-        .map_err(|_| "Wake-on-LAN broadcast override must be a valid IPv4 address (e.g. 192.168.1.255).".to_string())?;
+        .map_err(|_| "Wake-on-LAN broadcast override must be a valid IPv4 address (e.g. 192.0.2.255).".to_string())?;
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return Err("Wake-on-LAN broadcast address cannot be 0.0.0.0, loopback, or multicast.".into());
     }

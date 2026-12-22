@@ -225,7 +225,7 @@ impl MfVideoEncoder {
         width: u32,
         height: u32,
         force_keyframe: bool,
-    ) -> Result<Option<EncodedVideoUnit>, String> {
+    ) -> Result<Vec<EncodedVideoUnit>, String> {
         #[cfg(target_os = "windows")]
         {
             self.inner
@@ -386,7 +386,7 @@ impl HostVideoSession {
         width: u32,
         height: u32,
         force_keyframe: bool,
-    ) -> Option<(ActiveVideoCodec, EncodedVideoUnit)> {
+    ) -> Option<(ActiveVideoCodec, Vec<EncodedVideoUnit>)> {
         loop {
             let candidate = self.current_candidate();
             if candidate == VideoEncoderCandidate::Tiles {
@@ -442,11 +442,11 @@ impl HostVideoSession {
             };
 
             match encode_res {
-                Ok(Some(unit)) => {
+                Ok(units) if !units.is_empty() => {
                     self.lossless_tracker.on_video_frame_sent(Instant::now());
-                    return Some((candidate.active_codec(), unit));
+                    return Some((candidate.active_codec(), units));
                 }
-                Ok(None) => return None,
+                Ok(_) => return None,
                 Err(err) => {
                     tracing::warn!(
                         "Media Foundation {:?} runtime encode failed ({err}); stepping down fallback chain",
@@ -589,6 +589,7 @@ mod win_mf_enc {
         transform: IMFTransform,
         codec_api: Option<ICodecAPI>,
         event_gen: Option<IMFMediaEventGenerator>,
+        pending_need_input: u32,
         provides_samples: bool,
         output_buf_size: u32,
         nv12_scratch: Vec<u8>,
@@ -685,6 +686,7 @@ mod win_mf_enc {
                             transform,
                             codec_api,
                             event_gen,
+                            pending_need_input: 0,
                             provides_samples,
                             output_buf_size,
                             nv12_scratch: Vec::new(),
@@ -883,7 +885,7 @@ mod win_mf_enc {
             width: u32,
             height: u32,
             force_keyframe: bool,
-        ) -> Result<Option<EncodedVideoUnit>, String> {
+        ) -> Result<Vec<EncodedVideoUnit>, String> {
             let (ew, eh) = bgra_to_nv12_bt709(bgra, row_pitch, width, height, &mut self.nv12_scratch)?;
             if ew != self.enc_w || eh != self.enc_h {
                 return Err(format!(
@@ -901,48 +903,48 @@ mod win_mf_enc {
                 };
             }
 
-            let mut pre_have_output = false;
-            if let Some(ref eg) = self.event_gen {
-                let mut got_need_input = false;
-                for _ in 0..32 {
-                    match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                        Ok(ev) => {
-                            let ty = unsafe { ev.GetType() }.unwrap_or(0);
-                            if ty == METransformNeedInput.0 as u32 {
-                                got_need_input = true;
+            let mut produced: Vec<EncodedVideoUnit> = Vec::with_capacity(2);
+            if self.event_gen.is_some() {
+                // Async MFT contract (NVENC / QSV / AMF): NEVER call ProcessInput without a
+                // matched METransformNeedInput token, and NEVER discard NeedInput tokens while
+                // draining METransformHaveOutput (pulling output immediately unblocks input slots).
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                while self.pending_need_input == 0 {
+                    let mut progressed = false;
+                    for _ in 0..32 {
+                        let ev = {
+                            let Some(ref eg) = self.event_gen else {
                                 break;
-                            } else if ty == METransformHaveOutput.0 as u32 {
-                                pre_have_output = true;
+                            };
+                            match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                                Ok(ev) => ev,
+                                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                                Err(e) => return Err(format!("Async encoder GetEvent failed: {e}")),
                             }
-                        }
-                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                        Err(e) => return Err(format!("Async encoder GetEvent failed: {e}")),
-                    }
-                }
-                if !got_need_input && !pre_have_output {
-                    // Bounded non-blocking poll (max 50ms) so a stalled async HW encoder can never
-                    // hang the capture thread and cleanly triggers fallback down the codec chain.
-                    for _ in 0..50 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                            Ok(ev) => {
-                                let ty = unsafe { ev.GetType() }.unwrap_or(0);
-                                if ty == METransformNeedInput.0 as u32 {
-                                    got_need_input = true;
-                                    break;
-                                } else if ty == METransformHaveOutput.0 as u32 {
-                                    pre_have_output = true;
-                                    break;
-                                }
+                        };
+                        let ty = unsafe { ev.GetType() }.unwrap_or(0);
+                        if ty == METransformNeedInput.0 as u32 {
+                            self.pending_need_input = self.pending_need_input.saturating_add(1);
+                            progressed = true;
+                            break;
+                        } else if ty == METransformHaveOutput.0 as u32 {
+                            if let Some(u) = self.pull_one_output()? {
+                                produced.push(u);
                             }
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => continue,
-                            Err(e) => return Err(format!("Async encoder GetEvent failed: {e}")),
+                            progressed = true;
                         }
                     }
-                    if !got_need_input && !pre_have_output {
+                    if self.pending_need_input > 0 {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
                         return Err("Async encoder MFT timed out waiting for NeedInput".into());
                     }
+                    if !progressed {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
+                self.pending_need_input = self.pending_need_input.saturating_sub(1);
             }
 
             let frame_dur_100ns = (10_000_000i64 / i64::from(self.fps.max(1))).max(1);
@@ -977,42 +979,56 @@ mod win_mf_enc {
             }
 
             if self.event_gen.is_some() {
-                let mut latest: Option<EncodedVideoUnit> = None;
-                if pre_have_output
-                    && let Some(u) = self.pull_one_output()?
-                {
-                    latest = Some(u);
-                }
-                for _ in 0..16 {
-                    let ev = {
-                        let Some(ref eg) = self.event_gen else {
-                            break;
+                // Poll briefly (up to 12 ms when no output has arrived yet) so hardware encoders
+                // (NVENC/QSV/AMF) emit on the same tick with ~1-3 ms latency, while preserving
+                // every METransformNeedInput event in `self.pending_need_input`.
+                let output_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(12);
+                loop {
+                    let mut drained_any = false;
+                    for _ in 0..32 {
+                        let ev = {
+                            let Some(ref eg) = self.event_gen else {
+                                break;
+                            };
+                            match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                                Ok(ev) => ev,
+                                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                                Err(e) => {
+                                    return Err(format!(
+                                        "Async encoder output GetEvent failed: {e}"
+                                    ));
+                                }
+                            }
                         };
-                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                            Ok(ev) => ev,
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                            Err(e) => return Err(format!("Async encoder output GetEvent failed: {e}")),
+                        drained_any = true;
+                        let ty = unsafe { ev.GetType() }.unwrap_or(0);
+                        if ty == METransformNeedInput.0 as u32 {
+                            self.pending_need_input = self.pending_need_input.saturating_add(1);
+                        } else if ty == METransformHaveOutput.0 as u32
+                            && let Some(u) = self.pull_one_output()?
+                        {
+                            produced.push(u);
                         }
-                    };
-                    let ty = unsafe { ev.GetType() }.unwrap_or(0);
-                    if ty == METransformHaveOutput.0 as u32
-                        && let Some(u) = self.pull_one_output()?
-                    {
-                        latest = Some(u);
+                    }
+                    if !produced.is_empty() || std::time::Instant::now() >= output_deadline {
+                        break;
+                    }
+                    if !drained_any {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
-                return Ok(latest);
+                return Ok(produced);
             }
 
             // Sync MFT drain (usually produces 1 packet per input in low-latency zero-B mode)
-            let mut latest: Option<EncodedVideoUnit> = None;
-            for _ in 0..4 {
+            for _ in 0..8 {
                 match self.pull_one_output()? {
-                    Some(u) => latest = Some(u),
+                    Some(u) => produced.push(u),
                     None => break,
                 }
             }
-            Ok(latest)
+            Ok(produced)
         }
 
         fn pull_one_output(&mut self) -> Result<Option<EncodedVideoUnit>, String> {
@@ -1244,10 +1260,10 @@ mod tests {
         let mut decoded_rgba = Vec::new();
         let mut got_decoded = false;
         for i in 0..12 {
-            if let Some(unit) = enc
+            let units = enc
                 .encode_bgra(&bgra, stride, w, h, i == 0)
-                .expect("encode H.264 frame")
-            {
+                .expect("encode H.264 frame");
+            for unit in units {
                 assert!(!unit.data.is_empty());
                 if let Some(meta) = dec
                     .decode_access_unit(&unit.data, w, h, &mut decoded_rgba)
@@ -1257,6 +1273,9 @@ mod tests {
                     got_decoded = true;
                     break;
                 }
+            }
+            if got_decoded {
+                break;
             }
         }
         assert!(got_decoded, "H.264 loopback should decode at least one frame within 12 inputs");
@@ -1277,5 +1296,34 @@ mod tests {
                 && a == 0xFF,
             "decoded center pixel ({r},{g},{b},{a}) drifted too far from expected (32,176,208,255)"
         );
+
+        // If a hardware H.264 GPU encoder MFT (NVENC / QSV / AMF async MFT) is present on this
+        // host, also verify multi-frame async HW encoding succeeds cleanly without MF_E_NOTACCEPTING.
+        if host_caps.h264_hw
+            && let Ok(mut hw_enc) = MfVideoEncoder::new(VideoEncoderCandidate::H264Hw, w, h, 30, 4_000)
+        {
+            let mut hw_dec = MfVideoDecoder::new(ActiveVideoCodec::H264, w, h)
+                .expect("Media Foundation H.264 decoder for HW loopback");
+            let mut hw_rgba = Vec::new();
+            let mut hw_decoded_count = 0usize;
+            for i in 0..16 {
+                let units = hw_enc
+                    .encode_bgra(&bgra, stride, w, h, i == 0)
+                    .expect("HW H.264 async encode must not return MF_E_NOTACCEPTING");
+                for unit in units {
+                    if let Some(meta) = hw_dec
+                        .decode_access_unit(&unit.data, w, h, &mut hw_rgba)
+                        .expect("decode HW H.264 frame")
+                    {
+                        assert_eq!((meta.width, meta.height), (w, h));
+                        hw_decoded_count += 1;
+                    }
+                }
+            }
+            assert!(
+                hw_decoded_count >= 4,
+                "HW H.264 async MFT should decode multiple frames cleanly (got {hw_decoded_count})"
+            );
+        }
     }
 }

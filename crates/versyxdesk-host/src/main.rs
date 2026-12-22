@@ -8079,7 +8079,7 @@ fn run_capture_thread(
                 versyxdesk_core::desktop::native_proto::ActiveVideoCodec,
                 u32,
                 u32,
-                video_encode::EncodedVideoUnit,
+                Vec<video_encode::EncodedVideoUnit>,
             )> = None;
             let mut degraded_tile_frame: Option<NativeFrameUpdate> = None;
             let mon_index = current_mon.info.index;
@@ -8089,10 +8089,10 @@ fn run_capture_thread(
                 force_kf,
                 cursor_shape_capable,
                 |bgra, row_pitch, w, h, is_kf| {
-                    if let Some((codec, unit)) =
+                    if let Some((codec, units)) =
                         video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
                     {
-                        produced_video = Some((codec, w, h, unit));
+                        produced_video = Some((codec, w, h, units));
                     } else if !video_session.is_video_active()
                         && let Some(tile) = encode_dirty_tile_from_bgra_with_scratch(
                             bgra,
@@ -8137,7 +8137,7 @@ fn run_capture_thread(
                     {
                         break;
                     }
-                    if let Some((codec, w, h, unit)) = produced_video {
+                    if let Some((codec, w, h, units)) = produced_video {
                         consecutive_secure_reinits = 0;
                         if paused_notice_sent {
                             tracing::info!(
@@ -8148,26 +8148,33 @@ fn run_capture_thread(
                             );
                             paused_notice_sent = false;
                         }
-                        frame_seq = next_seq;
-                        let vf = NativeVideoFrame {
-                            seq: frame_seq,
-                            monitor_index: mon_index,
-                            width: w,
-                            height: h,
-                            codec,
-                            is_keyframe: unit.is_keyframe,
-                            bitrate_kbps: video_session.target_bitrate_kbps(),
-                            data: unit.data,
-                        };
-                        let send_t0 = Instant::now();
-                        if frame_tx.blocking_send(NativeMessage::VideoFrame(vf)).is_err() {
+                        let mut channel_closed = false;
+                        for unit in units {
+                            frame_seq = frame_seq.wrapping_add(1);
+                            let vf = NativeVideoFrame {
+                                seq: frame_seq,
+                                monitor_index: mon_index,
+                                width: w,
+                                height: h,
+                                codec,
+                                is_keyframe: unit.is_keyframe,
+                                bitrate_kbps: video_session.target_bitrate_kbps(),
+                                data: unit.data,
+                            };
+                            let send_t0 = Instant::now();
+                            if frame_tx.blocking_send(NativeMessage::VideoFrame(vf)).is_err() {
+                                channel_closed = true;
+                                break;
+                            }
+                            let wait_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            let flush_ms = writer_flush_ms.load(Ordering::Relaxed);
+                            let latency_ms = wait_ms.max(flush_ms);
+                            let congested_drop_signal = u32::from(wait_ms >= 80);
+                            video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
+                        }
+                        if channel_closed {
                             break;
                         }
-                        let wait_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                        let flush_ms = writer_flush_ms.load(Ordering::Relaxed);
-                        let latency_ms = wait_ms.max(flush_ms);
-                        let congested_drop_signal = u32::from(wait_ms >= 80);
-                        video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
                     } else if let Some(tile_payload) = degraded_tile_frame {
                         consecutive_secure_reinits = 0;
                         paused_notice_sent = false;

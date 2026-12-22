@@ -79,13 +79,13 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 | :--- | :--- | :--- |
 | `desktop_list_hosts` | *(none)* | `protocol` (`"native"` \| `"rdp"` \| `"vnc"` \| `"sandbox"`). Returns sanitized `HostPublicConfig` list (zero passwords, access tokens, or credentials), `activeSessionIds` / `connectedSessionCount` per host, `sandboxEnabled`, `activeSessionId`, and `maxConcurrentSessions`. |
 | `desktop_list_sessions` | *(none)* | `hostId`. Lists all live remote desktop sessions across connected hosts with `isActive`, connection state, dimensions, monitors, `controlMode`, `mcpApprovalMode`, and `activeSessionId`. |
-| `desktop_connect_host` | `hostId` or `hostName` | `reuseExisting` (default `true`), `activate` (default `true`), `waitMs` (`0..=15000`, default `5000`), `width` (`640..=4096`), `height` (`480..=2160`). **Strict SSRF boundary (`additionalProperties: false`):** connects only to already-saved hosts in `ConfigStore` (never accepts arbitrary hostnames, IPs, ports, or credentials), respects `ui.show_sandbox`, enforces `MAX_CONCURRENT_SESSIONS` (16), defers activation until liveness is verified, and cleans up failed initial sessions automatically. |
+| `desktop_connect_host` | `hostId` or `hostName` | `reuseExisting` (default `true`), `activate` (default `true`), `waitMs` (`0..=15000`, default `5000`), `width` (`640..=4096`), `height` (`480..=2160`). **Strict SSRF boundary (`additionalProperties: false`):** connects only to already-saved hosts in `ConfigStore` (never accepts arbitrary hostnames, IPs, ports, or credentials), respects `ui.show_sandbox`, obeys host Attended "Knock to Connect" approval (`require_approval_to_connect`, zero bypass), enforces `MAX_CONCURRENT_SESSIONS` (16), defers activation until liveness is verified, and cleans up failed initial sessions automatically. |
 
 ### Session Control & Inspection Tools (Target Active Session or Explicit `sessionId`)
 
 | Tool | Required Args | Optional Args & Notes |
 | :--- | :--- | :--- |
-| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, `uiAutomationSupported`/`uiAutomationAllowed`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
+| `desktop_info` | *(none)* | `sessionId`. Returns active session metadata (including post-auth `hostVersion`, audio stream status, `clipboardImageSupported`/`clipboardImage`, live `telemetry`, `uiAutomationSupported`/`uiAutomationAllowed`, `videoCodecSupported`/`videoCodec`, `displayResizeSupported`/`displayResizeAllowed`/`headlessDisplay`, `privacyCurtainSupported`/`privacyCurtainAllowed`/`privacyCurtainActive`, `approvalPending`, and `reconnect` status), dimensions, control mode, MCP approval mode, saved regions, and recent recorded actions. |
 | `desktop_screenshot` | *(none)* | `sessionId`, `withGrid` (default `true`), `gridStep` (`50..400`, default `100`), `maxWidth`, `region` (`{x,y,width,height}`), `regionName`. Returns PNG image content + metadata. |
 | `desktop_inspect_ui` | *(none)* | **Read-only** (bypasses Co-Pilot approval gates). `sessionId`, `scope` (`"foreground"` default \| `"desktop"` \| `"point"`), `maxDepth` (`1..12`, default `6`), `maxNodes` (`1..600`, default `250`), `includeOffscreen` (default `false`), `pointX`, `pointY`, `region`, `regionName`, `ocrFallback` (`"auto"` default \| `"always"` \| `"off"`), `ocrIncludeWords` (default `false`), `filterText`, `roles` (`string[]`). Returns semantic UI nodes with exact click centers `(cx, cy)` + optional local offline Windows OCR lines; password values are unconditionally redacted. |
 | `desktop_wait_for_change` | *(none)* | `sessionId`, `mode` (`"change"` \| `"change_then_settle"`), `region`, `regionName`, `timeoutMs`, `settleMs`, `pollIntervalMs`, `pixelDeltaThreshold`, `minChangedPixels`, `minChangePercent`, `ignoreCaret` (default `true`), `withGrid`, `screenshotScope` (`"region"` \| `"full"`), `maxWidth`. |
@@ -102,6 +102,9 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 | `desktop_press_key` | `key` | `sessionId`. Single key name (`Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Win`, `F5`, `Up`, `Down`, `Left`, `Right`, etc.). |
 | `desktop_hotkey` | `keys` (`string[]`) | `sessionId`. E.g. `["win", "r"]`, `["ctrl", "c"]`, `["alt", "f4"]`. Enforces host blocked-hotkey guardrails (`win+l` blocked by default). |
 | `desktop_clipboard` | *(none)* | `sessionId`, `text`. Omit `text` to read the synced remote clipboard; pass `text` to write it. |
+
+> **Strictly Human-Only Operations (Intentionally Excluded from MCP):**
+> Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
 
 ### MCP Prompts (`prompts/list`, `prompts/get`)
 

@@ -2478,10 +2478,16 @@ pub fn render_viewport(
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
+                    .cursor_default()
                     .bg(rgba(0x060606dc))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w(px(430.))
@@ -2630,10 +2636,16 @@ pub fn render_viewport(
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
+                    .cursor_default()
                     .bg(rgba(0x060606dc))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w(px(380.))
@@ -2748,7 +2760,12 @@ pub fn render_viewport(
             )
         })
         // ---------------- DISCONNECTED / ERROR OVERLAY ----------------
-        .when(!is_connecting && !info.connected && info.reconnect.is_none(), |stage| {
+        .when(
+            !is_connecting
+                && !info.connected
+                && info.reconnect.is_none()
+                && info.approval_pending.is_none(),
+            |stage| {
             let err_msg = last_error.unwrap_or_else(|| {
                 "Connection closed or host unreachable. Check hostname, port, and credentials."
                     .to_string()

@@ -670,6 +670,7 @@ mod win_mf {
         pub codec: ActiveVideoCodec,
         transform: IMFTransform,
         event_gen: Option<IMFMediaEventGenerator>,
+        pending_need_input: u32,
         coded_w: u32,
         coded_h: u32,
         default_stride: usize,
@@ -750,6 +751,7 @@ mod win_mf {
                                 _mf: mf,
                                 transform,
                                 event_gen,
+                                pending_need_input: 0,
                                 coded_w,
                                 coded_h,
                                 default_stride,
@@ -925,51 +927,53 @@ mod win_mf {
                 return Ok(None);
             }
 
-            // For Async MFTs, drain pending NeedInput / HaveOutput events before feeding input.
-            let mut pre_have_output = false;
-            if let Some(ref eg) = self.event_gen {
-                let mut need_input = false;
-                for _ in 0..32 {
-                    match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                        Ok(ev) => {
-                            let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                            if ev_type == METransformNeedInput.0 as u32 {
-                                need_input = true;
+            let mut decoded_any: Option<DecodedVideoFrameMeta> = None;
+
+            // Async MFT contract: wait for a matched METransformNeedInput token (draining any
+            // pending METransformHaveOutput immediately so the output queue never stalls), and
+            // NEVER discard METransformNeedInput events during output draining.
+            if self.event_gen.is_some() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                while self.pending_need_input == 0 {
+                    let mut progressed = false;
+                    for _ in 0..32 {
+                        let ev = {
+                            let Some(ref eg) = self.event_gen else {
                                 break;
-                            } else if ev_type == METransformHaveOutput.0 as u32 {
-                                pre_have_output = true;
-                            }
-                        }
-                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                        Err(_) => break,
-                    }
-                }
-                if !need_input && !pre_have_output {
-                    // Bounded non-blocking poll (max 50ms) so quirky async GPU MFTs can never hang
-                    // the decoder thread indefinitely.
-                    for _ in 0..50 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                            Ok(ev) => {
-                                let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                                if ev_type == METransformNeedInput.0 as u32 {
-                                    need_input = true;
-                                    break;
-                                } else if ev_type == METransformHaveOutput.0 as u32 {
-                                    pre_have_output = true;
-                                    break;
+                            };
+                            match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                                Ok(ev) => ev,
+                                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                                Err(e) => {
+                                    return Err(format!("Async decoder GetEvent failed: {e}"));
                                 }
                             }
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => continue,
-                            Err(e) => {
-                                return Err(format!("Async decoder GetEvent failed: {e}"));
+                        };
+                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                        if ev_type == METransformNeedInput.0 as u32 {
+                            self.pending_need_input = self.pending_need_input.saturating_add(1);
+                            progressed = true;
+                            break;
+                        } else if ev_type == METransformHaveOutput.0 as u32 {
+                            if let Some(meta) =
+                                self.pull_one_output(display_w, display_h, rgba_out)?
+                            {
+                                decoded_any = Some(meta);
                             }
+                            progressed = true;
                         }
                     }
-                    if !need_input && !pre_have_output {
+                    if self.pending_need_input > 0 {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
                         return Err("Async decoder MFT timed out waiting for input event".into());
                     }
+                    if !progressed {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
+                self.pending_need_input = self.pending_need_input.saturating_sub(1);
             }
 
             let sample = self.build_input_sample(annex_b)?;
@@ -980,31 +984,42 @@ mod win_mf {
                     .map_err(|e| format!("Decoder ProcessInput({:?}) failed: {e}", self.codec))?;
             }
 
-            let mut decoded_any: Option<DecodedVideoFrameMeta> = None;
-
             if self.event_gen.is_some() {
-                if pre_have_output
-                    && let Some(meta) = self.pull_one_output(display_w, display_h, rgba_out)?
-                {
-                    decoded_any = Some(meta);
-                }
-                for _ in 0..16 {
-                    let ev = {
-                        let Some(ref eg) = self.event_gen else {
-                            break;
+                let output_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(12);
+                loop {
+                    let mut drained_any = false;
+                    for _ in 0..32 {
+                        let ev = {
+                            let Some(ref eg) = self.event_gen else {
+                                break;
+                            };
+                            match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                                Ok(ev) => ev,
+                                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                                Err(e) => {
+                                    return Err(format!(
+                                        "Async decoder output GetEvent failed: {e}"
+                                    ));
+                                }
+                            }
                         };
-                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                            Ok(ev) => ev,
-                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                            Err(_) => break,
+                        drained_any = true;
+                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                        if ev_type == METransformNeedInput.0 as u32 {
+                            self.pending_need_input = self.pending_need_input.saturating_add(1);
+                        } else if ev_type == METransformHaveOutput.0 as u32
+                            && let Some(meta) =
+                                self.pull_one_output(display_w, display_h, rgba_out)?
+                        {
+                            decoded_any = Some(meta);
                         }
-                    };
-                    let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                    if ev_type == METransformHaveOutput.0 as u32
-                        && let Some(meta) =
-                            self.pull_one_output(display_w, display_h, rgba_out)?
-                    {
-                        decoded_any = Some(meta);
+                    }
+                    if decoded_any.is_some() || std::time::Instant::now() >= output_deadline {
+                        break;
+                    }
+                    if !drained_any {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
                 return Ok(decoded_any);

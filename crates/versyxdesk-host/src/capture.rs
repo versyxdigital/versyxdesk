@@ -267,24 +267,39 @@ impl DesktopCapturer {
     /// Captures the next changed desktop frame as raw BGRA8888 for Media Foundation H.264/HEVC
     /// encoding without intermediate full-frame heap copies. Skips `on_bgra` when no desktop
     /// pixels changed (preserving zero-overhead idle ticks and triggering 180ms lossless polish).
+    ///
+    /// When `lossless_dirty_seq` is `Some(seq)`, small dirty updates (e.g. a blinking VS Code
+    /// caret, typed line, hover highlight, or small autocomplete popup `<= 6%` of screen area and
+    /// `<= 512 KiB` encoded LZ4, with zero move rects) are encoded directly as lossless LZ4 RGB444
+    /// tiles and returned as the second tuple element *without* invoking `on_bgra`, so 4:2:0 video
+    /// never washes out already-polished syntax-highlighted text.
     pub fn capture_for_video<F>(
         &mut self,
         timeout_ms: u32,
         force_keyframe: bool,
         want_cursor: bool,
+        lossless_dirty_seq: Option<u64>,
         on_bgra: F,
-    ) -> Result<Option<NativeCursorShapeUpdate>, CaptureError>
+    ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
         F: FnMut(&[u8], usize, u32, u32, bool),
     {
         match self {
             #[cfg(target_os = "windows")]
-            DesktopCapturer::Dxgi(d) => {
-                d.capture_for_video(timeout_ms, force_keyframe, want_cursor, on_bgra)
-            }
-            DesktopCapturer::Gdi(g) => {
-                g.capture_for_video(timeout_ms, force_keyframe, want_cursor, on_bgra)
-            }
+            DesktopCapturer::Dxgi(d) => d.capture_for_video(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                on_bgra,
+            ),
+            DesktopCapturer::Gdi(g) => g.capture_for_video(
+                timeout_ms,
+                force_keyframe,
+                want_cursor,
+                lossless_dirty_seq,
+                on_bgra,
+            ),
         }
     }
 
@@ -930,6 +945,69 @@ fn coalesce_dirty_rects(
 }
 
 #[cfg(target_os = "windows")]
+fn collect_dxgi_dirty_rects<F>(
+    duplication: &IDXGIOutputDuplication,
+    metadata_buf_bytes: u32,
+    w: u32,
+    h: u32,
+    dirty_buf: &mut Vec<RECT>,
+    max_rects: Option<usize>,
+    mut on_rect: F,
+) -> bool
+where
+    F: FnMut(u32, u32, u32, u32),
+{
+    let mut dirty_bytes = 0u32;
+    let dirty_item_sz = std::mem::size_of::<RECT>();
+    let dirty_cap = (metadata_buf_bytes as usize / dirty_item_sz).max(1);
+    if dirty_buf.len() < dirty_cap {
+        dirty_buf.resize(dirty_cap, RECT::default());
+    }
+    let mut dirty_res = unsafe {
+        duplication.GetFrameDirtyRects(
+            (dirty_buf.len() * dirty_item_sz) as u32,
+            dirty_buf.as_mut_ptr(),
+            &mut dirty_bytes,
+        )
+    };
+    if let Err(ref e) = dirty_res
+        && e.code() == DXGI_ERROR_MORE_DATA
+        && dirty_bytes > 0
+    {
+        let needed = (dirty_bytes as usize).div_ceil(dirty_item_sz);
+        dirty_buf.resize(needed, RECT::default());
+        dirty_res = unsafe {
+            duplication.GetFrameDirtyRects(
+                (dirty_buf.len() * dirty_item_sz) as u32,
+                dirty_buf.as_mut_ptr(),
+                &mut dirty_bytes,
+            )
+        };
+    }
+    if dirty_res.is_err() {
+        return false;
+    }
+    let count = (dirty_bytes as usize) / dirty_item_sz;
+    if let Some(limit) = max_rects
+        && count > limit
+    {
+        return false;
+    }
+    for r in &dirty_buf[..count.min(dirty_buf.len())] {
+        let x = r.left.clamp(0, w as i32) as u32;
+        let y = r.top.clamp(0, h as i32) as u32;
+        let right = r.right.clamp(0, w as i32) as u32;
+        let bottom = r.bottom.clamp(0, h as i32) as u32;
+        let rw = right.saturating_sub(x);
+        let rh = bottom.saturating_sub(y);
+        if rw > 0 && rh > 0 {
+            on_rect(x, y, rw, rh);
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
 pub struct DxgiCapturer {
     pub monitor: MonitorInfo,
     _device: ID3D11Device,
@@ -1197,51 +1275,18 @@ impl DxgiCapturer {
                 send_keyframe = true;
             }
 
-            if !send_keyframe {
-                let mut dirty_bytes = 0u32;
-                let dirty_item_sz = std::mem::size_of::<RECT>();
-                let dirty_cap =
-                    (frame_info.TotalMetadataBufferSize as usize / dirty_item_sz).max(1);
-                if self.dirty_buf.len() < dirty_cap {
-                    self.dirty_buf.resize(dirty_cap, RECT::default());
-                }
-                let mut dirty_res = unsafe {
-                    self.duplication.GetFrameDirtyRects(
-                        (self.dirty_buf.len() * dirty_item_sz) as u32,
-                        self.dirty_buf.as_mut_ptr(),
-                        &mut dirty_bytes,
-                    )
-                };
-                if let Err(ref e) = dirty_res
-                    && e.code() == DXGI_ERROR_MORE_DATA
-                    && dirty_bytes > 0
-                {
-                    let needed = (dirty_bytes as usize).div_ceil(dirty_item_sz);
-                    self.dirty_buf.resize(needed, RECT::default());
-                    dirty_res = unsafe {
-                        self.duplication.GetFrameDirtyRects(
-                            (self.dirty_buf.len() * dirty_item_sz) as u32,
-                            self.dirty_buf.as_mut_ptr(),
-                            &mut dirty_bytes,
-                        )
-                    };
-                }
-                if dirty_res.is_ok() {
-                    let count = (dirty_bytes as usize) / dirty_item_sz;
-                    for r in &self.dirty_buf[..count.min(self.dirty_buf.len())] {
-                        let x = r.left.clamp(0, w as i32) as u32;
-                        let y = r.top.clamp(0, h as i32) as u32;
-                        let right = r.right.clamp(0, w as i32) as u32;
-                        let bottom = r.bottom.clamp(0, h as i32) as u32;
-                        let rw = right.saturating_sub(x);
-                        let rh = bottom.saturating_sub(y);
-                        if rw > 0 && rh > 0 {
-                            dirty_rects.push((x, y, rw, rh));
-                        }
-                    }
-                } else {
-                    send_keyframe = true;
-                }
+            if !send_keyframe
+                && !collect_dxgi_dirty_rects(
+                    &self.duplication,
+                    frame_info.TotalMetadataBufferSize,
+                    w,
+                    h,
+                    &mut self.dirty_buf,
+                    None,
+                    |x, y, rw, rh| dirty_rects.push((x, y, rw, rh)),
+                )
+            {
+                send_keyframe = true;
             }
 
             if send_keyframe {
@@ -1507,8 +1552,9 @@ impl DxgiCapturer {
         timeout_ms: u32,
         force_keyframe: bool,
         want_cursor: bool,
+        lossless_dirty_seq: Option<u64>,
         mut on_bgra: F,
-    ) -> Result<Option<NativeCursorShapeUpdate>, CaptureError>
+    ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
         F: FnMut(&[u8], usize, u32, u32, bool),
     {
@@ -1541,7 +1587,7 @@ impl DxgiCapturer {
                         }
                     }
                 }
-                return Ok(cursor);
+                return Ok((cursor, None));
             }
             if e.code() == DXGI_ERROR_ACCESS_LOST {
                 return Err(CaptureError::ReinitRequired("DXGI_ERROR_ACCESS_LOST".into()));
@@ -1570,7 +1616,7 @@ impl DxgiCapturer {
         };
 
         let Some(resource) = desktop_resource else {
-            return Ok(cursor);
+            return Ok((cursor, None));
         };
 
         let w = self.monitor.width;
@@ -1580,7 +1626,7 @@ impl DxgiCapturer {
         if !send_keyframe
             && (frame_info.LastPresentTime == 0 || frame_info.AccumulatedFrames == 0)
         {
-            return Ok(cursor);
+            return Ok((cursor, None));
         }
 
         if frame_info.LastPresentTime == 0 && !self.has_captured_once {
@@ -1595,7 +1641,53 @@ impl DxgiCapturer {
                     self.last_gdi_bootstrap_bgra = Some(bgra);
                 }
             }
-            return Ok(cursor);
+            return Ok((cursor, None));
+        }
+
+        // Collect DXGI dirty rects when hybrid small-region lossless LZ4 updates are enabled so
+        // tiny edits (VS Code blinking caret, typed line, hover) never overwrite crisp RGB444 text
+        // with a full-screen 4:2:0 video frame.
+        let mut small_dirty_rects = [(0u32, 0u32, 0u32, 0u32); HYBRID_SMALL_DIRTY_MAX_RECTS];
+        let mut small_dirty_len = 0usize;
+        let can_try_small_lossless = lossless_dirty_seq.is_some()
+            && !send_keyframe
+            && self.has_full_staging
+            && self.has_captured_once
+            && frame_info.TotalMetadataBufferSize > 0;
+        if can_try_small_lossless {
+            let mut move_bytes = 0u32;
+            let move_item_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+            let move_cap = (frame_info.TotalMetadataBufferSize as usize / move_item_sz).max(1);
+            if self.move_buf.len() < move_cap {
+                self.move_buf
+                    .resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
+            }
+            let move_res = unsafe {
+                self.duplication.GetFrameMoveRects(
+                    (self.move_buf.len() * move_item_sz) as u32,
+                    self.move_buf.as_mut_ptr(),
+                    &mut move_bytes,
+                )
+            };
+            if move_res.is_ok() && move_bytes == 0 {
+                let ok = collect_dxgi_dirty_rects(
+                    &self.duplication,
+                    frame_info.TotalMetadataBufferSize,
+                    w,
+                    h,
+                    &mut self.dirty_buf,
+                    Some(HYBRID_SMALL_DIRTY_MAX_RECTS),
+                    |x, y, rw, rh| {
+                        if small_dirty_len < HYBRID_SMALL_DIRTY_MAX_RECTS {
+                            small_dirty_rects[small_dirty_len] = (x, y, rw, rh);
+                            small_dirty_len += 1;
+                        }
+                    },
+                );
+                if !ok {
+                    small_dirty_len = 0;
+                }
+            }
         }
 
         let desktop_tex: ID3D11Texture2D = resource
@@ -1656,8 +1748,25 @@ impl DxgiCapturer {
 
         self.has_captured_once = true;
         self.need_keyframe = false;
+
+        if let Some(seq) = lossless_dirty_seq
+            && small_dirty_len > 0
+            && let Some(update) = try_encode_small_dirty_lossless_lz4(
+                seq,
+                self.monitor.index,
+                bgra_slice,
+                row_pitch,
+                w,
+                h,
+                &small_dirty_rects[..small_dirty_len],
+                &mut self.encode_scratch,
+            )
+        {
+            return Ok((cursor, Some(update)));
+        }
+
         on_bgra(bgra_slice, row_pitch, w, h, send_keyframe);
-        Ok(cursor)
+        Ok((cursor, None))
     }
 
     pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
@@ -2058,8 +2167,9 @@ impl GdiCapturer {
         timeout_ms: u32,
         force_keyframe: bool,
         want_cursor: bool,
+        lossless_dirty_seq: Option<u64>,
         mut on_bgra: F,
-    ) -> Result<Option<NativeCursorShapeUpdate>, CaptureError>
+    ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
         F: FnMut(&[u8], usize, u32, u32, bool),
     {
@@ -2109,16 +2219,39 @@ impl GdiCapturer {
         #[cfg(not(target_os = "windows"))]
         let bgra_guard_slice: &[u8] = &owned_fallback;
 
-        let changed = force_keyframe
-            || self.prev_bgra.len() != bgra_guard_slice.len()
-            || self.prev_bgra.as_slice() != bgra_guard_slice;
-        if !changed {
-            return Ok(cursor);
+        let had_prev = self.prev_bgra.len() == bgra_guard_slice.len() && !self.prev_bgra.is_empty();
+        if !force_keyframe && had_prev {
+            if let Some(seq) = lossless_dirty_seq {
+                let Some(bbox) = compute_diff_bbox_bgra(&self.prev_bgra, bgra_guard_slice, w, h)
+                else {
+                    return Ok((cursor, None));
+                };
+                self.prev_bgra.copy_from_slice(bgra_guard_slice);
+                if let Some(rect) = bbox
+                    && let Some(update) = try_encode_small_dirty_lossless_lz4(
+                        seq,
+                        self.monitor.index,
+                        &self.prev_bgra,
+                        stride,
+                        w,
+                        h,
+                        &[rect],
+                        &mut self.encode_scratch,
+                    )
+                {
+                    return Ok((cursor, Some(update)));
+                }
+                on_bgra(&self.prev_bgra, stride, w, h, false);
+                return Ok((cursor, None));
+            }
+            if self.prev_bgra.as_slice() == bgra_guard_slice {
+                return Ok((cursor, None));
+            }
         }
         self.prev_bgra.resize(bgra_guard_slice.len(), 0);
         self.prev_bgra.copy_from_slice(bgra_guard_slice);
         on_bgra(bgra_guard_slice, stride, w, h, force_keyframe);
-        Ok(cursor)
+        Ok((cursor, None))
     }
 
     pub fn encode_last_frame_lossless_lz4(&mut self, seq: u64) -> Option<NativeFrameUpdate> {
@@ -2137,6 +2270,163 @@ impl GdiCapturer {
             h,
             &mut self.encode_scratch,
         )
+    }
+}
+
+/// Maximum fraction of screen area (6% ≈ 124k px on 1080p) eligible for hybrid lossless LZ4
+/// dirty-rect updates while Media Foundation video mode is active with lossless text refinement.
+const HYBRID_SMALL_DIRTY_MAX_AREA_PCT: u64 = 6;
+/// Maximum number of discrete DXGI dirty rects handled on the hybrid small-LZ4 fast path.
+const HYBRID_SMALL_DIRTY_MAX_RECTS: usize = 16;
+/// Maximum encoded LZ4 wire size (192 KiB) for a hybrid small-dirty update; noisier patches
+/// (e.g. an embedded photo/video clip inside <=6% area) fall straight through to H.264/HEVC.
+const HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES: usize = 192 * 1024;
+
+/// Attempts to encode small dirty UI updates (caret blink, typed line, hover, small popup) as
+/// strictly lossless LZ4 RGBA (`jpeg_quality = 100`) so YUV 4:2:0 video never washes out vivid
+/// ClearType syntax-highlighted text elsewhere on screen. Returns `None` if area > 6%,
+/// `rects` is empty / > 16, or encoded wire bytes exceed `192 KiB`.
+#[allow(clippy::too_many_arguments)]
+fn try_encode_small_dirty_lossless_lz4(
+    seq: u64,
+    monitor_index: u32,
+    bgra: &[u8],
+    row_pitch: usize,
+    w: u32,
+    h: u32,
+    rects: &[(u32, u32, u32, u32)],
+    scratch: &mut TileEncodeScratch,
+) -> Option<NativeFrameUpdate> {
+    if w == 0 || h == 0 || rects.is_empty() || rects.len() > HYBRID_SMALL_DIRTY_MAX_RECTS {
+        return None;
+    }
+    let total_area = (w as u64).checked_mul(h as u64)?;
+    let max_area = (total_area.saturating_mul(HYBRID_SMALL_DIRTY_MAX_AREA_PCT)) / 100;
+    if max_area == 0 {
+        return None;
+    }
+
+    let mut dirty_area = 0u64;
+    for &(rx, ry, rw, rh) in rects {
+        if rx >= w || ry >= h || rw == 0 || rh == 0 {
+            continue;
+        }
+        let cw = rw.min(w - rx) as u64;
+        let ch = rh.min(h - ry) as u64;
+        dirty_area = dirty_area.saturating_add(cw.saturating_mul(ch));
+        if dirty_area > max_area {
+            return None;
+        }
+    }
+    if dirty_area == 0 {
+        return None;
+    }
+
+    let mut tiles = Vec::with_capacity(rects.len());
+    let mut wire_bytes = 0usize;
+    for &(rx, ry, rw, rh) in rects {
+        if rx >= w || ry >= h || rw == 0 || rh == 0 {
+            continue;
+        }
+        let cw = rw.min(w - rx);
+        let ch = rh.min(h - ry);
+        let tile = encode_dirty_tile_from_bgra_with_scratch(
+            bgra,
+            row_pitch,
+            w,
+            h,
+            rx,
+            ry,
+            cw,
+            ch,
+            100, // 100 = strictly lossless LZ4 RGBA (never JPEG!)
+            scratch,
+        )?;
+        wire_bytes = wire_bytes.saturating_add(tile.payload.len() + 32);
+        if wire_bytes > HYBRID_SMALL_DIRTY_MAX_WIRE_BYTES {
+            return None;
+        }
+        tiles.push(tile);
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    Some(NativeFrameUpdate {
+        seq,
+        width: w,
+        height: h,
+        monitor_index,
+        moves: Vec::new(),
+        tiles,
+    })
+}
+
+/// Computes the tight bounding box of changed pixels between two tightly-packed BGRA frames:
+/// - `None`: frames are byte-identical (no update needed).
+/// - `Some(None)`: frames differ across `> HYBRID_SMALL_DIRTY_MAX_AREA_PCT` (use video codec).
+/// - `Some(Some((x, y, w, h)))`: tight small changed rect suitable for lossless LZ4 fast path.
+fn compute_diff_bbox_bgra(
+    prev: &[u8],
+    curr: &[u8],
+    w: u32,
+    h: u32,
+) -> Option<Option<(u32, u32, u32, u32)>> {
+    let stride = (w as usize).checked_mul(4)?;
+    let expected = stride.checked_mul(h as usize)?;
+    if prev.len() < expected || curr.len() < expected || w == 0 || h == 0 {
+        return Some(None);
+    }
+    let max_area = ((w as u64) * (h as u64) * HYBRID_SMALL_DIRTY_MAX_AREA_PCT) / 100;
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any = false;
+
+    for y in 0..h {
+        let row_off = (y as usize) * stride;
+        let pr = &prev[row_off..row_off + stride];
+        let cr = &curr[row_off..row_off + stride];
+        if pr == cr {
+            continue;
+        }
+        let mut row_left = w;
+        let mut row_right = 0u32;
+        for x in 0..w {
+            let xo = (x as usize) * 4;
+            if pr[xo..xo + 3] != cr[xo..xo + 3] {
+                row_left = x;
+                break;
+            }
+        }
+        if row_left == w {
+            continue;
+        }
+        for x in (row_left..w).rev() {
+            let xo = (x as usize) * 4;
+            if pr[xo..xo + 3] != cr[xo..xo + 3] {
+                row_right = x;
+                break;
+            }
+        }
+        if !any {
+            any = true;
+            min_y = y;
+        }
+        max_y = y;
+        min_x = min_x.min(row_left);
+        max_x = max_x.max(row_right);
+        let bw = (max_x - min_x + 1) as u64;
+        let bh = (max_y - min_y + 1) as u64;
+        if bw.saturating_mul(bh) > max_area {
+            return Some(None);
+        }
+    }
+    if !any {
+        None
+    } else {
+        Some(Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)))
     }
 }
 
@@ -2342,6 +2632,131 @@ mod tests {
         assert!(point_on_monitor(POINT { x: -1, y: 959 }, &left_mon));
         assert!(!point_on_monitor(POINT { x: 0, y: 0 }, &left_mon));
         assert!(!point_on_monitor(POINT { x: -1921, y: 0 }, &left_mon));
+    }
+
+    #[test]
+    fn hybrid_small_dirty_lossless_lz4_handles_caret_rejects_large_and_noisy_rects() {
+        use versyxdesk_core::desktop::native_proto::TileEncoding;
+
+        let w = 320u32;
+        let h = 200u32;
+        let stride = (w as usize) * 4;
+        let mut bgra = vec![0x1Eu8; stride * (h as usize)];
+        // Paint a vivid VS Code keyword teal pixel block in a 4×18 caret rect
+        for y in 40..58usize {
+            for x in 60..64usize {
+                let o = y * stride + x * 4;
+                bgra[o] = 0xB0; // B
+                bgra[o + 1] = 0xC9; // G
+                bgra[o + 2] = 0x4E; // R
+                bgra[o + 3] = 0xFF;
+            }
+        }
+        let mut scratch = TileEncodeScratch::default();
+
+        // Small caret rect encodes strictly lossless LZ4 RGBA with exact R/G/B preserved
+        let upd = try_encode_small_dirty_lossless_lz4(
+            7,
+            0,
+            &bgra,
+            stride,
+            w,
+            h,
+            &[(60, 40, 4, 18)],
+            &mut scratch,
+        )
+        .expect("caret rect should take hybrid lossless LZ4 fast path");
+        assert_eq!(upd.seq, 7);
+        assert_eq!(upd.tiles.len(), 1);
+        assert!(matches!(
+            upd.tiles[0].encoding,
+            TileEncoding::Lz4Rgba | TileEncoding::RawRgba
+        ));
+
+        // > 6% area (100×50 = 5,000 > 3,840) must fall through to H.264/HEVC (None)
+        assert!(
+            try_encode_small_dirty_lossless_lz4(
+                8,
+                0,
+                &bgra,
+                stride,
+                w,
+                h,
+                &[(0, 0, 100, 50)],
+                &mut scratch,
+            )
+            .is_none()
+        );
+
+        // > 16 rects must fall through
+        let many_rects: Vec<(u32, u32, u32, u32)> = (0..17).map(|i| (i * 2, 0, 1, 1)).collect();
+        assert!(
+            try_encode_small_dirty_lossless_lz4(9, 0, &bgra, stride, w, h, &many_rects, &mut scratch)
+                .is_none()
+        );
+
+        // Empty rects must return None
+        assert!(
+            try_encode_small_dirty_lossless_lz4(10, 0, &bgra, stride, w, h, &[], &mut scratch)
+                .is_none()
+        );
+
+        // Tight GDI diff bbox: identical -> None, small change -> tight rect, large -> Some(None)
+        let prev = bgra.clone();
+        assert_eq!(compute_diff_bbox_bgra(&prev, &bgra, w, h), None);
+        let mut small_curr = prev.clone();
+        let o = (45 * stride) + (62 * 4);
+        small_curr[o] = 0xFF;
+        assert_eq!(
+            compute_diff_bbox_bgra(&prev, &small_curr, w, h),
+            Some(Some((62, 45, 1, 1)))
+        );
+        // Alpha-only differences must be ignored so GDI never treats invisible alpha noise as dirty
+        let mut alpha_only = prev.clone();
+        alpha_only[o + 3] = 0x00;
+        assert_eq!(compute_diff_bbox_bgra(&prev, &alpha_only, w, h), None);
+
+        let mut large_curr = prev.clone();
+        for y in 0..80usize {
+            let off = y * stride + 100 * 4;
+            large_curr[off] = 0xFF;
+        }
+        large_curr[0] = 0xFF;
+        assert_eq!(compute_diff_bbox_bgra(&prev, &large_curr, w, h), Some(None));
+
+        // Incompressible 320×240 patch on 1920×1080 (3.7% area <= 6%, ~300 KiB > 192 KiB wire cap)
+        // must reject the lossless LZ4 fast path and fall through to H.264/HEVC.
+        let hd_w = 1920u32;
+        let hd_h = 1080u32;
+        let hd_stride = (hd_w as usize) * 4;
+        let mut hd_bgra = vec![0x1Eu8; hd_stride * (hd_h as usize)];
+        let mut rng: u32 = 0xA341_316C;
+        for y in 100..340usize {
+            for x in 100..420usize {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let off = y * hd_stride + x * 4;
+                hd_bgra[off] = rng as u8;
+                hd_bgra[off + 1] = (rng >> 8) as u8;
+                hd_bgra[off + 2] = (rng >> 16) as u8;
+                hd_bgra[off + 3] = 0xFF;
+            }
+        }
+        assert!(
+            try_encode_small_dirty_lossless_lz4(
+                11,
+                0,
+                &hd_bgra,
+                hd_stride,
+                hd_w,
+                hd_h,
+                &[(100, 100, 320, 240)],
+                &mut scratch,
+            )
+            .is_none(),
+            "incompressible 320x240 patch (~300 KiB) should exceed 192 KiB wire cap"
+        );
     }
 
     #[cfg(target_os = "windows")]

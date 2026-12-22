@@ -680,7 +680,6 @@ where
     use windows::Win32::UI::Accessibility::IUIAutomationElement;
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-    let deadline = started + UIA_TRAVERSAL_BUDGET;
     let walker = match unsafe { uia.ControlViewWalker() } {
         Ok(w) => w,
         Err(err) => {
@@ -774,6 +773,10 @@ where
         .filter(|&p| p > 0);
     let process_name = process_id.and_then(query_process_basename);
 
+    // Start the bounded traversal deadline AFTER one-time COM activation & root resolution so a
+    // cold `UIAutomationCore.dll` load on a busy machine cannot exhaust the budget before BFS starts.
+    let deadline = Instant::now() + UIA_TRAVERSAL_BUDGET;
+
     let max_nodes = req.max_nodes as usize;
     let region_filter: Option<ScreenRegion> = req.region;
     let mut nodes: Vec<UiElementNode> = Vec::new();
@@ -826,7 +829,7 @@ where
             truncated = true;
             break;
         }
-        if Instant::now() >= deadline || visited >= MAX_VISITED_COM_ELEMENTS {
+        if (visited > 0 && Instant::now() >= deadline) || visited >= MAX_VISITED_COM_ELEMENTS {
             truncated = true;
             break;
         }
@@ -1136,7 +1139,7 @@ mod tests {
             primary: true,
         };
 
-        // 1. Live Desktop query succeeds with sanitized nodes
+        // 1. Live Desktop query succeeds with sanitized nodes (generous timeout for cold COM init on CI)
         let resp = handle
             .inspect(
                 UiTreeRequestPayload {
@@ -1150,12 +1153,18 @@ mod tests {
                     region: None,
                 },
                 mon.clone(),
-                Duration::from_secs(3),
+                Duration::from_secs(10),
             )
             .await;
         assert_eq!(resp.request_id, 1);
         assert!(resp.ok, "Live UIA desktop query failed: {:?}", resp.error);
-        assert!(!resp.nodes.is_empty(), "Desktop UIA query should find at least root/top windows");
+        assert!(
+            !resp.nodes.is_empty(),
+            "Desktop UIA query should find at least root/top windows (truncated={}, elapsed_ms={}, desktop={:?})",
+            resp.truncated,
+            resp.elapsed_ms,
+            resp.desktop_name
+        );
         for n in &resp.nodes {
             if n.is_password {
                 assert_eq!(n.value, None);

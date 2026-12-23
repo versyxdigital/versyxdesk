@@ -1,10 +1,13 @@
+pub use crate::store::vault::{
+    VaultConfig, VaultKdfParams, VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
+};
 pub use crate::desktop::discovery::{DiscoveredHost, DiscoverySource, PairingUri};
 pub use crate::desktop::native_proto::{
     ActiveVideoCodec, AuthPendingPayload, DisplayModeEntry, DisplayModeErrorCode, DisplayModeOp,
     DisplayModeRequestPayload, DisplayModeResponsePayload, HeadlessDisplayStatus, HostInstallMode,
     HostUpdatePhase, HostUpdateRequestPayload, HostUpdateStatusPayload, NativeVideoFrame,
-    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, VideoCodecConfigPayload,
-    VideoCodecMode, VideoCodecStatusPayload,
+    PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, TokenPermissions, TokenRole,
+    VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
 };
 pub use crate::desktop::ui_tree::{
     OcrFallbackMode, OcrLine, OcrWord, UiElementNode, UiInspectOptions, UiInspectResult,
@@ -104,6 +107,81 @@ impl Default for HostGuardrails {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthMethod {
+    #[default]
+    PrivateKey,
+    Password,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_ssh_use_known_hosts() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub jump_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub jump_port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub auth_method: SshAuthMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_host_key_sha256: Option<String>,
+    #[serde(default = "default_ssh_use_known_hosts")]
+    pub use_known_hosts: bool,
+}
+
+impl Default for SshTunnelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            jump_host: String::new(),
+            jump_port: 22,
+            username: String::new(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: None,
+            key_passphrase: None,
+            password: None,
+            pinned_host_key_sha256: None,
+            use_known_hosts: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnelPublicConfig {
+    pub enabled: bool,
+    pub jump_host: String,
+    pub jump_port: u16,
+    pub username: String,
+    pub auth_method: SshAuthMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_host_key_sha256: Option<String>,
+    pub use_known_hosts: bool,
+    pub has_password: bool,
+    pub has_key_passphrase: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostConfig {
@@ -156,6 +234,9 @@ pub struct HostConfig {
     pub saved_regions: Option<Vec<SavedRegion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guardrails: Option<HostGuardrails>,
+    /// Optional pure-Rust SSH jump-host / bastion tunnel (`direct-tcpip`) wrapping this host's transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_tunnel: Option<SshTunnelConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     pub created_at: String,
@@ -210,6 +291,9 @@ pub struct HostPublicConfig {
     pub color_depth: Option<u8>,
     pub saved_regions: Vec<SavedRegion>,
     pub guardrails: HostGuardrails,
+    /// Optional sanitized SSH jump-host / bastion tunnel configuration (secrets masked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_tunnel: Option<SshTunnelPublicConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     pub created_at: String,
@@ -567,6 +651,8 @@ pub struct AppConfig {
     pub updates: UpdatePreferences,
     #[serde(default)]
     pub ui: UiPreferences,
+    #[serde(default)]
+    pub vault: VaultConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub playbooks: Vec<Playbook>,
 }
@@ -1449,6 +1535,21 @@ pub struct SessionInfo {
     pub telemetry: Option<SessionTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<ReconnectStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_role: Option<TokenRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at: Option<String>,
+    #[serde(default = "default_true")]
+    pub input_allowed: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_allowed: bool,
+    #[serde(default = "default_true")]
+    pub files_allowed: bool,
+    /// When tunneled through an SSH jump host, carries `"user@jump-host:port"` (zero secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_jump_via: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

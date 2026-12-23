@@ -1042,7 +1042,148 @@ pub struct ClientAuthPayload {
     pub video_hevc_capable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Role / capability preset for a host access token (primary Owner or scoped guest/agent token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenRole {
+    #[default]
+    Owner,
+    ViewOnly,
+    SupportGuest,
+    AiAgent,
+    Custom,
+}
+
+impl TokenRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Owner => "Owner",
+            Self::ViewOnly => "View-Only",
+            Self::SupportGuest => "Support Guest",
+            Self::AiAgent => "AI Agent",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Owner => "Owner",
+            Self::ViewOnly => "View-Only",
+            Self::SupportGuest => "Guest",
+            Self::AiAgent => "AI Agent",
+            Self::Custom => "Scoped",
+        }
+    }
+}
+
+/// Per-token capability mask intersected (`&&`) with live host-global permission toggles.
+/// Enforced strictly server-side on `versyxdesk-host` for every inbound & outbound packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenPermissions {
+    #[serde(default)]
+    pub allow_input: bool,
+    #[serde(default)]
+    pub allow_clipboard: bool,
+    #[serde(default)]
+    pub allow_files: bool,
+    #[serde(default)]
+    pub allow_audio: bool,
+    #[serde(default)]
+    pub allow_ui_automation: bool,
+    #[serde(default)]
+    pub allow_display_resize: bool,
+    #[serde(default)]
+    pub allow_privacy_curtain: bool,
+    #[serde(default)]
+    pub allow_power_actions: bool,
+    #[serde(default)]
+    pub allow_remote_update: bool,
+    /// When `true`, forces Attended "Knock to Connect" approval for this token even if the host's
+    /// global `require_approval_to_connect` toggle is off.
+    #[serde(default)]
+    pub require_approval: bool,
+}
+
+impl Default for TokenPermissions {
+    fn default() -> Self {
+        Self::owner()
+    }
+}
+
+impl TokenPermissions {
+    pub const fn owner() -> Self {
+        Self {
+            allow_input: true,
+            allow_clipboard: true,
+            allow_files: true,
+            allow_audio: true,
+            allow_ui_automation: true,
+            allow_display_resize: true,
+            allow_privacy_curtain: true,
+            allow_power_actions: true,
+            allow_remote_update: true,
+            require_approval: false,
+        }
+    }
+
+    pub const fn view_only() -> Self {
+        Self {
+            allow_input: false,
+            allow_clipboard: false,
+            allow_files: false,
+            allow_audio: true,
+            allow_ui_automation: false,
+            allow_display_resize: false,
+            allow_privacy_curtain: false,
+            allow_power_actions: false,
+            allow_remote_update: false,
+            require_approval: false,
+        }
+    }
+
+    pub const fn support_guest() -> Self {
+        Self {
+            allow_input: true,
+            allow_clipboard: true,
+            allow_files: true,
+            allow_audio: true,
+            allow_ui_automation: false,
+            allow_display_resize: false,
+            allow_privacy_curtain: false,
+            allow_power_actions: false,
+            allow_remote_update: false,
+            require_approval: true,
+        }
+    }
+
+    pub const fn ai_agent() -> Self {
+        Self {
+            allow_input: true,
+            allow_clipboard: true,
+            allow_files: true,
+            allow_audio: false,
+            allow_ui_automation: true,
+            allow_display_resize: false,
+            allow_privacy_curtain: false,
+            allow_power_actions: false,
+            allow_remote_update: false,
+            require_approval: false,
+        }
+    }
+
+    pub const fn for_role(role: TokenRole) -> Self {
+        match role {
+            TokenRole::Owner => Self::owner(),
+            TokenRole::ViewOnly => Self::view_only(),
+            TokenRole::SupportGuest => Self::support_guest(),
+            TokenRole::AiAgent => Self::ai_agent(),
+            TokenRole::Custom => Self::view_only(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthResultPayload {
     pub ok: bool,
@@ -1144,6 +1285,21 @@ pub struct AuthResultPayload {
     /// Optional sanitized display name of the host's active/preferred video encoder MFT.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_encoder_name: Option<String>,
+    /// Post-auth scoped token metadata (strictly post-auth; never sent in `ServerHello` or `0x41`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_role: Option<TokenRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at: Option<String>,
+    /// Effective input/clipboard/files permissions after intersecting host globals with token scope.
+    /// `None` on legacy `<= v0.1.21` hosts (interpreted as allowed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_allowed: Option<bool>,
 }
 
 /// Client-to-host simultaneous multi-monitor subscription list (`0x2B`).

@@ -63,7 +63,8 @@ use versyxdesk_core::desktop::native_proto::{
     NativeClipboardImage, NativeFrameUpdate, NativeMessage, NativeVideoFrame, PowerActionKind,
     PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
     PrivacyCurtainStatusPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
-    TileEncodeScratch, VideoCodecConfigPayload, build_server_tls_config,
+    TileEncodeScratch, TokenPermissions, TokenRole, VideoCodecConfigPayload,
+    build_server_tls_config,
     build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
     compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch,
     encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
@@ -73,6 +74,9 @@ use versyxdesk_core::desktop::native_proto::{
 };
 use versyxdesk_core::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use versyxdesk_core::store::config::restrict_path_to_owner;
+use versyxdesk_core::store::vault::{
+    HOST_DPAPI_ENTROPY, dpapi_seal_string, dpapi_supported, dpapi_unseal_string, is_dpapi_sealed,
+};
 use versyxdesk_core::types::MonitorInfo;
 use versyxdesk_core::updater::{self, POST_UPDATE_WAIT_PID_FLAG, UpdateCheckOutcome, UpdateTarget};
 
@@ -83,9 +87,92 @@ const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(300);
 const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
 const CLIENT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_SCOPED_TOKENS: usize = 16;
+pub const OWNER_TOKEN_ID: &str = "owner";
+const MAX_TOKEN_LABEL_CHARS: usize = 48;
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedAccessToken {
+    pub id: String,
+    pub label: String,
+    pub token: String,
+    pub role: TokenRole,
+    pub permissions: TokenPermissions,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub use_count: u32,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+impl ScopedAccessToken {
+    pub fn is_expired_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.expires_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|exp| now >= exp.with_timezone(&chrono::Utc))
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.max_uses.is_some_and(|max| self.use_count >= max)
+    }
+
+    pub fn is_active_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        !self.revoked && !self.token.is_empty() && !self.is_expired_at(now) && !self.is_exhausted()
+    }
+}
+
+pub fn sanitize_token_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(MAX_TOKEN_LABEL_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn generate_scoped_token_id() -> String {
+    let mut bytes = [0u8; 4];
+    rand::rng().fill_bytes(&mut bytes);
+    format!(
+        "tok-{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    )
+}
+
+pub fn mask_token_preview(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 4 {
+        return "VXD-••••".into();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("VXD-••••-{tail}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +214,9 @@ struct HostAgentConfig {
     /// (`0x41 AuthPending`). Defaults to `false`.
     #[serde(default)]
     require_approval_to_connect: bool,
+    /// Additional scoped & expiring guest access tokens (DPAPI-sealed on disk).
+    #[serde(default)]
+    scoped_tokens: Vec<ScopedAccessToken>,
 }
 
 #[derive(Debug, Clone)]
@@ -581,6 +671,24 @@ fn sanitize_client_name(raw: &str) -> String {
     }
 }
 
+/// Serializes `HostAgentConfig` for disk persistence, sealing secret tokens with Windows DPAPI
+/// (`vxd-dpapi-v1:<base64>`, domain entropy `HOST_DPAPI_ENTROPY`) while leaving non-secret policy
+/// fields readable in `host.json`.
+fn serialize_host_config_for_disk(cfg: &HostAgentConfig) -> Result<String, String> {
+    let mut disk = cfg.clone();
+    if dpapi_supported() {
+        if !disk.token.is_empty() && !is_dpapi_sealed(&disk.token) {
+            disk.token = dpapi_seal_string(&disk.token, HOST_DPAPI_ENTROPY)?;
+        }
+        for st in &mut disk.scoped_tokens {
+            if !st.token.is_empty() && !is_dpapi_sealed(&st.token) {
+                st.token = dpapi_seal_string(&st.token, HOST_DPAPI_ENTROPY)?;
+            }
+        }
+    }
+    serde_json::to_string_pretty(&disk).map_err(|e| format!("Serialize error: {e}"))
+}
+
 fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<HostAgentConfig> {
     fs::create_dir_all(data_dir)?;
     if let Err(err) = restrict_path_to_owner(data_dir) {
@@ -606,6 +714,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
                 allow_display_resize: false,
                 allow_privacy_curtain: false,
                 require_approval_to_connect: false,
+                scoped_tokens: Vec::new(),
             })
     } else {
         HostAgentConfig {
@@ -623,20 +732,83 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
             allow_display_resize: false,
             allow_privacy_curtain: false,
             require_approval_to_connect: false,
+            scoped_tokens: Vec::new(),
         }
     };
 
     let mut dirty = !cfg_path.is_file();
+    if !cfg.token.is_empty() {
+        if is_dpapi_sealed(&cfg.token) {
+            match dpapi_unseal_string(&cfg.token, HOST_DPAPI_ENTROPY) {
+                Ok(plain) => {
+                    cfg.token = plain;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Could not DPAPI-unseal host token in {} ({err}); backing up unreadable host.json and rotating token.",
+                        cfg_path.display()
+                    );
+                    let backup = data_dir.join(format!(
+                        "host.json.unreadable.{}",
+                        chrono::Utc::now().timestamp_millis()
+                    ));
+                    let _ = fs::copy(&cfg_path, &backup);
+                    cfg.token.clear();
+                    dirty = true;
+                }
+            }
+        } else if dpapi_supported() {
+            // Legacy plaintext token on disk (or freshly migrated from user account to SYSTEM):
+            // re-seal immediately with this account's DPAPI master key.
+            dirty = true;
+        }
+    }
+    // Unseal DPAPI-protected scoped access tokens (or re-seal freshly migrated plaintext ones).
+    let now_utc = chrono::Utc::now();
+    let mut clean_scoped: Vec<ScopedAccessToken> = Vec::new();
+    for mut st in cfg.scoped_tokens.drain(..) {
+        if st.revoked || st.is_expired_at(now_utc) || st.is_exhausted() {
+            dirty = true;
+            continue;
+        }
+        if !st.token.is_empty() {
+            if is_dpapi_sealed(&st.token) {
+                match dpapi_unseal_string(&st.token, HOST_DPAPI_ENTROPY) {
+                    Ok(plain) => {
+                        st.token = plain;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Could not DPAPI-unseal scoped token '{}' ({err}); dropping unreadable scoped token.",
+                            st.id
+                        );
+                        dirty = true;
+                        continue;
+                    }
+                }
+            } else if dpapi_supported() {
+                dirty = true;
+            }
+        } else {
+            dirty = true;
+            continue;
+        }
+        st.label = sanitize_token_label(&st.label, st.role.label());
+        if clean_scoped.len() < MAX_SCOPED_TOKENS {
+            clean_scoped.push(st);
+        } else {
+            dirty = true;
+        }
+    }
+    cfg.scoped_tokens = clean_scoped;
     if cli.reset_token || cfg.token.trim().is_empty() {
         cfg.token = generate_readable_token();
         dirty = true;
     }
-    if let Ok(env_token) = std::env::var("VERSYXDESK_HOST_TOKEN") {
-        let trimmed = env_token.trim();
-        if !trimmed.is_empty() {
-            cfg.token = trimmed.to_string();
-        }
-    }
+    let env_token_override = std::env::var("VERSYXDESK_HOST_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     if let Some(ref token) = cli.token {
         let trimmed = token.trim();
         if trimmed.is_empty() {
@@ -719,7 +891,7 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         dirty = true;
     }
 
-    if dirty && let Ok(json) = serde_json::to_string_pretty(&cfg) {
+    if dirty && let Ok(json) = serialize_host_config_for_disk(&cfg) {
         let running_as_service = cli.session_worker || cli.run_service;
         let res = if running_as_service {
             versyxdesk_core::store::config::atomic_write_bytes_system_admins(
@@ -734,6 +906,14 @@ fn load_or_create_host_config(data_dir: &Path, cli: &CliArgs) -> anyhow::Result<
         }
     } else if cfg_path.is_file() && !(cli.session_worker || cli.run_service) {
         let _ = restrict_path_to_owner(&cfg_path);
+    }
+
+    // Apply transient `VERSYXDESK_HOST_TOKEN` env override strictly AFTER persisting `host.json`
+    // (unless `--token` was explicitly passed) so env overrides never overwrite the saved token.
+    if cli.token.is_none()
+        && let Some(env_tok) = env_token_override
+    {
+        cfg.token = env_tok;
     }
 
     Ok(cfg)
@@ -866,14 +1046,86 @@ impl AuthRateLimiter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectTarget {
+    All,
+    TokenId(String),
+    ClientId(u64),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostDisconnectKind {
-    /// Host owner clicked "Disconnect All Clients" — instruct v0.1.8+ clients not to auto-reconnect.
+    /// Host owner clicked "Disconnect All Clients" or kicked a client — instruct v0.1.8+ clients not to auto-reconnect.
     OwnerKicked,
     /// Host process or Windows service is restarting/shutting down — allow clients to auto-reconnect.
     HostShutdown,
     /// Host workstation is entering sleep mode — instruct clients not to hammer reconnect attempts.
     HostPowerSleep,
+    /// Access token was revoked or rotated — instruct client not to auto-reconnect with stale token.
+    TokenRevoked,
+    /// Expiring guest access token reached its deadline — instruct client not to auto-reconnect.
+    TokenExpired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisconnectSignal {
+    pub target: DisconnectTarget,
+    pub kind: HostDisconnectKind,
+}
+
+impl DisconnectSignal {
+    pub fn all(kind: HostDisconnectKind) -> Self {
+        Self {
+            target: DisconnectTarget::All,
+            kind,
+        }
+    }
+
+    pub fn for_token(token_id: impl Into<String>, kind: HostDisconnectKind) -> Self {
+        Self {
+            target: DisconnectTarget::TokenId(token_id.into()),
+            kind,
+        }
+    }
+
+    pub fn for_client(client_id: u64, kind: HostDisconnectKind) -> Self {
+        Self {
+            target: DisconnectTarget::ClientId(client_id),
+            kind,
+        }
+    }
+
+    pub fn matches(&self, client_id: u64, token_id: &str) -> bool {
+        match &self.target {
+            DisconnectTarget::All => true,
+            DisconnectTarget::TokenId(tid) => tid == token_id,
+            DisconnectTarget::ClientId(cid) => *cid == client_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectiveClientScope {
+    pub token_id: String,
+    pub token_label: Option<String>,
+    pub token_role: TokenRole,
+    pub permissions: TokenPermissions,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at_iso: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchedAuthToken {
+    pub matched_secret: String,
+    pub owner_epoch: u64,
+    pub scope: EffectiveClientScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenAuthError {
+    InvalidToken,
+    Expired,
+    MaxUsesReached,
 }
 
 const MAX_PENDING_KNOCKS: usize = 3;
@@ -895,6 +1147,9 @@ struct PendingKnockEntry {
     peer_ip: IpAddr,
     peer: SocketAddr,
     client_name: String,
+    token_id: String,
+    token_label: Option<String>,
+    token_role: TokenRole,
     expires_at: Instant,
     decision_tx: oneshot::Sender<bool>,
 }
@@ -961,10 +1216,30 @@ impl PendingKnockManager {
         }
     }
 
+    #[cfg(test)]
     fn enqueue(
         &mut self,
         peer: SocketAddr,
         client_name: String,
+        timeout: Duration,
+    ) -> Result<(u64, oneshot::Receiver<bool>), PendingKnockEnqueueError> {
+        self.enqueue_with_token(
+            peer,
+            client_name,
+            OWNER_TOKEN_ID.to_string(),
+            None,
+            TokenRole::Owner,
+            timeout,
+        )
+    }
+
+    fn enqueue_with_token(
+        &mut self,
+        peer: SocketAddr,
+        client_name: String,
+        token_id: String,
+        token_label: Option<String>,
+        token_role: TokenRole,
         timeout: Duration,
     ) -> Result<(u64, oneshot::Receiver<bool>), PendingKnockEnqueueError> {
         let now = Instant::now();
@@ -990,6 +1265,9 @@ impl PendingKnockManager {
             peer_ip: peer.ip(),
             peer,
             client_name,
+            token_id,
+            token_label,
+            token_role,
             expires_at: now + timeout,
             decision_tx,
         });
@@ -1028,6 +1306,18 @@ impl PendingKnockManager {
         }
     }
 
+    fn deny_by_token_id(&mut self, token_id: &str) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].token_id == token_id {
+                let entry = self.entries.remove(i);
+                let _ = entry.decision_tx.send(false);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn snapshot(&self) -> Vec<ipc::PendingKnockDto> {
         let now = Instant::now();
         self.entries
@@ -1038,6 +1328,8 @@ impl PendingKnockManager {
                 client_name: e.client_name.clone(),
                 peer: e.peer.to_string(),
                 remaining_secs: e.expires_at.saturating_duration_since(now).as_secs().max(1),
+                token_label: e.token_label.clone(),
+                token_role: Some(e.token_role),
             })
             .collect()
     }
@@ -1070,6 +1362,9 @@ pub struct ConnectedClientInfo {
     pub peer: SocketAddr,
     pub client_name: String,
     pub connected_at: Instant,
+    pub token_id: String,
+    pub token_label: Option<String>,
+    pub token_role: TokenRole,
 }
 
 pub struct SharedHostState {
@@ -1102,6 +1397,7 @@ pub struct SharedHostState {
     pending_knocks: Mutex<PendingKnockManager>,
 
     access_token: RwLock<String>,
+    scoped_tokens: RwLock<Vec<ScopedAccessToken>>,
     token_epoch: AtomicU64,
     config_snapshot: Mutex<HostAgentConfig>,
     persist_config: bool,
@@ -1152,7 +1448,7 @@ pub struct SharedHostState {
     pub require_approval_to_connect: Arc<AtomicBool>,
     pub pause_screen: Arc<AtomicBool>,
 
-    disconnect_tx: broadcast::Sender<HostDisconnectKind>,
+    disconnect_tx: broadcast::Sender<DisconnectSignal>,
     shutdown_tx: watch::Sender<bool>,
     pub discovery_notify: Arc<Notify>,
     pub ui_notify: Arc<Notify>,
@@ -1447,16 +1743,27 @@ impl SharedHostState {
         }
     }
 
+    #[cfg(test)]
     pub fn record_audit_session_start(
         self: &Arc<Self>,
         client_name: &str,
         peer_ip: IpAddr,
     ) -> u64 {
+        self.record_audit_session_start_with_token(client_name, peer_ip, None, None)
+    }
+
+    pub fn record_audit_session_start_with_token(
+        self: &Arc<Self>,
+        client_name: &str,
+        peer_ip: IpAddr,
+        token_label: Option<&str>,
+        token_role: Option<TokenRole>,
+    ) -> u64 {
         let id = self
             .audit_log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_session_start(client_name, peer_ip);
+            .record_session_start_with_token(client_name, peer_ip, token_label, token_role);
         self.ui_notify.notify_waiters();
         self.schedule_audit_persist();
         id
@@ -1598,16 +1905,18 @@ impl SharedHostState {
         }
     }
 
-    pub fn record_audit_knock_rejected(
+    pub fn record_audit_knock_rejected_with_token(
         self: &Arc<Self>,
         peer_ip: IpAddr,
         client_name: &str,
         timed_out: bool,
+        token_label: Option<&str>,
+        token_role: Option<TokenRole>,
     ) {
         self.audit_log
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_knock_rejected(peer_ip, client_name, timed_out);
+            .record_knock_rejected(peer_ip, client_name, timed_out, token_label, token_role);
         self.ui_notify.notify_waiters();
         self.schedule_audit_persist();
     }
@@ -1822,8 +2131,7 @@ impl SharedHostState {
         cfg.allow_display_resize = allow_display_resize;
         cfg.allow_privacy_curtain = allow_privacy_curtain;
         cfg.require_approval_to_connect = require_approval_to_connect;
-        let json =
-            serde_json::to_string_pretty(&*cfg).map_err(|e| format!("Serialize error: {e}"))?;
+        let json = serialize_host_config_for_disk(&cfg)?;
         self.persist_config_json(json.as_bytes())
     }
 
@@ -1976,7 +2284,7 @@ impl SharedHostState {
         let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
         let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
         let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
-        let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
+        let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
         let (shutdown_tx, _) = watch::channel(false);
         let (allow_files_tx, _) = watch::channel(true);
         Self {
@@ -2008,6 +2316,7 @@ impl SharedHostState {
             power_action_policy_tx,
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
+            scoped_tokens: RwLock::new(Vec::new()),
             token_epoch: AtomicU64::new(1),
             config_snapshot: Mutex::new(HostAgentConfig {
                 bind: "127.0.0.1".into(),
@@ -2024,6 +2333,7 @@ impl SharedHostState {
                 allow_display_resize: false,
                 allow_privacy_curtain: false,
                 require_approval_to_connect: false,
+                scoped_tokens: Vec::new(),
             }),
             persist_config: false,
             cert_sha256: [0u8; 32],
@@ -2089,11 +2399,11 @@ impl SharedHostState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let prev = std::mem::replace(&mut cfg.token, next.clone());
-            let json = match serde_json::to_string_pretty(&*cfg) {
+            let json = match serialize_host_config_for_disk(&cfg) {
                 Ok(j) => j,
                 Err(e) => {
                     cfg.token = prev;
-                    return Err(format!("Serialize error: {e}"));
+                    return Err(e);
                 }
             };
             if let Err(err) = self.persist_config_json(json.as_bytes()) {
@@ -2115,10 +2425,406 @@ impl SharedHostState {
         self.pending_knocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .deny_all();
+            .deny_by_token_id(OWNER_TOKEN_ID);
+        // Rotating the primary Owner token disconnects only Owner-authenticated sessions,
+        // leaving active scoped/guest tokens untouched until revoked or expired.
+        let _ = self.disconnect_tx.send(DisconnectSignal::for_token(
+            OWNER_TOKEN_ID,
+            HostDisconnectKind::TokenRevoked,
+        ));
         self.ui_notify.notify_waiters();
-        tracing::info!("Regenerated host access token via Host UI");
+        tracing::info!("Regenerated primary owner access token via Host UI");
         Ok(next)
+    }
+
+    pub fn format_pairing_uri_for_token(&self, token: &str) -> Result<String, String> {
+        use versyxdesk_core::desktop::discovery::{
+            PairingUri, format_pairing_uri, normalize_cert_fingerprint_hex,
+        };
+        format_pairing_uri(&PairingUri {
+            host: self.current_connect_ip(),
+            port: self.listen_port,
+            name: Some(self.host_name.clone()),
+            token: Some(token.to_string()),
+            fingerprint: normalize_cert_fingerprint_hex(&self.cert_fp),
+        })
+    }
+
+    /// Creates a new scoped / expiring guest access token, persists it atomically (DPAPI-sealed)
+    /// into `host.json`, and returns `(created_token, pairing_uri)`.
+    pub fn create_scoped_token(
+        &self,
+        label: String,
+        role: TokenRole,
+        permissions: TokenPermissions,
+        ttl_minutes: Option<u64>,
+        max_uses: Option<u32>,
+    ) -> Result<(ScopedAccessToken, String), String> {
+        if role == TokenRole::Owner {
+            return Err("Primary Owner token cannot be created as a scoped token.".into());
+        }
+        let now = chrono::Utc::now();
+        let clean_label = sanitize_token_label(&label, role.label());
+        let expires_at = match ttl_minutes {
+            Some(0) => return Err("Token expiry must be at least 1 minute.".into()),
+            Some(mins) => {
+                let clamped = mins.min(525_600);
+                Some(
+                    (now + chrono::Duration::minutes(clamped as i64))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+            }
+            None => None,
+        };
+        let clean_max_uses = match max_uses {
+            Some(0) => return Err("Max uses must be at least 1.".into()),
+            Some(m) => Some(m.min(10_000)),
+            None => None,
+        };
+
+        let mut new_id = generate_scoped_token_id();
+        let created = {
+            let mut cfg = self
+                .config_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_tokens = cfg.scoped_tokens.clone();
+            // Prune already-revoked, expired, or exhausted entries so stale links do not block new ones.
+            cfg.scoped_tokens.retain(|t| t.is_active_at(now));
+            if cfg.scoped_tokens.len() >= MAX_SCOPED_TOKENS {
+                cfg.scoped_tokens = prev_tokens;
+                return Err(format!(
+                    "Maximum of {MAX_SCOPED_TOKENS} active scoped tokens reached. Revoke an unused token first."
+                ));
+            }
+            while cfg.scoped_tokens.iter().any(|t| t.id == new_id) || new_id == OWNER_TOKEN_ID {
+                new_id = generate_scoped_token_id();
+            }
+            let token_secret = generate_readable_token();
+            let entry = ScopedAccessToken {
+                id: new_id,
+                label: clean_label,
+                token: token_secret,
+                role,
+                permissions,
+                created_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                expires_at,
+                max_uses: clean_max_uses,
+                use_count: 0,
+                revoked: false,
+            };
+            cfg.scoped_tokens.push(entry.clone());
+            let json = match serialize_host_config_for_disk(&cfg) {
+                Ok(j) => j,
+                Err(err) => {
+                    cfg.scoped_tokens = prev_tokens;
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.persist_config_json(json.as_bytes()) {
+                cfg.scoped_tokens = prev_tokens;
+                return Err(err);
+            }
+            let updated_list = cfg.scoped_tokens.clone();
+            let mut live = self
+                .scoped_tokens
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *live = updated_list;
+            entry
+        };
+
+        let uri = self.format_pairing_uri_for_token(&created.token)?;
+        self.ui_notify.notify_waiters();
+        tracing::info!(
+            "Created scoped access token {} ({}, role={:?})",
+            created.id,
+            created.label,
+            created.role
+        );
+        Ok((created, uri))
+    }
+
+    /// Revokes a scoped access token by ID, removes it from `host.json`, denies any pending knocks
+    /// authenticated with that token, and immediately disconnects only sessions using that token.
+    pub fn revoke_scoped_token(&self, token_id: &str) -> Result<bool, String> {
+        if token_id == OWNER_TOKEN_ID {
+            return Err("Use Rotate Token to replace the primary Owner access token.".into());
+        }
+        let removed = {
+            let mut cfg = self
+                .config_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_tokens = cfg.scoped_tokens.clone();
+            let before = cfg.scoped_tokens.len();
+            cfg.scoped_tokens.retain(|t| t.id != token_id);
+            let did_remove = cfg.scoped_tokens.len() != before;
+            if did_remove {
+                let json = match serialize_host_config_for_disk(&cfg) {
+                    Ok(j) => j,
+                    Err(err) => {
+                        cfg.scoped_tokens = prev_tokens;
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = self.persist_config_json(json.as_bytes()) {
+                    cfg.scoped_tokens = prev_tokens;
+                    return Err(err);
+                }
+                let updated_list = cfg.scoped_tokens.clone();
+                let mut live = self
+                    .scoped_tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *live = updated_list;
+            }
+            did_remove
+        };
+        if removed {
+            self.pending_knocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deny_by_token_id(token_id);
+            let _ = self.disconnect_tx.send(DisconnectSignal::for_token(
+                token_id.to_string(),
+                HostDisconnectKind::TokenRevoked,
+            ));
+            self.ui_notify.notify_waiters();
+            tracing::info!("Revoked scoped access token {token_id}");
+        }
+        Ok(removed)
+    }
+
+    /// Returns `(pairing_uri, raw_token)` for an active scoped token on explicit host owner request.
+    pub fn scoped_token_pairing_uri(&self, token_id: &str) -> Result<(String, String), String> {
+        let now = chrono::Utc::now();
+        let token_secret = {
+            let live = self
+                .scoped_tokens
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            live.iter()
+                .find(|t| t.id == token_id && t.is_active_at(now))
+                .map(|t| t.token.clone())
+        };
+        let Some(secret) = token_secret else {
+            return Err("Scoped access token was not found, expired, or revoked.".into());
+        };
+        let uri = self.format_pairing_uri_for_token(&secret)?;
+        Ok((uri, secret))
+    }
+
+    /// Returns non-secret metadata for all currently active scoped tokens (never exposes raw tokens).
+    /// Exhausted single-use tokens remain visible only while a session authenticated with them is
+    /// still live (so the owner can revoke/kick it), and disappear automatically once disconnected.
+    pub fn scoped_tokens_snapshot(&self) -> Vec<ipc::ScopedTokenDto> {
+        let now = chrono::Utc::now();
+        let clients = self.connected_clients_snapshot();
+        let live = self
+            .scoped_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        live.iter()
+            .filter_map(|t| {
+                if t.revoked || t.token.is_empty() || t.is_expired_at(now) {
+                    return None;
+                }
+                let active_clients = clients
+                    .iter()
+                    .filter(|c| c.token_id == t.id)
+                    .count()
+                    .min(u32::MAX as usize) as u32;
+                if t.is_exhausted() && active_clients == 0 {
+                    return None;
+                }
+                Some(ipc::ScopedTokenDto {
+                    id: t.id.clone(),
+                    label: t.label.clone(),
+                    role: t.role,
+                    permissions: t.permissions,
+                    token_preview: mask_token_preview(&t.token),
+                    created_at: t.created_at.clone(),
+                    expires_at: t.expires_at.clone(),
+                    max_uses: t.max_uses,
+                    use_count: t.use_count,
+                    active_clients,
+                })
+            })
+            .collect()
+    }
+
+    /// Constant-time multi-token HMAC verification across the primary Owner token and all active
+    /// scoped tokens. Always evaluates EVERY candidate without short-circuiting on the first match
+    /// so handshake timing cannot reveal token index or count.
+    pub fn authenticate_client_token(
+        &self,
+        server_nonce: &[u8; 32],
+        client_nonce: &[u8; 32],
+        client_hmac: &[u8; 32],
+    ) -> Result<MatchedAuthToken, TokenAuthError> {
+        let (owner_token, owner_epoch, candidates) = {
+            let tok_guard = self.access_token.read().unwrap_or_else(|e| e.into_inner());
+            let epoch = self.token_epoch.load(Ordering::Acquire);
+            let scoped_guard = self
+                .scoped_tokens
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            (tok_guard.clone(), epoch, scoped_guard.clone())
+        };
+
+        let mut owner_matched = false;
+        let mut matched_scoped_idx: Option<usize> = None;
+
+        if verify_client_auth_hmac(
+            &owner_token,
+            &self.cert_sha256,
+            server_nonce,
+            client_nonce,
+            client_hmac,
+        ) {
+            owner_matched = true;
+        }
+
+        for (idx, st) in candidates.iter().enumerate() {
+            if st.revoked || st.token.is_empty() {
+                continue;
+            }
+            if verify_client_auth_hmac(
+                &st.token,
+                &self.cert_sha256,
+                server_nonce,
+                client_nonce,
+                client_hmac,
+            ) && !owner_matched
+                && matched_scoped_idx.is_none()
+            {
+                matched_scoped_idx = Some(idx);
+            }
+        }
+
+        if owner_matched {
+            return Ok(MatchedAuthToken {
+                matched_secret: owner_token,
+                owner_epoch,
+                scope: EffectiveClientScope {
+                    token_id: OWNER_TOKEN_ID.to_string(),
+                    token_label: None,
+                    token_role: TokenRole::Owner,
+                    permissions: TokenPermissions::owner(),
+                    expires_at: None,
+                    expires_at_iso: None,
+                },
+            });
+        }
+
+        if let Some(idx) = matched_scoped_idx {
+            let st = &candidates[idx];
+            let now = chrono::Utc::now();
+            if st.is_expired_at(now) {
+                return Err(TokenAuthError::Expired);
+            }
+            if st.is_exhausted() {
+                return Err(TokenAuthError::MaxUsesReached);
+            }
+            let expires_at = st
+                .expires_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc));
+            return Ok(MatchedAuthToken {
+                matched_secret: st.token.clone(),
+                owner_epoch,
+                scope: EffectiveClientScope {
+                    token_id: st.id.clone(),
+                    token_label: Some(st.label.clone()),
+                    token_role: st.role,
+                    permissions: st.permissions,
+                    expires_at,
+                    expires_at_iso: st.expires_at.clone(),
+                },
+            });
+        }
+
+        Err(TokenAuthError::InvalidToken)
+    }
+
+    /// Checks whether a previously matched token is still active (anti-TOCTOU before Knock).
+    pub fn is_token_currently_valid(&self, token_id: &str, owner_epoch: u64) -> bool {
+        if token_id == OWNER_TOKEN_ID {
+            return self.token_epoch.load(Ordering::Acquire) == owner_epoch;
+        }
+        let now = chrono::Utc::now();
+        let live = self
+            .scoped_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        live.iter()
+            .any(|t| t.id == token_id && t.is_active_at(now))
+    }
+
+    /// Atomically verifies anti-TOCTOU validity AND increments `use_count` for scoped tokens right
+    /// before emitting `AuthResult(ok: true)` (so denied knocks or full-host rejections never burn
+    /// a single-use guest link, and concurrent connections cannot race past `max_uses`).
+    pub fn consume_token_use_if_valid(
+        &self,
+        token_id: &str,
+        owner_epoch: u64,
+    ) -> Result<(), &'static str> {
+        if token_id == OWNER_TOKEN_ID {
+            if self.token_epoch.load(Ordering::Acquire) != owner_epoch {
+                return Err("Host access token was rotated. Update the token and reconnect.");
+            }
+            return Ok(());
+        }
+        let now = chrono::Utc::now();
+        let mut cfg = self
+            .config_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = cfg.scoped_tokens.iter().position(|t| t.id == token_id) else {
+            return Err("Access token has been revoked.");
+        };
+        if cfg.scoped_tokens[pos].revoked {
+            return Err("Access token has been revoked.");
+        }
+        if cfg.scoped_tokens[pos].is_expired_at(now) {
+            return Err("Guest access token has expired.");
+        }
+        if cfg.scoped_tokens[pos].is_exhausted() {
+            return Err("Access token usage limit reached.");
+        }
+        cfg.scoped_tokens[pos].use_count = cfg.scoped_tokens[pos].use_count.saturating_add(1);
+        if let Ok(json) = serialize_host_config_for_disk(&cfg)
+            && let Err(err) = self.persist_config_json(json.as_bytes())
+        {
+            tracing::warn!("Failed persisting scoped token use_count for {token_id}: {err}");
+        }
+        let updated_list = cfg.scoped_tokens.clone();
+        let mut live = self
+            .scoped_tokens
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *live = updated_list;
+        Ok(())
+    }
+
+    pub fn disconnect_client(&self, client_id: u64) -> bool {
+        let found = self
+            .connected_clients
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == client_id);
+        if found {
+            tracing::info!("Disconnecting client #{client_id} via Host UI");
+            let _ = self.disconnect_tx.send(DisconnectSignal::for_client(
+                client_id,
+                HostDisconnectKind::OwnerKicked,
+            ));
+            self.input.release_all();
+        }
+        found
     }
 
     pub fn disconnect_all_clients(&self) {
@@ -2126,7 +2832,9 @@ impl SharedHostState {
         if count > 0 {
             tracing::info!("Disconnecting {count} active client(s) via Host UI");
         }
-        let _ = self.disconnect_tx.send(HostDisconnectKind::OwnerKicked);
+        let _ = self
+            .disconnect_tx
+            .send(DisconnectSignal::all(HostDisconnectKind::OwnerKicked));
         let _ = self.disable_privacy_curtain_now("Privacy Curtain disabled on Disconnect All.");
         self.input.release_all();
     }
@@ -2140,7 +2848,9 @@ impl SharedHostState {
         // Non-blocking stop signal here so GPUI UI / Tokio threads never block on Win32 thread join;
         // final shutdown in `main()` awaits blocking `curtain_manager.disable()` inside `spawn_blocking`.
         self.curtain_manager.signal_stop();
-        let _ = self.disconnect_tx.send(HostDisconnectKind::HostShutdown);
+        let _ = self
+            .disconnect_tx
+            .send(DisconnectSignal::all(HostDisconnectKind::HostShutdown));
         let _ = self.shutdown_tx.send(true);
         self.discovery_notify.notify_waiters();
         self.wake_clipboard_watcher();
@@ -2245,7 +2955,15 @@ impl Drop for AudioListenerGuard {
 fn effective_client_audio_status(
     raw: &AudioStatusPayload,
     listening: bool,
+    scope_allow_audio: bool,
 ) -> AudioStatusPayload {
+    if !scope_allow_audio {
+        return AudioStatusPayload {
+            allowed: false,
+            active: false,
+            message: Some("System audio is not permitted for this access token".into()),
+        };
+    }
     AudioStatusPayload {
         allowed: raw.allowed,
         active: raw.active && listening,
@@ -2259,11 +2977,38 @@ fn effective_client_audio_status(
 
 /// Per-client async subscriber forwarding shared Opus audio frames and coalesced `AudioStatus`
 /// transitions cleanly without dropping status updates on `ctrl_tx` backpressure.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_client_audio_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     audio_out_tx: mpsc::Sender<NativeMessage>,
     allow_audio: Arc<AtomicBool>,
+    guard: Arc<AudioListenerGuard>,
+    client_notify: Arc<Notify>,
+    shutdown_rx: watch::Receiver<bool>,
+    audio_rx: broadcast::Receiver<Arc<NativeAudioFrame>>,
+    status_rx: watch::Receiver<AudioStatusPayload>,
+) {
+    run_client_audio_task_scoped(
+        ctrl_tx,
+        audio_out_tx,
+        allow_audio,
+        true,
+        guard,
+        client_notify,
+        shutdown_rx,
+        audio_rx,
+        status_rx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client_audio_task_scoped(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    audio_out_tx: mpsc::Sender<NativeMessage>,
+    allow_audio: Arc<AtomicBool>,
+    scope_allow_audio: bool,
     guard: Arc<AudioListenerGuard>,
     client_notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -2274,8 +3019,11 @@ async fn run_client_audio_task(
     // Always enqueue an initial effective status snapshot so reconnecting or newly connecting
     // clients immediately see current host audio state (e.g. headless no-device or host-blocked).
     let initial_raw = status_rx.borrow_and_update().clone();
-    let mut pending_status: Option<AudioStatusPayload> =
-        Some(effective_client_audio_status(&initial_raw, guard.is_listening()));
+    let mut pending_status: Option<AudioStatusPayload> = Some(effective_client_audio_status(
+        &initial_raw,
+        guard.is_listening(),
+        scope_allow_audio,
+    ));
 
     loop {
         tokio::select! {
@@ -2300,7 +3048,7 @@ async fn run_client_audio_task(
                     break;
                 }
                 let raw = status_rx.borrow_and_update().clone();
-                let eff = effective_client_audio_status(&raw, guard.is_listening());
+                let eff = effective_client_audio_status(&raw, guard.is_listening(), scope_allow_audio);
                 if last_sent_status.as_ref() != Some(&eff) {
                     pending_status = Some(eff);
                 } else {
@@ -2309,7 +3057,7 @@ async fn run_client_audio_task(
             }
             _ = client_notify.notified() => {
                 let raw = status_rx.borrow_and_update().clone();
-                let eff = effective_client_audio_status(&raw, guard.is_listening());
+                let eff = effective_client_audio_status(&raw, guard.is_listening(), scope_allow_audio);
                 if last_sent_status.as_ref() != Some(&eff) {
                     pending_status = Some(eff);
                 } else {
@@ -2319,7 +3067,10 @@ async fn run_client_audio_task(
             res = audio_rx.recv() => {
                 match res {
                     Ok(frame) => {
-                        if guard.is_listening() && allow_audio.load(Ordering::Relaxed) {
+                        if scope_allow_audio
+                            && guard.is_listening()
+                            && allow_audio.load(Ordering::Relaxed)
+                        {
                             let _ = audio_out_tx.try_send(NativeMessage::AudioFrame((*frame).clone()));
                         }
                     }
@@ -2885,7 +3636,7 @@ fn main() -> anyhow::Result<()> {
     let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
     let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
     let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
-    let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
+    let (disconnect_tx, _) = broadcast::channel::<DisconnectSignal>(32);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (allow_files_tx, _) = watch::channel(true);
     let shutdown_privilege_available = desktop_switch::has_shutdown_privilege();
@@ -2922,6 +3673,7 @@ fn main() -> anyhow::Result<()> {
         power_action_policy_tx,
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
+        scoped_tokens: RwLock::new(cfg.scoped_tokens.clone()),
         token_epoch: AtomicU64::new(1),
         config_snapshot: Mutex::new(cfg),
         persist_config: true,
@@ -4239,6 +4991,32 @@ fn disconnect_notice_for_kind(kind: HostDisconnectKind) -> DisconnectNoticePaylo
             reason: "Remote PC is entering sleep mode.".into(),
             allow_reconnect: false,
         },
+        HostDisconnectKind::TokenRevoked => DisconnectNoticePayload {
+            reason: "Access token revoked by host owner.".into(),
+            allow_reconnect: false,
+        },
+        HostDisconnectKind::TokenExpired => DisconnectNoticePayload {
+            reason: "Guest access token expired.".into(),
+            allow_reconnect: false,
+        },
+    }
+}
+
+async fn wait_matching_disconnect(
+    rx: &mut broadcast::Receiver<DisconnectSignal>,
+    client_id: u64,
+    token_id: &str,
+) -> HostDisconnectKind {
+    loop {
+        match rx.recv().await {
+            Ok(sig) => {
+                if sig.matches(client_id, token_id) {
+                    return sig.kind;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => return HostDisconnectKind::OwnerKicked,
+            Err(broadcast::error::RecvError::Closed) => return HostDisconnectKind::HostShutdown,
+        }
     }
 }
 
@@ -4347,6 +5125,12 @@ fn rejected_auth_result(message: String) -> AuthResultPayload {
         video_h264_supported: false,
         video_hevc_supported: false,
         video_encoder_name: None,
+        token_label: None,
+        token_role: None,
+        token_expires_at: None,
+        input_allowed: None,
+        clipboard_allowed: None,
+        files_allowed: None,
     }
 }
 
@@ -4449,30 +5233,60 @@ async fn handle_client(
         return Err("Missing or invalid client nonce".into());
     }
 
-    let (current_token, auth_token_epoch) = shared.current_token_with_epoch();
-    if !verify_client_auth_hmac(
-        &current_token,
-        &shared.cert_sha256,
+    let matched_auth = match shared.authenticate_client_token(
         &nonce,
         &client_auth.client_nonce,
         &client_auth.hmac_sha256,
     ) {
-        let locked = shared.auth_limiter.lock().unwrap().record_failure(peer.ip());
-        shared.record_audit_auth_rejected(peer.ip(), &safe_client_name, locked);
-        tracing::warn!(
-            "Rejected client {peer} ({safe_client_name}): invalid access token{}",
-            if locked { " (IP temporarily locked out)" } else { "" }
-        );
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        let _ = write_native_message(
-            &mut writer,
-            &NativeMessage::AuthResult(rejected_auth_result(
-                "Invalid VersyxDesk host access token/password.".into(),
-            )),
-        )
-        .await;
-        return Err("Authentication failed".into());
-    }
+        Ok(m) => m,
+        Err(TokenAuthError::InvalidToken) => {
+            let locked = shared.auth_limiter.lock().unwrap().record_failure(peer.ip());
+            shared.record_audit_auth_rejected(peer.ip(), &safe_client_name, locked);
+            tracing::warn!(
+                "Rejected client {peer} ({safe_client_name}): invalid access token{}",
+                if locked { " (IP temporarily locked out)" } else { "" }
+            );
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let _ = write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(rejected_auth_result(
+                    "Invalid VersyxDesk host access token/password.".into(),
+                )),
+            )
+            .await;
+            return Err("Authentication failed".into());
+        }
+        Err(TokenAuthError::Expired) => {
+            shared.record_audit_auth_rejected(peer.ip(), &safe_client_name, false);
+            tracing::warn!("Rejected client {peer} ({safe_client_name}): guest access token expired");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(rejected_auth_result(
+                    "Guest access token expired.".into(),
+                )),
+            )
+            .await;
+            return Err("Guest access token expired".into());
+        }
+        Err(TokenAuthError::MaxUsesReached) => {
+            shared.record_audit_auth_rejected(peer.ip(), &safe_client_name, false);
+            tracing::warn!("Rejected client {peer} ({safe_client_name}): access token usage limit reached");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(rejected_auth_result(
+                    "Access token usage limit reached (single-use link already consumed).".into(),
+                )),
+            )
+            .await;
+            return Err("Access token usage limit reached".into());
+        }
+    };
+
+    let current_token = zeroize::Zeroizing::new(matched_auth.matched_secret);
+    let auth_token_epoch = matched_auth.owner_epoch;
+    let client_scope = matched_auth.scope;
 
     shared.auth_limiter.lock().unwrap().record_success(peer.ip());
 
@@ -4488,10 +5302,12 @@ async fn handle_client(
         return Err("Max authenticated clients reached".into());
     }
 
-    // 3. Post-HMAC Attended "Knock to Connect" gate (when enabled by host owner).
+    // 3. Post-HMAC Attended "Knock to Connect" gate (when enabled globally OR required by this scoped token).
     // Strictly runs AFTER valid HMAC-SHA256 verification so unauthenticated LAN scanners can NEVER
     // spam approval cards, and `0x41 AuthPending` carries ZERO host metadata until approved!
-    if shared.require_approval_to_connect.load(Ordering::Acquire) {
+    if shared.require_approval_to_connect.load(Ordering::Acquire)
+        || client_scope.permissions.require_approval
+    {
         if !client_auth.auth_pending_capable {
             let _ = write_native_message(
                 &mut writer,
@@ -4510,10 +5326,17 @@ async fn handle_client(
                 .pending_knocks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if shared.token_epoch.load(Ordering::Acquire) != auth_token_epoch {
+            if !shared.is_token_currently_valid(&client_scope.token_id, auth_token_epoch) {
                 Err(PendingKnockEnqueueError::TokenRotated)
             } else {
-                knocks.enqueue(peer, safe_client_name.clone(), knock_timeout)
+                knocks.enqueue_with_token(
+                    peer,
+                    safe_client_name.clone(),
+                    client_scope.token_id.clone(),
+                    client_scope.token_label.clone(),
+                    client_scope.token_role,
+                    knock_timeout,
+                )
             }
         };
         let (knock_id, mut decision_rx) = match enqueue_res {
@@ -4522,11 +5345,11 @@ async fn handle_client(
                 let _ = write_native_message(
                     &mut writer,
                     &NativeMessage::AuthResult(rejected_auth_result(
-                        "Host access token was rotated. Update the token and reconnect.".into(),
+                        "Access token was rotated or revoked. Update the token and reconnect.".into(),
                     )),
                 )
                 .await;
-                return Err("Access token rotated before approval".into());
+                return Err("Access token rotated or revoked before approval".into());
             }
             Err(PendingKnockEnqueueError::Cooldown(rem)) => {
                 let secs = rem.as_secs().max(1);
@@ -4568,7 +5391,8 @@ async fn handle_client(
         };
         shared.ui_notify.notify_waiters();
         tracing::info!(
-            "Pending Knock-to-Connect approval #{knock_id} for {peer} ({safe_client_name}) [timeout: {KNOCK_APPROVAL_TIMEOUT_SECS}s]"
+            "Pending Knock-to-Connect approval #{knock_id} for {peer} ({safe_client_name}, role={:?}) [timeout: {KNOCK_APPROVAL_TIMEOUT_SECS}s]",
+            client_scope.token_role
         );
 
         write_native_message(
@@ -4613,21 +5437,27 @@ async fn handle_client(
         drop(_knock_guard);
         match outcome {
             KnockOutcome::Approved => {
-                if shared.token_epoch.load(Ordering::Acquire) != auth_token_epoch {
+                if !shared.is_token_currently_valid(&client_scope.token_id, auth_token_epoch) {
                     let _ = write_native_message(
                         &mut writer,
                         &NativeMessage::AuthResult(rejected_auth_result(
-                            "Host access token was rotated. Update the token and reconnect."
+                            "Access token was rotated, revoked, or expired. Reconnect with a valid token."
                                 .into(),
                         )),
                     )
                     .await;
-                    return Err("Access token rotated during approval".into());
+                    return Err("Access token invalidated during approval".into());
                 }
                 tracing::info!("Approved Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
             }
             KnockOutcome::Denied => {
-                shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, false);
+                shared.record_audit_knock_rejected_with_token(
+                    peer.ip(),
+                    &safe_client_name,
+                    false,
+                    client_scope.token_label.as_deref(),
+                    Some(client_scope.token_role),
+                );
                 tracing::info!("Denied Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
                 let _ = write_native_message(
                     &mut writer,
@@ -4644,7 +5474,13 @@ async fn handle_client(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .record_cancel_or_timeout(peer.ip());
-                shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, true);
+                shared.record_audit_knock_rejected_with_token(
+                    peer.ip(),
+                    &safe_client_name,
+                    true,
+                    client_scope.token_label.as_deref(),
+                    Some(client_scope.token_role),
+                );
                 tracing::info!(
                     "Knock-to-Connect #{knock_id} timed out for {peer} ({safe_client_name})"
                 );
@@ -4681,19 +5517,7 @@ async fn handle_client(
         }
     }
 
-    // Final anti-TOCTOU check: never complete authentication if the host access token rotated.
-    if shared.token_epoch.load(Ordering::Acquire) != auth_token_epoch {
-        let _ = write_native_message(
-            &mut writer,
-            &NativeMessage::AuthResult(rejected_auth_result(
-                "Host access token was rotated. Update the token and reconnect.".into(),
-            )),
-        )
-        .await;
-        return Err("Access token rotated before AuthResult".into());
-    }
-
-    // Acquire authenticated client slot before completing handshake
+    // Acquire authenticated client slot before consuming a scoped token's usage counter.
     let _client_permit = match shared.client_sem.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -4707,6 +5531,25 @@ async fn handle_client(
             return Err("Max authenticated clients reached".into());
         }
     };
+
+    // Final atomic anti-TOCTOU validation + `use_count` increment off the Tokio worker thread
+    // (because `consume_token_use_if_valid` atomically persists `host.json` for scoped tokens).
+    let consume_shared = shared.clone();
+    let consume_tid = client_scope.token_id.clone();
+    let consume_res = tokio::task::spawn_blocking(move || {
+        consume_shared.consume_token_use_if_valid(&consume_tid, auth_token_epoch)
+    })
+    .await
+    .map_err(|_| "Token verification worker failed.")
+    .and_then(|r| r);
+    if let Err(reason) = consume_res {
+        let _ = write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(rejected_auth_result(reason.into())),
+        )
+        .await;
+        return Err(reason.into());
+    }
     drop(preauth_permit);
 
     // Post-auth only: enumerate monitors, primary LAN MAC, headless/VDD status, and Media
@@ -4741,11 +5584,12 @@ async fn handle_client(
     let initial_mon = initial_monitors[initial_idx].clone();
 
     let server_hmac = compute_server_auth_hmac(
-        &current_token,
+        current_token.as_str(),
         &shared.cert_sha256,
         &nonce,
         &client_auth.client_nonce,
     );
+    drop(current_token);
     let host_audio_supported = cfg!(target_os = "windows");
     let host_clipboard_image_supported = true;
     let host_telemetry_supported =
@@ -4762,6 +5606,7 @@ async fn handle_client(
     let host_video_hevc_supported = host_video_caps.hevc_supported();
     let host_video_encoder_name = host_video_caps.preferred_encoder_name();
     shared.update_headless_display_status(live_headless_display.clone());
+    let scope_perms = client_scope.permissions;
     write_native_message(
         &mut writer,
         &NativeMessage::AuthResult(AuthResultPayload {
@@ -4775,7 +5620,9 @@ async fn handle_client(
             width: initial_mon.info.width,
             height: initial_mon.info.height,
             audio_supported: host_audio_supported,
-            audio_allowed: host_audio_supported && shared.allow_audio.load(Ordering::Acquire),
+            audio_allowed: host_audio_supported
+                && shared.allow_audio.load(Ordering::Acquire)
+                && scope_perms.allow_audio,
             audio_sample_rate: if host_audio_supported {
                 AUDIO_SAMPLE_RATE
             } else {
@@ -4786,14 +5633,16 @@ async fn handle_client(
             } else {
                 0
             },
-            clipboard_image_supported: host_clipboard_image_supported,
+            clipboard_image_supported: host_clipboard_image_supported && scope_perms.allow_clipboard,
             telemetry_supported: host_telemetry_supported,
             ui_automation_supported: host_ui_automation_supported,
             ui_automation_allowed: host_ui_automation_supported
-                && shared.allow_ui_automation.load(Ordering::Acquire),
+                && shared.allow_ui_automation.load(Ordering::Acquire)
+                && scope_perms.allow_ui_automation,
             remote_update_supported: shared.remote_update_eligible,
             remote_update_allowed: shared.remote_update_eligible
-                && shared.allow_remote_update.load(Ordering::Acquire),
+                && shared.allow_remote_update.load(Ordering::Acquire)
+                && scope_perms.allow_remote_update,
             host_install_mode: shared.host_install_mode().map(String::from),
             cursor_shape_supported: host_cursor_shape_supported,
             multi_monitor_supported: host_multi_monitor_supported,
@@ -4801,20 +5650,35 @@ async fn handle_client(
             max_chunked_file_bytes: MAX_CHUNKED_FILE_BYTES,
             power_actions_supported: host_power_actions_supported,
             power_actions_allowed: host_power_actions_supported
-                && shared.allow_power_actions.load(Ordering::Acquire),
-            host_mac_address: live_host_mac,
+                && shared.allow_power_actions.load(Ordering::Acquire)
+                && scope_perms.allow_power_actions,
+            host_mac_address: if scope_perms.allow_power_actions {
+                live_host_mac
+            } else {
+                None
+            },
             display_resize_supported: host_display_resize_supported,
             display_resize_allowed: host_display_resize_supported
-                && shared.allow_display_resize.load(Ordering::Acquire),
+                && shared.allow_display_resize.load(Ordering::Acquire)
+                && scope_perms.allow_display_resize,
             headless_display: Some(live_headless_display),
             privacy_curtain_supported: host_privacy_curtain_supported,
             privacy_curtain_allowed: host_privacy_curtain_supported
-                && shared.allow_privacy_curtain.load(Ordering::Acquire),
+                && shared.allow_privacy_curtain.load(Ordering::Acquire)
+                && scope_perms.allow_privacy_curtain,
             privacy_curtain_active: curtain_snap.active,
             privacy_curtain_local_input_locked: curtain_snap.local_input_locked,
             video_h264_supported: host_video_h264_supported,
             video_hevc_supported: host_video_hevc_supported,
             video_encoder_name: host_video_encoder_name,
+            token_label: client_scope.token_label.clone(),
+            token_role: Some(client_scope.token_role),
+            token_expires_at: client_scope.expires_at_iso.clone(),
+            input_allowed: Some(shared.allow_input.load(Ordering::Acquire) && scope_perms.allow_input),
+            clipboard_allowed: Some(
+                shared.allow_clipboard.load(Ordering::Acquire) && scope_perms.allow_clipboard,
+            ),
+            files_allowed: Some(shared.allow_files.load(Ordering::Acquire) && scope_perms.allow_files),
         }),
     )
     .await?;
@@ -4863,6 +5727,10 @@ async fn handle_client(
         &shared.audio_status_tx,
         &audio_listener_guard,
     );
+    if !scope_perms.allow_audio {
+        // Never wake host WASAPI loopback capture for audio-disallowed scoped tokens.
+        audio_listener_guard.set_listening(false);
+    }
 
     let NegotiatedClientM2 {
         clipboard_image_capable: client_clipboard_image_capable,
@@ -4874,7 +5742,7 @@ async fn handle_client(
         supports_disconnect_notice: client_supports_disconnect_notice,
     } = negotiate_client_m2(
         &client_auth,
-        host_clipboard_image_supported,
+        host_clipboard_image_supported && scope_perms.allow_clipboard,
         host_telemetry_supported,
         &shared.clipboard_image_tx,
         &shared.clipboard_image_listeners,
@@ -4884,7 +5752,7 @@ async fn handle_client(
     );
 
     // Subscribe to host-wide disconnect/shutdown BEFORE registering as an active client so a
-    // concurrent "Disconnect All" or host shutdown can never slip through the registration window.
+    // concurrent "Disconnect All", revocation, or host shutdown can never slip through the window.
     let mut host_disconnect_rx = shared.disconnect_tx.subscribe();
     if *shared.shutdown_tx.borrow() {
         return Ok(());
@@ -4900,9 +5768,17 @@ async fn handle_client(
             peer,
             client_name: safe_client_name.clone(),
             connected_at: session_started_at,
+            token_id: client_scope.token_id.clone(),
+            token_label: client_scope.token_label.clone(),
+            token_role: client_scope.token_role,
         });
     }
-    let audit_session_id = shared.record_audit_session_start(&safe_client_name, peer.ip());
+    let audit_session_id = shared.record_audit_session_start_with_token(
+        &safe_client_name,
+        peer.ip(),
+        client_scope.token_label.as_deref(),
+        Some(client_scope.token_role),
+    );
     let prev_clients = shared.active_clients.fetch_add(1, Ordering::SeqCst);
     if prev_clients == 0 {
         // Discard items copied locally while idle and wake the parked clipboard watcher thread.
@@ -5037,23 +5913,27 @@ async fn handle_client(
     });
 
     // Task C: Per-client subscriber to the single shared local Windows clipboard broadcast (text + optional PNG image)
-    let clip_task = tokio::spawn(run_client_clipboard_task(
-        ctrl_tx.clone(),
-        clip_img_tx.clone(),
-        shared.allow_clipboard.clone(),
-        shutdown_rx.clone(),
-        shared.clipboard_tx.subscribe(),
-        client_clipboard_image_rx,
-    ));
+    // Strictly skipped when `scope_perms.allow_clipboard == false` so restricted tokens never observe host clipboard data!
+    let clip_task = scope_perms.allow_clipboard.then(|| {
+        tokio::spawn(run_client_clipboard_task(
+            ctrl_tx.clone(),
+            clip_img_tx.clone(),
+            shared.allow_clipboard.clone(),
+            shutdown_rx.clone(),
+            shared.clipboard_tx.subscribe(),
+            client_clipboard_image_rx,
+        ))
+    });
 
     // Task C2: Per-client subscriber to the single shared host WASAPI Opus audio broadcast
     // Never emits `0x15 AudioFrame` or `0x16 AudioStatus` to legacy `<= v0.1.6` clients (`!client_audio_capable`).
     let audio_task = if let (Some(a_rx), Some(a_status_rx)) = (client_audio_rx, client_audio_status_rx)
     {
-        Some(tokio::spawn(run_client_audio_task(
+        Some(tokio::spawn(run_client_audio_task_scoped(
             ctrl_tx.clone(),
             audio_out_tx.clone(),
             shared.allow_audio.clone(),
+            scope_perms.allow_audio,
             audio_listener_guard.clone(),
             client_audio_notify.clone(),
             shutdown_rx.clone(),
@@ -5092,6 +5972,7 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             d_rx,
+            scope_perms.allow_display_resize,
         ))
     });
 
@@ -5102,6 +5983,7 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             p_rx,
+            scope_perms.allow_privacy_curtain,
         ))
     });
 
@@ -5111,6 +5993,7 @@ async fn handle_client(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             p_rx,
+            scope_perms.allow_power_actions,
         ))
     });
 
@@ -5226,7 +6109,8 @@ async fn handle_client(
                     wheel_delta_y,
                     wheel_delta_x,
                 })) => {
-                    if reader_shared.allow_input.load(Ordering::Relaxed) {
+                    if scope_perms.allow_input && reader_shared.allow_input.load(Ordering::Relaxed)
+                    {
                         let mon = reader_mon_info.lock().unwrap().clone();
                         reader_shared.input.send_mouse(
                             mon,
@@ -5247,6 +6131,7 @@ async fn handle_client(
                     wheel_delta_x,
                 })) => {
                     if client_multi_monitor_capable
+                        && scope_perms.allow_input
                         && reader_shared.allow_input.load(Ordering::Relaxed)
                     {
                         let target_mon = reader_known_monitors
@@ -5268,12 +6153,15 @@ async fn handle_client(
                     }
                 }
                 Ok(Some(NativeMessage::KeyEvent { keysym, pressed })) => {
-                    if reader_shared.allow_input.load(Ordering::Relaxed) {
+                    if scope_perms.allow_input && reader_shared.allow_input.load(Ordering::Relaxed)
+                    {
                         reader_shared.input.send_key(keysym, pressed);
                     }
                 }
                 Ok(Some(NativeMessage::ClipboardSet(text))) => {
-                    if reader_shared.allow_clipboard.load(Ordering::Acquire) {
+                    if scope_perms.allow_clipboard
+                        && reader_shared.allow_clipboard.load(Ordering::Acquire)
+                    {
                         let cb = reader_shared.clipboard.clone();
                         let allow_clip = reader_shared.allow_clipboard.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -5286,6 +6174,7 @@ async fn handle_client(
                 }
                 Ok(Some(NativeMessage::ClipboardImageSet(img))) => {
                     if client_clipboard_image_capable
+                        && scope_perms.allow_clipboard
                         && reader_shared.allow_clipboard.load(Ordering::Acquire)
                     {
                         let cb = reader_shared.clipboard.clone();
@@ -5408,13 +6297,19 @@ async fn handle_client(
                     }
                 }
                 Ok(Some(NativeMessage::FileUpload { filename, data })) => {
-                    if !reader_shared.allow_files.load(Ordering::Relaxed) {
+                    if !scope_perms.allow_files || !reader_shared.allow_files.load(Ordering::Relaxed)
+                    {
+                        let err = if !scope_perms.allow_files {
+                            "File transfers are not permitted for this access token."
+                        } else {
+                            "File transfers are disabled by the host."
+                        };
                         let _ = reader_ctrl_tx
                             .send(NativeMessage::FileTransferAck(FileTransferAckPayload {
                                 filename,
                                 ok: false,
                                 saved_path: None,
-                                error: Some("File transfers are disabled by the host.".into()),
+                                error: Some(err.into()),
                             }))
                             .await;
                         continue;
@@ -5446,59 +6341,142 @@ async fn handle_client(
                 }
                 Ok(Some(NativeMessage::SetAudio(enabled))) => {
                     if client_audio_capable {
-                        reader_audio_guard.set_listening(enabled);
+                        reader_audio_guard.set_listening(enabled && scope_perms.allow_audio);
                         reader_audio_notify.notify_one();
                     }
                 }
                 Ok(Some(NativeMessage::UiTreeRequest(req))) => {
                     let mon = reader_mon_info.lock().unwrap().clone();
-                    dispatch_client_ui_tree_request(
-                        req,
-                        client_ui_automation_capable,
-                        &reader_shared.allow_ui_automation,
-                        &reader_shared.pause_screen,
-                        &reader_shared.uia,
-                        &client_uia_sem,
-                        &client_uia_fast_err_sem,
-                        mon,
-                        &reader_ctrl_tx,
-                        &reader_shutdown_rx,
-                    );
+                    if !scope_perms.allow_ui_automation {
+                        if client_ui_automation_capable {
+                            let _ = reader_ctrl_tx.try_send(NativeMessage::UiTreeResponse(
+                                UiTreeResponsePayload {
+                                    request_id: req.request_id,
+                                    ok: false,
+                                    error: Some(
+                                        "UI inspection is not permitted for this access token."
+                                            .into(),
+                                    ),
+                                    desktop_name: None,
+                                    monitor_index: mon.index,
+                                    window_title: None,
+                                    process_name: None,
+                                    process_id: None,
+                                    focused_node_id: None,
+                                    truncated: false,
+                                    elapsed_ms: 0,
+                                    nodes: Vec::new(),
+                                },
+                            ));
+                        }
+                    } else {
+                        dispatch_client_ui_tree_request(
+                            req,
+                            client_ui_automation_capable,
+                            &reader_shared.allow_ui_automation,
+                            &reader_shared.pause_screen,
+                            &reader_shared.uia,
+                            &client_uia_sem,
+                            &client_uia_fast_err_sem,
+                            mon,
+                            &reader_ctrl_tx,
+                            &reader_shutdown_rx,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::HostUpdateRequest(req))) => {
-                    dispatch_client_remote_update_request(
-                        req,
-                        client_remote_update_capable,
-                        &reader_shared,
-                        &reader_ctrl_tx,
-                        &client_update_fast_err_sem,
-                        &reader_shutdown_rx,
-                    );
+                    if !scope_perms.allow_remote_update {
+                        if client_remote_update_capable {
+                            let _ = reader_ctrl_tx.try_send(NativeMessage::HostUpdateStatus(
+                                HostUpdateStatusPayload {
+                                    phase: HostUpdatePhase::Failed,
+                                    target_version: req.target_version,
+                                    downloaded_bytes: 0,
+                                    total_bytes: None,
+                                    message: None,
+                                    error: Some(
+                                        "Remote host updates are not permitted for this access token."
+                                            .into(),
+                                    ),
+                                }
+                                .sanitized(),
+                            ));
+                        }
+                    } else {
+                        dispatch_client_remote_update_request(
+                            req,
+                            client_remote_update_capable,
+                            &reader_shared,
+                            &reader_ctrl_tx,
+                            &client_update_fast_err_sem,
+                            &reader_shutdown_rx,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::FileListRequest(req))) => {
-                    dispatch_client_file_list_request(
-                        req,
-                        client_file_transfer_v2_capable,
-                        &reader_shared,
-                        &reader_ctrl_tx,
-                        &client_file_list_sem,
-                        &reader_shutdown_rx,
-                    );
+                    if !scope_perms.allow_files {
+                        if client_file_transfer_v2_capable {
+                            let _ = reader_ctrl_tx.try_send(NativeMessage::FileListResponse(
+                                FileListResponsePayload {
+                                    request_id: req.request_id,
+                                    ok: false,
+                                    files: Vec::new(),
+                                    transfers_dir: None,
+                                    error: Some(
+                                        "File transfers are not permitted for this access token."
+                                            .into(),
+                                    ),
+                                },
+                            ));
+                        }
+                    } else {
+                        dispatch_client_file_list_request(
+                            req,
+                            client_file_transfer_v2_capable,
+                            &reader_shared,
+                            &reader_ctrl_tx,
+                            &client_file_list_sem,
+                            &reader_shutdown_rx,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::FileTransferBegin(req))) => {
-                    dispatch_client_file_transfer_begin(
-                        req,
-                        client_file_transfer_v2_capable,
-                        &reader_shared,
-                        Some(audit_session_id),
-                        &reader_transfers,
-                        &reader_ctrl_tx,
-                        &reader_bulk_tx,
-                        &reader_shutdown_rx,
-                    );
+                    if !scope_perms.allow_files {
+                        if client_file_transfer_v2_capable {
+                            spawn_transfer_event_reply(
+                                &reader_ctrl_tx,
+                                &reader_shutdown_rx,
+                                FileTransferEventPayload {
+                                    transfer_id: req.transfer_id,
+                                    direction: req.direction,
+                                    phase: FileTransferPhase::Failed,
+                                    filename: req.filename,
+                                    bytes_transferred: 0,
+                                    total_bytes: req.total_bytes,
+                                    sha256: None,
+                                    saved_path: None,
+                                    error: Some(
+                                        "File transfers are not permitted for this access token."
+                                            .into(),
+                                    ),
+                                },
+                            );
+                        }
+                    } else {
+                        dispatch_client_file_transfer_begin(
+                            req,
+                            client_file_transfer_v2_capable,
+                            &reader_shared,
+                            Some(audit_session_id),
+                            &reader_transfers,
+                            &reader_ctrl_tx,
+                            &reader_bulk_tx,
+                            &reader_shutdown_rx,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::FileChunkUpload(chunk))) => {
-                    if client_file_transfer_v2_capable {
+                    if client_file_transfer_v2_capable && scope_perms.allow_files {
                         dispatch_client_file_chunk_upload(
                             chunk,
                             &reader_transfers,
@@ -5513,20 +6491,42 @@ async fn handle_client(
                     }
                 }
                 Ok(Some(NativeMessage::PowerActionRequest(req))) => {
-                    dispatch_client_power_action_request(
-                        req,
-                        client_power_actions_capable,
-                        &reader_shared,
-                        Some(audit_session_id),
-                        &reader_ctrl_tx,
-                        &reader_shutdown_rx,
-                        &client_power_fast_err_sem,
-                    );
+                    if !scope_perms.allow_power_actions {
+                        if client_power_actions_capable {
+                            let _ = reader_ctrl_tx.try_send(NativeMessage::PowerActionResult(
+                                PowerActionResultPayload {
+                                    request_id: req.request_id,
+                                    action: req.action,
+                                    ok: false,
+                                    message: String::new(),
+                                    error: Some(
+                                        "Remote power actions are not permitted for this access token."
+                                            .into(),
+                                    ),
+                                    code: Some(
+                                        versyxdesk_core::desktop::native_proto::PowerActionErrorCode::PolicyDisabled,
+                                    ),
+                                    power_actions_allowed: Some(false),
+                                },
+                            ));
+                        }
+                    } else {
+                        dispatch_client_power_action_request(
+                            req,
+                            client_power_actions_capable,
+                            &reader_shared,
+                            Some(audit_session_id),
+                            &reader_ctrl_tx,
+                            &reader_shutdown_rx,
+                            &client_power_fast_err_sem,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::DisplayModeRequest(req))) => {
-                    dispatch_client_display_mode_request(
+                    dispatch_client_display_mode_request_scoped(
                         req,
                         client_display_mode_capable,
+                        scope_perms.allow_display_resize,
                         &reader_shared,
                         &reader_ctrl_tx,
                         &reader_shutdown_rx,
@@ -5535,15 +6535,32 @@ async fn handle_client(
                     );
                 }
                 Ok(Some(NativeMessage::PrivacyCurtainRequest(req))) => {
-                    dispatch_client_privacy_curtain_request(
-                        req,
-                        client_privacy_curtain_capable,
-                        &reader_shared,
-                        &reader_ctrl_tx,
-                        &reader_shutdown_rx,
-                        &client_curtain_sem,
-                        &client_curtain_fast_err_sem,
-                    );
+                    if !scope_perms.allow_privacy_curtain {
+                        // Reject BOTH enable and disable requests from tokens lacking Privacy
+                        // Curtain permission so a restricted guest can never disable an owner's curtain.
+                        if client_privacy_curtain_capable {
+                            let status = reader_shared.curtain_manager.build_status_payload(
+                                false,
+                                None,
+                                Some(
+                                    "Privacy Curtain Mode is not permitted for this access token."
+                                        .into(),
+                                ),
+                            );
+                            let _ = reader_ctrl_tx
+                                .try_send(NativeMessage::PrivacyCurtainStatus(status));
+                        }
+                    } else {
+                        dispatch_client_privacy_curtain_request(
+                            req,
+                            client_privacy_curtain_capable,
+                            &reader_shared,
+                            &reader_ctrl_tx,
+                            &reader_shutdown_rx,
+                            &client_curtain_sem,
+                            &client_curtain_fast_err_sem,
+                        );
+                    }
                 }
                 Ok(Some(NativeMessage::VideoCodecConfig(cfg))) => {
                     if client_video_capable {
@@ -5564,6 +6581,15 @@ async fn handle_client(
     tokio::pin!(reader_task);
     tokio::pin!(writer_task);
 
+    // Optional exact-expiry timer for time-limited guest links.
+    let mut expiry_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
+        client_scope.expires_at.map(|exp| {
+            let rem = (exp - chrono::Utc::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            Box::pin(tokio::time::sleep(rem))
+        });
+
     let (read_err, host_disconnected_kind) = tokio::select! {
         res = &mut reader_task => {
             let _ = shutdown_tx.send(true);
@@ -5575,12 +6601,25 @@ async fn handle_client(
             reader_task.abort();
             (None, None)
         }
-        disc = host_disconnect_rx.recv() => {
-            let kind = match disc {
-                Ok(k) => k,
-                Err(broadcast::error::RecvError::Lagged(_)) => HostDisconnectKind::OwnerKicked,
-                Err(broadcast::error::RecvError::Closed) => HostDisconnectKind::HostShutdown,
-            };
+        kind = wait_matching_disconnect(&mut host_disconnect_rx, client_id, &client_scope.token_id) => {
+            let _ = shutdown_tx.send(true);
+            audio_listener_guard.close();
+            reader_task.abort();
+            let notice = client_supports_disconnect_notice
+                .then(|| NativeMessage::DisconnectNotice(disconnect_notice_for_kind(kind)));
+            let _ = disconnect_notice_tx.send(notice);
+            let _ = tokio::time::timeout(Duration::from_millis(600), &mut writer_task).await;
+            writer_task.abort();
+            (None, Some(kind))
+        }
+        _ = async {
+            if let Some(ref mut s) = expiry_sleep {
+                s.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }, if expiry_sleep.is_some() => {
+            let kind = HostDisconnectKind::TokenExpired;
             let _ = shutdown_tx.send(true);
             audio_listener_guard.close();
             reader_task.abort();
@@ -5642,7 +6681,9 @@ async fn handle_client(
     for t in remaining_secondary {
         let _ = t.await;
     }
-    clip_task.abort();
+    if let Some(t) = clip_task {
+        t.abort();
+    }
     if let Some(t) = audio_task {
         t.abort();
     }
@@ -5669,6 +6710,8 @@ async fn handle_client(
         (Some(HostDisconnectKind::OwnerKicked), _) => SessionAuditOutcome::HostDisconnected,
         (Some(HostDisconnectKind::HostShutdown), _) => SessionAuditOutcome::HostShutdown,
         (Some(HostDisconnectKind::HostPowerSleep), _) => SessionAuditOutcome::HostPowerSleep,
+        (Some(HostDisconnectKind::TokenRevoked), _) => SessionAuditOutcome::TokenRevoked,
+        (Some(HostDisconnectKind::TokenExpired), _) => SessionAuditOutcome::TokenExpired,
         (None, None) => SessionAuditOutcome::Closed,
         (None, Some(_)) => SessionAuditOutcome::Error,
     };
@@ -5716,6 +6759,12 @@ async fn handle_client(
         }
         (Some(HostDisconnectKind::HostPowerSleep), _) => {
             tracing::info!("Client {peer} closed for host sleep [active clients: {remaining}]");
+        }
+        (Some(HostDisconnectKind::TokenRevoked), _) => {
+            tracing::info!("Client {peer} disconnected (token revoked/rotated) [active clients: {remaining}]");
+        }
+        (Some(HostDisconnectKind::TokenExpired), _) => {
+            tracing::info!("Client {peer} disconnected (guest token expired) [active clients: {remaining}]");
         }
         (None, None) => {
             tracing::info!("Client {peer} closed cleanly [active clients: {remaining}]");
@@ -7365,7 +8414,9 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                         )
                         .await;
                         tokio::time::sleep(Duration::from_millis(150)).await;
-                        let _ = shared_ref.disconnect_tx.send(HostDisconnectKind::HostShutdown);
+                        let _ = shared_ref
+                            .disconnect_tx
+                            .send(DisconnectSignal::all(HostDisconnectKind::HostShutdown));
                     }
                     Err(err) => {
                         tracing::warn!("Remote Restart failed: {err}");
@@ -7441,7 +8492,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                 }
                 let _ = shared_ref
                     .disconnect_tx
-                    .send(HostDisconnectKind::HostPowerSleep);
+                    .send(DisconnectSignal::all(HostDisconnectKind::HostPowerSleep));
                 wait_for_clients_drain(&shared_ref, Duration::from_millis(1500)).await;
                 shared_ref.flush_audit_persist().await;
                 match tokio::task::spawn_blocking(move || executor(PowerActionKind::Sleep)).await {
@@ -7458,6 +8509,7 @@ async fn run_client_power_policy_event_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut event_rx: broadcast::Receiver<PowerActionResultPayload>,
+    scope_allow_power_actions: bool,
 ) {
     loop {
         tokio::select! {
@@ -7468,7 +8520,11 @@ async fn run_client_power_policy_event_task(
             }
             res = event_rx.recv() => {
                 match res {
-                    Ok(payload) => {
+                    Ok(mut payload) => {
+                        if !scope_allow_power_actions {
+                            payload.power_actions_allowed =
+                                payload.power_actions_allowed.map(|_| false);
+                        }
                         if ctrl_tx
                             .send(NativeMessage::PowerActionResult(payload.sanitized()))
                             .await
@@ -7489,6 +8545,7 @@ async fn run_client_display_mode_event_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut event_rx: broadcast::Receiver<DisplayModeResponsePayload>,
+    scope_allow_display_resize: bool,
 ) {
     loop {
         tokio::select! {
@@ -7499,7 +8556,10 @@ async fn run_client_display_mode_event_task(
             }
             res = event_rx.recv() => {
                 match res {
-                    Ok(payload) => {
+                    Ok(mut payload) => {
+                        if !scope_allow_display_resize {
+                            payload.resize_allowed = payload.resize_allowed.map(|_| false);
+                        }
                         if ctrl_tx
                             .send(NativeMessage::DisplayModeResponse(payload.sanitized()))
                             .await
@@ -7516,9 +8576,33 @@ async fn run_client_display_mode_event_task(
     }
 }
 
+#[cfg(test)]
 fn dispatch_client_display_mode_request(
     req: DisplayModeRequestPayload,
     client_capable: bool,
+    shared: &Arc<SharedHostState>,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+    display_sem: &Arc<Semaphore>,
+    fast_err_sem: &Arc<Semaphore>,
+) {
+    dispatch_client_display_mode_request_scoped(
+        req,
+        client_capable,
+        true,
+        shared,
+        ctrl_tx,
+        shutdown_rx,
+        display_sem,
+        fast_err_sem,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_display_mode_request_scoped(
+    req: DisplayModeRequestPayload,
+    client_capable: bool,
+    scope_allow_display_resize: bool,
     shared: &Arc<SharedHostState>,
     ctrl_tx: &mpsc::Sender<NativeMessage>,
     shutdown_rx: &watch::Receiver<bool>,
@@ -7537,7 +8621,8 @@ fn dispatch_client_display_mode_request(
         Ok(v) => v,
         Err(err) => {
             if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
-                let allow = shared.allow_display_resize.load(Ordering::Acquire);
+                let allow =
+                    scope_allow_display_resize && shared.allow_display_resize.load(Ordering::Acquire);
                 tokio::spawn(async move {
                     let _permit = fast_permit;
                     let _ = send_ctrl_or_shutdown(
@@ -7567,14 +8652,22 @@ fn dispatch_client_display_mode_request(
         }
     };
 
-    // Enforce opt-in `allow_display_resize` strictly on `ApplyMode`. Read-only `QueryModes`,
-    // `ConfirmMode`, `RevertPending`, and `RestoreOriginal` remain permitted so operators can
-    // inspect capabilities or safely restore an already-modified monitor even if the owner disables
-    // resize mid-session.
-    if matches!(validated.op, DisplayModeOp::ApplyMode { .. })
-        && !shared.allow_display_resize.load(Ordering::Acquire)
-    {
+    // Enforce per-token scope on EVERY mutating display mode op (only read-only `QueryModes` is
+    // permitted when `!scope_allow_display_resize`, so a restricted guest can never revert/restore
+    // an owner's display). For tokens with `scope_allow_display_resize`, enforce opt-in host-global
+    // `allow_display_resize` on `ApplyMode` while keeping `ConfirmMode`/`RevertPending`/`RestoreOriginal`
+    // available so an operator can cleanly restore a modified monitor.
+    let scope_blocked = !scope_allow_display_resize
+        && !matches!(validated.op, DisplayModeOp::QueryModes { .. });
+    let host_policy_blocked = matches!(validated.op, DisplayModeOp::ApplyMode { .. })
+        && !shared.allow_display_resize.load(Ordering::Acquire);
+    if scope_blocked || host_policy_blocked {
         if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
+            let err_msg = if scope_blocked {
+                "Dynamic display resizing is not permitted for this access token."
+            } else {
+                "Remote display resizing is disabled on this host. Enable \"Dynamic display resize\" in Host Card Settings."
+            };
             tokio::spawn(async move {
                 let _permit = fast_permit;
                 let _ = send_ctrl_or_shutdown(
@@ -7593,10 +8686,7 @@ fn dispatch_client_display_mode_request(
                         resize_allowed: Some(false),
                         headless_status: None,
                         message: None,
-                        error: Some(
-                            "Remote display resizing is disabled on this host. Enable \"Dynamic display resize\" in Host Card Settings."
-                                .into(),
-                        ),
+                        error: Some(err_msg.into()),
                         code: Some(DisplayModeErrorCode::PolicyDisabled),
                     }),
                 )
@@ -7608,7 +8698,8 @@ fn dispatch_client_display_mode_request(
 
     let Ok(permit) = display_sem.clone().try_acquire_owned() else {
         if let Ok(fast_permit) = fast_err_sem.clone().try_acquire_owned() {
-            let allow = shared.allow_display_resize.load(Ordering::Acquire);
+            let allow =
+                scope_allow_display_resize && shared.allow_display_resize.load(Ordering::Acquire);
             tokio::spawn(async move {
                 let _permit = fast_permit;
                 let _ = send_ctrl_or_shutdown(
@@ -7642,7 +8733,7 @@ fn dispatch_client_display_mode_request(
         let _permit = permit;
         let dm = shared_ref.display_manager.clone();
         let allow_flag = shared_ref.allow_display_resize.clone();
-        let allow_now = allow_flag.load(Ordering::Acquire);
+        let allow_now = scope_allow_display_resize && allow_flag.load(Ordering::Acquire);
         let op = validated.op;
         let is_state_mutation = matches!(
             op,
@@ -7807,6 +8898,7 @@ async fn run_client_privacy_curtain_event_task(
     ctrl_tx: mpsc::Sender<NativeMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut status_rx: broadcast::Receiver<PrivacyCurtainStatusPayload>,
+    scope_allow_privacy_curtain: bool,
 ) {
     loop {
         tokio::select! {
@@ -7817,7 +8909,10 @@ async fn run_client_privacy_curtain_event_task(
             }
             res = status_rx.recv() => {
                 match res {
-                    Ok(status) => {
+                    Ok(mut status) => {
+                        if !scope_allow_privacy_curtain {
+                            status.allowed = false;
+                        }
                         if ctrl_tx
                             .send(NativeMessage::PrivacyCurtainStatus(status.sanitized()))
                             .await
@@ -10281,7 +11376,19 @@ mod tests {
         let parsed: HostAgentConfig = serde_json::from_str(&raw).expect("parse persisted host.json");
         assert!(parsed.allow_remote_update);
         assert!(!parsed.allow_discovery);
-        assert_eq!(parsed.token, "VXD-DEMO-1111-2222-3333");
+        if versyxdesk_core::store::vault::dpapi_supported() {
+            assert!(versyxdesk_core::store::vault::is_dpapi_sealed(&parsed.token));
+            assert_eq!(
+                versyxdesk_core::store::vault::dpapi_unseal_string(
+                    &parsed.token,
+                    versyxdesk_core::store::vault::HOST_DPAPI_ENTROPY,
+                )
+                .expect("unseal host token"),
+                "VXD-DEMO-1111-2222-3333"
+            );
+        } else {
+            assert_eq!(parsed.token, "VXD-DEMO-1111-2222-3333");
+        }
 
         // Startup CLI flags (--allow-remote-update / --no-discovery) also persist into host.json
         // so standalone self-update relaunches retain them without carrying stale CLI overrides.
@@ -11367,7 +12474,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(disc_sleep, HostDisconnectKind::HostPowerSleep);
+        assert_eq!(disc_sleep.kind, HostDisconnectKind::HostPowerSleep);
         let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         while !sleep_ran.load(Ordering::SeqCst) && tokio::time::Instant::now() < dl {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -11459,7 +12566,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(disc_restart, HostDisconnectKind::HostShutdown);
+        assert_eq!(disc_restart.kind, HostDisconnectKind::HostShutdown);
 
         // Verify only succeeded power actions (Lock, Sleep, Restart) were logged into the session audit trail.
         let audit_snap = shared.recent_audit_sessions_snapshot(5);
@@ -11925,5 +13032,377 @@ mod tests {
             "AuthRateLimiter must remain bounded to {MAX_AUTH_LIMITER_ENTRIES} (got {})",
             limiter.entries.len()
         );
+    }
+
+    #[test]
+    fn m10_p1_host_config_seals_token_with_dpapi_and_roundtrips() {
+        use versyxdesk_core::store::vault::{DPAPI_PREFIX, dpapi_supported};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m10-dpapi-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cli = parse_cli_args_from(["--token", "VXD-DEMO-DPAP-TEST-1234"]);
+        let cfg = super::load_or_create_host_config(&tmp_dir, &cli).expect("create host config");
+        assert_eq!(cfg.token, "VXD-DEMO-DPAP-TEST-1234");
+
+        let raw = std::fs::read_to_string(tmp_dir.join("host.json")).expect("read host.json");
+        if dpapi_supported() {
+            assert!(
+                !raw.contains("VXD-DEMO-DPAP-TEST-1234"),
+                "host.json on disk must not contain plaintext access token"
+            );
+            assert!(
+                raw.contains(DPAPI_PREFIX),
+                "host.json on disk must carry DPAPI sealed envelope"
+            );
+        }
+
+        // Reloading without --token must unseal back to the exact original access token
+        let cli_reload = parse_cli_args_from(std::iter::empty::<&str>());
+        let reloaded =
+            super::load_or_create_host_config(&tmp_dir, &cli_reload).expect("reload host");
+        assert_eq!(reloaded.token, "VXD-DEMO-DPAP-TEST-1234");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn m10_p2_multi_token_auth_dpapi_expiry_max_uses_and_targeted_revocation() {
+        use super::{
+            DisconnectSignal, DisconnectTarget, HostDisconnectKind, OWNER_TOKEN_ID,
+            SharedHostState, TokenAuthError, disconnect_notice_for_kind,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+        use versyxdesk_core::desktop::native_proto::{
+            TokenPermissions, TokenRole, compute_client_auth_hmac,
+        };
+        use versyxdesk_core::store::vault::{DPAPI_PREFIX, dpapi_supported};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "versyxdesk-host-m10-p2-tokens-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut shared = SharedHostState::new_test_fixture();
+        shared.data_dir = tmp_dir.clone();
+        shared.persist_config = true;
+        let mut disc_rx = shared.disconnect_tx.subscribe();
+
+        // 1. Create View-Only & Single-Use Support Guest tokens
+        let (view_tok, view_uri) = shared
+            .create_scoped_token(
+                "Alice View".into(),
+                TokenRole::ViewOnly,
+                TokenPermissions::view_only(),
+                Some(60),
+                None,
+            )
+            .expect("create view-only token");
+        assert!(view_uri.starts_with("versyxdesk://pair?"));
+        assert!(view_uri.contains(&view_tok.token));
+
+        let (guest_tok, _) = shared
+            .create_scoped_token(
+                "Bob One-Shot".into(),
+                TokenRole::SupportGuest,
+                TokenPermissions::support_guest(),
+                Some(30),
+                Some(1),
+            )
+            .expect("create single-use guest token");
+
+        // 2. Verify host.json DPAPI-seals scoped token secrets and reloads cleanly
+        let raw_disk = std::fs::read_to_string(tmp_dir.join("host.json")).unwrap();
+        if dpapi_supported() {
+            assert!(!raw_disk.contains(&view_tok.token));
+            assert!(!raw_disk.contains(&guest_tok.token));
+            assert!(raw_disk.contains(DPAPI_PREFIX));
+        }
+        let reloaded = super::load_or_create_host_config(
+            &tmp_dir,
+            &parse_cli_args_from(std::iter::empty::<&str>()),
+        )
+        .expect("reload scoped tokens");
+        assert_eq!(reloaded.scoped_tokens.len(), 2);
+        assert!(reloaded.scoped_tokens.iter().any(|t| t.token == view_tok.token));
+        assert!(reloaded.scoped_tokens.iter().any(|t| t.token == guest_tok.token));
+
+        // 3. Constant-time multi-token HMAC matching: Owner, ViewOnly, SupportGuest, invalid
+        let s_nonce = [0x11u8; 32];
+        let c_nonce = [0x22u8; 32];
+        let owner_hmac = compute_client_auth_hmac(
+            &shared.current_token(),
+            &shared.cert_sha256,
+            &s_nonce,
+            &c_nonce,
+        );
+        let owner_match = shared
+            .authenticate_client_token(&s_nonce, &c_nonce, &owner_hmac)
+            .expect("owner auth");
+        assert_eq!(owner_match.scope.token_id, OWNER_TOKEN_ID);
+        assert_eq!(owner_match.scope.token_role, TokenRole::Owner);
+        assert!(owner_match.scope.permissions.allow_input);
+
+        let view_hmac = compute_client_auth_hmac(
+            &view_tok.token,
+            &shared.cert_sha256,
+            &s_nonce,
+            &c_nonce,
+        );
+        let view_match = shared
+            .authenticate_client_token(&s_nonce, &c_nonce, &view_hmac)
+            .expect("view-only auth");
+        assert_eq!(view_match.scope.token_id, view_tok.id);
+        assert_eq!(view_match.scope.token_role, TokenRole::ViewOnly);
+        assert!(!view_match.scope.permissions.allow_input);
+        assert!(!view_match.scope.permissions.allow_clipboard);
+        assert!(!view_match.scope.permissions.allow_files);
+
+        let bad_hmac =
+            compute_client_auth_hmac("VXD-WRONG-TOKEN-0000", &shared.cert_sha256, &s_nonce, &c_nonce);
+        assert_eq!(
+            shared
+                .authenticate_client_token(&s_nonce, &c_nonce, &bad_hmac)
+                .unwrap_err(),
+            TokenAuthError::InvalidToken
+        );
+
+        // 4. Single-use token consumes cleanly on 1st use and rejects 2nd use with MaxUsesReached
+        let guest_hmac = compute_client_auth_hmac(
+            &guest_tok.token,
+            &shared.cert_sha256,
+            &s_nonce,
+            &c_nonce,
+        );
+        let guest_match = shared
+            .authenticate_client_token(&s_nonce, &c_nonce, &guest_hmac)
+            .expect("first single-use auth");
+        assert!(guest_match.scope.permissions.require_approval);
+        shared
+            .consume_token_use_if_valid(&guest_tok.id, guest_match.owner_epoch)
+            .expect("consume 1st use");
+        assert!(
+            shared
+                .consume_token_use_if_valid(&guest_tok.id, guest_match.owner_epoch)
+                .is_err()
+        );
+        assert_eq!(
+            shared
+                .authenticate_client_token(&s_nonce, &c_nonce, &guest_hmac)
+                .unwrap_err(),
+            TokenAuthError::MaxUsesReached
+        );
+
+        // 5. Expired token rejects cleanly with Expired
+        {
+            let past = (chrono::Utc::now() - chrono::Duration::seconds(5))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let mut live = shared.scoped_tokens.write().unwrap();
+            if let Some(t) = live.iter_mut().find(|t| t.id == guest_tok.id) {
+                t.use_count = 0;
+                t.expires_at = Some(past);
+            }
+        }
+        assert_eq!(
+            shared
+                .authenticate_client_token(&s_nonce, &c_nonce, &guest_hmac)
+                .unwrap_err(),
+            TokenAuthError::Expired
+        );
+
+        // 6. Targeted revocation denies ONLY that token's knock & emits targeted TokenRevoked signal
+        let owner_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 50001);
+        let view_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 50002);
+        let (_k_owner, mut rx_owner) = shared
+            .pending_knocks
+            .lock()
+            .unwrap()
+            .enqueue_with_token(
+                owner_peer,
+                "OwnerPC".into(),
+                OWNER_TOKEN_ID.into(),
+                None,
+                TokenRole::Owner,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        let (_k_view, mut rx_view) = shared
+            .pending_knocks
+            .lock()
+            .unwrap()
+            .enqueue_with_token(
+                view_peer,
+                "AlicePC".into(),
+                view_tok.id.clone(),
+                Some("Alice View".into()),
+                TokenRole::ViewOnly,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+
+        assert!(shared.revoke_scoped_token(&view_tok.id).unwrap());
+        assert_eq!(rx_view.try_recv(), Ok(false), "revoked token knock must be denied");
+        assert!(rx_owner.try_recv().is_err(), "owner knock must remain pending");
+        let sig = disc_rx.try_recv().expect("disconnect signal emitted");
+        assert_eq!(
+            sig,
+            DisconnectSignal {
+                target: DisconnectTarget::TokenId(view_tok.id.clone()),
+                kind: HostDisconnectKind::TokenRevoked,
+            }
+        );
+        assert!(!sig.matches(1, OWNER_TOKEN_ID));
+        assert!(sig.matches(2, &view_tok.id));
+
+        // 7. Rotating primary Owner token disconnects ONLY Owner sessions & denies Owner knocks
+        let _ = shared.regenerate_token().expect("rotate owner token");
+        assert_eq!(rx_owner.try_recv(), Ok(false));
+        let rot_sig = disc_rx.try_recv().expect("owner rotate disconnect signal");
+        assert!(rot_sig.matches(1, OWNER_TOKEN_ID));
+        assert!(!rot_sig.matches(2, &guest_tok.id));
+
+        // 8. Disconnect notices for TokenRevoked & TokenExpired disable auto-reconnect
+        let rev_notice = disconnect_notice_for_kind(HostDisconnectKind::TokenRevoked);
+        assert!(!rev_notice.allow_reconnect);
+        let exp_notice = disconnect_notice_for_kind(HostDisconnectKind::TokenExpired);
+        assert!(!exp_notice.allow_reconnect);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn m10_p2_scoped_audio_and_display_enforcement_blocks_disallowed_tokens() {
+        use super::{
+            AudioListenerGuard, SharedHostState, dispatch_client_display_mode_request_scoped,
+            run_client_audio_task_scoped,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use tokio::sync::{Notify, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            DisplayModeErrorCode, DisplayModeOp, DisplayModeRequestPayload, NativeAudioFrame,
+            NativeMessage,
+        };
+
+        let shared = Arc::new(SharedHostState::new_test_fixture());
+        shared.allow_audio.store(true, Ordering::SeqCst);
+        shared.allow_display_resize.store(true, Ordering::SeqCst);
+
+        // 1. Scoped audio = false: emits allowed=false AudioStatus & never forwards audio frames
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let (audio_out_tx, mut audio_out_rx) = mpsc::channel(8);
+        let (sh_tx, sh_rx) = watch::channel(false);
+        let guard = Arc::new(AudioListenerGuard::new(
+            shared.audio_listeners.clone(),
+            shared.audio_wake.clone(),
+        ));
+        let notify = Arc::new(Notify::new());
+        let task = tokio::spawn(run_client_audio_task_scoped(
+            ctrl_tx.clone(),
+            audio_out_tx,
+            shared.allow_audio.clone(),
+            false,
+            guard.clone(),
+            notify,
+            sh_rx.clone(),
+            shared.audio_tx.subscribe(),
+            shared.audio_status_tx.subscribe(),
+        ));
+
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::AudioStatus(st)) => {
+                assert!(!st.allowed);
+                assert!(!st.active);
+            }
+            other => panic!("expected scoped-blocked AudioStatus, got {other:?}"),
+        }
+        let _ = shared.audio_tx.send(Arc::new(NativeAudioFrame {
+            seq: 1,
+            timestamp_ms: 10,
+            sample_rate: 48_000,
+            channels: 2,
+            codec: versyxdesk_core::desktop::native_proto::AudioCodec::Opus,
+            payload: vec![1, 2, 3, 4],
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            audio_out_rx.try_recv().is_err(),
+            "audio frames must never leak to tokens with allow_audio=false"
+        );
+
+        // 2. Scoped display resize = false: rejects ApplyMode with PolicyDisabled even when host allows resize
+        let disp_sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let fast_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        dispatch_client_display_mode_request_scoped(
+            DisplayModeRequestPayload {
+                request_id: 77,
+                op: DisplayModeOp::ApplyMode {
+                    monitor_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: Some(60),
+                    dpi_scale_pct: None,
+                    auto_restore_on_disconnect: true,
+                },
+            },
+            true,
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &disp_sem,
+            &fast_sem,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::DisplayModeResponse(resp)) => {
+                assert_eq!(resp.request_id, 77);
+                assert!(!resp.ok);
+                assert_eq!(resp.code, Some(DisplayModeErrorCode::PolicyDisabled));
+                assert_eq!(resp.resize_allowed, Some(false));
+            }
+            other => panic!("expected scoped PolicyDisabled DisplayModeResponse, got {other:?}"),
+        }
+
+        // 2b. Scoped display resize = false ALSO rejects RestoreOriginal so guests cannot tamper with owner display
+        dispatch_client_display_mode_request_scoped(
+            DisplayModeRequestPayload {
+                request_id: 78,
+                op: DisplayModeOp::RestoreOriginal { monitor_index: 0 },
+            },
+            true,
+            false,
+            &shared,
+            &ctrl_tx,
+            &sh_rx,
+            &disp_sem,
+            &fast_sem,
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(NativeMessage::DisplayModeResponse(resp)) => {
+                assert_eq!(resp.request_id, 78);
+                assert!(!resp.ok);
+                assert_eq!(resp.code, Some(DisplayModeErrorCode::PolicyDisabled));
+                assert_eq!(resp.resize_allowed, Some(false));
+            }
+            other => panic!("expected scoped PolicyDisabled on RestoreOriginal, got {other:?}"),
+        }
+
+        let _ = sh_tx.send(true);
+        let _ = task.await;
     }
 }

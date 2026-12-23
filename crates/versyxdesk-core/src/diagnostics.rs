@@ -644,6 +644,9 @@ pub fn build_diagnostics_bundle(
             if s.file_transfer_v2_supported {
                 caps.push("ftv2");
             }
+            if s.ssh_jump_via.is_some() {
+                caps.push("ssh");
+            }
             if s.power_actions_supported {
                 caps.push(if s.power_actions_allowed {
                     "pwr"
@@ -994,6 +997,7 @@ mod tests {
                 color_depth: None,
                 saved_regions: Vec::new(),
                 guardrails: HostGuardrails::default(),
+                ssh_tunnel: None,
                 tags: None,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -1041,6 +1045,7 @@ mod tests {
                         height: 40,
                     }],
                 },
+                ssh_tunnel: None,
                 tags: None,
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -1104,6 +1109,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         }]

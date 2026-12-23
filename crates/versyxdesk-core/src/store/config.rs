@@ -3,21 +3,32 @@ use crate::playbooks::{
     MAX_PLAYBOOKS, UpsertPlaybookInput, builtin_playbooks, is_builtin_playbook_id,
     is_valid_playbook_id, sanitize_and_validate_loaded_playbook, validate_and_normalize_playbook,
 };
+use crate::store::vault::{
+    CLIENT_DPAPI_ENTROPY, VaultConfig, VaultLockMode, VaultPublicStatus, dpapi_seal_string,
+    dpapi_supported, dpapi_unseal_string, generate_random_dek, is_dpapi_sealed, is_pass_sealed,
+    pass_seal_string, pass_unseal_string, unwrap_dek_with_dpapi_hello,
+    unwrap_dek_with_passphrase, wrap_dek_with_dpapi_hello, wrap_dek_with_passphrase,
+};
 use crate::types::{
     AgentDefaultsConfig, AnthropicProviderConfig, AppConfig, AutonomyMode, HarnessMode,
     HarnessPreset, HostConfig, HostGuardrails, HostProtocol, HostPublicConfig,
     LocalHarnessProviderConfig, MonitorPreset, OllamaProviderConfig, OpenAIOAuthTokens,
     OpenAISubMode, OpenAISubProviderConfig, Playbook, ProviderId, ProvidersConfig, RdpSecurity,
     ResizeMethod, SanitizedAnthropicConfig, SanitizedConfig, SanitizedOpenAISubConfig,
-    SanitizedProvidersConfig, SavedRegion, UiPreferences, UpdatePreferences,
+    SanitizedProvidersConfig, SavedRegion, SshTunnelConfig, SshTunnelPublicConfig, UiPreferences,
+    UpdatePreferences,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use rand::RngCore;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 use url::Url;
+use zeroize::Zeroizing;
+
+pub const SANDBOX_HOST_ID: &str = "sandbox-win11";
 
 /// Restricts NTFS/POSIX permissions on a sensitive directory or file (`config.json`, `host.json`,
 /// `host-key.der`) so only the owning user (plus `SYSTEM` and `Administrators` on Windows) can read
@@ -571,6 +582,7 @@ fn default_sandbox_host(now: String) -> HostConfig {
         color_depth: Some(24),
         saved_regions: Some(vec![]),
         guardrails: Some(default_host_guardrails()),
+        ssh_tunnel: None,
         tags: Some(vec!["sandbox".into(), "built-in".into(), "windows-11".into()]),
         created_at: now.clone(),
         updated_at: now,
@@ -611,6 +623,7 @@ fn default_hosts() -> Vec<HostConfig> {
             color_depth: Some(24),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
+            ssh_tunnel: None,
             tags: Some(vec!["windows".into(), "rdp".into(), "direct".into()]),
             created_at: now.clone(),
             updated_at: now,
@@ -670,6 +683,7 @@ fn default_config() -> AppConfig {
         },
         updates: UpdatePreferences::default(),
         ui: UiPreferences::default(),
+        vault: VaultConfig::default(),
         playbooks: Vec::new(),
     }
 }
@@ -830,6 +844,7 @@ pub struct UpsertHostInput {
     pub pinned_cert_sha256: Option<String>,
     pub mac_address: Option<String>,
     pub wol_broadcast: Option<String>,
+    pub ssh_tunnel: Option<SshTunnelConfig>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub dpi: Option<u32>,
@@ -884,10 +899,336 @@ fn sanitize_loaded_playbooks(raw: Vec<Playbook>, hosts: &[HostConfig]) -> Vec<Pl
     out
 }
 
+#[derive(Default)]
+struct VaultRuntimeState {
+    locked: bool,
+    dek: Option<Zeroizing<[u8; 32]>>,
+    unseal_warnings: Vec<String>,
+    preserved_unreadable: HashMap<String, String>,
+}
+
+struct UnsealReport {
+    needs_migration_save: bool,
+    warnings: Vec<String>,
+    preserved_unreadable: HashMap<String, String>,
+}
+
+fn strip_secrets_for_locked_ram(cfg: &mut AppConfig) {
+    for h in &mut cfg.hosts {
+        h.password = None;
+        if let Some(ref mut ssh) = h.ssh_tunnel {
+            ssh.password = None;
+            ssh.key_passphrase = None;
+        }
+    }
+    cfg.providers.anthropic.api_key.clear();
+    cfg.providers.openai_sub.api_key.clear();
+    if let Some(ref mut oauth) = cfg.providers.openai_sub.oauth_tokens {
+        oauth.access_token.clear();
+        oauth.refresh_token = None;
+        oauth.id_token = None;
+    }
+}
+
+fn unseal_single_secret(
+    raw: &mut String,
+    field_key: &str,
+    human_label: &str,
+    mode: VaultLockMode,
+    dek: Option<&[u8; 32]>,
+    report: &mut UnsealReport,
+) {
+    if raw.is_empty() {
+        return;
+    }
+    if is_pass_sealed(raw) {
+        if let Some(key) = dek {
+            match pass_unseal_string(key, field_key, raw) {
+                Ok(plain) => {
+                    *raw = plain;
+                }
+                Err(err) => {
+                    tracing::warn!("Failed unsealing passphrase-vault field {field_key}: {err}");
+                    report.warnings.push(format!(
+                        "{human_label} could not be decrypted with the active vault key."
+                    ));
+                    report
+                        .preserved_unreadable
+                        .insert(field_key.to_string(), std::mem::take(raw));
+                }
+            }
+        } else {
+            report.warnings.push(format!(
+                "{human_label} is encrypted with a passphrase vault key that is not unlocked."
+            ));
+            report
+                .preserved_unreadable
+                .insert(field_key.to_string(), std::mem::take(raw));
+        }
+    } else if is_dpapi_sealed(raw) {
+        match dpapi_unseal_string(raw, CLIENT_DPAPI_ENTROPY) {
+            Ok(plain) => {
+                *raw = plain;
+                if mode == VaultLockMode::Passphrase {
+                    report.needs_migration_save = true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!("Failed DPAPI unsealing {field_key}: {err}");
+                report.warnings.push(format!(
+                    "{human_label} was encrypted on another Windows account/PC and could not be unlocked — import a .vxdbackup or re-enter it."
+                ));
+                report
+                    .preserved_unreadable
+                    .insert(field_key.to_string(), std::mem::take(raw));
+            }
+        }
+    } else if dpapi_supported() || mode == VaultLockMode::Passphrase {
+        // Legacy plaintext secret on disk — schedule one-time automatic sealing upgrade.
+        report.needs_migration_save = true;
+    }
+}
+
+fn unseal_config_from_disk(cfg: &mut AppConfig, dek: Option<&[u8; 32]>) -> UnsealReport {
+    let mut report = UnsealReport {
+        needs_migration_save: false,
+        warnings: Vec::new(),
+        preserved_unreadable: HashMap::new(),
+    };
+    let mode = cfg.vault.mode;
+    for h in &mut cfg.hosts {
+        let key = format!("host:{}:password", h.id);
+        let label = format!("Host \"{}\"", h.name);
+        if let Some(ref mut pass) = h.password {
+            unseal_single_secret(pass, &key, &label, mode, dek, &mut report);
+            if pass.is_empty() && report.preserved_unreadable.contains_key(&key) {
+                h.password = None;
+            }
+        }
+        if let Some(ref mut ssh) = h.ssh_tunnel {
+            let ssh_pw_key = format!("host:{}:ssh_password", h.id);
+            let ssh_pw_label = format!("Host \"{}\" SSH password", h.name);
+            if let Some(ref mut pass) = ssh.password {
+                unseal_single_secret(pass, &ssh_pw_key, &ssh_pw_label, mode, dek, &mut report);
+                if pass.is_empty() && report.preserved_unreadable.contains_key(&ssh_pw_key) {
+                    ssh.password = None;
+                }
+            }
+            let ssh_kp_key = format!("host:{}:ssh_key_passphrase", h.id);
+            let ssh_kp_label = format!("Host \"{}\" SSH key passphrase", h.name);
+            if let Some(ref mut kp) = ssh.key_passphrase {
+                unseal_single_secret(kp, &ssh_kp_key, &ssh_kp_label, mode, dek, &mut report);
+                if kp.is_empty() && report.preserved_unreadable.contains_key(&ssh_kp_key) {
+                    ssh.key_passphrase = None;
+                }
+            }
+        }
+    }
+    unseal_single_secret(
+        &mut cfg.providers.anthropic.api_key,
+        "provider:anthropic:api_key",
+        "Anthropic API key",
+        mode,
+        dek,
+        &mut report,
+    );
+    unseal_single_secret(
+        &mut cfg.providers.openai_sub.api_key,
+        "provider:openai:api_key",
+        "OpenAI API key",
+        mode,
+        dek,
+        &mut report,
+    );
+    if let Some(ref mut oauth) = cfg.providers.openai_sub.oauth_tokens {
+        unseal_single_secret(
+            &mut oauth.access_token,
+            "provider:openai:oauth_access",
+            "ChatGPT OAuth access token",
+            mode,
+            dek,
+            &mut report,
+        );
+        if let Some(ref mut rt) = oauth.refresh_token {
+            unseal_single_secret(
+                rt,
+                "provider:openai:oauth_refresh",
+                "ChatGPT OAuth refresh token",
+                mode,
+                dek,
+                &mut report,
+            );
+            if rt.is_empty()
+                && report
+                    .preserved_unreadable
+                    .contains_key("provider:openai:oauth_refresh")
+            {
+                oauth.refresh_token = None;
+            }
+        }
+        if let Some(ref mut it) = oauth.id_token {
+            unseal_single_secret(
+                it,
+                "provider:openai:oauth_id",
+                "ChatGPT OAuth ID token",
+                mode,
+                dek,
+                &mut report,
+            );
+            if it.is_empty()
+                && report
+                    .preserved_unreadable
+                    .contains_key("provider:openai:oauth_id")
+            {
+                oauth.id_token = None;
+            }
+        }
+    }
+    report
+}
+
+fn seal_single_secret(
+    plain: &str,
+    field_key: &str,
+    mode: VaultLockMode,
+    dek: Option<&[u8; 32]>,
+    preserved: &mut HashMap<String, String>,
+) -> Result<String, String> {
+    if plain.is_empty() {
+        if let Some(blob) = preserved.get(field_key) {
+            return Ok(blob.clone());
+        }
+        return Ok(String::new());
+    }
+    // User provided a fresh plaintext secret — clear any stale undecryptable blob for this key.
+    preserved.remove(field_key);
+    if mode == VaultLockMode::Passphrase {
+        let key = dek.ok_or_else(|| {
+            "Cannot save passphrase-vault config while vault DEK is unavailable.".to_string()
+        })?;
+        pass_seal_string(key, field_key, plain)
+    } else if dpapi_supported() {
+        dpapi_seal_string(plain, CLIENT_DPAPI_ENTROPY)
+    } else {
+        Ok(plain.to_string())
+    }
+}
+
+fn seal_config_for_disk(
+    cfg: &AppConfig,
+    dek: Option<&[u8; 32]>,
+    preserved: &mut HashMap<String, String>,
+) -> Result<AppConfig, String> {
+    let mut disk = cfg.clone();
+    let mode = disk.vault.mode;
+    let active_host_ids: std::collections::HashSet<&str> =
+        disk.hosts.iter().map(|h| h.id.as_str()).collect();
+    let hosts_with_ssh: std::collections::HashSet<&str> = disk
+        .hosts
+        .iter()
+        .filter(|h| h.ssh_tunnel.is_some())
+        .map(|h| h.id.as_str())
+        .collect();
+    preserved.retain(|k, _| {
+        if let Some(rest) = k.strip_prefix("host:")
+            && let Some((hid, field)) = rest.split_once(':')
+        {
+            if !active_host_ids.contains(hid) {
+                return false;
+            }
+            if matches!(field, "ssh_password" | "ssh_key_passphrase")
+                && !hosts_with_ssh.contains(hid)
+            {
+                return false;
+            }
+            return true;
+        }
+        true
+    });
+
+    for h in &mut disk.hosts {
+        let key = format!("host:{}:password", h.id);
+        let plain = h.password.as_deref().unwrap_or("");
+        let sealed = seal_single_secret(plain, &key, mode, dek, preserved)?;
+        h.password = if sealed.is_empty() {
+            h.password.as_ref().map(|_| String::new())
+        } else {
+            Some(sealed)
+        };
+        if let Some(ref mut ssh) = h.ssh_tunnel {
+            let ssh_pw_key = format!("host:{}:ssh_password", h.id);
+            let ssh_pw_plain = ssh.password.as_deref().unwrap_or("");
+            let ssh_pw_sealed =
+                seal_single_secret(ssh_pw_plain, &ssh_pw_key, mode, dek, preserved)?;
+            ssh.password = if ssh_pw_sealed.is_empty() {
+                None
+            } else {
+                Some(ssh_pw_sealed)
+            };
+
+            let ssh_kp_key = format!("host:{}:ssh_key_passphrase", h.id);
+            let ssh_kp_plain = ssh.key_passphrase.as_deref().unwrap_or("");
+            let ssh_kp_sealed =
+                seal_single_secret(ssh_kp_plain, &ssh_kp_key, mode, dek, preserved)?;
+            ssh.key_passphrase = if ssh_kp_sealed.is_empty() {
+                None
+            } else {
+                Some(ssh_kp_sealed)
+            };
+        }
+    }
+    disk.providers.anthropic.api_key = seal_single_secret(
+        &disk.providers.anthropic.api_key,
+        "provider:anthropic:api_key",
+        mode,
+        dek,
+        preserved,
+    )?;
+    disk.providers.openai_sub.api_key = seal_single_secret(
+        &disk.providers.openai_sub.api_key,
+        "provider:openai:api_key",
+        mode,
+        dek,
+        preserved,
+    )?;
+    if let Some(ref mut oauth) = disk.providers.openai_sub.oauth_tokens {
+        oauth.access_token = seal_single_secret(
+            &oauth.access_token,
+            "provider:openai:oauth_access",
+            mode,
+            dek,
+            preserved,
+        )?;
+        let rt_sealed = seal_single_secret(
+            oauth.refresh_token.as_deref().unwrap_or(""),
+            "provider:openai:oauth_refresh",
+            mode,
+            dek,
+            preserved,
+        )?;
+        if !rt_sealed.is_empty() {
+            oauth.refresh_token = Some(rt_sealed);
+        }
+        let it_sealed = seal_single_secret(
+            oauth.id_token.as_deref().unwrap_or(""),
+            "provider:openai:oauth_id",
+            mode,
+            dek,
+            preserved,
+        )?;
+        if !it_sealed.is_empty() {
+            oauth.id_token = Some(it_sealed);
+        }
+    }
+    Ok(disk)
+}
+
 pub struct ConfigStore {
     data_dir: PathBuf,
     config_file: PathBuf,
     inner: RwLock<AppConfig>,
+    vault_state: RwLock<VaultRuntimeState>,
+    vault_lock_tx: tokio::sync::watch::Sender<bool>,
     hosts_revision: tokio::sync::watch::Sender<u64>,
     config_revision: std::sync::atomic::AtomicU64,
 }
@@ -921,15 +1262,488 @@ impl ConfigStore {
             );
         }
         let config_file = data_dir.join("config.json");
-        let cfg = Self::load_from(&data_dir, &config_file);
+        let mut cfg = Self::load_from(&data_dir, &config_file);
+        let starts_locked = cfg.vault.mode != VaultLockMode::DpapiOnly;
+        let mut runtime = VaultRuntimeState::default();
+        let mut needs_migration_save = false;
+
+        if starts_locked {
+            runtime.locked = true;
+            strip_secrets_for_locked_ram(&mut cfg);
+        } else {
+            let report = unseal_config_from_disk(&mut cfg, None);
+            runtime.unseal_warnings = report.warnings;
+            runtime.preserved_unreadable = report.preserved_unreadable;
+            needs_migration_save = report.needs_migration_save;
+        }
+
         let (hosts_revision, _) = tokio::sync::watch::channel(0u64);
-        Self {
+        let (vault_lock_tx, _) = tokio::sync::watch::channel(starts_locked);
+        let store = Self {
             data_dir,
             config_file,
             inner: RwLock::new(cfg),
+            vault_state: RwLock::new(runtime),
+            vault_lock_tx,
             hosts_revision,
             config_revision: std::sync::atomic::AtomicU64::new(1),
+        };
+        if needs_migration_save {
+            let guard = store.inner.read().expect("config rwlock");
+            store.save_locked(&guard);
         }
+        store
+    }
+
+    pub fn is_vault_locked(&self) -> bool {
+        self.vault_state.read().expect("vault rwlock").locked
+    }
+
+    pub fn subscribe_vault_locked(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.vault_lock_tx.subscribe()
+    }
+
+    pub fn get_vault_status(&self) -> VaultPublicStatus {
+        let cfg = self.inner.read().expect("config rwlock");
+        let vstate = self.vault_state.read().expect("vault rwlock");
+        VaultPublicStatus {
+            mode: cfg.vault.mode,
+            locked: vstate.locked,
+            dpapi_supported: dpapi_supported(),
+            allow_windows_hello_unlock: cfg.vault.allow_windows_hello_unlock,
+            auto_lock_minutes: cfg.vault.auto_lock_minutes,
+            disconnect_sessions_on_lock: cfg.vault.disconnect_sessions_on_lock,
+            has_passphrase: cfg.vault.wrapped_dek_passphrase.is_some(),
+            unseal_warnings: vstate.unseal_warnings.clone(),
+        }
+    }
+
+    /// Locks the client vault, wiping decrypted secrets and any DEK from RAM immediately.
+    pub fn lock_vault(&self) -> Result<VaultPublicStatus, String> {
+        let mut cfg = self.inner.write().expect("config rwlock");
+        if cfg.vault.mode == VaultLockMode::DpapiOnly {
+            return Err(
+                "Enable Windows Hello or Master Passphrase lock before locking the vault.".into(),
+            );
+        }
+        let mut vstate = self.vault_state.write().expect("vault rwlock");
+        vstate.dek = None;
+        vstate.locked = true;
+        vstate.preserved_unreadable.clear();
+        strip_secrets_for_locked_ram(&mut cfg);
+        drop(vstate);
+        drop(cfg);
+        self.vault_lock_tx.send_replace(true);
+        Ok(self.get_vault_status())
+    }
+
+    /// Completes vault unlock after Windows Hello verification has already succeeded.
+    pub fn unlock_vault_after_windows_hello(&self) -> Result<VaultPublicStatus, String> {
+        let mut raw = Self::load_from(&self.data_dir, &self.config_file);
+        let dek: Option<Zeroizing<[u8; 32]>> = match raw.vault.mode {
+            VaultLockMode::DpapiOnly => None,
+            VaultLockMode::WindowsHello => None,
+            VaultLockMode::Passphrase => {
+                if !raw.vault.allow_windows_hello_unlock {
+                    return Err("Windows Hello quick-unlock is not enabled for this vault.".into());
+                }
+                let sealed_dek = raw.vault.wrapped_dek_hello.as_deref().ok_or_else(|| {
+                    "Windows Hello unlock key is missing — unlock with your Master Passphrase."
+                        .to_string()
+                })?;
+                Some(unwrap_dek_with_dpapi_hello(sealed_dek)?)
+            }
+        };
+
+        let report = unseal_config_from_disk(&mut raw, dek.as_deref());
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            let mut vstate = self.vault_state.write().expect("vault rwlock");
+            *cfg = raw;
+            vstate.dek = dek;
+            vstate.locked = false;
+            vstate.unseal_warnings = report.warnings;
+            vstate.preserved_unreadable = report.preserved_unreadable;
+        }
+        if report.needs_migration_save {
+            let guard = self.inner.read().expect("config rwlock");
+            self.save_locked(&guard);
+        }
+        self.vault_lock_tx.send_replace(false);
+        self.bump_hosts_revision();
+        Ok(self.get_vault_status())
+    }
+
+    /// Unlocks a Passphrase-mode vault using Argon2id + XChaCha20-Poly1305.
+    pub fn unlock_vault_with_passphrase(
+        &self,
+        passphrase: &str,
+    ) -> Result<VaultPublicStatus, String> {
+        let mut raw = Self::load_from(&self.data_dir, &self.config_file);
+        if raw.vault.mode != VaultLockMode::Passphrase {
+            return Err("Vault is not configured for Master Passphrase lock.".into());
+        }
+        let params = raw
+            .vault
+            .kdf
+            .as_ref()
+            .ok_or_else(|| "Vault KDF metadata is missing from config.json.".to_string())?;
+        let wrapped = raw
+            .vault
+            .wrapped_dek_passphrase
+            .as_deref()
+            .ok_or_else(|| "Wrapped vault key is missing from config.json.".to_string())?;
+
+        let dek = unwrap_dek_with_passphrase(wrapped, params, passphrase)?;
+        let report = unseal_config_from_disk(&mut raw, Some(&dek));
+        {
+            let mut cfg = self.inner.write().expect("config rwlock");
+            let mut vstate = self.vault_state.write().expect("vault rwlock");
+            *cfg = raw;
+            vstate.dek = Some(dek);
+            vstate.locked = false;
+            vstate.unseal_warnings = report.warnings;
+            vstate.preserved_unreadable = report.preserved_unreadable;
+        }
+        if report.needs_migration_save {
+            let guard = self.inner.read().expect("config rwlock");
+            self.save_locked(&guard);
+        }
+        self.vault_lock_tx.send_replace(false);
+        self.bump_hosts_revision();
+        Ok(self.get_vault_status())
+    }
+
+    /// Switches an unlocked vault back to transparent DPAPI-only encryption (zero startup prompt).
+    pub fn configure_vault_dpapi_only(&self) -> Result<VaultPublicStatus, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the vault before changing security settings.".into());
+        }
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.vault = VaultConfig {
+            mode: VaultLockMode::DpapiOnly,
+            allow_windows_hello_unlock: false,
+            auto_lock_minutes: None,
+            disconnect_sessions_on_lock: false,
+            kdf: None,
+            wrapped_dek_passphrase: None,
+            wrapped_dek_hello: None,
+        };
+        {
+            let mut vstate = self.vault_state.write().expect("vault rwlock");
+            vstate.dek = None;
+            vstate.locked = false;
+        }
+        self.save_locked(&cfg);
+        drop(cfg);
+        self.vault_lock_tx.send_replace(false);
+        Ok(self.get_vault_status())
+    }
+
+    /// Configures an unlocked vault for Windows Hello startup unlock (secrets DPAPI-sealed on disk).
+    pub fn configure_vault_windows_hello(
+        &self,
+        auto_lock_minutes: Option<u32>,
+        disconnect_sessions_on_lock: bool,
+    ) -> Result<VaultPublicStatus, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the vault before changing security settings.".into());
+        }
+        if !dpapi_supported() {
+            return Err("Windows Hello vault lock requires Windows.".into());
+        }
+        let normalized_timeout = auto_lock_minutes.filter(|&m| m > 0).map(|m| m.clamp(1, 480));
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.vault = VaultConfig {
+            mode: VaultLockMode::WindowsHello,
+            allow_windows_hello_unlock: true,
+            auto_lock_minutes: normalized_timeout,
+            disconnect_sessions_on_lock,
+            kdf: None,
+            wrapped_dek_passphrase: None,
+            wrapped_dek_hello: None,
+        };
+        {
+            let mut vstate = self.vault_state.write().expect("vault rwlock");
+            vstate.dek = None;
+            vstate.locked = false;
+        }
+        self.save_locked(&cfg);
+        drop(cfg);
+        Ok(self.get_vault_status())
+    }
+
+    /// Configures or rotates a Master Passphrase (Argon2id + XChaCha20-Poly1305) vault.
+    pub fn configure_vault_passphrase(
+        &self,
+        new_passphrase: &str,
+        allow_windows_hello_unlock: bool,
+        auto_lock_minutes: Option<u32>,
+        disconnect_sessions_on_lock: bool,
+    ) -> Result<VaultPublicStatus, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the vault before changing security settings.".into());
+        }
+        let dek = generate_random_dek();
+        let (kdf, wrapped_pass) = wrap_dek_with_passphrase(&dek, new_passphrase)?;
+        let (effective_hello, wrapped_hello) = if allow_windows_hello_unlock && dpapi_supported() {
+            (true, Some(wrap_dek_with_dpapi_hello(&dek)?))
+        } else {
+            (false, None)
+        };
+        let normalized_timeout = auto_lock_minutes.filter(|&m| m > 0).map(|m| m.clamp(1, 480));
+
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.vault = VaultConfig {
+            mode: VaultLockMode::Passphrase,
+            allow_windows_hello_unlock: effective_hello,
+            auto_lock_minutes: normalized_timeout,
+            disconnect_sessions_on_lock,
+            kdf: Some(kdf),
+            wrapped_dek_passphrase: Some(wrapped_pass),
+            wrapped_dek_hello: wrapped_hello,
+        };
+        {
+            let mut vstate = self.vault_state.write().expect("vault rwlock");
+            vstate.dek = Some(dek);
+            vstate.locked = false;
+        }
+        self.save_locked(&cfg);
+        drop(cfg);
+        Ok(self.get_vault_status())
+    }
+
+    /// Updates auto-lock timeout, disconnect-on-lock, and (in Passphrase mode) Windows Hello
+    /// convenience unlock without requiring passphrase re-entry while already unlocked.
+    pub fn update_vault_preferences(
+        &self,
+        auto_lock_minutes: Option<u32>,
+        disconnect_sessions_on_lock: bool,
+        allow_windows_hello_unlock: Option<bool>,
+    ) -> Result<VaultPublicStatus, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the vault before updating vault preferences.".into());
+        }
+        let normalized_timeout = auto_lock_minutes.filter(|&m| m > 0).map(|m| m.clamp(1, 480));
+        let mut cfg = self.inner.write().expect("config rwlock");
+        cfg.vault.auto_lock_minutes = normalized_timeout;
+        cfg.vault.disconnect_sessions_on_lock = disconnect_sessions_on_lock;
+        if cfg.vault.mode == VaultLockMode::Passphrase
+            && let Some(hello) = allow_windows_hello_unlock
+        {
+            if hello && dpapi_supported() {
+                let vstate = self.vault_state.read().expect("vault rwlock");
+                let dek = vstate.dek.as_deref().ok_or_else(|| {
+                    "Vault DEK unavailable — unlock with passphrase first.".to_string()
+                })?;
+                cfg.vault.wrapped_dek_hello = Some(wrap_dek_with_dpapi_hello(dek)?);
+                cfg.vault.allow_windows_hello_unlock = true;
+            } else {
+                cfg.vault.wrapped_dek_hello = None;
+                cfg.vault.allow_windows_hello_unlock = false;
+            }
+        }
+        self.save_locked(&cfg);
+        drop(cfg);
+        Ok(self.get_vault_status())
+    }
+
+    /// Returns a cloned snapshot of the decrypted in-memory `AppConfig` strictly for encrypted
+    /// `.vxdbackup` export. Fails closed while the Security Vault is locked.
+    pub fn snapshot_unlocked_config_for_backup(&self) -> Result<AppConfig, String> {
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before exporting a backup.".into());
+        }
+        Ok(self.inner.read().expect("config rwlock").clone())
+    }
+
+    /// Applies a decrypted `.vxdbackup` payload (`Merge` or `Replace`), always preserving the
+    /// built-in `sandbox-win11` host, and immediately re-sealing every imported secret under the
+    /// active Vault (`DPAPI` or `Passphrase` DEK) via atomic write.
+    pub fn apply_backup(
+        &self,
+        payload: crate::store::backup::BackupPayloadV1,
+        mode: crate::store::backup::BackupImportMode,
+    ) -> Result<crate::store::backup::BackupApplyResult, String> {
+        use crate::store::backup::{BackupApplyResult, BackupImportMode};
+
+        if self.is_vault_locked() {
+            return Err("Unlock the Security Vault before restoring a backup.".into());
+        }
+
+        let mut cfg = self.inner.write().expect("config rwlock");
+        let mut vstate = self.vault_state.write().expect("vault rwlock");
+        if vstate.locked {
+            return Err("Unlock the Security Vault before restoring a backup.".into());
+        }
+
+        let hosts_imported = payload.hosts.len();
+        match mode {
+            BackupImportMode::Replace => {
+                let sandbox = cfg
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == SANDBOX_HOST_ID)
+                    .cloned()
+                    .unwrap_or_else(|| default_sandbox_host(Utc::now().to_rfc3339()));
+                let mut next_hosts = Vec::with_capacity(1 + payload.hosts.len());
+                next_hosts.push(sandbox);
+                for h in payload.hosts {
+                    if h.id != SANDBOX_HOST_ID && is_valid_host_id(&h.id) {
+                        vstate
+                            .preserved_unreadable
+                            .remove(&format!("host:{}:password", h.id));
+                        vstate
+                            .preserved_unreadable
+                            .remove(&format!("host:{}:ssh_password", h.id));
+                        vstate
+                            .preserved_unreadable
+                            .remove(&format!("host:{}:ssh_key_passphrase", h.id));
+                        next_hosts.push(h);
+                    }
+                }
+                cfg.hosts = next_hosts;
+                // Drop stale unreadable entries for hosts removed during Replace
+                let live_ids: std::collections::HashSet<&str> =
+                    cfg.hosts.iter().map(|h| h.id.as_str()).collect();
+                vstate.preserved_unreadable.retain(|k, _| {
+                    if let Some(rest) = k.strip_prefix("host:")
+                        && let Some(hid) = rest.split(':').next()
+                    {
+                        live_ids.contains(hid)
+                    } else {
+                        true
+                    }
+                });
+            }
+            BackupImportMode::Merge => {
+                for mut incoming in payload.hosts {
+                    if incoming.id == SANDBOX_HOST_ID || !is_valid_host_id(&incoming.id) {
+                        continue;
+                    }
+                    if incoming.password.is_some() {
+                        vstate
+                            .preserved_unreadable
+                            .remove(&format!("host:{}:password", incoming.id));
+                    }
+                    if let Some(ref ssh) = incoming.ssh_tunnel {
+                        if ssh.password.is_some() {
+                            vstate
+                                .preserved_unreadable
+                                .remove(&format!("host:{}:ssh_password", incoming.id));
+                        }
+                        if ssh.key_passphrase.is_some() {
+                            vstate
+                                .preserved_unreadable
+                                .remove(&format!("host:{}:ssh_key_passphrase", incoming.id));
+                        }
+                    }
+                    if let Some(existing) = cfg.hosts.iter_mut().find(|h| h.id == incoming.id) {
+                        // In Merge mode, if the backup was exported without host secrets, keep any
+                        // existing local password / SSH tunnel secrets on overlapping hosts rather
+                        // than wiping them!
+                        let keep_pw = if !payload.include_host_secrets && incoming.password.is_none()
+                        {
+                            existing.password.clone()
+                        } else {
+                            incoming.password.take()
+                        };
+                        if !payload.include_host_secrets
+                            && let (Some(in_ssh), Some(ex_ssh)) =
+                                (incoming.ssh_tunnel.as_mut(), existing.ssh_tunnel.as_ref())
+                        {
+                            if in_ssh.password.is_none() {
+                                in_ssh.password = ex_ssh.password.clone();
+                            }
+                            if in_ssh.key_passphrase.is_none() {
+                                in_ssh.key_passphrase = ex_ssh.key_passphrase.clone();
+                            }
+                        }
+                        *existing = incoming;
+                        existing.password = keep_pw;
+                    } else {
+                        cfg.hosts.push(incoming);
+                    }
+                }
+                if !cfg.hosts.iter().any(|h| h.id == SANDBOX_HOST_ID) {
+                    cfg.hosts.insert(0, default_sandbox_host(Utc::now().to_rfc3339()));
+                }
+            }
+        }
+
+        let ai_providers_imported = if payload.include_ai_providers
+            && let Some(providers) = payload.providers
+        {
+            cfg.providers = providers;
+            vstate
+                .preserved_unreadable
+                .retain(|k, _| !k.starts_with("provider:"));
+            true
+        } else {
+            false
+        };
+
+        let mut playbooks_imported = 0usize;
+        if payload.include_playbooks {
+            match mode {
+                BackupImportMode::Replace => {
+                    let clean = sanitize_loaded_playbooks(payload.playbooks, &cfg.hosts);
+                    playbooks_imported = clean.len();
+                    cfg.playbooks = clean;
+                }
+                BackupImportMode::Merge => {
+                    let incoming_clean = sanitize_loaded_playbooks(payload.playbooks, &cfg.hosts);
+                    for pb in incoming_clean {
+                        if let Some(existing) = cfg.playbooks.iter_mut().find(|p| p.id == pb.id) {
+                            *existing = pb;
+                            playbooks_imported += 1;
+                        } else if cfg.playbooks.len() < MAX_PLAYBOOKS {
+                            cfg.playbooks.push(pb);
+                            playbooks_imported += 1;
+                        }
+                    }
+                }
+            }
+        } else if mode == BackupImportMode::Replace {
+            // Re-validate existing playbooks against replaced host IDs so no orphaned host refs survive
+            let kept = std::mem::take(&mut cfg.playbooks);
+            cfg.playbooks = sanitize_loaded_playbooks(kept, &cfg.hosts);
+        }
+
+        let mut preferences_imported = false;
+        if payload.include_preferences {
+            if let Some(defaults) = payload.agent_defaults {
+                cfg.agent = defaults;
+                preferences_imported = true;
+            }
+            if let Some(ui) = payload.ui {
+                cfg.ui = ui;
+                preferences_imported = true;
+            }
+            if let Some(updates) = payload.updates {
+                cfg.updates = updates;
+                preferences_imported = true;
+            }
+        }
+
+        // Clear unseal warnings whose underlying unreadable keys were just restored
+        if vstate.preserved_unreadable.is_empty() {
+            vstate.unseal_warnings.clear();
+        }
+        let total_hosts_after = cfg.hosts.len();
+        drop(vstate);
+        self.save_locked(&cfg);
+        drop(cfg);
+        self.bump_hosts_revision();
+
+        Ok(BackupApplyResult {
+            mode,
+            hosts_imported,
+            playbooks_imported,
+            ai_providers_imported,
+            preferences_imported,
+            total_hosts_after,
+        })
     }
 
     /// Subscribes to monotonic revision bumps emitted whenever saved hosts, regions, guardrails,
@@ -1081,6 +1895,11 @@ impl ConfigStore {
             ui_prefs.audio_volume_percent = ui_prefs.audio_volume_percent.min(100);
             defaults.ui = ui_prefs;
         }
+        if let Some(v) = val.get("vault")
+            && let Ok(vault_cfg) = serde_json::from_value::<VaultConfig>(v.clone())
+        {
+            defaults.vault = vault_cfg;
+        }
         if let Some(pbs_v) = val.get("playbooks").and_then(|v| v.as_array()) {
             let mut hydrated = Vec::new();
             for pv in pbs_v {
@@ -1094,18 +1913,60 @@ impl ConfigStore {
     }
 
     fn save_locked(&self, cfg: &AppConfig) {
+        let mut vstate = self.vault_state.write().expect("vault rwlock");
+        if vstate.locked {
+            tracing::warn!(
+                "Refusing to persist config.json while vault is locked (protects sealed secrets on disk)."
+            );
+            return;
+        }
+        let VaultRuntimeState {
+            dek,
+            preserved_unreadable,
+            unseal_warnings,
+            ..
+        } = &mut *vstate;
+        let disk_cfg = match seal_config_for_disk(cfg, dek.as_deref(), preserved_unreadable) {
+            Ok(sealed) => sealed,
+            Err(err) => {
+                tracing::error!(
+                    "Failed sealing secrets before persisting {}: {err}",
+                    self.config_file.display()
+                );
+                return;
+            }
+        };
+        if preserved_unreadable.is_empty() && !unseal_warnings.is_empty() {
+            unseal_warnings.clear();
+        }
+        drop(vstate);
+
         self.config_revision
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Self::ensure_dir(&self.data_dir);
-        if let Ok(json) = serde_json::to_string_pretty(cfg)
+        if let Ok(json) = serde_json::to_string_pretty(&disk_cfg)
             && let Err(err) = atomic_write_bytes(&self.config_file, json.as_bytes())
         {
-            tracing::error!("Failed saving config atomically to {}: {err}", self.config_file.display());
+            tracing::error!(
+                "Failed saving config atomically to {}: {err}",
+                self.config_file.display()
+            );
         }
     }
 
     pub fn reload(&self) {
-        let next = Self::load_from(&self.data_dir, &self.config_file);
+        let mut next = Self::load_from(&self.data_dir, &self.config_file);
+        let mut vstate = self.vault_state.write().expect("vault rwlock");
+        if vstate.locked || (next.vault.mode != VaultLockMode::DpapiOnly && vstate.dek.is_none() && next.vault.mode == VaultLockMode::Passphrase) {
+            vstate.locked = true;
+            vstate.dek = None;
+            strip_secrets_for_locked_ram(&mut next);
+        } else {
+            let report = unseal_config_from_disk(&mut next, vstate.dek.as_deref());
+            vstate.unseal_warnings = report.warnings;
+            vstate.preserved_unreadable = report.preserved_unreadable;
+        }
+        drop(vstate);
         if let Ok(mut guard) = self.inner.write() {
             *guard = next;
         }
@@ -1180,6 +2041,21 @@ impl ConfigStore {
             color_depth: host.color_depth,
             saved_regions: host.saved_regions.clone().unwrap_or_default(),
             guardrails: host.guardrails.clone().unwrap_or_else(default_host_guardrails),
+            ssh_tunnel: host.ssh_tunnel.as_ref().map(|ssh| SshTunnelPublicConfig {
+                enabled: ssh.enabled,
+                jump_host: ssh.jump_host.clone(),
+                jump_port: if ssh.jump_port == 0 { 22 } else { ssh.jump_port },
+                username: ssh.username.clone(),
+                auth_method: ssh.auth_method,
+                private_key_path: ssh.private_key_path.clone(),
+                pinned_host_key_sha256: ssh.pinned_host_key_sha256.clone(),
+                use_known_hosts: ssh.use_known_hosts,
+                has_password: ssh.password.as_deref().is_some_and(|s| !s.is_empty()),
+                has_key_passphrase: ssh
+                    .key_passphrase
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()),
+            }),
             tags: host.tags.clone(),
             created_at: host.created_at.clone(),
             updated_at: host.updated_at.clone(),
@@ -1257,6 +2133,74 @@ impl ConfigStore {
                 };
                 (mac, bcast)
             };
+            let next_ssh_tunnel = if effective_proto == HostProtocol::Sandbox {
+                None
+            } else {
+                match input.ssh_tunnel {
+                    None => existing.ssh_tunnel.clone(),
+                    Some(incoming) => {
+                        let prev = existing.ssh_tunnel.as_ref();
+                        let jump_host = incoming.jump_host.trim().to_string();
+                        let jump_host_changed = prev
+                            .map(|p| p.jump_host.trim())
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|orig| !orig.eq_ignore_ascii_case(&jump_host));
+                        let next_ssh_pw = match incoming.password.as_deref() {
+                            None | Some("__UNCHANGED__") if jump_host_changed => None,
+                            None | Some("__UNCHANGED__") => prev.and_then(|p| p.password.clone()),
+                            Some("") => None,
+                            Some(s) => Some(s.to_string()),
+                        };
+                        let next_ssh_kp = match incoming.key_passphrase.as_deref() {
+                            None | Some("__UNCHANGED__") if jump_host_changed => None,
+                            None | Some("__UNCHANGED__") => {
+                                prev.and_then(|p| p.key_passphrase.clone())
+                            }
+                            Some("") => None,
+                            Some(s) => Some(s.to_string()),
+                        };
+                        let next_pin = match incoming.pinned_host_key_sha256.as_deref() {
+                            None => None,
+                            Some(raw) => {
+                                let t = raw.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    crate::desktop::ssh_tunnel::parse_and_normalize_ssh_host_key_pin(t)
+                                        .ok()
+                                        .map(|(_, canon)| canon)
+                                        .or_else(|| Some(t.to_string()))
+                                }
+                            }
+                        };
+                        let username = incoming.username.trim().to_string();
+                        let key_path = incoming
+                            .private_key_path
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if !incoming.enabled && jump_host.is_empty() && username.is_empty() {
+                            None
+                        } else {
+                            Some(SshTunnelConfig {
+                                enabled: incoming.enabled,
+                                jump_host,
+                                jump_port: if incoming.jump_port == 0 {
+                                    22
+                                } else {
+                                    incoming.jump_port
+                                },
+                                username,
+                                auth_method: incoming.auth_method,
+                                private_key_path: key_path,
+                                key_passphrase: next_ssh_kp,
+                                password: next_ssh_pw,
+                                pinned_host_key_sha256: next_pin,
+                                use_known_hosts: incoming.use_known_hosts,
+                            })
+                        }
+                    }
+                }
+            };
             let updated = HostConfig {
                 id: existing.id,
                 name: input.name,
@@ -1286,6 +2230,7 @@ impl ConfigStore {
                 color_depth: input.color_depth.or(existing.color_depth),
                 saved_regions: existing.saved_regions.or_else(|| Some(vec![])),
                 guardrails: existing.guardrails.or_else(|| Some(default_host_guardrails())),
+                ssh_tunnel: next_ssh_tunnel,
                 tags: input.tags.or(existing.tags),
                 created_at: existing.created_at,
                 updated_at: now,
@@ -1353,6 +2298,55 @@ impl ConfigStore {
                 }
             })
         };
+        let initial_ssh_tunnel = if proto == HostProtocol::Sandbox {
+            None
+        } else {
+            input.ssh_tunnel.and_then(|incoming| {
+                let jump_host = incoming.jump_host.trim().to_string();
+                let username = incoming.username.trim().to_string();
+                if !incoming.enabled && jump_host.is_empty() && username.is_empty() {
+                    return None;
+                }
+                let next_pw = match incoming.password.as_deref() {
+                    None | Some("__UNCHANGED__") | Some("") => None,
+                    Some(s) => Some(s.to_string()),
+                };
+                let next_kp = match incoming.key_passphrase.as_deref() {
+                    None | Some("__UNCHANGED__") | Some("") => None,
+                    Some(s) => Some(s.to_string()),
+                };
+                let next_pin = incoming.pinned_host_key_sha256.and_then(|raw| {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        crate::desktop::ssh_tunnel::parse_and_normalize_ssh_host_key_pin(t)
+                            .ok()
+                            .map(|(_, canon)| canon)
+                            .or_else(|| Some(t.to_string()))
+                    }
+                });
+                Some(SshTunnelConfig {
+                    enabled: incoming.enabled,
+                    jump_host,
+                    jump_port: if incoming.jump_port == 0 {
+                        22
+                    } else {
+                        incoming.jump_port
+                    },
+                    username,
+                    auth_method: incoming.auth_method,
+                    private_key_path: incoming
+                        .private_key_path
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    key_passphrase: next_kp,
+                    password: next_pw,
+                    pinned_host_key_sha256: next_pin,
+                    use_known_hosts: incoming.use_known_hosts,
+                })
+            })
+        };
         let created = HostConfig {
             id: new_id,
             name: input.name,
@@ -1384,6 +2378,7 @@ impl ConfigStore {
             color_depth: Some(input.color_depth.unwrap_or(24)),
             saved_regions: Some(vec![]),
             guardrails: Some(default_host_guardrails()),
+            ssh_tunnel: initial_ssh_tunnel,
             tags: Some(input.tags.unwrap_or_else(|| match proto {
                 HostProtocol::Native => vec!["windows".into(), "native".into()],
                 HostProtocol::Rdp => vec!["windows".into(), "rdp".into()],

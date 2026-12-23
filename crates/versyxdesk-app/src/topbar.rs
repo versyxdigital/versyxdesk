@@ -3,7 +3,9 @@ use crate::color_picker::{self, GridColorDrag};
 use crate::state::{UpdateUiState, VersyxDeskWorkbench, ViewportDrawTarget};
 use crate::theme::{self, ScaleMode, SidebarTab};
 use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
-use versyxdesk_core::types::{ControlMode, HostProtocol, KeyboardGrabEscapeChord, SessionInfo};
+use versyxdesk_core::types::{
+    ControlMode, HostProtocol, KeyboardGrabEscapeChord, SessionInfo, VaultLockMode,
+};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
@@ -888,6 +890,38 @@ pub fn render_topbar(
                             .into_any_element()
                     })
                 })
+                // Compact SSH Jump-Host badge when the active session is tunneled over SSH
+                .when_some(
+                    active_info.and_then(|i| i.ssh_jump_via.clone()),
+                    |left, via| {
+                        let tip = format!("Tunneled via SSH jump host: {via} (zero local ports)");
+                        left.child(toolbar_sep(ultra_tight_bar)).child(
+                            div()
+                                .id("tb-ssh-tunnel")
+                                .flex_none()
+                                .h(px(CTRL_HEIGHT))
+                                .px(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(theme::signal_live_bg())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::signal_live_text())
+                                        .child("SSH"),
+                                ),
+                        )
+                    },
+                )
                 // Clickable Live Telemetry Strip (RTT · FPS · Bandwidth, or Reconnect status)
                 .when_some(telemetry_label, |left, label| {
                     let dot_color = if is_reconnecting {
@@ -989,6 +1023,77 @@ pub fn render_topbar(
                             ),
                     )
                 })
+                // Concise scoped access token pill for non-owner tokens (e.g. `View-Only`, `Guest · 42m`, `AI Agent`)
+                .when_some(
+                    active_info.and_then(|info| {
+                        if !info.connected {
+                            return None;
+                        }
+                        let role = info.token_role?;
+                        if role == versyxdesk_core::types::TokenRole::Owner
+                            && info.token_expires_at.is_none()
+                        {
+                            return None;
+                        }
+                        let rem_suffix = info
+                            .token_expires_at
+                            .as_deref()
+                            .and_then(format_remaining_token_ttl);
+                        let badge_text = match rem_suffix {
+                            Some(ttl) => format!("{} · {ttl}", role.short_badge()),
+                            None => role.short_badge().to_string(),
+                        };
+                        let label_detail = info
+                            .token_label
+                            .clone()
+                            .unwrap_or_else(|| role.label().to_string());
+                        let is_view_only = !info.input_allowed;
+                        Some((badge_text, label_detail, is_view_only, info.clipboard_allowed, info.files_allowed))
+                    }),
+                    |left, (badge_text, label_detail, is_view_only, clip_ok, files_ok)| {
+                        let tip = format!(
+                            "Scoped access: {label_detail} (input: {}, clipboard: {}, files: {})",
+                            if is_view_only { "blocked" } else { "allowed" },
+                            if clip_ok { "allowed" } else { "blocked" },
+                            if files_ok { "allowed" } else { "blocked" },
+                        );
+                        left.child(toolbar_sep(ultra_tight_bar)).child(
+                            div()
+                                .id("tb-token-scope")
+                                .flex_none()
+                                .h(px(CTRL_HEIGHT))
+                                .px(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if is_view_only {
+                                    theme::amber_bg()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .border_1()
+                                .border_color(if is_view_only {
+                                    theme::amber_border()
+                                } else {
+                                    theme::border_subtle()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                .child(
+                                    div()
+                                        .font_family(theme::MONO_FONT)
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if is_view_only {
+                                            theme::amber_300()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .child(badge_text),
+                                ),
+                        )
+                    },
+                )
                 // Subtle Privacy Curtain Active indicator pill (click to disable)
                 .when(
                     active_info.is_some_and(|i| i.connected && i.privacy_curtain_active),
@@ -1863,6 +1968,31 @@ pub fn render_topbar(
                         }))
                         .child(Icon::new(IconName::Bot).size(px(13.5)))
                 })
+                // Quick Lock Vault button (shown when Windows Hello or Passphrase lock is active)
+                .when(
+                    wb.vault_status.mode != VaultLockMode::DpapiOnly && !wb.vault_status.locked,
+                    |bar| {
+                        bar.child(
+                            div()
+                                .id("tb-lock-vault")
+                                .size(px(CTRL_HEIGHT))
+                                .rounded(px(theme::RADIUS_SM))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::text_muted())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_white()))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Lock Security Vault").build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.lock_vault_now(window, cx);
+                                }))
+                                .child(Icon::new(VersyxIcon::Lock).size(px(13.))),
+                        )
+                    },
+                )
                 // Group 6: Help (? ▾) menu — transparent at rest, active fill ONLY when open
                 .child({
                     let show_update_dot = wb.has_visible_update_indicator();
@@ -2054,6 +2184,15 @@ fn control_mode_item(
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(s) = this.active_session.clone() {
+                let info = s.get_info();
+                if mode != ControlMode::Watch && !info.input_allowed {
+                    this.show_toast(
+                        "View-only access token: session is locked to Watch mode",
+                        "warning",
+                        cx,
+                    );
+                    return;
+                }
                 // Disarm & release held remote keys BEFORE flipping control mode so key-up frames
                 // are still transmitted before `send_human_key` begins ignoring Watch/Auto input!
                 if !VersyxDeskWorkbench::is_human_input_mode(mode) {
@@ -2064,6 +2203,33 @@ fn control_mode_item(
             }
         }))
         .child(label)
+}
+
+fn format_remaining_token_ttl(expires_iso: &str) -> Option<String> {
+    let exp = chrono::DateTime::parse_from_rfc3339(expires_iso).ok()?;
+    let secs = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+    if secs <= 0 {
+        return Some("expiring".to_string());
+    }
+    if secs < 60 {
+        return Some(format!("{secs}s"));
+    }
+    let mins = (secs + 59) / 60;
+    if mins < 60 {
+        return Some(format!("{mins}m"));
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        if rem_m == 0 {
+            Some(format!("{hours}h"))
+        } else {
+            Some(format!("{hours}h {rem_m}m"))
+        }
+    } else {
+        let days = hours / 24;
+        Some(format!("{days}d"))
+    }
 }
 
 fn scale_mode_item(
@@ -4773,6 +4939,68 @@ pub fn render_topbar_popovers(
                                 ),
                         ),
                 )
+                // Row 1d: Security Vault & Backup drawer
+                .child({
+                    let vault_badge = match wb.vault_status.mode {
+                        VaultLockMode::DpapiOnly => "DPAPI",
+                        VaultLockMode::WindowsHello => "Hello",
+                        VaultLockMode::Passphrase => "Pass",
+                    };
+                    div()
+                        .id("help-security-vault")
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_vault_modal(
+                                crate::state::VaultModalTab::VaultLock,
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(VersyxIcon::ShieldCheck)
+                                        .size(px(13.5))
+                                        .text_color(theme::text_secondary())
+                                        .flex_none(),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .child("Security Vault & Backup"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(theme::bg_app())
+                                .border_1()
+                                .border_color(theme::border_hairline())
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(theme::text_muted())
+                                .child(vault_badge),
+                        )
+                })
                 // Subtle divider before Update action
                 .child(
                     div()
@@ -5007,6 +5235,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         }

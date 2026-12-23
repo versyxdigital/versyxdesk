@@ -2,21 +2,22 @@ use crate::assets::{HostAssets, HostIcon};
 use crate::audit::{self, SessionAuditEntry, SessionAuditOutcome};
 use crate::ipc::{
     self, ConnectedClientDto, HostSnapshot, IpcRequest, IpcResponse, PendingKnockDto,
-    PermissionKind,
+    PermissionKind, ScopedTokenDto,
 };
 use crate::service::{self, ServiceState};
 use crate::tray::{self, TrayAction, TrayHandle};
 use crate::update_ui::{
     self, HostInstallMode, HostUpdatePreferences, HostUpdateState, ServiceVersionMismatch,
 };
-use crate::{HostLaunchContext, SharedHostState};
+use crate::{HostLaunchContext, MAX_SCOPED_TOKENS, SharedHostState};
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners, Entity,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathBuilder, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
     point, prelude::FluentBuilder as _, px, rgba, size,
 };
+use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Icon, IconName, IconNamed, Root, Theme, ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -26,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use versyxdesk_core::desktop::native_proto::{TokenPermissions, TokenRole};
 use versyxdesk_core::updater::{
     self, DEFAULT_RELEASES_PAGE_URL, DownloadProgress, DownloadStage, InstallEligibility, SemVer,
     UpdateCheckOutcome, UpdateReleaseInfo, UpdateTarget,
@@ -397,6 +399,7 @@ enum CopiedField {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostCardTab {
     Overview,
+    Access,
     Activity,
 }
 
@@ -522,6 +525,15 @@ pub(crate) struct HostCardView {
     show_token: bool,
     active_tab: HostCardTab,
     clear_audit_armed_until: Option<Instant>,
+    token_label_input: Entity<InputState>,
+    new_token_open: bool,
+    new_token_role: TokenRole,
+    new_token_perms: TokenPermissions,
+    new_token_ttl_minutes: Option<u64>,
+    new_token_single_use: bool,
+    new_token_busy: bool,
+    revoke_armed: Option<(String, Instant)>,
+    copied_scoped_token: Option<(String, Instant)>,
     open_menu: Option<FooterMenu>,
     vdd_guide_expanded: bool,
     copied: Option<(CopiedField, Instant)>,
@@ -540,6 +552,7 @@ impl HostCardView {
         hidden_in_tray: Arc<AtomicBool>,
         tokio_rt: Arc<tokio::runtime::Runtime>,
         launch_ctx: HostLaunchContext,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let is_remote = backend.is_remote();
@@ -666,6 +679,8 @@ impl HostCardView {
         let update_prefs = update_ui::load_update_prefs(&launch_ctx.data_dir);
         let initial_fast_poll = initial_snapshot.require_approval_to_connect
             || !initial_snapshot.pending_knocks.is_empty();
+        let token_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. Alice · Support)"));
         let mut view = Self {
             backend,
             snapshot: initial_snapshot,
@@ -699,6 +714,15 @@ impl HostCardView {
             show_token: false,
             active_tab: HostCardTab::Overview,
             clear_audit_armed_until: None,
+            token_label_input,
+            new_token_open: false,
+            new_token_role: TokenRole::ViewOnly,
+            new_token_perms: TokenPermissions::view_only(),
+            new_token_ttl_minutes: Some(60),
+            new_token_single_use: false,
+            new_token_busy: false,
+            revoke_armed: None,
+            copied_scoped_token: None,
             open_menu: None,
             vdd_guide_expanded: false,
             copied: None,
@@ -769,7 +793,10 @@ impl HostCardView {
                             this.backend = HostBackend::RemoteIpc { unreachable: false };
                             this.apply_snapshot(*snapshot, cx);
                         }
-                        Ok(IpcResponse::Error { .. } | IpcResponse::Log { .. }) | Err(_) => {
+                        Ok(IpcResponse::Error { .. }
+                        | IpcResponse::Log { .. }
+                        | IpcResponse::PairingLink { .. })
+                        | Err(_) => {
                             if !this.backend.is_unreachable() {
                                 this.backend = HostBackend::RemoteIpc { unreachable: true };
                                 this.snapshot.clients.clear();
@@ -796,13 +823,28 @@ impl HostCardView {
         {
             return true;
         }
-        if self.copied.is_some() || self.toast.is_some() || self.clear_audit_armed_until.is_some() {
+        if self.copied.is_some()
+            || self.toast.is_some()
+            || self.clear_audit_armed_until.is_some()
+            || self.revoke_armed.is_some()
+            || self.copied_scoped_token.is_some()
+        {
             return true;
         }
         if self.hidden_in_tray.load(Ordering::Relaxed) {
             return false;
         }
         if !self.snapshot.clients.is_empty() || !self.snapshot.pending_knocks.is_empty() {
+            return true;
+        }
+        if self.active_tab == HostCardTab::Access
+            && !self.backend.is_unreachable()
+            && self
+                .snapshot
+                .scoped_tokens
+                .iter()
+                .any(|t| t.expires_at.is_some())
+        {
             return true;
         }
         self.active_tab == HostCardTab::Activity
@@ -856,9 +898,305 @@ impl HostCardView {
         if self.active_tab != tab {
             self.active_tab = tab;
             self.clear_audit_armed_until = None;
+            self.revoke_armed = None;
             self.open_menu = None;
             self.tick_wake.notify_one();
             cx.notify();
+        }
+    }
+
+    fn set_new_token_role(&mut self, role: TokenRole, cx: &mut Context<Self>) {
+        self.new_token_role = role;
+        if role != TokenRole::Custom {
+            self.new_token_perms = TokenPermissions::for_role(role);
+        }
+        cx.notify();
+    }
+
+    fn create_scoped_token_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_token_busy {
+            return;
+        }
+        if self.backend.is_unreachable() {
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        if self.service_lacks_m10_access_ipc() {
+            self.show_toast("Upgrade the SYSTEM service to create scoped tokens", true, cx);
+            return;
+        }
+        let label = self.token_label_input.read(cx).value().trim().to_string();
+        let role = self.new_token_role;
+        let perms = self.new_token_perms;
+        let ttl_minutes = self.new_token_ttl_minutes;
+        let max_uses = self.new_token_single_use.then_some(1);
+        self.new_token_busy = true;
+        cx.notify();
+
+        let win_handle = gpui::Window::window_handle(window);
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            shared_bg.create_scoped_token(label, role, perms, ttl_minutes, max_uses)
+                        })
+                        .await;
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.new_token_busy = false;
+                            match res {
+                                Ok((created, uri)) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                                    this.copied_scoped_token = Some((
+                                        created.id.clone(),
+                                        Instant::now() + Duration::from_millis(2000),
+                                    ));
+                                    this.token_label_input.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    this.new_token_open = false;
+                                    this.sync_local_state(cx);
+                                    this.show_toast(
+                                        format!("Created \"{}\" & copied pairing link", created.label),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    this.show_toast(err, true, cx);
+                                }
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                let weak = cx.entity().downgrade();
+                let req = IpcRequest::CreateScopedToken {
+                    label,
+                    role,
+                    permissions: perms,
+                    ttl_minutes,
+                    max_uses,
+                };
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { ipc::send_ipc_request(&req) })
+                        .await;
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.new_token_busy = false;
+                            match res {
+                                Ok(IpcResponse::PairingLink {
+                                    snapshot,
+                                    token_id,
+                                    uri,
+                                    message,
+                                    ..
+                                }) => {
+                                    this.backend = HostBackend::RemoteIpc { unreachable: false };
+                                    cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                                    this.copied_scoped_token = Some((
+                                        token_id,
+                                        Instant::now() + Duration::from_millis(2000),
+                                    ));
+                                    this.token_label_input.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    this.new_token_open = false;
+                                    this.apply_snapshot(*snapshot, cx);
+                                    this.show_toast(
+                                        message.unwrap_or_else(|| {
+                                            "Created scoped token & copied pairing link".into()
+                                        }),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                Ok(IpcResponse::Error { message }) => {
+                                    this.show_toast(message, true, cx);
+                                }
+                                Ok(_) => {
+                                    this.show_toast("Unexpected service response", true, cx);
+                                }
+                                Err(err) => {
+                                    this.backend = HostBackend::RemoteIpc { unreachable: true };
+                                    this.show_toast(err, true, cx);
+                                }
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn copy_scoped_token_link(&mut self, token_id: String, cx: &mut Context<Self>) {
+        if self.backend.is_unreachable() {
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                let tid = token_id.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { shared_bg.scoped_token_pairing_uri(&tid) })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok((uri, _)) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                            this.copied_scoped_token = Some((
+                                token_id,
+                                Instant::now() + Duration::from_millis(1800),
+                            ));
+                            this.show_toast("Copied scoped pairing link", false, cx);
+                        }
+                        Err(err) => this.show_toast(err, true, cx),
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                let tid = token_id.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            ipc::send_ipc_request(&IpcRequest::CopyScopedTokenLink {
+                                token_id: tid,
+                            })
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(IpcResponse::PairingLink {
+                            snapshot,
+                            token_id,
+                            uri,
+                            ..
+                        }) => {
+                            this.backend = HostBackend::RemoteIpc { unreachable: false };
+                            cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                            this.copied_scoped_token = Some((
+                                token_id,
+                                Instant::now() + Duration::from_millis(1800),
+                            ));
+                            this.apply_snapshot(*snapshot, cx);
+                            this.show_toast("Copied scoped pairing link", false, cx);
+                        }
+                        Ok(IpcResponse::Error { message }) => this.show_toast(message, true, cx),
+                        Ok(_) => this.show_toast("Unexpected service response", true, cx),
+                        Err(err) => {
+                            this.backend = HostBackend::RemoteIpc { unreachable: true };
+                            this.show_toast(err, true, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn handle_revoke_scoped_token(
+        &mut self,
+        token_id: String,
+        active_clients: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.is_unreachable() {
+            self.revoke_armed = None;
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        let now = Instant::now();
+        let needs_confirm = active_clients > 0;
+        let is_armed = self
+            .revoke_armed
+            .as_ref()
+            .is_some_and(|(id, exp)| id == &token_id && now < *exp);
+        if needs_confirm && !is_armed {
+            self.revoke_armed = Some((token_id, now + Duration::from_secs(4)));
+            self.tick_wake.notify_one();
+            cx.notify();
+            return;
+        }
+        self.revoke_armed = None;
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { shared_bg.revoke_scoped_token(&token_id) })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(revoked) => {
+                            this.sync_local_state(cx);
+                            this.show_toast(
+                                if revoked {
+                                    "Revoked scoped access token"
+                                } else {
+                                    "Token already revoked"
+                                },
+                                false,
+                                cx,
+                            );
+                        }
+                        Err(err) => this.show_toast(err, true, cx),
+                    });
+                })
+                .detach();
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::RevokeScopedToken { token_id },
+                    None,
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn disconnect_single_client(&mut self, client_id: u64, cx: &mut Context<Self>) {
+        if self.backend.is_unreachable() {
+            self.show_toast("Host service unavailable", true, cx);
+            return;
+        }
+        match &self.backend {
+            HostBackend::Local(shared) => {
+                let disconnected = shared.disconnect_client(client_id);
+                self.sync_local_state(cx);
+                self.show_toast(
+                    if disconnected {
+                        "Disconnected client"
+                    } else {
+                        "Client already disconnected"
+                    },
+                    false,
+                    cx,
+                );
+            }
+            HostBackend::RemoteIpc { .. } => {
+                self.dispatch_remote_mutation(
+                    IpcRequest::DisconnectClient { client_id },
+                    None,
+                    false,
+                    cx,
+                );
+            }
         }
     }
 
@@ -1022,7 +1360,9 @@ impl HostCardView {
             cx.notify();
             return true;
         }
-        if self.clear_audit_armed_until.take().is_some() {
+        if self.clear_audit_armed_until.take().is_some()
+            || self.revoke_armed.take().is_some()
+        {
             cx.notify();
             return true;
         }
@@ -1234,7 +1574,7 @@ impl HostCardView {
                     this.open_menu = None;
                     this.show_toast(message, true, cx);
                 }
-                Ok(IpcResponse::Log { .. }) => {
+                Ok(IpcResponse::Log { .. } | IpcResponse::PairingLink { .. }) => {
                     this.open_menu = None;
                     this.show_toast("Unexpected service response", true, cx);
                 }
@@ -2073,7 +2413,8 @@ impl HostCardView {
                                 Ok(IpcResponse::Error { message }) => {
                                     return (Err(message), Some(ServiceState::Running));
                                 }
-                                Ok(IpcResponse::State { .. }) => {
+                                Ok(IpcResponse::State { .. }
+                                | IpcResponse::PairingLink { .. }) => {
                                     return (
                                         Err("Unexpected service response reading host log"
                                             .to_string()),
@@ -2267,6 +2608,15 @@ impl HostCardView {
 
     pub(crate) fn service_lacks_m9_ipc(&self) -> bool {
         update_ui::service_lacks_m9_ipc(
+            self.backend.is_remote(),
+            !self.backend.is_unreachable(),
+            &self.snapshot.host_version,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    pub(crate) fn service_lacks_m10_access_ipc(&self) -> bool {
+        update_ui::service_lacks_m10_access_ipc(
             self.backend.is_remote(),
             !self.backend.is_unreachable(),
             &self.snapshot.host_version,
@@ -3214,6 +3564,18 @@ impl HostCardView {
             self.clear_audit_armed_until = None;
             need_repaint = true;
         }
+        if let Some((_, exp)) = &self.revoke_armed
+            && now >= *exp
+        {
+            self.revoke_armed = None;
+            need_repaint = true;
+        }
+        if let Some((_, exp)) = &self.copied_scoped_token
+            && now >= *exp
+        {
+            self.copied_scoped_token = None;
+            need_repaint = true;
+        }
         let has_live_activity = self.active_tab == HostCardTab::Activity
             && !self.backend.is_unreachable()
             && self
@@ -3221,11 +3583,19 @@ impl HostCardView {
                 .recent_sessions
                 .iter()
                 .any(|e| e.outcome == SessionAuditOutcome::Active);
+        let has_live_access_ttl = self.active_tab == HostCardTab::Access
+            && !self.backend.is_unreachable()
+            && self
+                .snapshot
+                .scoped_tokens
+                .iter()
+                .any(|t| t.expires_at.is_some());
         if !self.hidden_in_tray.load(Ordering::Relaxed)
             && (need_repaint
                 || !self.snapshot.clients.is_empty()
                 || !self.snapshot.pending_knocks.is_empty()
-                || has_live_activity)
+                || has_live_activity
+                || has_live_access_ttl)
         {
             cx.notify();
         }
@@ -3401,8 +3771,9 @@ impl Render for HostCardView {
                             ),
                     ),
             )
-            // ==================== 1B. COMPACT OVERVIEW / ACTIVITY TAB STRIP ====================
-            .child(
+            // ==================== 1B. COMPACT OVERVIEW / ACCESS / ACTIVITY TAB STRIP ====================
+            .child({
+                let scoped_count = self.snapshot.scoped_tokens.len();
                 div()
                     .flex_none()
                     .w_full()
@@ -3464,6 +3835,63 @@ impl Render for HostCardView {
                                     .child("Overview")
                             })
                             .child({
+                                let active = self.active_tab == HostCardTab::Access;
+                                div()
+                                    .id("host-tab-access")
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(if active {
+                                        bg_elevated()
+                                    } else {
+                                        rgba(0x00000000).into()
+                                    })
+                                    .when(active, |el| el.border_1().border_color(border_hairline()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        text_white()
+                                    } else {
+                                        text_muted()
+                                    })
+                                    .hover(|s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(bg_hover()).text_color(text_primary())
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_active_tab(HostCardTab::Access, cx);
+                                    }))
+                                    .child("Access")
+                                    .when(scoped_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(RADIUS_XS))
+                                                .bg(if active { bg_card() } else { bg_elevated() })
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.))
+                                                .text_color(if active {
+                                                    text_secondary()
+                                                } else {
+                                                    text_dim()
+                                                })
+                                                .child(scoped_count.to_string()),
+                                        )
+                                    })
+                            })
+                            .child({
                                 let active = self.active_tab == HostCardTab::Activity;
                                 div()
                                     .id("host-tab-activity")
@@ -3523,15 +3951,18 @@ impl Render for HostCardView {
                                         )
                                     })
                             }),
-                    ),
-            )
+                    )
+            })
             // ==================== 2. SCROLL-SAFE FLAT BODY ====================
             // CRITICAL GPUI/Taffy invariant: `.flex().flex_col().overflow_hidden()` around `.overflow_y_scrollbar()`.
-            .child(if self.active_tab == HostCardTab::Activity {
-                self.render_activity_view(delta_secs, unreachable, cx)
-                    .into_any_element()
-            } else {
-                div()
+            .child(match self.active_tab {
+                HostCardTab::Activity => self
+                    .render_activity_view(delta_secs, unreachable, cx)
+                    .into_any_element(),
+                HostCardTab::Access => self
+                    .render_access_view(delta_secs, unreachable, cx)
+                    .into_any_element(),
+                HostCardTab::Overview => div()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
@@ -3736,7 +4167,33 @@ impl Render for HostCardView {
                                                                             .text_color(text_white())
                                                                             .child(k.client_name),
                                                                     )
-                                                                    .child(
+                                                                    .child({
+                                                                        let role_note = match (
+                                                                            k.token_role,
+                                                                            k.token_label.as_deref(),
+                                                                        ) {
+                                                                            (Some(r), Some(lbl))
+                                                                                if r != TokenRole::Owner =>
+                                                                            {
+                                                                                format!(
+                                                                                    "{} · {}: {}",
+                                                                                    peer_ip_display(&k.peer),
+                                                                                    r.short_badge(),
+                                                                                    lbl
+                                                                                )
+                                                                            }
+                                                                            (Some(r), _)
+                                                                                if r != TokenRole::Owner =>
+                                                                            {
+                                                                                format!(
+                                                                                    "{} · {}",
+                                                                                    peer_ip_display(&k.peer),
+                                                                                    r.label()
+                                                                                )
+                                                                            }
+                                                                            _ => peer_ip_display(&k.peer)
+                                                                                .to_string(),
+                                                                        };
                                                                         div()
                                                                             .w_full()
                                                                             .truncate()
@@ -3745,13 +4202,8 @@ impl Render for HostCardView {
                                                                             .text_color(
                                                                                 text_secondary(),
                                                                             )
-                                                                            .child(
-                                                                                peer_ip_display(
-                                                                                    &k.peer,
-                                                                                )
-                                                                                .to_string(),
-                                                                            ),
-                                                                    ),
+                                                                            .child(role_note)
+                                                                    }),
                                                             )
                                                             .child(
                                                                 div()
@@ -5012,6 +5464,808 @@ impl HostCardView {
                                             render_audit_entry_card(entry, delta_secs, unreachable)
                                         }))
                                     }),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_access_view(
+        &self,
+        delta_secs: u64,
+        unreachable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lacks_access_ipc = self.service_lacks_m10_access_ipc();
+        let tokens: Vec<ScopedTokenDto> = if unreachable {
+            Vec::new()
+        } else {
+            self.snapshot.scoped_tokens.clone()
+        };
+        let clients: Vec<ConnectedClientDto> = if unreachable {
+            Vec::new()
+        } else {
+            self.snapshot.clients.clone()
+        };
+        let can_create = !unreachable && !lacks_access_ipc && !self.new_token_busy;
+        let copied_link = self
+            .copied
+            .is_some_and(|(f, _)| f == CopiedField::PairingLink);
+        let subtitle = if unreachable {
+            "Host service unavailable".to_string()
+        } else if lacks_access_ipc {
+            "Upgrade SYSTEM service to v0.1.22+ for scoped tokens".to_string()
+        } else {
+            format!(
+                "{} / {} scoped token{} · DPAPI protected",
+                tokens.len(),
+                MAX_SCOPED_TOKENS,
+                if tokens.len() == 1 { "" } else { "s" }
+            )
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Fixed Access header + New Token button
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(section_eyebrow("SCOPED ACCESS & GUEST LINKS"))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(if lacks_access_ipc || unreachable {
+                                        amber_text()
+                                    } else {
+                                        text_dim()
+                                    })
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("host-access-new-btn")
+                            .flex_none()
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(RADIUS_SM))
+                            .bg(if self.new_token_open {
+                                bg_selected()
+                            } else {
+                                bg_card()
+                            })
+                            .border_1()
+                            .border_color(if self.new_token_open {
+                                border_strong()
+                            } else {
+                                border_hairline()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(can_create, |btn| {
+                                btn.cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(bg_card_hover()).border_color(border_strong())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_token_open = !this.new_token_open;
+                                        cx.notify();
+                                    }))
+                            })
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_create {
+                                text_white()
+                            } else {
+                                text_dim()
+                            })
+                            .child(if self.new_token_open {
+                                "Cancel"
+                            } else {
+                                "+ New Link"
+                            }),
+                    ),
+            )
+            // Scrollable Access body (strict GPUI Flex wrapper around overflow_y_scrollbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("host-access-scroll")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(16.))
+                                    .py(px(10.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .when(lacks_access_ipc, |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(12.))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(amber_bg())
+                                                .border_1()
+                                                .border_color(amber_border())
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(amber_text())
+                                                        .child("Service upgrade required"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(text_secondary())
+                                                        .child("Upgrade the SYSTEM service to v0.1.22+ to manage scoped tokens and expiring guest links."),
+                                                ),
+                                        )
+                                    })
+                                    // ---- INLINE CREATOR FORM ----
+                                    .when(self.new_token_open && !lacks_access_ipc && !unreachable, |col| {
+                                        let role = self.new_token_role;
+                                        let perms = self.new_token_perms;
+                                        let ttl = self.new_token_ttl_minutes;
+                                        let single_use = self.new_token_single_use;
+                                        let busy = self.new_token_busy;
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(10.))
+                                                .rounded(px(RADIUS_MD))
+                                                .bg(bg_card())
+                                                .border_1()
+                                                .border_color(border_hairline())
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(text_white())
+                                                        .child("Create Scoped Token / Guest Link"),
+                                                )
+                                                .child(
+                                                    <Input as gpui::Styled>::h(
+                                                        Input::new(&self.token_label_input),
+                                                        px(28.),
+                                                    )
+                                                    .w_full(),
+                                                )
+                                                // Role preset pills
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(text_muted())
+                                                                .child("Access preset"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .children([
+                                                                    (TokenRole::ViewOnly, "View-Only"),
+                                                                    (TokenRole::SupportGuest, "Support"),
+                                                                    (TokenRole::AiAgent, "AI Agent"),
+                                                                    (TokenRole::Custom, "Custom"),
+                                                                ].into_iter().enumerate().map(|(ix, (r, lbl))| {
+                                                                    let sel = role == r;
+                                                                    div()
+                                                                        .id(("tok-role-pill", ix))
+                                                                        .flex_1()
+                                                                        .h(px(23.))
+                                                                        .rounded(px(RADIUS_XS))
+                                                                        .bg(if sel { bg_selected() } else { bg_field() })
+                                                                        .border_1()
+                                                                        .border_color(if sel { border_strong() } else { border_subtle() })
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .text_size(px(10.5))
+                                                                        .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                                        .text_color(if sel { text_white() } else { text_muted() })
+                                                                        .hover(|s| if sel { s } else { s.bg(bg_hover()).text_color(text_primary()) })
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.set_new_token_role(r, cx);
+                                                                        }))
+                                                                        .child(lbl)
+                                                                })),
+                                                        ),
+                                                )
+                                                // Expiry pills
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(text_muted())
+                                                                .child("Expires after"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .children([
+                                                                    (Some(15u64), "15m"),
+                                                                    (Some(60), "1h"),
+                                                                    (Some(240), "4h"),
+                                                                    (Some(1440), "24h"),
+                                                                    (None, "Never"),
+                                                                ].into_iter().enumerate().map(|(ix, (mins, lbl))| {
+                                                                    let sel = ttl == mins;
+                                                                    div()
+                                                                        .id(("tok-ttl-pill", ix))
+                                                                        .flex_1()
+                                                                        .h(px(23.))
+                                                                        .rounded(px(RADIUS_XS))
+                                                                        .bg(if sel { bg_selected() } else { bg_field() })
+                                                                        .border_1()
+                                                                        .border_color(if sel { border_strong() } else { border_subtle() })
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .font_family(MONO_FONT)
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(if sel { text_white() } else { text_muted() })
+                                                                        .hover(|s| if sel { s } else { s.bg(bg_hover()).text_color(text_primary()) })
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.new_token_ttl_minutes = mins;
+                                                                            cx.notify();
+                                                                        }))
+                                                                        .child(lbl)
+                                                                })),
+                                                        ),
+                                                )
+                                                // Quick options: Single-use + Require Knock approval
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(access_mini_toggle(
+                                                            "tok-single-use",
+                                                            "Single-use",
+                                                            single_use,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.new_token_single_use = !this.new_token_single_use;
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .child(access_mini_toggle(
+                                                            "tok-req-knock",
+                                                            "Require Knock",
+                                                            perms.require_approval,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.new_token_perms.require_approval = !this.new_token_perms.require_approval;
+                                                                cx.notify();
+                                                            }),
+                                                        )),
+                                                )
+                                                // Custom capability matrix when Custom role is chosen
+                                                .when(role == TokenRole::Custom, |form| {
+                                                    form.child(
+                                                        div()
+                                                            .w_full()
+                                                            .p(px(6.))
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(bg_field())
+                                                            .border_1()
+                                                            .border_color(border_subtle())
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(4.))
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
+                                                                    .child(access_mini_toggle("cp-in", "Input", perms.allow_input, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_input = !this.new_token_perms.allow_input; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-cb", "Clipboard", perms.allow_clipboard, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_clipboard = !this.new_token_perms.allow_clipboard; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-fl", "Files", perms.allow_files, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_files = !this.new_token_perms.allow_files; cx.notify(); }))),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
+                                                                    .child(access_mini_toggle("cp-au", "Audio", perms.allow_audio, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_audio = !this.new_token_perms.allow_audio; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-ui", "UI Auto", perms.allow_ui_automation, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_ui_automation = !this.new_token_perms.allow_ui_automation; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-dr", "Display", perms.allow_display_resize, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_display_resize = !this.new_token_perms.allow_display_resize; cx.notify(); }))),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
+                                                                    .child(access_mini_toggle("cp-pc", "Curtain", perms.allow_privacy_curtain, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_privacy_curtain = !this.new_token_perms.allow_privacy_curtain; cx.notify(); })))
+                                                                    .child(access_mini_toggle("cp-pw", "Power", perms.allow_power_actions, cx.listener(|this, _, _, cx| { this.new_token_perms.allow_power_actions = !this.new_token_perms.allow_power_actions; cx.notify(); }))),
+                                                            ),
+                                                    )
+                                                })
+                                                // Create & Copy CTA
+                                                .child(
+                                                    div()
+                                                        .id("tok-create-submit")
+                                                        .w_full()
+                                                        .h(px(28.))
+                                                        .rounded(px(RADIUS_SM))
+                                                        .bg(if busy { bg_elevated() } else { live_bg() })
+                                                        .border_1()
+                                                        .border_color(if busy {
+                                                            border_subtle()
+                                                        } else {
+                                                            live_border()
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap(px(6.))
+                                                        .when(!busy, |btn| {
+                                                            btn.cursor_pointer()
+                                                                .hover(|s| s.bg(rgba(0x16a34a38)))
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.create_scoped_token_action(window, cx);
+                                                                }))
+                                                        })
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if busy { text_dim() } else { live_text() })
+                                                        .child(if busy {
+                                                            "Creating…"
+                                                        } else {
+                                                            "Create & Copy Pairing Link"
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    // ---- CONNECTED CLIENTS WITH PER-CLIENT KICK ----
+                                    .when(!clients.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.))
+                                                .child(section_eyebrow("CONNECTED CLIENTS"))
+                                                .children(clients.into_iter().map(|c| {
+                                                    let cid = c.id;
+                                                    let role_badge = match (&c.token_role, c.token_label.as_deref()) {
+                                                        (TokenRole::Owner, _) => "Owner".to_string(),
+                                                        (r, Some(lbl)) => format!("{} · {lbl}", r.short_badge()),
+                                                        (r, None) => r.label().to_string(),
+                                                    };
+                                                    let elapsed = format_elapsed_secs(
+                                                        c.connected_secs.saturating_add(delta_secs),
+                                                    );
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(9.))
+                                                        .py(px(7.))
+                                                        .rounded(px(RADIUS_SM))
+                                                        .bg(bg_card())
+                                                        .border_1()
+                                                        .border_color(live_border())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .truncate()
+                                                                        .text_size(px(12.))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(text_white())
+                                                                        .child(c.client_name),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .truncate()
+                                                                        .font_family(MONO_FONT)
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(text_muted())
+                                                                        .child(format!(
+                                                                            "{} · {role_badge} · {elapsed}",
+                                                                            peer_ip_display(&c.peer)
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("access-kick-client", cid))
+                                                                .flex_none()
+                                                                .h(px(22.))
+                                                                .px(px(7.))
+                                                                .rounded(px(RADIUS_XS))
+                                                                .bg(rose_bg())
+                                                                .border_1()
+                                                                .border_color(rose_border())
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(rose_bg_hover()))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.disconnect_single_client(cid, cx);
+                                                                }))
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rose_text())
+                                                                .child("Kick"),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    // ---- ACTIVE SCOPED TOKENS ----
+                                    .when(!lacks_access_ipc, |col| {
+                                        col.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .child(section_eyebrow("ACTIVE SCOPED TOKENS"))
+                                                .when(tokens.is_empty(), |list| {
+                                                    list.child(
+                                                        div()
+                                                            .w_full()
+                                                            .px(px(12.))
+                                                            .py(px(14.))
+                                                            .rounded(px(RADIUS_MD))
+                                                            .bg(bg_card())
+                                                            .border_1()
+                                                            .border_color(border_subtle())
+                                                            .flex()
+                                                            .flex_col()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(text_primary())
+                                                                    .child("No guest or scoped tokens yet"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(text_muted())
+                                                                    .text_center()
+                                                                    .child("Create View-Only, Support Guest, or AI Agent tokens with optional expiration and single-use limits."),
+                                                            ),
+                                                    )
+                                                })
+                                                .children(tokens.into_iter().enumerate().map(|(ix, tok)| {
+                                                    let tid_copy = tok.id.clone();
+                                                    let tid_rev = tok.id.clone();
+                                                    let active_c = tok.active_clients;
+                                                    let is_copied = self
+                                                        .copied_scoped_token
+                                                        .as_ref()
+                                                        .is_some_and(|(id, _)| id == &tok.id);
+                                                    let is_armed = self
+                                                        .revoke_armed
+                                                        .as_ref()
+                                                        .is_some_and(|(id, _)| id == &tok.id);
+                                                    let ttl_label = match tok.expires_at.as_deref() {
+                                                        Some(iso) => format_scoped_token_expiry(iso),
+                                                        None => "Never expires".to_string(),
+                                                    };
+                                                    let uses_label = match tok.max_uses {
+                                                        Some(max) => format!("{}/{} uses", tok.use_count, max),
+                                                        None if tok.use_count > 0 => format!("{} uses", tok.use_count),
+                                                        None => "Reusable".to_string(),
+                                                    };
+                                                    let is_exhausted = tok
+                                                        .max_uses
+                                                        .is_some_and(|m| tok.use_count >= m);
+                                                    let cap_summary = summarize_token_caps(&tok.permissions);
+                                                    div()
+                                                        .w_full()
+                                                        .p(px(9.))
+                                                        .rounded(px(RADIUS_MD))
+                                                        .bg(bg_card())
+                                                        .border_1()
+                                                        .border_color(if active_c > 0 {
+                                                            live_border()
+                                                        } else {
+                                                            border_subtle()
+                                                        })
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(5.))
+                                                        // Row 1: Label + role badge
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(12.))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(text_white())
+                                                                        .child(tok.label),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .px(px(5.))
+                                                                        .py(px(1.))
+                                                                        .rounded(px(RADIUS_XS))
+                                                                        .bg(bg_elevated())
+                                                                        .border_1()
+                                                                        .border_color(border_hairline())
+                                                                        .text_size(px(10.))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(text_secondary())
+                                                                        .child(tok.role.label()),
+                                                                ),
+                                                        )
+                                                        // Row 2: Masked preview + expiry + uses
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .truncate()
+                                                                .font_family(MONO_FONT)
+                                                                .text_size(px(10.5))
+                                                                .text_color(text_muted())
+                                                                .child(format!(
+                                                                    "{} · {ttl_label} · {uses_label}",
+                                                                    tok.token_preview
+                                                                )),
+                                                        )
+                                                        // Row 3: Capabilities + Copy Link / Revoke buttons
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(if active_c > 0 {
+                                                                            live_text()
+                                                                        } else {
+                                                                            text_dim()
+                                                                        })
+                                                                        .child(if active_c > 0 {
+                                                                            format!("{active_c} live · {cap_summary}")
+                                                                        } else {
+                                                                            cap_summary
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(4.))
+                                                                        .child(if is_exhausted {
+                                                                            div()
+                                                                                .h(px(22.))
+                                                                                .px(px(7.))
+                                                                                .rounded(px(RADIUS_XS))
+                                                                                .bg(bg_field())
+                                                                                .border_1()
+                                                                                .border_color(border_subtle())
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .text_size(px(10.5))
+                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                .text_color(text_dim())
+                                                                                .child("Used")
+                                                                                .into_any_element()
+                                                                        } else {
+                                                                            div()
+                                                                                .id(("scoped-copy-link", ix))
+                                                                                .h(px(22.))
+                                                                                .px(px(7.))
+                                                                                .rounded(px(RADIUS_XS))
+                                                                                .bg(if is_copied { live_bg() } else { bg_elevated() })
+                                                                                .border_1()
+                                                                                .border_color(if is_copied { live_border() } else { border_hairline() })
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap(px(4.))
+                                                                                .cursor_pointer()
+                                                                                .hover(|s| if is_copied { s } else { s.bg(bg_card_hover()).border_color(border_strong()) })
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.copy_scoped_token_link(tid_copy.clone(), cx);
+                                                                                }))
+                                                                                .text_size(px(10.5))
+                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                .text_color(if is_copied { live_text() } else { text_primary() })
+                                                                                .child(if is_copied { "Copied" } else { "Copy Link" })
+                                                                                .into_any_element()
+                                                                        })
+                                                                        .child(
+                                                                            div()
+                                                                                .id(("scoped-revoke-btn", ix))
+                                                                                .h(px(22.))
+                                                                                .px(px(7.))
+                                                                                .rounded(px(RADIUS_XS))
+                                                                                .bg(if is_armed { rose_bg() } else { bg_elevated() })
+                                                                                .border_1()
+                                                                                .border_color(if is_armed { rose_border() } else { border_hairline() })
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .cursor_pointer()
+                                                                                .hover(|s| s.bg(rose_bg()).border_color(rose_border()).text_color(rose_text()))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.handle_revoke_scoped_token(tid_rev.clone(), active_c, cx);
+                                                                                }))
+                                                                                .text_size(px(10.5))
+                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                .text_color(if is_armed { rose_text() } else { text_secondary() })
+                                                                                .child(if is_armed { "Confirm?" } else { "Revoke" }),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    // ---- PRIMARY OWNER TOKEN QUICK CARD ----
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p(px(9.))
+                                            .rounded(px(RADIUS_MD))
+                                            .bg(bg_field())
+                                            .border_1()
+                                            .border_color(border_subtle())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(text_primary())
+                                                            .child("Primary Owner Token"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .truncate()
+                                                            .font_family(MONO_FONT)
+                                                            .text_size(px(10.5))
+                                                            .text_color(text_dim())
+                                                            .child(mask_token(&self.snapshot.access_token)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .id("access-owner-copy-link")
+                                                            .h(px(22.))
+                                                            .px(px(7.))
+                                                            .rounded(px(RADIUS_XS))
+                                                            .bg(if copied_link { live_bg() } else { bg_card() })
+                                                            .border_1()
+                                                            .border_color(if copied_link { live_border() } else { border_hairline() })
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(bg_card_hover()))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.copy_pairing_link(cx);
+                                                            }))
+                                                            .text_size(px(10.5))
+                                                            .text_color(if copied_link { live_text() } else { text_secondary() })
+                                                            .child(if copied_link { "Copied" } else { "Copy Link" }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("access-owner-rotate")
+                                                            .h(px(22.))
+                                                            .px(px(7.))
+                                                            .rounded(px(RADIUS_XS))
+                                                            .bg(bg_card())
+                                                            .border_1()
+                                                            .border_color(border_hairline())
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(bg_card_hover()).text_color(text_white()))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.rotate_token(cx);
+                                                            }))
+                                                            .text_size(px(10.5))
+                                                            .text_color(text_secondary())
+                                                            .child("Rotate"),
+                                                    ),
+                                            ),
+                                    ),
                             ),
                     ),
             )
@@ -6521,7 +7775,10 @@ fn render_audit_entry_card(
             border_hairline(),
             text_muted(),
         ),
-        SessionAuditOutcome::HostDisconnected | SessionAuditOutcome::ApprovalTimedOut => (
+        SessionAuditOutcome::HostDisconnected
+        | SessionAuditOutcome::ApprovalTimedOut
+        | SessionAuditOutcome::TokenExpired
+        | SessionAuditOutcome::TokenRevoked => (
             amber_text(),
             border_subtle(),
             amber_bg(),
@@ -6589,7 +7846,12 @@ fn render_audit_entry_card(
     };
 
     let ts_label = audit::format_audit_timestamp(entry.display_timestamp_iso());
-    let has_tags = !entry.files_received.is_empty()
+    let has_token_tag = entry
+        .token_role
+        .is_some_and(|r| r != TokenRole::Owner)
+        || entry.token_label.is_some();
+    let has_tags = has_token_tag
+        || !entry.files_received.is_empty()
         || entry.extra_files_received > 0
         || !entry.files_sent.is_empty()
         || entry.extra_files_sent > 0
@@ -6598,6 +7860,25 @@ fn render_audit_entry_card(
 
     let mut tags: Vec<AnyElement> = Vec::new();
     if has_tags {
+        if has_token_tag {
+            let token_tag_text = match (entry.token_role, entry.token_label.as_deref()) {
+                (Some(r), Some(lbl)) if !lbl.is_empty() => format!("{}: {lbl}", r.short_badge()),
+                (Some(r), _) => r.label().to_string(),
+                (None, Some(lbl)) => lbl.to_string(),
+                (None, None) => String::new(),
+            };
+            if !token_tag_text.is_empty() {
+                tags.push(
+                    audit_tag_pill(
+                        token_tag_text,
+                        bg_elevated(),
+                        border_hairline(),
+                        text_secondary(),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
         const MAX_INLINE_FILES: usize = 3;
         const MAX_INLINE_POWER: usize = 4;
 
@@ -6799,6 +8080,125 @@ fn render_audit_entry_card(
                     .children(tags),
             )
         })
+}
+
+fn access_mini_toggle(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(23.))
+        .px(px(6.))
+        .rounded(px(RADIUS_XS))
+        .bg(if checked { live_bg() } else { bg_field() })
+        .border_1()
+        .border_color(if checked {
+            live_border()
+        } else {
+            border_subtle()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .hover(|s| {
+            if checked {
+                s
+            } else {
+                s.bg(bg_hover()).text_color(text_primary())
+            }
+        })
+        .on_click(on_click)
+        .child(
+            div()
+                .size(px(5.))
+                .flex_none()
+                .rounded_full()
+                .bg(if checked { live_dot() } else { text_dim() }),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(10.5))
+                .font_weight(if checked {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if checked { live_text() } else { text_muted() })
+                .child(label),
+        )
+}
+
+fn format_scoped_token_expiry(iso: &str) -> String {
+    let Ok(exp) = chrono::DateTime::parse_from_rfc3339(iso) else {
+        return "Timed".into();
+    };
+    let secs = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+    if secs <= 0 {
+        return "Expired".into();
+    }
+    if secs < 60 {
+        return format!("{secs}s left");
+    }
+    let mins = (secs + 59) / 60;
+    if mins < 60 {
+        return format!("{mins}m left");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        if rem_m == 0 {
+            format!("{hours}h left")
+        } else {
+            format!("{hours}h {rem_m}m left")
+        }
+    } else {
+        let days = hours / 24;
+        format!("{days}d left")
+    }
+}
+
+fn summarize_token_caps(p: &TokenPermissions) -> String {
+    let mut caps = Vec::new();
+    if p.allow_input {
+        caps.push("Input");
+    }
+    if p.allow_clipboard {
+        caps.push("Clipboard");
+    }
+    if p.allow_files {
+        caps.push("Files");
+    }
+    if p.allow_audio {
+        caps.push("Audio");
+    }
+    if p.allow_ui_automation {
+        caps.push("UIA");
+    }
+    if p.allow_display_resize {
+        caps.push("Display");
+    }
+    if p.allow_privacy_curtain {
+        caps.push("Curtain");
+    }
+    if p.allow_power_actions {
+        caps.push("Power");
+    }
+    if p.require_approval {
+        caps.push("Knock");
+    }
+    if caps.is_empty() {
+        "View only".into()
+    } else {
+        caps.join(" · ")
+    }
 }
 
 fn format_display_summary(monitors: &[versyxdesk_core::types::MonitorInfo]) -> String {
@@ -7098,7 +8498,7 @@ fn run_host_gui_inner(
                     let view = cx.new(|cx| {
                         HostCardView::new(
                             backend, initial, tray_c, tray_rx, hwnd_c, quit_c, hidden_c,
-                            tokio_rt, launch_ctx, cx,
+                            tokio_rt, launch_ctx, window, cx,
                         )
                     });
                     cx.new(|cx| Root::new(view, window, cx))

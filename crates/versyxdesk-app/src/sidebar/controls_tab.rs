@@ -773,7 +773,11 @@ pub fn render_controls_tab(
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(
+                                            .child({
+                                                let paste_ok = has_session
+                                                    && active_info.is_none_or(|i| {
+                                                        i.input_allowed && i.clipboard_allowed
+                                                    });
                                                 div()
                                                     .id("ctrl-paste-btn")
                                                     .h(px(26.))
@@ -784,28 +788,31 @@ pub fn render_controls_tab(
                                                     .justify_center()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(if has_session {
+                                                    .text_color(if paste_ok {
                                                         theme::text_secondary()
                                                     } else {
                                                         theme::text_dim()
                                                     })
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(theme::bg_hover())
-                                                            .text_color(theme::text_white())
+                                                    .when(paste_ok, |el| {
+                                                        el.cursor_pointer().hover(|s| {
+                                                            s.bg(theme::bg_hover())
+                                                                .text_color(theme::text_white())
+                                                        })
                                                     })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(true, window, cx);
                                                     }))
-                                                    .child("Paste"),
-                                            )
-                                            .child(
+                                                    .child("Paste")
+                                            })
+                                            .child({
+                                                let type_ok = has_session
+                                                    && active_info.is_none_or(|i| i.input_allowed);
                                                 div()
                                                     .id("ctrl-type-btn")
                                                     .h(px(26.))
                                                     .px(px(10.))
                                                     .rounded(px(theme::RADIUS_SM))
-                                                    .bg(if has_session {
+                                                    .bg(if type_ok {
                                                         theme::btn_elevated_bg()
                                                     } else {
                                                         theme::bg_pill()
@@ -815,18 +822,21 @@ pub fn render_controls_tab(
                                                     .justify_center()
                                                     .text_size(px(theme::TEXT_XS))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(if has_session {
+                                                    .text_color(if type_ok {
                                                         theme::text_white()
                                                     } else {
                                                         theme::text_dim()
                                                     })
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(theme::btn_elevated_hover()))
+                                                    .when(type_ok, |el| {
+                                                        el.cursor_pointer().hover(|s| {
+                                                            s.bg(theme::btn_elevated_hover())
+                                                        })
+                                                    })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.inject_text(false, window, cx);
                                                     }))
-                                                    .child("Type Keys"),
-                                            ),
+                                                    .child("Type Keys")
+                                            }),
                                     ),
                             ),
                     ),
@@ -924,7 +934,9 @@ pub fn render_controls_tab(
                                                 .child("Downloads"),
                                         )
                                     })
-                                    .child(
+                                    .child({
+                                        let upload_ok = has_session
+                                            && active_info.is_none_or(|i| i.files_allowed);
                                         div()
                                             .id("ctrl-upload")
                                             .flex_none()
@@ -933,21 +945,22 @@ pub fn render_controls_tab(
                                             .rounded(px(theme::RADIUS_SM))
                                             .text_size(px(theme::TEXT_XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(if has_session {
+                                            .text_color(if upload_ok {
                                                 theme::text_secondary()
                                             } else {
                                                 theme::text_dim()
                                             })
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(theme::bg_hover())
-                                                    .text_color(theme::text_white())
+                                            .when(upload_ok, |el| {
+                                                el.cursor_pointer().hover(|s| {
+                                                    s.bg(theme::bg_hover())
+                                                        .text_color(theme::text_white())
+                                                })
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_and_upload_file(cx);
                                             }))
-                                            .child("+ Upload"),
-                                    )
+                                            .child("+ Upload")
+                                    })
                                     .into_any_element(),
                             ),
                             div()
@@ -4475,6 +4488,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         };
@@ -4841,6 +4861,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         };
@@ -5150,6 +5177,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         };
@@ -5281,6 +5315,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         };
@@ -5370,6 +5411,13 @@ mod tests {
             video_codec_supported: false,
             video_codec: None,
             video_decoder_diag: None,
+            token_label: None,
+            token_role: None,
+            token_expires_at: None,
+            input_allowed: true,
+            clipboard_allowed: true,
+            files_allowed: true,
+            ssh_jump_via: None,
             remote_update: None,
             reconnect: None,
         };

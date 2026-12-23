@@ -158,6 +158,58 @@ pub fn render_launcher(
                                                 .child("Add Windows PC"),
                                         ),
                                 )
+                                // Optional cross-account DPAPI unseal warning banner
+                                .when(!wb.vault_status.unseal_warnings.is_empty(), |col| {
+                                    let count = wb.vault_status.unseal_warnings.len();
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(14.))
+                                            .py(px(10.))
+                                            .rounded(px(theme::RADIUS_SM))
+                                            .bg(theme::amber_bg_dark())
+                                            .border_1()
+                                            .border_color(theme::amber_border())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .text_color(theme::amber_200())
+                                                    .child(format!(
+                                                        "{count} saved credential(s) were encrypted on another Windows account and could not be unlocked. Open Security Vault to review or import a .vxdbackup."
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("mc-open-vault-warn")
+                                                    .flex_none()
+                                                    .px(px(10.))
+                                                    .py(px(5.))
+                                                    .rounded(px(theme::RADIUS_SM))
+                                                    .bg(theme::bg_app())
+                                                    .border_1()
+                                                    .border_color(theme::amber_border())
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme::bg_hover()))
+                                                    .text_size(px(theme::TEXT_XS))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(theme::text_white())
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_vault_modal(
+                                                            crate::state::VaultModalTab::VaultLock,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Security Vault"),
+                                            ),
+                                    )
+                                })
                                 // ---------------- 2. LIVE TELEMETRY STRIP (3 EQUAL CARDS) ----------------
                                 .child(
                                     div()
@@ -1055,6 +1107,18 @@ fn render_host_card(
     } else {
         None
     };
+    let ssh_via = host
+        .ssh_tunnel
+        .as_ref()
+        .filter(|s| s.enabled && !s.jump_host.trim().is_empty())
+        .map(|s| {
+            let hp = crate::state::format_host_port(&s.jump_host, s.jump_port);
+            if s.username.trim().is_empty() {
+                hp
+            } else {
+                format!("{}@{hp}", s.username.trim())
+            }
+        });
     let confirming_del = wb
         .pending_delete_host
         .as_ref()
@@ -1083,7 +1147,13 @@ fn render_host_card(
         host.width.unwrap_or(1280),
         host.height.unwrap_or(720)
     );
-    let addr = crate::state::format_host_port(&host.hostname, host.port);
+    let addr = match ssh_via.as_deref() {
+        Some(via) => format!(
+            "{} · via {via}",
+            crate::state::format_host_port(&host.hostname, host.port)
+        ),
+        None => crate::state::format_host_port(&host.hostname, host.port),
+    };
 
     div()
         .w_full()
@@ -1234,7 +1304,11 @@ fn render_host_card(
                         .items_center()
                         .gap(px(5.))
                         .child(meta_pill(proto_label))
-                        .child(direct_badge())
+                        .child(if ssh_via.is_some() {
+                            ssh_tunnel_badge().into_any_element()
+                        } else {
+                            direct_badge().into_any_element()
+                        })
                         .when(host.protocol == HostProtocol::Native, |r| {
                             r.child(meta_pill("TLS 1.3 · DXGI"))
                         })
@@ -1322,6 +1396,19 @@ fn direct_badge() -> impl IntoElement {
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::signal_live_text())
         .child("DIRECT")
+}
+
+fn ssh_tunnel_badge() -> impl IntoElement {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(theme::RADIUS_XS))
+        .bg(theme::signal_live_bg())
+        .font_family(theme::MONO_FONT)
+        .text_size(px(theme::TEXT_2XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme::signal_live_text())
+        .child("SSH TUNNEL")
 }
 
 fn meta_pill(text: &str) -> impl IntoElement + use<> {

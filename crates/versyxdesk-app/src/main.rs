@@ -16,6 +16,7 @@ mod state;
 mod theme;
 mod topbar;
 mod update_modal;
+mod vault_modal;
 mod viewport;
 
 use versyxdesk_core::server::start_server;
@@ -36,6 +37,10 @@ impl Render for VersyxDeskWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_gpu_images(window, cx);
         self.sync_render_window_state(window, cx);
+
+        if self.vault_status.locked {
+            return vault_modal::render_vault_lock_screen(self, window, cx);
+        }
 
         // Compute session snapshot ONCE per render (avoids 5 redundant Mutex locks across TopBar + Viewport)
         let active_info = self.active_session.as_ref().map(|s| s.get_info());
@@ -82,11 +87,27 @@ impl Render for VersyxDeskWorkbench {
             .font_family(theme::UI_FONT)
             .text_color(theme::text_primary())
             .on_key_down(cx.listener(|this, evt: &KeyDownEvent, window, cx| {
+                this.note_user_activity();
                 if evt.keystroke.key.eq_ignore_ascii_case("escape")
                     && this.handle_global_escape(window, cx)
                 {
                     cx.stop_propagation();
                 }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.note_user_activity();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, _| {
+                    this.note_user_activity();
+                }),
+            )
+            .on_scroll(cx.listener(|this, _, _, _| {
+                this.note_user_activity();
             }))
             .on_key_up(cx.listener(|this, evt: &KeyUpEvent, _, _| {
                 if evt.keystroke.key.eq_ignore_ascii_case("f11") {
@@ -96,6 +117,7 @@ impl Render for VersyxDeskWorkbench {
             // Smoothly continue & finalize viewport rubber-band drags even when the pointer crosses
             // over the TopBar, Sidebar, or outside the application window edge.
             .on_mouse_move(cx.listener(|this, evt: &MouseMoveEvent, window, cx| {
+                this.note_user_activity();
                 if !this.is_viewport_draw_dragging() {
                     return;
                 }
@@ -195,6 +217,10 @@ impl Render for VersyxDeskWorkbench {
                 |root, drawer| root.child(drawer),
             )
             .when_some(
+                vault_modal::render_vault_modal(self, window, cx),
+                |root, modal| root.child(modal),
+            )
+            .when_some(
                 update_modal::render_update_modal(self, window, cx),
                 |root, modal| root.child(modal),
             )
@@ -260,6 +286,7 @@ impl Render for VersyxDeskWorkbench {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 

@@ -1125,10 +1125,50 @@ mod win_scm {
                     && fs::symlink_metadata(&from).is_ok_and(|m| m.is_file())
                     && !to.exists()
                 {
-                    let _ = fs::copy(&from, &to);
+                    if fname == "host.json" {
+                        migrate_host_json_unsealing_user_dpapi(&from, &to);
+                    } else {
+                        let _ = fs::copy(&from, &to);
+                    }
                 }
             }
             break;
+        }
+    }
+
+    /// Migrates a standalone user's `host.json` into `%ProgramData%\VersyxDesk-Host\host.json`
+    /// (already Protected-DACL locked to `SYSTEM` + `Administrators`). Unseals interactive-user
+    /// `vxd-dpapi-v1:` tokens so the `NT AUTHORITY\SYSTEM` service can read them on first boot and
+    /// immediately re-seal them under `SYSTEM`'s own DPAPI master key.
+    fn migrate_host_json_unsealing_user_dpapi(from: &Path, to: &Path) {
+        use versyxdesk_core::store::vault::{
+            HOST_DPAPI_ENTROPY, dpapi_unseal_string, is_dpapi_sealed,
+        };
+        let Ok(raw) = fs::read_to_string(from) else {
+            return;
+        };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            let _ = fs::copy(from, to);
+            return;
+        };
+        if let Some(tok) = val.get("token").and_then(|v| v.as_str())
+            && is_dpapi_sealed(tok)
+            && let Ok(plain) = dpapi_unseal_string(tok, HOST_DPAPI_ENTROPY)
+        {
+            val["token"] = serde_json::Value::String(plain);
+        }
+        if let Some(arr) = val.get_mut("scopedTokens").and_then(|v| v.as_array_mut()) {
+            for item in arr {
+                if let Some(tok) = item.get("token").and_then(|v| v.as_str())
+                    && is_dpapi_sealed(tok)
+                    && let Ok(plain) = dpapi_unseal_string(tok, HOST_DPAPI_ENTROPY)
+                {
+                    item["token"] = serde_json::Value::String(plain);
+                }
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+            let _ = versyxdesk_core::store::config::atomic_write_bytes_system_admins(to, &bytes);
         }
     }
 

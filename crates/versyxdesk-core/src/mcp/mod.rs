@@ -2146,6 +2146,7 @@ mod tests {
             color_depth: None,
             saved_regions: None,
             guardrails: None,
+            ssh_tunnel: None,
             tags: None,
             created_at: String::new(),
             updated_at: String::new(),

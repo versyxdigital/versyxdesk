@@ -3,6 +3,7 @@ use crate::desktop::audio::{
     mix_to_stereo_f32,
 };
 use crate::desktop::direct_native::AudioSinkSlot;
+use crate::desktop::ssh_tunnel::connect_host_transport;
 use crate::types::{HostConfig, RdpSecurity, RgbaFrame};
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
@@ -39,7 +40,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
 const RDP_EVENT_CHANNEL_CAPACITY: usize = 4;
@@ -1393,13 +1393,15 @@ async fn run_rdp_session(
     let rdpsnd_clock_origin = Instant::now();
 
     let handshake_fut = async {
-        let tcp = TcpStream::connect((host.hostname.as_str(), host.port))
+        let transport_timeout = if host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(10)
+        };
+        let transport = connect_host_transport(&host, transport_timeout)
             .await
             .map_err(|e| format!("Failed to connect to RDP host {addr}: {e}"))?;
-        let _ = tcp.set_nodelay(true);
-        let client_addr = tcp
-            .local_addr()
-            .map_err(|e| format!("Failed to get local address: {e}"))?;
+        let client_addr = transport.local_addr_or_loopback();
 
         let mut drdynvc = DrdynvcClient::new()
             .with_max_transport_message_size(MAX_RDP_AUDIO_CHANNEL_MSG_BYTES + 4096)
@@ -1450,7 +1452,7 @@ async fn run_rdp_session(
             ));
         }
 
-        let mut framed = TokioFramed::new(tcp);
+        let mut framed = TokioFramed::new(transport);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
             .await
             .map_err(|e| format!("RDP negotiation failed: {e}"))?;

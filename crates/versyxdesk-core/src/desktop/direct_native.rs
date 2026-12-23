@@ -10,13 +10,15 @@ use crate::desktop::native_proto::{
     NATIVE_DEFAULT_PORT, NATIVE_PROTOCOL_VERSION, NativeClipboardImage, NativeMessage,
     PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
     PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RemoteCursorShape,
-    SubscribeMonitorsPayload, VideoCodecConfigPayload, VideoCodecMode, VideoCodecStatusPayload,
+    SubscribeMonitorsPayload, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
+    VideoCodecStatusPayload,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
     compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
     write_native_message,
 };
 use crate::desktop::power::parse_and_normalize_mac;
+use crate::desktop::ssh_tunnel::connect_host_transport;
 use crate::desktop::ui_tree::{UiTreeRequestPayload, UiTreeResponsePayload};
 use crate::desktop::video_codec::{
     DecodedVideoFrameMeta, MfVideoDecoder, probe_client_video_capabilities,
@@ -31,7 +33,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
@@ -232,6 +233,12 @@ pub enum DirectNativeEvent {
         video_h264_supported: bool,
         video_hevc_supported: bool,
         video_encoder_name: Option<String>,
+        token_label: Option<String>,
+        token_role: Option<TokenRole>,
+        token_expires_at: Option<String>,
+        input_allowed: bool,
+        clipboard_allowed: bool,
+        files_allowed: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -999,11 +1006,14 @@ async fn run_direct_native_loop(
         Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
         Err(_) => format!("{clean_host}:{port}"),
     };
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+    let transport_timeout = if host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(10)
+    };
+    let transport = connect_host_transport(&host, transport_timeout)
         .await
-        .map_err(|_| format!("Timed out connecting to VersyxDesk Native host at {addr}"))?
         .map_err(|e| format!("Failed connecting to VersyxDesk Native host at {addr}: {e}"))?;
-    let _ = tcp.set_nodelay(true);
 
     let tls_cfg = build_client_tls_config();
     let connector = TlsConnector::from(tls_cfg);
@@ -1016,7 +1026,7 @@ async fn run_direct_native_loop(
 
     let tls_stream = tokio::time::timeout(
         Duration::from_secs(10),
-        connector.connect(server_name, tcp),
+        connector.connect(server_name, transport),
     )
     .await
     .map_err(|_| format!("TLS handshake timed out with {addr}"))?
@@ -1230,6 +1240,40 @@ async fn run_direct_native_loop(
             Some(cleaned)
         }
     });
+    let host_token_label = auth.token_label.as_deref().and_then(|s| {
+        let cleaned: String = s
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        c,
+                        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(48)
+            .collect();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
+    let host_token_role = auth.token_role;
+    let host_token_expires_at = auth.token_expires_at.as_deref().and_then(|s| {
+        let trimmed = s.trim();
+        chrono::DateTime::parse_from_rfc3339(trimmed)
+            .ok()
+            .map(|dt| {
+                dt.with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            })
+    });
+    let host_input_allowed = auth.input_allowed.unwrap_or(true);
+    let host_clipboard_allowed = auth.clipboard_allowed.unwrap_or(true);
+    let host_files_allowed = auth.files_allowed.unwrap_or(true);
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
@@ -1316,6 +1360,12 @@ async fn run_direct_native_loop(
             video_h264_supported: host_video_h264_supported,
             video_hevc_supported: host_video_hevc_supported,
             video_encoder_name: host_video_encoder_name,
+            token_label: host_token_label,
+            token_role: host_token_role,
+            token_expires_at: host_token_expires_at,
+            input_allowed: host_input_allowed,
+            clipboard_allowed: host_clipboard_allowed,
+            files_allowed: host_files_allowed,
         })
         .await;
 

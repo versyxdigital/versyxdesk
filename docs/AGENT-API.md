@@ -50,6 +50,7 @@ If omitted, VersyxDesk targets the most recently active session automatically.
 - **DNS rebinding protection:** Only `localhost`, `127.0.0.1`, `[::1]`, or hosts listed in `VERSYXDESK_ALLOWED_HOSTS` are accepted in the `Host` header.
 - **Cross-site protection:** Mutating HTTP requests (`POST`/`PUT`/`DELETE`/`PATCH`), WebSocket upgrades, and `GET /mcp` SSE streams (`Accept: text/event-stream`) reject non-loopback `Origin` headers.
 - **Optional bearer auth:** If `VERSYXDESK_API_TOKEN` is set in the environment, every request (except `/api/health`) must supply `Authorization: Bearer <token>` (verified in constant time).
+- **Fail-closed Security Vault lock gate (`423 Locked`):** When the user enables Windows Hello or Master Passphrase lock and the Security Vault is locked, every `/api/*` route (except `/api/health`), `/mcp`, and `/ws/*` immediately returns `423 Locked` with `{ "vaultLocked": true }` while decrypted secrets stay wiped from RAM.
 
 ---
 
@@ -104,7 +105,7 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 | `desktop_clipboard` | *(none)* | `sessionId`, `text`. Omit `text` to read the synced remote clipboard; pass `text` to write it. |
 
 > **Strictly Human-Only Operations (Intentionally Excluded from MCP):**
-> Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
+> Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot exfiltrate credentials/backups, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
 
 ### MCP Prompts (`prompts/list`, `prompts/get`)
 
@@ -162,7 +163,11 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Engine health, version, active session count, and active agent run summary |
+| `GET` | `/api/health` | Engine health, version, active session count, vault lock status (`vaultLocked`), and active agent run summary (remains reachable while vault is locked; discloses zero secrets/hosts) |
+| `GET` | `/api/vault/status` | Sanitized `VaultPublicStatus` (lock mode, DPAPI availability, auto-lock timeout, unseal warnings; zero key material; `423 Locked` when locked) |
+| `POST` | `/api/backup/export` | Export a passphrase-encrypted `.vxdbackup` JSON archive (`Argon2id` + `XChaCha20-Poly1305` with strict AAD header binding; human-only, excluded from MCP) |
+| `POST` | `/api/backup/preview` | Dry-run decrypt and inspect a `.vxdbackup` archive (counts, overlapping host IDs, host names) without mutating `ConfigStore` (24 MiB HTTP cap / 16 MiB archive cap; human-only, excluded from MCP) |
+| `POST` | `/api/backup/import` | Apply a `.vxdbackup` archive in `merge` or `replace` mode (always preserving `sandbox-win11`, re-sealing every secret into the active Vault; human-only, excluded from MCP) |
 | `GET` / `POST` | `/api/agent/run` | Get active run + history, or start an agent run (`{ sessionId, goal, provider, autonomyMode, maxSteps, gridOverlay }`) |
 | `POST` | `/api/agent/stop` | Immediately cancel the active agent run |
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
@@ -177,8 +182,9 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` / `POST` | `/api/hosts` | List sanitized hosts / create a new host (`native`, `rdp`, `vnc`, `sandbox`, optional `pinnedCertSha256` 64-hex TLS pin, optional `macAddress` & `wolBroadcast` for Wake-on-LAN) |
 | `GET` | `/api/hosts/discover` | On-demand nearby LAN mDNS (`_versyxdesk._tcp.local.`) and Tailscale peer discovery (`?timeoutMs=300..4000`, capped at 2 concurrent scans) |
 | `POST` | `/api/hosts/parse-pairing-uri` | Parse and validate a `versyxdesk://` pairing URI (`{ uri }`) into structured host, port, name, token, and normalized 64-hex `fingerprint` |
-| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update (`pinnedCertSha256`, `macAddress`, `wolBroadcast`: `""` clears an existing value; omitting preserves it), or delete a saved host |
-| `POST` | `/api/hosts/{id}/test` | Probe TCP reachability of a host |
+| `POST` | `/api/hosts/ssh/probe` | Probe an SSH jump host's presented host key algorithm and canonical `SHA256:<base64>` fingerprint (`{ jumpHost, jumpPort? }`, max `4 KiB` body, 5s timeout, disconnecting before auth; human-only, excluded from MCP) |
+| `GET` / `PUT` / `DELETE` | `/api/hosts/{id}` | Inspect, update (`pinnedCertSha256`, `macAddress`, `wolBroadcast`, `sshTunnel`: `""` clears an existing secret/value; omitting preserves it unless `hostname`/`jumpHost` changes), or delete a saved host |
+| `POST` | `/api/hosts/{id}/test` | Probe reachability of a host over direct TCP or its configured SSH jump-host `direct-tcpip` tunnel |
 | `POST` | `/api/hosts/{id}/wake` | Broadcast a standard 102-byte Wake-on-LAN Magic Packet (`UDP 9 & 7`, optional `{ broadcastIp }` override, rate-limited to 1 per 2s per host / 10 per minute globally) for a non-Sandbox host with a configured `macAddress`. Intentionally **excluded from MCP**. |
 | `GET` / `PUT` | `/api/hosts/{id}/regions` | List or upsert named screen regions |
 | `DELETE` | `/api/hosts/{id}/regions/{name}` | Remove a named region |

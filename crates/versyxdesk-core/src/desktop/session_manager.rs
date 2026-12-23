@@ -103,6 +103,15 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
     [
         "invalid versyxdesk host access token",
         "invalid access token",
+        "access token expired",
+        "guest access token expired",
+        "token has expired",
+        "usage limit reached",
+        "access token revoked",
+        "token has been revoked",
+        "was rotated",
+        "rotated or revoked",
+        "rotated, revoked, or expired",
         "authentication rejected",
         "authentication failed",
         "authentication failure",
@@ -167,6 +176,14 @@ pub fn is_non_recoverable_disconnect_error(err: &str) -> bool {
         "requires interactive approval",
         "approval queue is full",
         "already pending approval",
+        "ssh host key mismatch",
+        "unknown ssh host key",
+        "ssh host key verification failed",
+        "ssh authentication failed",
+        "ssh private key",
+        "invalid ssh",
+        "invalid ssh host key pin",
+        "marked @revoked in ~/.ssh/known_hosts",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -559,6 +576,12 @@ struct SessionMutableState {
     pub video_codec_supported: bool,
     pub video_codec: Option<VideoCodecStatusPayload>,
     pub video_decoder_diag: Option<String>,
+    pub token_label: Option<String>,
+    pub token_role: Option<crate::types::TokenRole>,
+    pub token_expires_at: Option<String>,
+    pub input_allowed: bool,
+    pub clipboard_allowed: bool,
+    pub files_allowed: bool,
     pub subscribed_monitors: Vec<u32>,
     pub remote_update: Option<HostUpdateStatusPayload>,
     pub transfers: Vec<FileTransferProgressInfo>,
@@ -666,6 +689,12 @@ impl DesktopSession {
                 video_codec_supported: false,
                 video_codec: None,
                 video_decoder_diag: None,
+                token_label: None,
+                token_role: None,
+                token_expires_at: None,
+                input_allowed: true,
+                clipboard_allowed: true,
+                files_allowed: true,
                 subscribed_monitors: Vec::new(),
                 remote_update: None,
                 transfers: Vec::new(),
@@ -901,6 +930,13 @@ impl DesktopSession {
             subscribed_monitors: st.subscribed_monitors.clone(),
             remote_update: st.remote_update.clone().map(Box::new),
             reconnect: st.reconnect.clone(),
+            token_label: st.token_label.clone(),
+            token_role: st.token_role,
+            token_expires_at: st.token_expires_at.clone(),
+            input_allowed: st.input_allowed,
+            clipboard_allowed: st.clipboard_allowed,
+            files_allowed: st.files_allowed,
+            ssh_jump_via: crate::desktop::ssh_tunnel::format_ssh_jump_via(&self.host),
             created_at: self.created_at.clone(),
             last_activity_at,
             clipboard_text: st.clipboard_text.clone(),
@@ -1106,6 +1142,12 @@ impl DesktopSession {
             st.video_codec_supported = false;
             st.video_codec = None;
             st.video_decoder_diag = None;
+            st.token_label = None;
+            st.token_role = None;
+            st.token_expires_at = None;
+            st.input_allowed = true;
+            st.clipboard_allowed = true;
+            st.files_allowed = true;
             self.cursor_tx.send_replace(None);
             if !is_auto
                 || !st
@@ -1181,6 +1223,12 @@ impl DesktopSession {
                 st.video_codec_supported = false;
                 st.video_codec = None;
                 st.video_decoder_diag = None;
+                st.token_label = None;
+                st.token_role = None;
+                st.token_expires_at = None;
+                st.input_allowed = true;
+                st.clipboard_allowed = true;
+                st.files_allowed = true;
                 st.last_frame_at = None;
                 // Invalidate `conn_id` BEFORE clearing `cursor_tx` so a dying reader task passing
                 // `CursorSinkSlot`'s `send_if_modified` lock can never re-publish a stale cursor!
@@ -1480,9 +1528,16 @@ impl DesktopSession {
     }
 
     pub fn set_control_mode(&self, mode: ControlMode) {
+        let mut st = self.state.lock().unwrap();
+        let effective = if !st.input_allowed {
+            ControlMode::Watch
+        } else {
+            mode
+        };
+        st.control_mode = effective;
+        drop(st);
         self.control_mode_atomic
-            .store(control_mode_to_u8(mode), Ordering::Relaxed);
-        self.state.lock().unwrap().control_mode = mode;
+            .store(control_mode_to_u8(effective), Ordering::Relaxed);
         self.broadcast_event(SessionStreamEvent::SessionUpdate {
             session: Box::new(self.get_info()),
         });
@@ -1887,6 +1942,12 @@ impl DesktopSession {
                         video_h264_supported,
                         video_hevc_supported,
                         video_encoder_name,
+                        token_label,
+                        token_role,
+                        token_expires_at,
+                        input_allowed,
+                        clipboard_allowed,
+                        files_allowed,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -1949,6 +2010,15 @@ impl DesktopSession {
                                 st.video_codec_supported =
                                     video_h264_supported || video_hevc_supported;
                                 st.video_decoder_diag = None;
+                                st.token_label = token_label;
+                                st.token_role = token_role;
+                                st.token_expires_at = token_expires_at;
+                                st.input_allowed = input_allowed;
+                                st.clipboard_allowed = clipboard_allowed;
+                                st.files_allowed = files_allowed;
+                                if !input_allowed {
+                                    st.control_mode = ControlMode::Watch;
+                                }
                                 st.video_codec = if st.video_codec_supported {
                                     Some(VideoCodecStatusPayload {
                                         active_codec: crate::desktop::native_proto::ActiveVideoCodec::Tiles,
@@ -6884,6 +6954,12 @@ impl DesktopSession {
             st.video_codec_supported = false;
             st.video_codec = None;
             st.video_decoder_diag = None;
+            st.token_label = None;
+            st.token_role = None;
+            st.token_expires_at = None;
+            st.input_allowed = true;
+            st.clipboard_allowed = true;
+            st.files_allowed = true;
             st.subscribed_monitors.clear();
             st.last_frame_at = None;
             st.reconnect = None;

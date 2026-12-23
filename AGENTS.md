@@ -35,8 +35,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   ├── src/
     │   │   ├── bin/versyxdesk-server.rs # Headless REST/WS/MCP binary
     │   │   ├── desktop/               # audio (Opus/PCM), clipboard_image (PNG/SHA-256), discovery (mDNS/Tailscale/URI),
-    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ui_tree (UIA/redaction),
-    │   │   │                          # ocr (WinRT Windows.Media.Ocr), video_codec (Win MF H.264/HEVC + BT.709 NV12),
+    │   │   │                          # native_proto, power (Wake-on-LAN MAC/Magic Packet), ssh_tunnel (russh/ring),
+    │   │   │                          # ui_tree (UIA/redaction), ocr (WinRT Windows.Media.Ocr),
+    │   │   │                          # video_codec (Win MF H.264/HEVC + BT.709 NV12),
     │   │   │                          # direct_native, direct_rdp (ironrdp + RDPSND audio), direct_vnc, sandbox,
     │   │   │                          # framebuffer, canvas, dvr_cache (two-tier 1920px cache),
     │   │   │                          # dvr_export (WebP/GIF/MP4/Markdown), keysyms, protocol, visual_diff,
@@ -45,8 +46,9 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     │   │   ├── diagnostics.rs         # Zero-secret Markdown diagnostics builder, MCP setup snippets, local probe
     │   │   ├── playbooks.rs           # Reusable Prompt & ActionSequence workflows, {{param}} interpolation, built-ins
     │   │   ├── mcp/                   # mod.rs (20 MCP tools, Prompts, Resources) + sse.rs (Streamable HTTP SSE registry)
-    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/playbooks, /mcp) + security_guard_middleware
-    │   │   ├── store/config.rs        # Atomic JSON config, secret masking, owner-only ACLs
+    │   │   ├── server/                # Axum HTTP/WS/SSE router (/api/*, /api/backup/*, /api/vault/*, /mcp) + security_guard_middleware
+    │   │   ├── store/                 # config.rs (atomic JSON, masking, ACLs), vault.rs (DPAPI, Hello, Argon2id+XChaCha20),
+    │   │   │                          # backup.rs (.vxdbackup encrypted export/preview/import)
     │   │   ├── types.rs               # Shared domain types
     │   │   └── updater.rs             # GitHub Releases updater, SHA-256 verification, scriptless swap
     │   └── tests/engine_tests.rs      # Unit & integration test suite
@@ -60,8 +62,8 @@ VersyxDesk is a 3-crate Cargo workspace (Rust 2024 edition, Windows 10/11 MSVC t
     └── versyxdesk-app/                # Native Windows desktop client (versyxdesk.exe)
         └── src/                       # main, assets, audio (cpal), clipboard (auto-sync watcher),
                                        # keyboard_grab (WH_KEYBOARD_LL), monitor_window (pop-out GPUI windows),
-                                       # state, theme, topbar, viewport, launcher, host_modal, help_drawer,
-                                       # update_modal, color_picker, markdown, mermaid,
+                                       # state, theme, topbar, viewport, launcher, host_modal, vault_modal,
+                                       # help_drawer, update_modal, color_picker, markdown, mermaid,
                                        # sidebar/{agent_tab,dvr_tab,controls_tab,providers_tab}
 ```
 
@@ -143,10 +145,10 @@ These invariants were established from real bugs discovered during live Windows 
     - Never call blocking `IMFMediaEventGenerator::GetEvent(0)` on async GPU MFTs; always track `METransformNeedInput` tokens (`pending_need_input`), drain `METransformHaveOutput` immediately while waiting with a bounded non-blocking timeout (80 ms), and never discard `METransformNeedInput` during output draining so NVIDIA/QSV/AMF async MFTs run hardware-accelerated without `MF_E_NOTACCEPTING` and stalled GPU drivers fall back cleanly (`HEVC HW → H.264 HW → H.264 SW → LZ4/JPEG Tiles`).
     - Keep `VideoDecodeWorker` on a dedicated lazy OS thread (zero threads in Tile mode or idle) and never drop encoded H.264/HEVC P-frames silently on full channels.
 11. **Local HTTP/MCP server security (`server/mod.rs`):**
-    Preserve `security_guard_middleware` (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth).
-12. **Secrets, ACLs & Config Hygiene:**
-    - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP passwords, or real private IPs/hostnames.
-    - Always mask secrets in `ConfigStore::get_sanitized_config()` and host public views.
+    Preserve `security_guard_middleware` (loopback `Host` header DNS-rebinding guard, cross-origin `Origin` guard on mutating routes and WebSockets, optional constant-time `VERSYXDESK_API_TOKEN` bearer auth, and fail-closed `423 Locked` Vault gate on all `/api/*` except `/api/health`, `/mcp`, and `/ws/*`). Keep Vault lock/configure, `.vxdbackup` export/import, and SSH bastion/probe endpoints strictly human-only (never exposed on MCP).
+12. **Secrets, Vault, SSH Tunnels, ACLs & Config Hygiene:**
+    - Never commit `.versyxdesk/`, API keys, OAuth tokens, access tokens, VNC/RDP/SSH passwords, or real private IPs/hostnames.
+    - Keep transparent Windows DPAPI (`vxd-dpapi-v1:`) / Passphrase (`vxd-pass-v1:` Argon2id + XChaCha20-Poly1305) at-rest encryption active for all saved secrets in `config.json` and `host.json`, always mask secrets in `ConfigStore::get_sanitized_config()` and host public views, and keep `russh` strictly on `ring` (zero `aws-lc-rs`/OpenSSL/CMake, zero local listening TCP ports, fail-closed host key verification).
     - Keep `restrict_path_to_owner(...)` on host and client data directories and use atomic temp-file + rename writes for configs.
     - Use RFC-5737 documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) and placeholder tokens (`VXD-DEMO-...`) in tests, docs, and screenshots.
 

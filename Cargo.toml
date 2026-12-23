@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.21"
+version = "0.1.22"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Versyx Digital"]
@@ -16,9 +16,11 @@ description = "VersyxDesk — Native Remote Desktop & AI Workbench by Versyx Dig
 [workspace.dependencies]
 anyhow = "1"
 arboard = "3.7"
+argon2 = "0.5"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
 bytes = "1"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.18.2"
 des = "0.8"
@@ -45,6 +47,7 @@ lz4_flex = "0.11"
 rand = "0.9"
 rcgen = "0.13"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "charset", "http2", "system-proxy"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 rusty-opus = "1.2.1"
@@ -62,4 +65,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 wasapi = "0.28.0"
+zeroize = { version = "1", features = ["derive"] }
 zune-jpeg = "0.5"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3

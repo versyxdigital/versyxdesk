@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use versyxdesk_core::desktop::native_proto::{
-    is_disallowed_reparse_path, validate_dir_chain_no_disallowed_reparse,
+    TokenRole, is_disallowed_reparse_path, validate_dir_chain_no_disallowed_reparse,
 };
 
 pub const AUDIT_HISTORY_FILENAME: &str = "audit-history.json";
@@ -27,6 +27,7 @@ const MAX_CLIENT_NAME_CHARS: usize = 64;
 const MAX_PEER_IP_CHARS: usize = 64;
 const MAX_FILENAME_CHARS: usize = 128;
 const MAX_POWER_ACTION_CHARS: usize = 32;
+const MAX_TOKEN_LABEL_CHARS: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +37,8 @@ pub enum SessionAuditOutcome {
     HostDisconnected,
     HostShutdown,
     HostPowerSleep,
+    TokenExpired,
+    TokenRevoked,
     AuthRejected,
     ApprovalDenied,
     ApprovalTimedOut,
@@ -50,6 +53,8 @@ impl SessionAuditOutcome {
             Self::HostDisconnected => "Disconnected",
             Self::HostShutdown => "Host restart",
             Self::HostPowerSleep => "Host sleep",
+            Self::TokenExpired => "Expired",
+            Self::TokenRevoked => "Revoked",
             Self::AuthRejected => {
                 if locked_out {
                     "Locked out"
@@ -96,6 +101,12 @@ pub struct SessionAuditEntry {
     pub attempt_count: u32,
     #[serde(default)]
     pub locked_out: bool,
+    /// Optional human-readable label of the scoped/guest token used to authenticate (never raw secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    /// Role of the access token used to authenticate (`Owner`, `ViewOnly`, `SupportGuest`, `AiAgent`, `Custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_role: Option<TokenRole>,
 }
 
 impl SessionAuditEntry {
@@ -202,6 +213,10 @@ fn sanitize_loaded_entry(mut entry: SessionAuditEntry) -> (SessionAuditEntry, bo
     entry.disconnected_at_iso = entry
         .disconnected_at_iso
         .map(|s| sanitize_audit_text(&s, 40, ""))
+        .filter(|s| !s.is_empty());
+    entry.token_label = entry
+        .token_label
+        .map(|s| sanitize_audit_text(&s, MAX_TOKEN_LABEL_CHARS, ""))
         .filter(|s| !s.is_empty());
 
     let mut clean_recv = Vec::with_capacity(entry.files_received.len().min(MAX_AUDIT_FILENAMES_PER_DIR));
@@ -510,8 +525,22 @@ impl AuditLog {
         }
     }
 
+    #[cfg(test)]
     pub fn record_session_start(&mut self, client_name: &str, peer_ip: IpAddr) -> u64 {
+        self.record_session_start_with_token(client_name, peer_ip, None, None)
+    }
+
+    pub fn record_session_start_with_token(
+        &mut self,
+        client_name: &str,
+        peer_ip: IpAddr,
+        token_label: Option<&str>,
+        token_role: Option<TokenRole>,
+    ) -> u64 {
         let id = self.alloc_id();
+        let clean_token_label = token_label
+            .map(|s| sanitize_audit_text(s, MAX_TOKEN_LABEL_CHARS, ""))
+            .filter(|s| !s.is_empty());
         let entry = SessionAuditEntry {
             id,
             client_name: sanitize_audit_text(client_name, MAX_CLIENT_NAME_CHARS, "client"),
@@ -530,6 +559,8 @@ impl AuditLog {
             extra_power_actions: 0,
             attempt_count: 0,
             locked_out: false,
+            token_label: clean_token_label,
+            token_role,
         };
         self.active_started_at.insert(id, Instant::now());
         self.entries.insert(0, entry);
@@ -717,6 +748,8 @@ impl AuditLog {
                 extra_power_actions: 0,
                 attempt_count: 1,
                 locked_out,
+                token_label: None,
+                token_role: None,
             },
         );
         self.trim_ring();
@@ -756,10 +789,15 @@ impl AuditLog {
         peer_ip: IpAddr,
         client_name: &str,
         timed_out: bool,
+        token_label: Option<&str>,
+        token_role: Option<TokenRole>,
     ) {
         let now_iso = now_utc_iso();
         let peer_str = sanitize_audit_text(&peer_ip.to_string(), MAX_PEER_IP_CHARS, "unknown");
         let clean_name = sanitize_audit_text(client_name, MAX_CLIENT_NAME_CHARS, "client");
+        let clean_token_label = token_label
+            .map(|s| sanitize_audit_text(s, MAX_TOKEN_LABEL_CHARS, ""))
+            .filter(|s| !s.is_empty());
         let outcome = if timed_out {
             SessionAuditOutcome::ApprovalTimedOut
         } else {
@@ -808,6 +846,8 @@ impl AuditLog {
                 extra_power_actions: 0,
                 attempt_count: 1,
                 locked_out: false,
+                token_label: clean_token_label,
+                token_role,
             },
         );
         self.trim_ring();
@@ -918,6 +958,18 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
         let ip = sanitize_audit_text(&entry.peer_ip, MAX_PEER_IP_CHARS, "unknown");
         let ts = sanitize_audit_text(entry.display_timestamp_iso(), 40, "unknown");
         let outcome = entry.outcome.label(entry.locked_out);
+        let token_attr = match (entry.token_role, entry.token_label.as_deref()) {
+            (Some(role), Some(label)) if !label.is_empty() => {
+                let safe_label = sanitize_audit_text(label, MAX_TOKEN_LABEL_CHARS, "");
+                if safe_label.is_empty() {
+                    format!(" [{}]", role.label())
+                } else {
+                    format!(" [{}: {}]", role.label(), safe_label)
+                }
+            }
+            (Some(role), _) if role != TokenRole::Owner => format!(" [{}]", role.label()),
+            _ => String::new(),
+        };
         if entry.outcome == SessionAuditOutcome::AuthRejected {
             let attempts = entry.attempt_count.max(1);
             out.push_str(&format!(
@@ -933,13 +985,17 @@ pub fn format_plain_audit_summary(host_name: &str, entries: &[SessionAuditEntry]
             entry.outcome,
             SessionAuditOutcome::ApprovalDenied | SessionAuditOutcome::ApprovalTimedOut
         ) {
-            out.push_str(&format!("- [{}] {} ({}) | {}\n", ts, name, ip, outcome));
+            out.push_str(&format!(
+                "- [{}] {} ({}){} | {}\n",
+                ts, name, ip, token_attr, outcome
+            ));
         } else {
             out.push_str(&format!(
-                "- [{}] {} ({}) | {} | duration {}\n",
+                "- [{}] {} ({}){} | {} | duration {}\n",
                 ts,
                 name,
                 ip,
+                token_attr,
                 outcome,
                 format_duration_hms(entry.duration_secs)
             ));
@@ -1265,6 +1321,8 @@ mod tests {
             extra_power_actions: 0,
             attempt_count: 0,
             locked_out: false,
+            token_label: None,
+            token_role: None,
         });
         for i in 0..15u64 {
             entries.push(SessionAuditEntry {
@@ -1285,6 +1343,8 @@ mod tests {
                 extra_power_actions: 0,
                 attempt_count: 1,
                 locked_out: false,
+                token_label: None,
+                token_role: None,
             });
         }
         let persisted = PersistedAuditLog {
@@ -1355,6 +1415,8 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i + 1) as u8)),
                 &format!("Knocker-{i}"),
                 i % 2 == 1,
+                None,
+                None,
             );
         }
 
@@ -1406,6 +1468,8 @@ mod tests {
                 extra_power_actions: 0,
                 attempt_count: 1,
                 locked_out: false,
+                token_label: None,
+                token_role: None,
             });
         }
         let persisted = PersistedAuditLog {
@@ -1454,5 +1518,39 @@ mod tests {
         let rev_before = log.revision();
         log.promote_throttled_dirty();
         assert!(log.revision() > rev_before);
+    }
+
+    #[test]
+    fn m10_p2_audit_token_attribution_and_expiry_revoked_outcomes() {
+        let mut log = AuditLog::default();
+        let s1 = log.record_session_start_with_token(
+            "GuestLaptop",
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 80)),
+            Some("Alice\u{202E}\r\nSupport"),
+            Some(TokenRole::SupportGuest),
+        );
+        log.record_session_end(s1, 90, SessionAuditOutcome::TokenExpired);
+
+        let s2 = log.record_session_start_with_token(
+            "ObserverPC",
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 81)),
+            Some("Demo Viewer"),
+            Some(TokenRole::ViewOnly),
+        );
+        log.record_session_end(s2, 15, SessionAuditOutcome::TokenRevoked);
+
+        assert_eq!(SessionAuditOutcome::TokenExpired.label(false), "Expired");
+        assert_eq!(SessionAuditOutcome::TokenRevoked.label(false), "Revoked");
+
+        let snap = log.snapshot_recent(10);
+        assert_eq!(snap[0].token_label.as_deref(), Some("Demo Viewer"));
+        assert_eq!(snap[0].token_role, Some(TokenRole::ViewOnly));
+        assert_eq!(snap[1].token_label.as_deref(), Some("AliceSupport"));
+        assert_eq!(snap[1].token_role, Some(TokenRole::SupportGuest));
+
+        let plain = format_plain_audit_summary("WORKSTATION", &snap);
+        assert!(plain.contains("[Support Guest: AliceSupport] | Expired"));
+        assert!(plain.contains("[View-Only: Demo Viewer] | Revoked"));
+        assert!(!plain.contains('\u{202E}'));
     }
 }

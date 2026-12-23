@@ -11,9 +11,11 @@ path = "src/bin/versyxdesk-server.rs"
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
+chacha20poly1305.workspace = true
 chrono.workspace = true
 des.workspace = true
 dirs.workspace = true
@@ -39,6 +41,7 @@ lz4_flex.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
+russh.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rusty-opus.workspace = true
@@ -55,6 +58,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 zune-jpeg.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -64,6 +68,7 @@ windows = { version = "0.61", features = [
     "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
+    "Security_Credentials_UI",
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
@@ -72,6 +77,7 @@ windows = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -79,4 +85,5 @@ windows = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
 ] }

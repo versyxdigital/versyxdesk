@@ -41,6 +41,9 @@ use versyxdesk_core::desktop::power::{
 use versyxdesk_core::desktop::session_manager::{
     DesktopSession, SESSION_MANAGER, UploadPathOutcome, resolve_default_downloads_dir,
 };
+use versyxdesk_core::desktop::ssh_tunnel::{
+    parse_and_normalize_ssh_host_key_pin, probe_ssh_host_key,
+};
 use versyxdesk_core::diagnostics::{
     DiagnosticsBundle, DiagnosticsOptions, McpClientKind, build_diagnostics_bundle,
     detect_runtime_environment_with_ffmpeg, export_diagnostics_bundle_atomic,
@@ -50,7 +53,14 @@ use versyxdesk_core::playbooks::{
     RenderedPlaybook, UpsertPlaybookInput, extract_sequence_placeholders,
     extract_template_placeholders, render_playbook_for_execution,
 };
+use versyxdesk_core::store::backup::{
+    BackupExportOptions, BackupImportMode, BackupPreviewSummary, decrypt_and_preview_backup,
+    export_backup_bytes, read_backup_file_safe, write_backup_file_safe,
+};
 use versyxdesk_core::store::config::{CONFIG_STORE, UpsertHostInput, normalize_ollama_base_url};
+use versyxdesk_core::store::vault::{
+    check_windows_hello_availability, validate_new_passphrase, verify_windows_hello,
+};
 use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
     ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
@@ -58,7 +68,8 @@ use versyxdesk_core::types::{
     KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, NewlineMode,
     OpenAISubMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId, RdpSecurity,
     RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo,
-    SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
+    SessionStreamEvent, SshAuthMethod, SshTunnelConfig, TimelineFrame, TransferredFileInfo,
+    TypeMethod, VaultLockMode, VaultPublicStatus, WindowsHelloAvailability,
 };
 use versyxdesk_core::updater::{
     self, DownloadProgress, DownloadStage, InstallEligibility, SemVer, StagedUpdate,
@@ -100,6 +111,12 @@ pub enum HelpDrawerTab {
     Shortcuts,
     McpSetup,
     Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultModalTab {
+    VaultLock,
+    BackupRestore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -804,6 +821,13 @@ pub struct HostModalInputs {
     pub dpi: Entity<InputState>,
     pub mac_address: Entity<InputState>,
     pub wol_broadcast: Entity<InputState>,
+    pub ssh_jump_host: Entity<InputState>,
+    pub ssh_jump_port: Entity<InputState>,
+    pub ssh_username: Entity<InputState>,
+    pub ssh_key_path: Entity<InputState>,
+    pub ssh_key_passphrase: Entity<InputState>,
+    pub ssh_password: Entity<InputState>,
+    pub ssh_pinned_host_key: Entity<InputState>,
 }
 
 pub struct ControlInputs {
@@ -1123,10 +1147,43 @@ pub struct VersyxDeskWorkbench {
     /// can dismiss stale banners while any new status automatically reappears.
     pub dismissed_remote_update_status: HashMap<String, HostUpdateStatusPayload>,
 
-    // Client update system state
+    // Client update & security vault state
     pub update_modal_open: bool,
     pub help_drawer_open: bool,
     pub help_drawer_tab: HelpDrawerTab,
+    pub vault_status: VaultPublicStatus,
+    pub vault_modal_open: bool,
+    pub vault_modal_tab: VaultModalTab,
+    pub vault_hello_availability: Option<WindowsHelloAvailability>,
+    pub vault_draft_mode: VaultLockMode,
+    pub vault_draft_hello_quick_unlock: bool,
+    pub vault_draft_auto_lock_minutes: Option<u32>,
+    pub vault_draft_disconnect_on_lock: bool,
+    pub vault_unlock_passphrase_input: Entity<InputState>,
+    pub vault_new_passphrase_input: Entity<InputState>,
+    pub vault_confirm_passphrase_input: Entity<InputState>,
+    pub vault_unlock_error: Option<String>,
+    pub vault_config_error: Option<String>,
+    pub vault_unlock_busy: bool,
+    pub vault_save_busy: bool,
+    pub last_user_activity: Instant,
+    vault_action_gen: u64,
+    // Encrypted .vxdbackup Export & Restore state
+    pub backup_export_include_host_secrets: bool,
+    pub backup_export_include_ai_providers: bool,
+    pub backup_export_include_playbooks: bool,
+    pub backup_export_include_preferences: bool,
+    pub backup_export_passphrase_input: Entity<InputState>,
+    pub backup_export_confirm_input: Entity<InputState>,
+    pub backup_export_busy: bool,
+    pub backup_export_error: Option<String>,
+    pub backup_import_path: Option<std::path::PathBuf>,
+    pub backup_import_passphrase_input: Entity<InputState>,
+    pub backup_import_mode: BackupImportMode,
+    pub backup_import_preview: Option<BackupPreviewSummary>,
+    pub backup_import_busy: bool,
+    pub backup_import_error: Option<String>,
+    backup_action_gen: u64,
     pub help_mcp_client: McpClientKind,
     pub diagnostics_mask_hosts: bool,
     pub diagnostics_preview_bundle: Option<DiagnosticsBundle>,
@@ -1159,6 +1216,16 @@ pub struct VersyxDeskWorkbench {
     pub host_modal_wallpaper: bool,
     pub host_modal_font_smoothing: bool,
     pub host_modal_audio: bool,
+    pub host_modal_ssh_expanded: bool,
+    pub host_modal_ssh_enabled: bool,
+    pub host_modal_ssh_auth_method: SshAuthMethod,
+    pub host_modal_ssh_use_known_hosts: bool,
+    pub host_modal_ssh_has_saved_password: bool,
+    host_modal_ssh_orig_jump_host: Option<String>,
+    pub host_modal_ssh_probing: bool,
+    pub host_modal_ssh_probe_status: Option<(bool, String)>,
+    host_modal_ssh_probe_gen: u64,
+    host_modal_ssh_probe_abort: Option<tokio::task::AbortHandle>,
     pub host_modal_inputs: HostModalInputs,
     /// On-demand LAN mDNS + Tailscale nearby hosts discovered inside Add Windows Target modal.
     pub discovered_hosts: Vec<DiscoveredHost>,
@@ -1371,6 +1438,13 @@ impl VersyxDeskWorkbench {
             dpi: single_input("96", "96", false, window, cx),
             mac_address: single_input("AA:BB:CC:DD:EE:FF (optional)", "", false, window, cx),
             wol_broadcast: single_input("Auto (e.g. 192.0.2.255)", "", false, window, cx),
+            ssh_jump_host: single_input("e.g. bastion.example.com or 192.0.2.10", "", false, window, cx),
+            ssh_jump_port: single_input("22", "22", false, window, cx),
+            ssh_username: single_input("e.g. ops or ubuntu", "", false, window, cx),
+            ssh_key_path: single_input("~/.ssh/id_ed25519", "", false, window, cx),
+            ssh_key_passphrase: single_input("Optional key passphrase", "", true, window, cx),
+            ssh_password: single_input("SSH password", "", true, window, cx),
+            ssh_pinned_host_key: single_input("SHA256:… (click Probe & Pin)", "", false, window, cx),
         };
 
         let control_inputs = ControlInputs {
@@ -1510,6 +1584,29 @@ impl VersyxDeskWorkbench {
         let grid_ch2_input = single_input("0", "236", false, window, cx);
         let grid_ch3_input = single_input("0", "236", false, window, cx);
         let draw_name_input = single_input("Name (e.g. taskbar_tray)", "", false, window, cx);
+        let vault_unlock_passphrase_input =
+            single_input("Enter Master Passphrase", "", true, window, cx);
+        let vault_new_passphrase_input =
+            single_input("New Master Passphrase (min 8 chars)", "", true, window, cx);
+        let vault_confirm_passphrase_input =
+            single_input("Confirm Master Passphrase", "", true, window, cx);
+        let backup_export_passphrase_input =
+            single_input("Backup passphrase (min 8 chars)", "", true, window, cx);
+        let backup_export_confirm_input =
+            single_input("Confirm backup passphrase", "", true, window, cx);
+        let backup_import_passphrase_input =
+            single_input("Enter backup passphrase", "", true, window, cx);
+        let initial_vault_status = CONFIG_STORE.get_vault_status();
+        let initial_playbooks = if initial_vault_status.locked {
+            Vec::new()
+        } else {
+            initial_playbooks
+        };
+        let hosts = if initial_vault_status.locked {
+            Vec::new()
+        } else {
+            hosts
+        };
         let grid_spectrum_image = build_hsv_spectrum_image(200, 188);
 
         let viewport_focus = cx.focus_handle();
@@ -1700,6 +1797,38 @@ impl VersyxDeskWorkbench {
             update_modal_open: false,
             help_drawer_open: false,
             help_drawer_tab: HelpDrawerTab::About,
+            vault_draft_mode: initial_vault_status.mode,
+            vault_draft_hello_quick_unlock: initial_vault_status.allow_windows_hello_unlock,
+            vault_draft_auto_lock_minutes: initial_vault_status.auto_lock_minutes,
+            vault_draft_disconnect_on_lock: initial_vault_status.disconnect_sessions_on_lock,
+            vault_status: initial_vault_status,
+            vault_modal_open: false,
+            vault_modal_tab: VaultModalTab::VaultLock,
+            vault_hello_availability: None,
+            vault_unlock_passphrase_input,
+            vault_new_passphrase_input,
+            vault_confirm_passphrase_input,
+            vault_unlock_error: None,
+            vault_config_error: None,
+            vault_unlock_busy: false,
+            vault_save_busy: false,
+            last_user_activity: Instant::now(),
+            vault_action_gen: 0,
+            backup_export_include_host_secrets: true,
+            backup_export_include_ai_providers: false,
+            backup_export_include_playbooks: true,
+            backup_export_include_preferences: true,
+            backup_export_passphrase_input,
+            backup_export_confirm_input,
+            backup_export_busy: false,
+            backup_export_error: None,
+            backup_import_path: None,
+            backup_import_passphrase_input,
+            backup_import_mode: BackupImportMode::Merge,
+            backup_import_preview: None,
+            backup_import_busy: false,
+            backup_import_error: None,
+            backup_action_gen: 0,
             help_mcp_client: McpClientKind::ClaudeCode,
             diagnostics_mask_hosts: true,
             diagnostics_preview_bundle: None,
@@ -1727,6 +1856,16 @@ impl VersyxDeskWorkbench {
             host_modal_wallpaper: true,
             host_modal_font_smoothing: true,
             host_modal_audio: false,
+            host_modal_ssh_expanded: false,
+            host_modal_ssh_enabled: false,
+            host_modal_ssh_auth_method: SshAuthMethod::PrivateKey,
+            host_modal_ssh_use_known_hosts: true,
+            host_modal_ssh_has_saved_password: false,
+            host_modal_ssh_orig_jump_host: None,
+            host_modal_ssh_probing: false,
+            host_modal_ssh_probe_status: None,
+            host_modal_ssh_probe_gen: 0,
+            host_modal_ssh_probe_abort: None,
             host_modal_inputs,
             discovered_hosts: Vec::new(),
             host_discovery_scanning: false,
@@ -1898,6 +2037,17 @@ impl VersyxDeskWorkbench {
             // pop-out monitor windows handle their own F11/Escape/Ctrl+Tab without cross-window
             // focus or GPU texture corruption!
             if window.window_handle() != main_win_handle {
+                return;
+            }
+            let vault_locked = wb_weak_keys
+                .update(cx, |this, _| {
+                    if !this.vault_status.locked {
+                        this.note_user_activity();
+                    }
+                    this.vault_status.locked
+                })
+                .unwrap_or(false);
+            if vault_locked {
                 return;
             }
             let key = evt.keystroke.key.as_str();
@@ -2107,7 +2257,21 @@ impl VersyxDeskWorkbench {
             .detach();
         }
 
-        wb.trigger_discovery(cx);
+        // Submit Master Passphrase immediately on Enter inside the Vault Lock screen
+        cx.subscribe_in(
+            &wb.vault_unlock_passphrase_input,
+            window,
+            |this, _, evt: &InputEvent, window, cx| {
+                if matches!(evt, InputEvent::PressEnter { .. }) && this.vault_status.locked {
+                    this.trigger_vault_unlock_passphrase(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        if !wb.vault_status.locked {
+            wb.trigger_discovery(cx);
+        }
 
         // Probe install eligibility & optional local ffmpeg off the UI thread so startup never
         // performs synchronous filesystem probes on the foreground thread.
@@ -3587,6 +3751,22 @@ impl VersyxDeskWorkbench {
         let mut changed = false;
         self.tick_counter = self.tick_counter.wrapping_add(1);
 
+        // Enforce optional idle auto-lock timeout while unlocked
+        if !self.vault_status.locked
+            && self.vault_status.mode != VaultLockMode::DpapiOnly
+            && let Some(mins) = self.vault_status.auto_lock_minutes
+            && self.last_user_activity.elapsed() >= Duration::from_secs(u64::from(mins) * 60)
+        {
+            self.lock_vault_headless(cx);
+            changed = true;
+        }
+        if self.vault_status.locked {
+            if changed {
+                cx.notify();
+            }
+            return 250;
+        }
+
         let has_active_work = self.active_session.is_some()
             || self.agent_cursor.is_some()
             || self.hud_toast.is_some()
@@ -3668,6 +3848,12 @@ impl VersyxDeskWorkbench {
                             || a.video_codec_supported != b.video_codec_supported
                             || a.video_codec != b.video_codec
                             || a.video_decoder_diag != b.video_decoder_diag
+                            || a.token_label != b.token_label
+                            || a.token_role != b.token_role
+                            || a.token_expires_at != b.token_expires_at
+                            || a.input_allowed != b.input_allowed
+                            || a.clipboard_allowed != b.clipboard_allowed
+                            || a.files_allowed != b.files_allowed
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -4649,6 +4835,7 @@ impl VersyxDeskWorkbench {
                         && sess.host.hostname == lh.hostname
                         && sess.host.port == lh.port
                         && sess.host.pinned_cert_sha256 == lh.pinned_cert_sha256
+                        && sess.host.ssh_tunnel == lh.ssh_tunnel
                 })
                 .unwrap_or(true)
         };
@@ -5271,6 +5458,8 @@ impl VersyxDeskWorkbench {
     pub fn focus_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.update_modal_open
             || self.help_drawer_open
+            || self.vault_modal_open
+            || self.vault_status.locked
             || self.host_modal_open
             || self.dvr_zoom_open
         {
@@ -5305,6 +5494,14 @@ impl VersyxDeskWorkbench {
             self.show_toast("Session is not connected", "warning", cx);
             return;
         }
+        if !info.input_allowed {
+            self.show_toast(
+                "View-only access token: remote keyboard & mouse input is disabled",
+                "warning",
+                cx,
+            );
+            return;
+        }
         if matches!(info.control_mode, ControlMode::Watch | ControlMode::Autonomous) {
             self.show_toast(
                 "Switch to Human or Co-Pilot mode to send shortcuts",
@@ -5336,6 +5533,8 @@ impl VersyxDeskWorkbench {
         self.host_modal_open
             || self.update_modal_open
             || self.help_drawer_open
+            || self.vault_modal_open
+            || self.vault_status.locked
             || self.dvr_zoom_open
             || self.host_switcher_open
             || self.clipboard_popover_open
@@ -5445,6 +5644,9 @@ impl VersyxDeskWorkbench {
             }
         } else if self.help_drawer_open {
             self.help_drawer_open = false;
+            dismissed = true;
+        } else if self.vault_modal_open {
+            self.close_vault_modal(window, cx);
             dismissed = true;
         } else if self.dvr_zoom_open {
             self.dvr_zoom_open = false;
@@ -5969,6 +6171,120 @@ impl VersyxDeskWorkbench {
         self.host_discovery_scanning = false;
     }
 
+    fn cancel_ssh_host_key_probe(&mut self) {
+        self.host_modal_ssh_probe_gen = self.host_modal_ssh_probe_gen.wrapping_add(1);
+        if let Some(abort) = self.host_modal_ssh_probe_abort.take() {
+            abort.abort();
+        }
+        self.host_modal_ssh_probing = false;
+    }
+
+    pub fn browse_ssh_private_key_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select SSH Private Key".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            let Some(first) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = first.to_string_lossy().to_string();
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.host_modal_inputs
+                    .ssh_key_path
+                    .update(cx, |s, cx| s.set_value(path_str, window, cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn probe_and_pin_ssh_host_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jump_host = self
+            .host_modal_inputs
+            .ssh_jump_host
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if jump_host.is_empty() {
+            self.host_modal_ssh_probe_status = Some((
+                false,
+                "Enter the SSH Jump Host address before probing.".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        let port_raw = self
+            .host_modal_inputs
+            .ssh_jump_port
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let jump_port = if port_raw.is_empty() {
+            22u16
+        } else {
+            match port_raw.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.host_modal_ssh_probe_status =
+                        Some((false, "SSH port must be between 1 and 65535.".into()));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        self.cancel_ssh_host_key_probe();
+        let probe_gen = self.host_modal_ssh_probe_gen;
+        self.host_modal_ssh_probing = true;
+        self.host_modal_ssh_probe_status = None;
+        let rt = self.tokio_rt.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let jh = rt.spawn(async move {
+            let res = probe_ssh_host_key(&jump_host, jump_port, Duration::from_secs(5)).await;
+            let _ = tx.send(res);
+        });
+        self.host_modal_ssh_probe_abort = Some(jh.abort_handle());
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.host_modal_open || this.host_modal_ssh_probe_gen != probe_gen {
+                    return;
+                }
+                this.host_modal_ssh_probing = false;
+                this.host_modal_ssh_probe_abort = None;
+                match res {
+                    Ok(probe) => {
+                        let fp = probe.fingerprint_sha256.clone();
+                        this.host_modal_inputs
+                            .ssh_pinned_host_key
+                            .update(cx, |s, cx| s.set_value(fp.clone(), window, cx));
+                        this.host_modal_ssh_probe_status = Some((
+                            true,
+                            format!("Pinned {} ({fp})", probe.algorithm),
+                        ));
+                    }
+                    Err(err) => {
+                        this.host_modal_ssh_probe_status = Some((false, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn reset_and_close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_modal_open = false;
         self.host_modal_orig_hostname = None;
@@ -5976,10 +6292,18 @@ impl VersyxDeskWorkbench {
         self.host_modal_error = None;
         self.host_modal_pairing_error = None;
         self.host_modal_pinned_cert = None;
+        self.host_modal_ssh_expanded = false;
+        self.host_modal_ssh_enabled = false;
+        self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
+        self.host_modal_ssh_use_known_hosts = true;
+        self.host_modal_ssh_has_saved_password = false;
+        self.host_modal_ssh_orig_jump_host = None;
+        self.host_modal_ssh_probe_status = None;
+        self.cancel_ssh_host_key_probe();
         self.discovered_hosts.clear();
         self.host_discovery_completed = false;
         self.cancel_host_discovery();
-        // Scrub any unapplied plaintext pairing token or typed password from InputStates on close.
+        // Scrub any unapplied plaintext pairing token or typed secrets from InputStates on close.
         self.host_modal_inputs
             .pairing_uri
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -5991,6 +6315,12 @@ impl VersyxDeskWorkbench {
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.host_modal_inputs
             .wol_broadcast
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .ssh_key_passphrase
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.host_modal_inputs
+            .ssh_password
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
     }
 
@@ -6278,6 +6608,14 @@ impl VersyxDeskWorkbench {
         self.host_modal_wallpaper = true;
         self.host_modal_font_smoothing = true;
         self.host_modal_audio = true;
+        self.host_modal_ssh_expanded = false;
+        self.host_modal_ssh_enabled = false;
+        self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
+        self.host_modal_ssh_use_known_hosts = true;
+        self.host_modal_ssh_has_saved_password = false;
+        self.host_modal_ssh_orig_jump_host = None;
+        self.host_modal_ssh_probe_status = None;
+        self.cancel_ssh_host_key_probe();
 
         let set = |ent: &Entity<InputState>, v: &str, w: &mut Window, cx: &mut Context<Self>| {
             ent.update(cx, |s, cx| s.set_value(v.to_string(), w, cx));
@@ -6298,6 +6636,19 @@ impl VersyxDeskWorkbench {
         set(&self.host_modal_inputs.dpi, "96", window, cx);
         set(&self.host_modal_inputs.mac_address, "", window, cx);
         set(&self.host_modal_inputs.wol_broadcast, "", window, cx);
+        set(&self.host_modal_inputs.ssh_jump_host, "", window, cx);
+        set(&self.host_modal_inputs.ssh_jump_port, "22", window, cx);
+        set(&self.host_modal_inputs.ssh_username, "", window, cx);
+        set(&self.host_modal_inputs.ssh_key_path, "", window, cx);
+        set(&self.host_modal_inputs.ssh_key_passphrase, "", window, cx);
+        self.host_modal_inputs.ssh_key_passphrase.update(cx, |s, cx| {
+            s.set_placeholder("Optional key passphrase", window, cx);
+        });
+        set(&self.host_modal_inputs.ssh_password, "", window, cx);
+        self.host_modal_inputs.ssh_password.update(cx, |s, cx| {
+            s.set_placeholder("SSH password", window, cx);
+        });
+        set(&self.host_modal_inputs.ssh_pinned_host_key, "", window, cx);
 
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -6400,6 +6751,79 @@ impl VersyxDeskWorkbench {
             window,
             cx,
         );
+        self.cancel_ssh_host_key_probe();
+        self.host_modal_ssh_probe_status = None;
+        if let Some(ssh) = h.ssh_tunnel {
+            self.host_modal_ssh_enabled = ssh.enabled;
+            self.host_modal_ssh_expanded = ssh.enabled || !ssh.jump_host.is_empty();
+            self.host_modal_ssh_auth_method = ssh.auth_method;
+            self.host_modal_ssh_use_known_hosts = ssh.use_known_hosts;
+            self.host_modal_ssh_has_saved_password =
+                ssh.password.as_deref().is_some_and(|s| !s.is_empty());
+            self.host_modal_ssh_orig_jump_host = Some(ssh.jump_host.clone());
+            set(&self.host_modal_inputs.ssh_jump_host, ssh.jump_host, window, cx);
+            set(
+                &self.host_modal_inputs.ssh_jump_port,
+                if ssh.jump_port == 0 {
+                    "22".to_string()
+                } else {
+                    ssh.jump_port.to_string()
+                },
+                window,
+                cx,
+            );
+            set(&self.host_modal_inputs.ssh_username, ssh.username, window, cx);
+            set(
+                &self.host_modal_inputs.ssh_key_path,
+                ssh.private_key_path.unwrap_or_default(),
+                window,
+                cx,
+            );
+            set(&self.host_modal_inputs.ssh_key_passphrase, String::new(), window, cx);
+            let kp_ph = if ssh.key_passphrase.as_deref().is_some_and(|s| !s.is_empty()) {
+                "Leave blank to keep saved passphrase"
+            } else {
+                "Optional key passphrase"
+            };
+            self.host_modal_inputs.ssh_key_passphrase.update(cx, |s, cx| {
+                s.set_placeholder(kp_ph, window, cx);
+            });
+            set(&self.host_modal_inputs.ssh_password, String::new(), window, cx);
+            let pw_ph = if ssh.password.as_deref().is_some_and(|s| !s.is_empty()) {
+                "Leave blank to keep saved SSH password"
+            } else {
+                "SSH password"
+            };
+            self.host_modal_inputs.ssh_password.update(cx, |s, cx| {
+                s.set_placeholder(pw_ph, window, cx);
+            });
+            set(
+                &self.host_modal_inputs.ssh_pinned_host_key,
+                ssh.pinned_host_key_sha256.unwrap_or_default(),
+                window,
+                cx,
+            );
+        } else {
+            self.host_modal_ssh_enabled = false;
+            self.host_modal_ssh_expanded = false;
+            self.host_modal_ssh_auth_method = SshAuthMethod::PrivateKey;
+            self.host_modal_ssh_use_known_hosts = true;
+            self.host_modal_ssh_has_saved_password = false;
+            self.host_modal_ssh_orig_jump_host = None;
+            set(&self.host_modal_inputs.ssh_jump_host, String::new(), window, cx);
+            set(&self.host_modal_inputs.ssh_jump_port, "22".to_string(), window, cx);
+            set(&self.host_modal_inputs.ssh_username, String::new(), window, cx);
+            set(&self.host_modal_inputs.ssh_key_path, String::new(), window, cx);
+            set(&self.host_modal_inputs.ssh_key_passphrase, String::new(), window, cx);
+            self.host_modal_inputs.ssh_key_passphrase.update(cx, |s, cx| {
+                s.set_placeholder("Optional key passphrase", window, cx);
+            });
+            set(&self.host_modal_inputs.ssh_password, String::new(), window, cx);
+            self.host_modal_inputs.ssh_password.update(cx, |s, cx| {
+                s.set_placeholder("SSH password", window, cx);
+            });
+            set(&self.host_modal_inputs.ssh_pinned_host_key, String::new(), window, cx);
+        }
 
         self.release_held_modifiers(cx);
         self.close_topbar_popovers();
@@ -6556,6 +6980,139 @@ impl VersyxDeskWorkbench {
             }
         };
 
+        let ssh_tunnel = if self.host_modal_protocol == HostProtocol::Sandbox {
+            None
+        } else {
+            let jump_host = get(&self.host_modal_inputs.ssh_jump_host, cx)
+                .trim()
+                .to_string();
+            let jump_port_raw = get(&self.host_modal_inputs.ssh_jump_port, cx)
+                .trim()
+                .to_string();
+            let username = get(&self.host_modal_inputs.ssh_username, cx)
+                .trim()
+                .to_string();
+            let key_path = get(&self.host_modal_inputs.ssh_key_path, cx)
+                .trim()
+                .to_string();
+            let pin_raw = get(&self.host_modal_inputs.ssh_pinned_host_key, cx)
+                .trim()
+                .to_string();
+            let enabled = self.host_modal_ssh_enabled;
+
+            if !enabled && jump_host.is_empty() && username.is_empty() && key_path.is_empty() {
+                Some(SshTunnelConfig::default())
+            } else {
+                let jump_port = if jump_port_raw.is_empty() {
+                    22u16
+                } else {
+                    match jump_port_raw.parse::<u16>() {
+                        Ok(p) if p > 0 => p,
+                        _ => {
+                            self.host_modal_error =
+                                Some("SSH jump port must be between 1 and 65535.".into());
+                            self.show_toast("Invalid SSH jump port.", "warning", cx);
+                            return;
+                        }
+                    }
+                };
+                if enabled {
+                    if jump_host.is_empty()
+                        || jump_host
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        self.host_modal_error =
+                            Some("SSH Jump Host address is required when SSH tunnel is enabled.".into());
+                        self.show_toast("Enter an SSH Jump Host address.", "warning", cx);
+                        return;
+                    }
+                    if username.is_empty() || username.chars().any(char::is_control) {
+                        self.host_modal_error =
+                            Some("SSH Username is required when SSH tunnel is enabled.".into());
+                        self.show_toast("Enter an SSH Username.", "warning", cx);
+                        return;
+                    }
+                    if self.host_modal_ssh_auth_method == SshAuthMethod::PrivateKey
+                        && key_path.is_empty()
+                    {
+                        self.host_modal_error = Some(
+                            "SSH Private Key path is required for Private Key authentication."
+                                .into(),
+                        );
+                        self.show_toast("Select an SSH private key file.", "warning", cx);
+                        return;
+                    }
+                }
+                let pinned_host_key_sha256 = if pin_raw.is_empty() {
+                    None
+                } else {
+                    match parse_and_normalize_ssh_host_key_pin(&pin_raw) {
+                        Ok((_, canon)) => Some(canon),
+                        Err(err) => {
+                            self.host_modal_error = Some(err.clone());
+                            self.show_toast(err, "warning", cx);
+                            return;
+                        }
+                    }
+                };
+                let jump_host_changed_on_edit = self
+                    .host_modal_ssh_orig_jump_host
+                    .as_deref()
+                    .is_some_and(|orig| !orig.trim().eq_ignore_ascii_case(&jump_host));
+                let ssh_kp_raw = get(&self.host_modal_inputs.ssh_key_passphrase, cx);
+                let key_passphrase = if ssh_kp_raw.is_empty() && self.host_modal_edit_id.is_some() {
+                    if jump_host_changed_on_edit {
+                        Some(String::new())
+                    } else {
+                        Some("__UNCHANGED__".to_string())
+                    }
+                } else if ssh_kp_raw.is_empty() {
+                    None
+                } else {
+                    Some(ssh_kp_raw)
+                };
+                let ssh_pw_raw = get(&self.host_modal_inputs.ssh_password, cx);
+                let has_usable_saved_ssh_pw = self.host_modal_edit_id.is_some()
+                    && self.host_modal_ssh_has_saved_password
+                    && !jump_host_changed_on_edit;
+                if enabled
+                    && self.host_modal_ssh_auth_method == SshAuthMethod::Password
+                    && ssh_pw_raw.is_empty()
+                    && !has_usable_saved_ssh_pw
+                {
+                    self.host_modal_error = Some(
+                        "SSH Password is required for Password authentication.".into(),
+                    );
+                    self.show_toast("Enter an SSH Password.", "warning", cx);
+                    return;
+                }
+                let ssh_password = if ssh_pw_raw.is_empty() && self.host_modal_edit_id.is_some() {
+                    if jump_host_changed_on_edit {
+                        Some(String::new())
+                    } else {
+                        Some("__UNCHANGED__".to_string())
+                    }
+                } else if ssh_pw_raw.is_empty() {
+                    None
+                } else {
+                    Some(ssh_pw_raw)
+                };
+                Some(SshTunnelConfig {
+                    enabled,
+                    jump_host,
+                    jump_port,
+                    username,
+                    auth_method: self.host_modal_ssh_auth_method,
+                    private_key_path: (!key_path.is_empty()).then_some(key_path),
+                    key_passphrase,
+                    password: ssh_password,
+                    pinned_host_key_sha256,
+                    use_known_hosts: self.host_modal_ssh_use_known_hosts,
+                })
+            }
+        };
+
         let saved = CONFIG_STORE.upsert_host(UpsertHostInput {
             id: self.host_modal_edit_id.clone(),
             name,
@@ -6582,9 +7139,10 @@ impl VersyxDeskWorkbench {
             tags: None,
             mac_address,
             wol_broadcast,
+            ssh_tunnel,
         });
 
-        // Dispose any stale or protocol/port/TLS-pin-changed sessions for the edited host cleanly via end_session
+        // Dispose any stale or protocol/port/TLS-pin/SSH-tunnel-changed sessions for the edited host cleanly via end_session
         // (stops active agent runs, releases held keys, frees GPU textures, and deletes session).
         let stale_ids: Vec<String> = SESSION_MANAGER
             .list_sessions()
@@ -6598,6 +7156,7 @@ impl VersyxDeskWorkbench {
                             || sess.host.hostname != saved.hostname
                             || sess.host.port != saved.port
                             || sess.host.pinned_cert_sha256 != saved.pinned_cert_sha256
+                            || sess.host.ssh_tunnel != saved.ssh_tunnel
                             || !ex.connected
                     })
                     .unwrap_or(false)
@@ -8088,6 +8647,23 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        let info = sess.get_info();
+        if !info.input_allowed {
+            self.show_toast(
+                "View-only access token: remote input is disabled by the host",
+                "warning",
+                cx,
+            );
+            return;
+        }
+        if as_paste && !info.clipboard_allowed {
+            self.show_toast(
+                "Clipboard access is disabled for this access token",
+                "warning",
+                cx,
+            );
+            return;
+        }
         let text = self.control_inputs.type_text.read(cx).value().to_string();
         if text.is_empty() {
             self.show_toast("Enter text to inject first", "warning", cx);
@@ -8774,6 +9350,14 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        if !sess.get_info().files_allowed {
+            self.show_toast(
+                "File transfers are disabled for this access token",
+                "warning",
+                cx,
+            );
+            return;
+        }
         let is_native = sess.host.protocol == HostProtocol::Native;
         // Use GPUI's built-in native Windows STA IFileOpenDialog (running rfd on MTA
         // background_executor silently failed with COM RPC_E_CHANGED_MODE on Windows!).
@@ -8817,6 +9401,14 @@ impl VersyxDeskWorkbench {
         let expected_sid = sess.id.clone();
         let is_native = sess.host.protocol == HostProtocol::Native;
         let info = sess.get_info();
+        if !info.files_allowed {
+            self.show_toast(
+                "File transfers are disabled for this access token",
+                "warning",
+                cx,
+            );
+            return;
+        }
         let v2_supported = info.file_transfer_v2_supported;
         let max_label = if v2_supported {
             let max_bytes = if info.max_chunked_file_bytes > 0 {
@@ -10666,6 +11258,674 @@ impl VersyxDeskWorkbench {
             self.restore_viewport_focus_if_unblocked(window, cx);
             cx.notify();
         }
+    }
+
+    // ==================== Security Vault & Lock ====================
+
+    pub fn note_user_activity(&mut self) {
+        if self.last_user_activity.elapsed() >= Duration::from_secs(1) {
+            self.last_user_activity = Instant::now();
+        }
+    }
+
+    pub fn open_vault_modal(
+        &mut self,
+        tab: VaultModalTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disarm_keyboard_grab_and_release(cx);
+        self.close_topbar_popovers();
+        self.help_drawer_open = false;
+        self.vault_status = CONFIG_STORE.get_vault_status();
+        self.vault_draft_mode = self.vault_status.mode;
+        self.vault_draft_hello_quick_unlock = self.vault_status.allow_windows_hello_unlock;
+        self.vault_draft_auto_lock_minutes = self.vault_status.auto_lock_minutes;
+        self.vault_draft_disconnect_on_lock = self.vault_status.disconnect_sessions_on_lock;
+        self.vault_config_error = None;
+        self.backup_export_error = None;
+        self.backup_import_error = None;
+        self.vault_new_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_confirm_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_modal_tab = tab;
+        self.vault_modal_open = true;
+        self.sync_keyboard_grab_arming(window);
+        self.probe_windows_hello_async(cx);
+        cx.notify();
+    }
+
+    pub fn close_vault_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_modal_open {
+            self.vault_modal_open = false;
+            self.vault_config_error = None;
+            self.backup_export_error = None;
+            self.backup_import_error = None;
+            self.backup_import_preview = None;
+            self.backup_import_path = None;
+            self.vault_new_passphrase_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.vault_confirm_passphrase_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.backup_export_passphrase_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.backup_export_confirm_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.backup_import_passphrase_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.restore_viewport_focus_if_unblocked(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn probe_windows_hello_async(&mut self, cx: &mut Context<Self>) {
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let avail = rt
+                .spawn_blocking(check_windows_hello_availability)
+                .await
+                .unwrap_or(WindowsHelloAvailability::Unsupported);
+            let _ = weak.update(cx, |this, cx| {
+                this.vault_hello_availability = Some(avail);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault_unlock_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_new_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_confirm_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.backup_export_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.backup_export_confirm_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.backup_import_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.backup_import_preview = None;
+        self.backup_import_path = None;
+        self.backup_export_error = None;
+        self.backup_import_error = None;
+        self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
+        self.lock_vault_headless(cx);
+        if self.vault_status.locked && self.vault_status.mode == VaultLockMode::Passphrase {
+            let focus_h = self.vault_unlock_passphrase_input.focus_handle(cx);
+            window.focus(&focus_h, cx);
+        }
+    }
+
+    pub fn lock_vault_headless(&mut self, cx: &mut Context<Self>) {
+        if self.vault_status.mode == VaultLockMode::DpapiOnly || self.vault_status.locked {
+            return;
+        }
+        self.disable_keyboard_grab(cx);
+        // Always close secondary pop-out monitor windows on lock so no live remote screen
+        // remains exposed while the workbench is locked (re-opening is 1 click after unlock).
+        self.close_all_popout_windows(cx);
+        self.close_topbar_popovers();
+        self.help_drawer_open = false;
+        self.vault_modal_open = false;
+        self.host_modal_open = false;
+        self.update_modal_open = false;
+        self.dvr_zoom_open = false;
+        self.viewport_draw = None;
+
+        if self.vault_status.disconnect_sessions_on_lock {
+            SESSION_MANAGER.dispose_all();
+            self.active_session = None;
+            self.active_session_id = None;
+            self.sessions.clear();
+        }
+
+        match CONFIG_STORE.lock_vault() {
+            Ok(status) => {
+                self.vault_status = status;
+                self.vault_unlock_error = None;
+                self.hosts.clear();
+                self.playbooks.clear();
+                self.active_host_regions.clear();
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err, "warning", cx);
+            }
+        }
+    }
+
+    fn finish_vault_unlock(&mut self, status: VaultPublicStatus, cx: &mut Context<Self>) {
+        self.vault_status = status;
+        self.vault_unlock_busy = false;
+        self.vault_unlock_error = None;
+        self.last_user_activity = Instant::now();
+        self.hosts = CONFIG_STORE.list_public_hosts();
+        self.sanitized_config = CONFIG_STORE.get_sanitized_config();
+        self.playbooks = CONFIG_STORE.list_playbooks(None);
+        self.refresh_all_snapshots(cx);
+        self.trigger_discovery(cx);
+        self.show_toast("Security vault unlocked", "success", cx);
+        cx.notify();
+    }
+
+    pub fn trigger_vault_unlock_hello(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_unlock_busy {
+            return;
+        }
+        self.vault_unlock_busy = true;
+        self.vault_unlock_error = None;
+        self.vault_action_gen = self.vault_action_gen.wrapping_add(1);
+        let my_gen = self.vault_action_gen;
+        let hwnd = (self.window_hwnd != 0).then_some(self.window_hwnd);
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn_blocking(move || {
+                    verify_windows_hello(hwnd, "Unlock VersyxDesk Security Vault")?;
+                    CONFIG_STORE.unlock_vault_after_windows_hello()
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_action_gen != my_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(status) => this.finish_vault_unlock(status, cx),
+                    Err(err) => {
+                        this.vault_unlock_busy = false;
+                        this.vault_unlock_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_vault_unlock_passphrase(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_unlock_busy {
+            return;
+        }
+        let pass = zeroize::Zeroizing::new(
+            self.vault_unlock_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+        if pass.is_empty() {
+            self.vault_unlock_error = Some("Enter your Master Passphrase to unlock.".into());
+            cx.notify();
+            return;
+        }
+        self.vault_unlock_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_unlock_busy = true;
+        self.vault_unlock_error = None;
+        self.vault_action_gen = self.vault_action_gen.wrapping_add(1);
+        let my_gen = self.vault_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn_blocking(move || CONFIG_STORE.unlock_vault_with_passphrase(&pass))
+                .await
+                .unwrap_or_else(|e| Err(format!("Unlock task failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_action_gen != my_gen {
+                    return;
+                }
+                match outcome {
+                    Ok(status) => this.finish_vault_unlock(status, cx),
+                    Err(err) => {
+                        this.vault_unlock_busy = false;
+                        this.vault_unlock_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_vault_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_save_busy {
+            return;
+        }
+        let target_mode = self.vault_draft_mode;
+        let auto_lock = self.vault_draft_auto_lock_minutes;
+        let disconnect_on_lock = self.vault_draft_disconnect_on_lock;
+        let hello_quick = self.vault_draft_hello_quick_unlock;
+        let new_pass = zeroize::Zeroizing::new(
+            self.vault_new_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+        let confirm_pass = zeroize::Zeroizing::new(
+            self.vault_confirm_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+
+        if target_mode == VaultLockMode::Passphrase {
+            let keeping_existing = self.vault_status.mode == VaultLockMode::Passphrase
+                && new_pass.is_empty()
+                && confirm_pass.is_empty();
+            if !keeping_existing {
+                if let Err(err) = validate_new_passphrase(&new_pass) {
+                    self.vault_config_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+                if *new_pass != *confirm_pass {
+                    self.vault_config_error = Some("Passphrases do not match.".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        drop(confirm_pass);
+
+        // Clear sensitive inputs before spawning background crypto/Hello work
+        self.vault_new_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_confirm_passphrase_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.vault_save_busy = true;
+        self.vault_config_error = None;
+        self.vault_action_gen = self.vault_action_gen.wrapping_add(1);
+        let my_gen = self.vault_action_gen;
+        let hwnd = (self.window_hwnd != 0).then_some(self.window_hwnd);
+        let already_hello = self.vault_status.mode == VaultLockMode::WindowsHello;
+        let already_hello_quick = self.vault_status.allow_windows_hello_unlock;
+        let already_pass = self.vault_status.mode == VaultLockMode::Passphrase;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let outcome = rt
+                .spawn_blocking(move || match target_mode {
+                    VaultLockMode::DpapiOnly => CONFIG_STORE.configure_vault_dpapi_only(),
+                    VaultLockMode::WindowsHello => {
+                        if !already_hello {
+                            verify_windows_hello(
+                                hwnd,
+                                "Confirm Windows Hello to enable VersyxDesk Vault Lock",
+                            )?;
+                        }
+                        CONFIG_STORE.configure_vault_windows_hello(auto_lock, disconnect_on_lock)
+                    }
+                    VaultLockMode::Passphrase => {
+                        if hello_quick && !already_hello_quick {
+                            verify_windows_hello(
+                                hwnd,
+                                "Confirm Windows Hello quick-unlock for VersyxDesk Vault",
+                            )?;
+                        }
+                        if already_pass && new_pass.is_empty() {
+                            CONFIG_STORE.update_vault_preferences(
+                                auto_lock,
+                                disconnect_on_lock,
+                                Some(hello_quick),
+                            )
+                        } else {
+                            CONFIG_STORE.configure_vault_passphrase(
+                                &new_pass,
+                                hello_quick,
+                                auto_lock,
+                                disconnect_on_lock,
+                            )
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Vault configuration failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault_action_gen != my_gen {
+                    return;
+                }
+                this.vault_save_busy = false;
+                match outcome {
+                    Ok(status) => {
+                        this.vault_status = status;
+                        this.vault_draft_mode = this.vault_status.mode;
+                        this.vault_draft_hello_quick_unlock =
+                            this.vault_status.allow_windows_hello_unlock;
+                        this.vault_draft_auto_lock_minutes = this.vault_status.auto_lock_minutes;
+                        this.vault_draft_disconnect_on_lock =
+                            this.vault_status.disconnect_sessions_on_lock;
+                        this.last_user_activity = Instant::now();
+                        this.show_toast("Security Vault settings saved", "success", cx);
+                    }
+                    Err(err) => {
+                        this.vault_config_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ==================== Encrypted .vxdbackup Export & Restore ====================
+
+    pub fn export_encrypted_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backup_export_busy {
+            return;
+        }
+        let pass = zeroize::Zeroizing::new(
+            self.backup_export_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+        let confirm = zeroize::Zeroizing::new(
+            self.backup_export_confirm_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+        if let Err(err) = validate_new_passphrase(pass.as_str()) {
+            self.backup_export_error = Some(err);
+            cx.notify();
+            return;
+        }
+        if *pass != *confirm {
+            self.backup_export_error = Some("Backup passphrases do not match.".into());
+            cx.notify();
+            return;
+        }
+        drop(confirm);
+
+        let options = BackupExportOptions {
+            include_host_secrets: self.backup_export_include_host_secrets,
+            include_ai_providers: self.backup_export_include_ai_providers,
+            include_playbooks: self.backup_export_include_playbooks,
+            include_preferences: self.backup_export_include_preferences,
+        };
+        let default_dir = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .map(|home| {
+                let docs = home.join("Documents");
+                if docs.is_dir() { docs } else { home }
+            })
+            .filter(|p| p.is_dir())
+            .unwrap_or_default();
+        let default_name = format!(
+            "versyxdesk-backup-{}.vxdbackup",
+            chrono::Local::now().format("%Y%m%d")
+        );
+
+        self.backup_export_error = None;
+        self.backup_export_busy = true;
+        self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
+        let my_gen = self.backup_action_gen;
+        let prompt_rx = cx.prompt_for_new_path(&default_dir, Some(&default_name));
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let chosen = match prompt_rx.await {
+                Ok(Ok(Some(mut path))) => {
+                    if path.extension().is_none() {
+                        path.set_extension("vxdbackup");
+                    }
+                    Some(path)
+                }
+                _ => None,
+            };
+            let Some(dest_path) = chosen else {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.backup_action_gen == my_gen {
+                        this.backup_export_busy = false;
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+            let dest_write = dest_path.clone();
+            let res = rt
+                .spawn_blocking(move || {
+                    let bytes = export_backup_bytes(&CONFIG_STORE, &options, pass.as_str())?;
+                    write_backup_file_safe(&dest_write, &bytes)?;
+                    Ok::<usize, String>(bytes.len())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Backup export worker failed: {e}")));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.backup_action_gen != my_gen {
+                        return;
+                    }
+                    this.backup_export_busy = false;
+                    match res {
+                        Ok(size_bytes) => {
+                            this.backup_export_passphrase_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                            this.backup_export_confirm_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                            let fname = dest_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| dest_path.display().to_string());
+                            this.show_toast(
+                                format!(
+                                    "Exported encrypted backup {} ({:.1} KB)",
+                                    fname,
+                                    (size_bytes as f64) / 1024.0
+                                ),
+                                "success",
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            this.backup_export_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub fn choose_backup_import_file(&mut self, cx: &mut Context<Self>) {
+        if self.backup_import_busy {
+            return;
+        }
+        let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select .vxdbackup Archive".into()),
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = prompt_rx.await else {
+                return;
+            };
+            let Some(first) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.backup_import_path = Some(first);
+                this.backup_import_preview = None;
+                this.backup_import_error = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn preview_encrypted_backup(&mut self, cx: &mut Context<Self>) {
+        if self.backup_import_busy {
+            return;
+        }
+        let Some(path) = self.backup_import_path.clone() else {
+            self.backup_import_error = Some("Choose a .vxdbackup file first.".into());
+            cx.notify();
+            return;
+        };
+        let pass = zeroize::Zeroizing::new(
+            self.backup_import_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+        if pass.is_empty() {
+            self.backup_import_error = Some("Enter the backup passphrase.".into());
+            cx.notify();
+            return;
+        }
+
+        self.backup_import_busy = true;
+        self.backup_import_error = None;
+        self.backup_import_preview = None;
+        self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
+        let my_gen = self.backup_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let raw = read_backup_file_safe(&path)?;
+                    let dec = decrypt_and_preview_backup(&CONFIG_STORE, &raw, pass.as_str())?;
+                    Ok::<BackupPreviewSummary, String>(dec.summary)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Backup preview worker failed: {e}")));
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.backup_action_gen != my_gen {
+                    return;
+                }
+                this.backup_import_busy = false;
+                match res {
+                    Ok(summary) => {
+                        this.backup_import_preview = Some(summary);
+                    }
+                    Err(err) => {
+                        this.backup_import_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_encrypted_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backup_import_busy {
+            return;
+        }
+        let Some(path) = self.backup_import_path.clone() else {
+            self.backup_import_error = Some("Choose a .vxdbackup file first.".into());
+            cx.notify();
+            return;
+        };
+        let pass = zeroize::Zeroizing::new(
+            self.backup_import_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
+        );
+        if pass.is_empty() {
+            self.backup_import_error = Some("Enter the backup passphrase.".into());
+            cx.notify();
+            return;
+        }
+
+        let mode = self.backup_import_mode;
+        self.backup_import_busy = true;
+        self.backup_import_error = None;
+        self.backup_action_gen = self.backup_action_gen.wrapping_add(1);
+        let my_gen = self.backup_action_gen;
+        let rt = self.tokio_rt.clone();
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let raw = read_backup_file_safe(&path)?;
+                    let dec = decrypt_and_preview_backup(&CONFIG_STORE, &raw, pass.as_str())?;
+                    CONFIG_STORE.apply_backup(dec.payload, mode)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Backup restore worker failed: {e}")));
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.backup_action_gen != my_gen {
+                        return;
+                    }
+                    this.backup_import_busy = false;
+                    match res {
+                        Ok(applied) => {
+                            this.backup_import_passphrase_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                            this.backup_import_preview = None;
+                            this.backup_import_path = None;
+                            this.vault_status = CONFIG_STORE.get_vault_status();
+                            if applied.preferences_imported {
+                                let ui_prefs = CONFIG_STORE.get_ui_preferences();
+                                this.show_overlays = ui_prefs.show_overlays;
+                                this.clipboard_auto_sync = ui_prefs.clipboard_auto_sync;
+                                this.clipboard_watcher
+                                    .set_auto_sync(ui_prefs.clipboard_auto_sync);
+                                this.audio_muted = ui_prefs.audio_muted;
+                                this.audio_volume_percent = ui_prefs.audio_volume_percent;
+                                this.audio_player
+                                    .set_volume_percent(ui_prefs.audio_volume_percent);
+                                this.audio_player.set_muted(ui_prefs.audio_muted);
+                            }
+                            this.refresh_all_snapshots(cx);
+                            this.show_toast(
+                                format!(
+                                    "Restored {} host{} & {} playbook{} (re-sealed to Vault)",
+                                    applied.hosts_imported,
+                                    if applied.hosts_imported == 1 { "" } else { "s" },
+                                    applied.playbooks_imported,
+                                    if applied.playbooks_imported == 1 { "" } else { "s" },
+                                ),
+                                "success",
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            this.backup_import_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     /// Probes the local embedded HTTP/MCP server (`/api/health` + `/mcp`) off the UI thread

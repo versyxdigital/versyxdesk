@@ -4,7 +4,7 @@ use crate::theme;
 use versyxdesk_core::desktop::discovery::{
     DiscoveredHost, DiscoverySource, format_short_fingerprint,
 };
-use versyxdesk_core::types::{HostProtocol, RdpSecurity};
+use versyxdesk_core::types::{HostProtocol, RdpSecurity, SshAuthMethod};
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -492,7 +492,8 @@ pub fn render_host_modal(
                                                 )
                                             })
                                             .when(!is_sandbox, |col| {
-                                                col.child(
+                                                col.child(render_ssh_tunnel_section(wb, cx))
+                                                    .child(
                                                     div()
                                                         .pt(px(8.))
                                                         .border_t_1()
@@ -646,6 +647,364 @@ pub fn render_host_modal(
             )
             .into_any_element(),
     )
+}
+
+fn ssh_auth_pill(
+    ix: usize,
+    label: &'static str,
+    method: SshAuthMethod,
+    current: SshAuthMethod,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement + use<> {
+    let active = method == current;
+    div()
+        .id(("hm-ssh-auth", ix))
+        .flex_1()
+        .h(px(30.))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(if active {
+            theme::bg_selected()
+        } else {
+            theme::bg_input()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(theme::TEXT_XS))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(if active {
+            theme::text_white()
+        } else {
+            theme::text_muted()
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            if !active {
+                s.bg(theme::bg_hover()).text_color(theme::text_white())
+            } else {
+                s
+            }
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.host_modal_ssh_auth_method = method;
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn render_ssh_tunnel_section(
+    wb: &VersyxDeskWorkbench,
+    cx: &mut Context<VersyxDeskWorkbench>,
+) -> impl IntoElement {
+    let expanded = wb.host_modal_ssh_expanded;
+    let enabled = wb.host_modal_ssh_enabled;
+    let is_key_auth = wb.host_modal_ssh_auth_method == SshAuthMethod::PrivateKey;
+    let probing = wb.host_modal_ssh_probing;
+
+    div()
+        .w_full()
+        .min_w_0()
+        .pt(px(8.))
+        .border_t_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .id("hm-ssh-toggle-header")
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(if enabled {
+                    theme::border_strong()
+                } else {
+                    theme::border_subtle()
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::bg_card_hover()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.host_modal_ssh_expanded = !this.host_modal_ssh_expanded;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .min_w_0()
+                        .child(
+                            Icon::new(VersyxIcon::ShieldCheck)
+                                .size(px(13.))
+                                .flex_none()
+                                .text_color(if enabled {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::text_muted()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::TEXT_XS))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child("SSH Jump Host / Bastion (Optional)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(theme::RADIUS_XS))
+                                .bg(if enabled {
+                                    theme::signal_live_bg()
+                                } else {
+                                    theme::bg_input()
+                                })
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(if enabled {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::text_dim()
+                                })
+                                .child(if enabled { "ENABLED" } else { "DIRECT" }),
+                        )
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(px(12.))
+                            .text_color(theme::text_muted()),
+                        ),
+                ),
+        )
+        .when(expanded, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(12.))
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(theme::bg_card())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        Checkbox::new("hm-ssh-enabled")
+                            .checked(enabled)
+                            .label("Tunnel connection through SSH jump host (direct-tcpip)")
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.host_modal_ssh_enabled = *v;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(field_group(
+                                "Jump Host / IP *",
+                                theme::styled_input(&wb.host_modal_inputs.ssh_jump_host),
+                            )))
+                            .child(div().w(px(96.)).flex_none().child(field_group(
+                                "SSH Port",
+                                theme::styled_input(&wb.host_modal_inputs.ssh_jump_port),
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(field_group(
+                                "SSH Username *",
+                                theme::styled_input(&wb.host_modal_inputs.ssh_username),
+                            )))
+                            .child(div().w(px(196.)).flex_none().child(field_group(
+                                "Authentication",
+                                div()
+                                    .flex()
+                                    .gap(px(5.))
+                                    .child(ssh_auth_pill(
+                                        0,
+                                        "Private Key",
+                                        SshAuthMethod::PrivateKey,
+                                        wb.host_modal_ssh_auth_method,
+                                        cx,
+                                    ))
+                                    .child(ssh_auth_pill(
+                                        1,
+                                        "Password",
+                                        SshAuthMethod::Password,
+                                        wb.host_modal_ssh_auth_method,
+                                        cx,
+                                    )),
+                            ))),
+                    )
+                    .when(is_key_auth, |body| {
+                        body.child(field_group(
+                            "Private Key File (OpenSSH / PEM)",
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(theme::styled_input(
+                                            &wb.host_modal_inputs.ssh_key_path,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("hm-ssh-browse-key")
+                                        .flex_none()
+                                        .h(px(32.))
+                                        .px(px(10.))
+                                        .rounded(px(theme::RADIUS_SM))
+                                        .bg(theme::btn_elevated_bg())
+                                        .border_1()
+                                        .border_color(theme::border_hairline())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::text_primary())
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme::btn_elevated_hover())
+                                                .text_color(theme::text_white())
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.browse_ssh_private_key_file(window, cx);
+                                        }))
+                                        .child("Browse…"),
+                                ),
+                        ))
+                        .child(field_group(
+                            "Key Passphrase (Optional)",
+                            theme::styled_secret_input(&wb.host_modal_inputs.ssh_key_passphrase),
+                        ))
+                    })
+                    .when(!is_key_auth, |body| {
+                        body.child(field_group(
+                            "SSH Password",
+                            theme::styled_secret_input(&wb.host_modal_inputs.ssh_password),
+                        ))
+                    })
+                    .child(field_group(
+                        "Pinned Host Key SHA-256",
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().min_w_0().child(theme::styled_input(
+                                &wb.host_modal_inputs.ssh_pinned_host_key,
+                            )))
+                            .child(
+                                div()
+                                    .id("hm-ssh-probe-pin")
+                                    .flex_none()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(theme::RADIUS_SM))
+                                    .bg(theme::btn_elevated_bg())
+                                    .border_1()
+                                    .border_color(theme::border_hairline())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if probing {
+                                        theme::text_dim()
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .when(!probing, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme::btn_elevated_hover())
+                                                    .text_color(theme::text_white())
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.probe_and_pin_ssh_host_key(window, cx);
+                                            }))
+                                    })
+                                    .child(if probing { "Probing…" } else { "Probe & Pin" }),
+                            ),
+                    ))
+                    .when_some(wb.host_modal_ssh_probe_status.as_ref(), |body, (ok, msg)| {
+                        body.child(
+                            div()
+                                .w_full()
+                                .px(px(9.))
+                                .py(px(6.))
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(if *ok {
+                                    theme::signal_live_bg()
+                                } else {
+                                    theme::rose_bg()
+                                })
+                                .border_1()
+                                .border_color(if *ok {
+                                    theme::border_hairline()
+                                } else {
+                                    theme::rose_border()
+                                })
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_2XS))
+                                .text_color(if *ok {
+                                    theme::signal_live_text()
+                                } else {
+                                    theme::rose_200()
+                                })
+                                .child(msg.clone()),
+                        )
+                    })
+                    .child(
+                        Checkbox::new("hm-ssh-known-hosts")
+                            .checked(wb.host_modal_ssh_use_known_hosts)
+                            .label("Trust ~/.ssh/known_hosts when host key pin is blank")
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                this.host_modal_ssh_use_known_hosts = *v;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_2XS))
+                            .text_color(theme::text_dim())
+                            .child("Runs pure-Rust in-process SSH tunneling with zero local TCP ports. Unknown or mismatched host keys always fail closed."),
+                    ),
+            )
+        })
 }
 
 fn field_group(label: &'static str, content: impl IntoElement) -> impl IntoElement {

@@ -1,13 +1,16 @@
-use crate::desktop::direct_vnc::probe_direct_tcp;
 use crate::desktop::discovery::{
     discover_nearby_hosts, normalize_cert_fingerprint_hex, parse_pairing_uri,
 };
 use crate::desktop::power::{
     parse_and_normalize_mac, send_wol_magic_packet, validate_wol_broadcast,
 };
+use crate::desktop::ssh_tunnel::{
+    parse_and_normalize_ssh_host_key_pin, probe_host_transport, probe_ssh_host_key,
+};
 use crate::store::config::{CONFIG_STORE, ConfigStore, UpsertHostInput};
 use crate::types::{
     HostProtocol, MonitorPreset, ProtectedZone, RdpSecurity, ResizeMethod, SavedRegion,
+    SshAuthMethod, SshTunnelConfig,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -23,9 +26,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 static DISCOVER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static SSH_PROBE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 fn discover_semaphore() -> &'static Arc<Semaphore> {
     DISCOVER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
+
+fn ssh_probe_semaphore() -> &'static Arc<Semaphore> {
+    SSH_PROBE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(4)))
 }
 
 #[derive(Default)]
@@ -71,6 +79,10 @@ pub fn router() -> Router<()> {
             post(parse_pairing_uri_handler).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/api/hosts/ssh/probe",
+            post(probe_ssh_host_key_handler).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/hosts/{id}",
             get(get_host).put(update_host).delete(delete_host),
         )
@@ -95,6 +107,25 @@ pub fn router() -> Router<()> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SshTunnelBody {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    jump_host: String,
+    jump_port: Option<u16>,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    auth_method: SshAuthMethod,
+    private_key_path: Option<String>,
+    key_passphrase: Option<String>,
+    password: Option<String>,
+    pinned_host_key_sha256: Option<String>,
+    use_known_hosts: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct HostBody {
     id: Option<String>,
     name: Option<String>,
@@ -114,6 +145,7 @@ struct HostBody {
     mac_address: Option<String>,
     /// Optional IPv4 broadcast override for Wake-on-LAN (`""` clears on update).
     wol_broadcast: Option<String>,
+    ssh_tunnel: Option<SshTunnelBody>,
     width: Option<u32>,
     height: Option<u32>,
     dpi: Option<u32>,
@@ -185,6 +217,61 @@ impl HostBody {
             }
         };
 
+        let ssh_tunnel = match self.ssh_tunnel {
+            None => None,
+            Some(ssh) => {
+                if is_sandbox {
+                    return Err(
+                        "Built-in Sandbox hosts cannot configure an SSH jump host.".to_string()
+                    );
+                }
+                let jump_host = ssh.jump_host.trim().to_string();
+                let username = ssh.username.trim().to_string();
+                let jump_port = ssh.jump_port.filter(|&p| p > 0).unwrap_or(22);
+                if ssh.enabled {
+                    if jump_host.is_empty()
+                        || jump_host.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(
+                            "SSH jump host address is required when SSH tunnel is enabled."
+                                .to_string(),
+                        );
+                    }
+                    if username.is_empty() || username.chars().any(char::is_control) {
+                        return Err(
+                            "SSH username is required when SSH tunnel is enabled.".to_string()
+                        );
+                    }
+                }
+                let pinned_host_key_sha256 = match ssh.pinned_host_key_sha256 {
+                    None => None,
+                    Some(raw) => {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(parse_and_normalize_ssh_host_key_pin(t)?.1)
+                        }
+                    }
+                };
+                Some(SshTunnelConfig {
+                    enabled: ssh.enabled,
+                    jump_host,
+                    jump_port,
+                    username,
+                    auth_method: ssh.auth_method,
+                    private_key_path: ssh
+                        .private_key_path
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    key_passphrase: ssh.key_passphrase,
+                    password: ssh.password,
+                    pinned_host_key_sha256,
+                    use_known_hosts: ssh.use_known_hosts.unwrap_or(true),
+                })
+            }
+        };
+
         Ok(UpsertHostInput {
             id: id_override.or(self.id),
             name,
@@ -200,6 +287,7 @@ impl HostBody {
             pinned_cert_sha256,
             mac_address,
             wol_broadcast,
+            ssh_tunnel,
             width: self.width,
             height: self.height,
             dpi: self.dpi,
@@ -250,6 +338,27 @@ async fn parse_pairing_uri_handler(Json(body): Json<ParsePairingUriBody>) -> imp
     match parse_pairing_uri(&body.uri) {
         Ok(pairing) => (StatusCode::OK, Json(json!({ "pairing": pairing }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeSshHostKeyBody {
+    jump_host: String,
+    jump_port: Option<u16>,
+}
+
+async fn probe_ssh_host_key_handler(Json(body): Json<ProbeSshHostKeyBody>) -> impl IntoResponse {
+    let Ok(_permit) = ssh_probe_semaphore().clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Too many concurrent SSH host key probes; try again shortly." })),
+        );
+    };
+    let port = body.jump_port.filter(|&p| p > 0).unwrap_or(22);
+    match probe_ssh_host_key(&body.jump_host, port, Duration::from_secs(5)).await {
+        Ok(probe) => (StatusCode::OK, Json(json!({ "probe": probe }))),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))),
     }
 }
 
@@ -346,21 +455,30 @@ async fn test_host(Path(id): Path<String>) -> impl IntoResponse {
         );
     }
 
-    let (reachable, latency_ms, err) = probe_direct_tcp(&host.hostname, host.port, 2500).await;
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": reachable,
-            "transport": "direct",
-            "target": {
-                "reachable": reachable,
-                "host": host.hostname,
-                "port": host.port,
-                "latencyMs": latency_ms,
-                "error": err,
-            }
-        })),
-    )
+    let via_ssh = host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled);
+    let timeout = if via_ssh {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_millis(2500)
+    };
+    let (reachable, latency_ms, err) = probe_host_transport(&host, timeout).await;
+    let mut payload = json!({
+        "ok": reachable,
+        "transport": if via_ssh { "ssh-tunnel" } else { "direct" },
+        "target": {
+            "reachable": reachable,
+            "host": host.hostname,
+            "port": host.port,
+            "latencyMs": latency_ms,
+            "error": err,
+        }
+    });
+    if let Some(via) = crate::desktop::ssh_tunnel::format_ssh_jump_via(&host)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("sshJumpVia".into(), json!(via));
+    }
+    (StatusCode::OK, Json(payload))
 }
 
 #[derive(Debug, Default, Deserialize)]

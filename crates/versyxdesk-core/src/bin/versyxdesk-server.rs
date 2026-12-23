@@ -46,6 +46,23 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if versyxdesk_core::store::config::CONFIG_STORE.is_vault_locked() {
+        if let Ok(pass) = std::env::var("VERSYXDESK_VAULT_PASSPHRASE")
+            && !pass.is_empty()
+        {
+            match versyxdesk_core::store::config::CONFIG_STORE.unlock_vault_with_passphrase(&pass) {
+                Ok(_) => tracing::info!("Unlocked VersyxDesk vault via VERSYXDESK_VAULT_PASSPHRASE."),
+                Err(err) => tracing::warn!(
+                    "Failed unlocking VersyxDesk vault via VERSYXDESK_VAULT_PASSPHRASE: {err}"
+                ),
+            }
+        } else {
+            tracing::warn!(
+                "VersyxDesk vault is locked; /api/* and /mcp endpoints will return 423 Locked until unlocked (set VERSYXDESK_VAULT_PASSPHRASE for passphrase-mode headless servers)."
+            );
+        }
+    }
+
     let handle = start_server(&host, port, web_dist).await?;
     tracing::info!(
         "VersyxDesk headless server listening on http://{} (MCP: /mcp)",

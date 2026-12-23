@@ -2015,6 +2015,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                         video_h264_supported: false,
                         video_hevc_supported: false,
                         video_encoder_name: None,
+                            ..Default::default()
                     }),
                 )
                 .await
@@ -2069,6 +2070,7 @@ async fn direct_native_tls_end_to_end_live_session() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -2195,6 +2197,7 @@ async fn direct_native_tls_end_to_end_live_session() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -2455,6 +2458,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -2520,6 +2524,7 @@ async fn direct_native_tls_large_frames_under_concurrent_mouse_flood() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -4515,6 +4520,7 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         video_h264_supported: false,
         video_hevc_supported: false,
         video_encoder_name: None,
+                            ..Default::default()
     };
     let modern_val = serde_json::to_value(&modern).expect("serialize modern AuthResult");
     assert_eq!(
@@ -4598,6 +4604,13 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         video_codec_supported: false,
         video_codec: None,
         video_decoder_diag: None,
+        token_label: None,
+        token_role: None,
+        token_expires_at: None,
+        input_allowed: true,
+        clipboard_allowed: true,
+        files_allowed: true,
+        ssh_jump_via: None,
         remote_update: None,
         reconnect: None,
     };
@@ -4736,6 +4749,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -4782,6 +4796,7 @@ async fn desktop_session_populates_host_version_on_ready_and_clears_on_reconnect
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -5042,6 +5057,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     assert_eq!(native_host.enable_audio, Some(true));
 
@@ -5071,6 +5087,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     assert_eq!(rdp_host.enable_audio, Some(true));
 
@@ -5100,6 +5117,7 @@ fn config_store_audio_defaults_and_ui_volume_clamping() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     assert_eq!(vnc_host.enable_audio, Some(false));
 
@@ -5231,6 +5249,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -5329,6 +5348,7 @@ async fn direct_native_audio_channel_toggle_and_legacy_host_compat() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -5545,6 +5565,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -5638,6 +5659,7 @@ async fn desktop_session_audio_lifecycle_reconnect_legacy_clamp_and_dispose() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -6094,6 +6116,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                         video_h264_supported: false,
                         video_hevc_supported: false,
                         video_encoder_name: None,
+                            ..Default::default()
                     }),
                 )
                 .await
@@ -6153,6 +6176,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -6275,6 +6299,7 @@ async fn desktop_session_rich_clipboard_telemetry_and_auto_reconnect_e2e() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -6450,6 +6475,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -6588,6 +6614,7 @@ async fn auto_reconnect_skips_initial_failure_halts_on_disconnect_notice_and_exh
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -6838,6 +6865,13 @@ fn milestone2_json_camel_case_wire_contract() {
         video_codec_supported: false,
         video_codec: None,
         video_decoder_diag: None,
+        token_label: None,
+        token_role: None,
+        token_expires_at: None,
+        input_allowed: true,
+        clipboard_allowed: true,
+        files_allowed: true,
+        ssh_jump_via: None,
         remote_update: None,
         reconnect: Some(ReconnectStatus {
             attempt: 3,
@@ -7169,6 +7203,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -7316,6 +7351,7 @@ async fn milestone3_direct_native_ui_tree_roundtrip_and_legacy_gating() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -7767,6 +7803,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -7823,6 +7860,7 @@ async fn milestone3_reconnect_resets_uia_and_handle_inflight_limits_and_disconne
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -8305,6 +8343,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await;
@@ -8340,6 +8379,7 @@ async fn m4_pinned_tls_cert_enforced_pre_auth_and_blocks_mitm() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -8518,6 +8558,7 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -8601,6 +8642,7 @@ async fn m4_remote_host_update_end_to_end_with_restart_and_auto_reconnect() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -8794,6 +8836,7 @@ async fn m4_remote_update_legacy_gating_disabled_policy_and_rest_status_codes() 
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -9110,6 +9153,7 @@ fn config_store_upsert_host_clears_password_on_empty_string_and_preserves_on_non
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     };
 
     // 1. Create Host A with an access token
@@ -9553,6 +9597,7 @@ fn saved_region_upsert_uses_unicode_case_folding_matching_delete() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
 
     let after_first = store
@@ -9994,6 +10039,7 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -10061,6 +10107,7 @@ async fn direct_native_cursor_shape_sync_negotiates_and_gates_legacy_hosts() {
             tags: None,
             mac_address: None,
             wol_broadcast: None,
+        ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -10281,6 +10328,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -10368,6 +10416,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -10417,6 +10466,7 @@ async fn desktop_session_cursor_lifecycle_clears_on_disconnect_reconnect_and_dis
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -10805,6 +10855,7 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -10912,6 +10963,7 @@ async fn desktop_session_multi_monitor_subscribe_frames_mouse_and_legacy_gating(
             tags: None,
             mac_address: None,
             wol_broadcast: None,
+        ssh_tunnel: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -11095,6 +11147,7 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
                     video_h264_supported: false,
                     video_hevc_supported: false,
                     video_encoder_name: None,
+                            ..Default::default()
                 }),
             )
             .await
@@ -11196,6 +11249,7 @@ async fn desktop_session_multi_monitor_auto_resubscribe_and_disconnect_unsubscri
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -11297,6 +11351,7 @@ async fn set_subscribed_monitors_preserves_live_receivers_and_drops_unreferenced
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -11451,6 +11506,7 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -11520,6 +11576,7 @@ async fn single_monitor_non_zero_primary_sends_no_subscribe_and_exit_sends_empty
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -11712,6 +11769,7 @@ async fn test_mcp_approval_gate_populates_ghost_action_preview_for_single_and_se
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -13542,6 +13600,7 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -13751,6 +13810,7 @@ async fn native_v2_chunked_upload_pull_cancel_collision_and_rest_e2e() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     let host_id = host_cfg.id.clone();
 
@@ -14068,6 +14128,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -14251,6 +14312,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     let sess = SESSION_MANAGER
         .create_session(&host_v2.id, Some(1280), Some(720))
@@ -14481,6 +14543,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -14540,6 +14603,7 @@ async fn native_v2_cancel_sha_mismatch_disconnect_liveness_and_legacy_fallback_e
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     let leg_sess = SESSION_MANAGER
         .create_session(&host_leg.id, Some(1280), Some(720))
@@ -15098,6 +15162,7 @@ async fn test_m8_p2_wol_persistence_and_rest_api() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     let no_mac_resp = client
         .post(format!("{base}/api/hosts/{}/wake", no_mac_host.id))
@@ -15361,6 +15426,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                         video_h264_supported: false,
                         video_hevc_supported: false,
                         video_encoder_name: None,
+                            ..Default::default()
                     }),
                 )
                 .await
@@ -15472,6 +15538,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
             tags: None,
             mac_address: None,
             wol_broadcast: None,
+        ssh_tunnel: None,
         })
     };
     let h_ok = make_host("M8 Power Allowed", port_ok);
@@ -16136,6 +16203,7 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     assert_eq!(rdp_default.enable_audio, Some(true));
 
@@ -16165,6 +16233,7 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
         tags: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
     });
     assert_eq!(rdp_opt_out.enable_audio, Some(false));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -16453,6 +16522,7 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -16572,6 +16642,7 @@ async fn desktop_session_display_mode_roundtrip_auto_revert_and_legacy_gating() 
         pinned_cert_sha256: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         width: None,
         height: None,
         dpi: None,
@@ -16870,6 +16941,7 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
         pinned_cert_sha256: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         width: None,
         height: None,
         dpi: None,
@@ -16983,6 +17055,7 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -17153,6 +17226,7 @@ async fn knock_to_connect_approve_deny_cancel_and_privacy_curtain_e2e() {
                 video_h264_supported: false,
                 video_hevc_supported: false,
                 video_encoder_name: None,
+                            ..Default::default()
             }),
         )
         .await
@@ -17544,6 +17618,7 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
                 video_h264_supported: true,
                 video_hevc_supported: false,
                 video_encoder_name: Some("Mock H.264 HW MFT".into()),
+                            ..Default::default()
             }),
         )
         .await
@@ -17601,6 +17676,7 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
         pinned_cert_sha256: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         width: None,
         height: None,
         dpi: None,
@@ -18032,6 +18108,7 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
                 video_h264_supported: true,
                 video_hevc_supported: true,
                 video_encoder_name: Some("Mock HEVC".into()),
+                            ..Default::default()
             }),
         )
         .await
@@ -18137,6 +18214,7 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
         pinned_cert_sha256: None,
         mac_address: None,
         wol_broadcast: None,
+        ssh_tunnel: None,
         width: None,
         height: None,
         dpi: None,
@@ -18206,6 +18284,976 @@ async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reac
     srv.abort();
     let _ = std::fs::remove_dir_all(&cert_dir);
 }
+
+#[test]
+fn m10_p1_config_store_dpapi_auto_migration_passphrase_vault_and_unreadable_preservation() {
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::store::vault::{
+        DPAPI_PREFIX, PASS_PREFIX, VaultLockMode, dpapi_supported,
+    };
+    use versyxdesk_core::types::{HostProtocol, ProviderId};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m10-p1-vault-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Legacy plaintext config.json on disk is auto-migrated to DPAPI-sealed secrets on load.
+    let legacy_json = json!({
+        "hosts": [{
+            "id": "legacy-host",
+            "name": "Studio PC",
+            "protocol": "native",
+            "hostname": "192.0.2.42",
+            "port": 4685,
+            "password": "VXD-DEMO-1111-2222-3333",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }],
+        "agent": {
+            "activeProvider": "anthropic",
+            "autonomyMode": "confirm",
+            "maxSteps": 10,
+            "stepDelayMs": 500,
+            "gridOverlayForVision": true,
+            "screenshotMaxWidth": 1280
+        },
+        "providers": {
+            "anthropic": {
+                "apiKey": "sk-ant-legacy-plaintext-secret",
+                "baseUrl": "https://api.anthropic.com",
+                "model": "claude-sonnet-4-6",
+                "maxTokens": 2048
+            },
+            "openai-sub": {
+                "mode": "api_key",
+                "model": "gpt-6.2-sol",
+                "apiKey": "sk-openai-legacy-plaintext",
+                "baseUrl": "https://api.openai.com/v1",
+                "codexBaseUrl": "https://chatgpt.com/backend-api/codex"
+            },
+            "local-harness": {
+                "harness": "claude",
+                "binaryPath": "",
+                "mode": "mcp",
+                "model": "",
+                "extraArgs": "",
+                "customCommandTemplate": "",
+                "timeoutMs": 120000
+            },
+            "ollama": {
+                "baseUrl": "http://127.0.0.1:11434",
+                "model": "qwen3.5:9b",
+                "numCtx": 16384,
+                "keepAlive": "10m"
+            }
+        }
+    });
+    std::fs::write(
+        tmp_dir.join("config.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let store = ConfigStore::new_at(tmp_dir.clone());
+    assert!(!store.is_vault_locked());
+    assert_eq!(store.get_vault_status().mode, VaultLockMode::DpapiOnly);
+    assert_eq!(
+        store.get_host("legacy-host").unwrap().password.as_deref(),
+        Some("VXD-DEMO-1111-2222-3333")
+    );
+    assert_eq!(
+        store.get_config().providers.anthropic.api_key,
+        "sk-ant-legacy-plaintext-secret"
+    );
+
+    if dpapi_supported() {
+        let on_disk = std::fs::read_to_string(tmp_dir.join("config.json")).unwrap();
+        assert!(
+            !on_disk.contains("VXD-DEMO-1111-2222-3333"),
+            "plaintext host token must be DPAPI-sealed on disk"
+        );
+        assert!(
+            !on_disk.contains("sk-ant-legacy-plaintext-secret"),
+            "plaintext Anthropic API key must be DPAPI-sealed on disk"
+        );
+        assert!(
+            !on_disk.contains("sk-openai-legacy-plaintext"),
+            "plaintext OpenAI API key must be DPAPI-sealed on disk"
+        );
+        assert!(
+            on_disk.contains(DPAPI_PREFIX),
+            "on-disk config.json must carry vxd-dpapi-v1: envelopes"
+        );
+    }
+
+    // 2. Switch to Master Passphrase (Argon2id + XChaCha20-Poly1305) vault
+    let pass_status = store
+        .configure_vault_passphrase("correct-horse-battery-staple", false, Some(15), true)
+        .expect("configure passphrase vault");
+    assert_eq!(pass_status.mode, VaultLockMode::Passphrase);
+    assert!(!pass_status.locked);
+    assert!(pass_status.has_passphrase);
+    assert_eq!(pass_status.auto_lock_minutes, Some(15));
+    assert!(pass_status.disconnect_sessions_on_lock);
+
+    let pass_disk = std::fs::read_to_string(tmp_dir.join("config.json")).unwrap();
+    assert!(!pass_disk.contains("VXD-DEMO-1111-2222-3333"));
+    assert!(!pass_disk.contains("sk-ant-legacy-plaintext-secret"));
+    assert!(pass_disk.contains(PASS_PREFIX));
+
+    // 3. Reloading a passphrase-mode store from disk starts LOCKED with zero secrets in RAM
+    let reloaded = ConfigStore::new_at(tmp_dir.clone());
+    assert!(reloaded.is_vault_locked());
+    assert!(reloaded.get_host("legacy-host").unwrap().password.is_none());
+    assert!(reloaded.get_config().providers.anthropic.api_key.is_empty());
+
+    // Wrong passphrase fails closed and keeps vault locked
+    assert!(reloaded.unlock_vault_with_passphrase("wrong-password-123").is_err());
+    assert!(reloaded.is_vault_locked());
+
+    // Correct passphrase unlocks and restores every secret cleanly
+    let unlocked = reloaded
+        .unlock_vault_with_passphrase("correct-horse-battery-staple")
+        .expect("unlock passphrase vault");
+    assert!(!unlocked.locked);
+    assert_eq!(
+        reloaded.get_host("legacy-host").unwrap().password.as_deref(),
+        Some("VXD-DEMO-1111-2222-3333")
+    );
+    assert_eq!(
+        reloaded.get_config().providers.anthropic.api_key,
+        "sk-ant-legacy-plaintext-secret"
+    );
+
+    // Manual lock wipes RAM secrets again
+    let locked = reloaded.lock_vault().expect("manual lock");
+    assert!(locked.locked);
+    assert!(reloaded.get_host("legacy-host").unwrap().password.is_none());
+    assert!(reloaded.get_config().providers.anthropic.api_key.is_empty());
+
+    // Unlock again and revert back to DPAPI-only cleanly
+    reloaded
+        .unlock_vault_with_passphrase("correct-horse-battery-staple")
+        .unwrap();
+    let dpapi_status = reloaded.configure_vault_dpapi_only().unwrap();
+    assert_eq!(dpapi_status.mode, VaultLockMode::DpapiOnly);
+    assert!(!dpapi_status.has_passphrase);
+
+    // 4. Undecryptable DPAPI blob (e.g., copied from another Windows user) yields warning and is
+    //    preserved across unrelated config edits until intentionally replaced.
+    if dpapi_supported() {
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp_dir.join("config.json")).unwrap())
+                .unwrap();
+        let fake_foreign_blob = format!("{DPAPI_PREFIX}AAAAZmFrZS1mb3JlaWduLWRwYXBpLWJsb2I=");
+        raw_val["providers"]["anthropic"]["apiKey"] = serde_json::Value::String(fake_foreign_blob.clone());
+        std::fs::write(
+            tmp_dir.join("config.json"),
+            serde_json::to_string_pretty(&raw_val).unwrap(),
+        )
+        .unwrap();
+
+        let foreign_store = ConfigStore::new_at(tmp_dir.clone());
+        let st = foreign_store.get_vault_status();
+        assert!(
+            !st.unseal_warnings.is_empty(),
+            "foreign DPAPI blob should emit an actionable unseal warning"
+        );
+        assert!(foreign_store.get_config().providers.anthropic.api_key.is_empty());
+
+        // Unrelated edit (toggle audio mute) must preserve the foreign blob intact on disk!
+        foreign_store.set_audio_muted(true);
+        let after_mute = std::fs::read_to_string(tmp_dir.join("config.json")).unwrap();
+        assert!(
+            after_mute.contains(&fake_foreign_blob),
+            "unrelated save must preserve unreadable DPAPI blob on disk"
+        );
+
+        // Replacing the Anthropic API key clears the stale warning and seals the new key
+        foreign_store
+            .update_provider_config(
+                ProviderId::Anthropic,
+                json!({ "apiKey": "sk-ant-fresh-replacement" }),
+            )
+            .unwrap();
+        assert!(foreign_store.get_vault_status().unseal_warnings.is_empty());
+
+        // Creating a new host seals its password cleanly too
+        let _ = foreign_store.upsert_host(UpsertHostInput {
+            name: "New Target".into(),
+            protocol: Some(HostProtocol::Native),
+            hostname: "198.51.100.20".into(),
+            port: Some(4685),
+            password: Some("VXD-DEMO-NEW1-3333-4444".into()),
+            ..Default::default()
+        });
+        let after_new_host = std::fs::read_to_string(tmp_dir.join("config.json")).unwrap();
+        assert!(!after_new_host.contains("VXD-DEMO-NEW1-3333-4444"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn m10_p2_scoped_token_ready_forces_watch_mode_and_expiry_halts_reconnect() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, DisconnectNoticePayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, TokenRole, build_server_tls_config, cert_sha256_bytes,
+        compute_server_auth_hmac, load_or_generate_host_cert, read_native_message,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{ControlMode, HostConfig, HostProtocol, MonitorInfo};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m10-p2-scope-tls-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let guest_token = "VXD-DEMO-VIEW-ONLY-9999";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (expire_tx, expire_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(stream).await.unwrap();
+        let nonce = [0x44u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(a) => a,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            guest_token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac =
+            compute_server_auth_hmac(guest_token, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "Authenticated".into(),
+                server_hmac,
+                host_name: "STUDIO-HOST".into(),
+                host_version: "0.1.22".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1".into(),
+                    width: 1280,
+                    height: 720,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 1280,
+                height: 720,
+                token_label: Some("Alice Viewer".into()),
+                token_role: Some(TokenRole::ViewOnly),
+                token_expires_at: Some("2099-01-01T00:00:00Z".into()),
+                input_allowed: Some(false),
+                clipboard_allowed: Some(false),
+                files_allowed: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let _ = expire_rx.await;
+        write_native_message(
+            &mut tls,
+            &NativeMessage::DisconnectNotice(DisconnectNoticePayload {
+                reason: "Guest access token expired.".into(),
+                allow_reconnect: false,
+            }),
+        )
+        .await
+        .unwrap();
+    });
+
+    let host = HostConfig {
+        id: "host-m10-p2".into(),
+        name: "Studio Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(guest_token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let session = DesktopSession::new(host, None, None);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !session.get_info().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let info = session.get_info();
+    assert!(info.connected);
+    assert_eq!(info.control_mode, ControlMode::Watch);
+    assert_eq!(info.token_label.as_deref(), Some("Alice Viewer"));
+    assert_eq!(info.token_role, Some(TokenRole::ViewOnly));
+    assert_eq!(info.token_expires_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+    assert!(!info.input_allowed);
+    assert!(!info.clipboard_allowed);
+    assert!(!info.files_allowed);
+
+    // Attempting to leave Watch mode on a view-only token must remain locked to Watch
+    session.set_control_mode(ControlMode::Human);
+    assert_eq!(session.get_info().control_mode, ControlMode::Watch);
+
+    // Non-recoverable disconnect classifier covers all scoped-token terminal errors
+    for msg in [
+        "Guest access token has expired.",
+        "Access token usage limit reached (single-use link already consumed).",
+        "Access token was rotated or revoked. Update the token and reconnect.",
+    ] {
+        assert!(
+            versyxdesk_core::desktop::session_manager::is_non_recoverable_disconnect_error(msg),
+            "expected non-recoverable error for: {msg}"
+        );
+    }
+
+    // Trigger expiry DisconnectNotice { allow_reconnect: false } -> must disconnect cleanly with NO reconnect backoff
+    let _ = expire_tx.send(());
+    let disc_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while session.get_info().connected && tokio::time::Instant::now() < disc_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let after = session.get_info();
+    assert!(!after.connected);
+    assert!(
+        after.reconnect.is_none(),
+        "expired guest token must halt auto-reconnect immediately"
+    );
+
+    session.dispose();
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn m10_p3_backup_rest_routes_enforce_origin_guard_and_mcp_excludes_backup_vault_tools() {
+    use reqwest::StatusCode;
+    use serde_json::{Value, json};
+    use versyxdesk_core::server::start_server;
+
+    let srv = start_server("127.0.0.1", 0, None)
+        .await
+        .expect("start local server");
+    let base = format!("http://127.0.0.1:{}", srv.local_addr.port());
+    let client = reqwest::Client::new();
+
+    // 1. MCP tools/list MUST NEVER expose backup export/import or vault lock/configure tools!
+    let mcp_resp = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status(), StatusCode::OK);
+    let mcp_body: Value = mcp_resp.json().await.unwrap();
+    let tools = mcp_body["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("backup") && !name.contains("vault"),
+            "MCP must never expose human-only backup/vault tool: {name}"
+        );
+    }
+
+    // 2. Cross-origin POST /api/backup/export MUST be blocked by security_guard_middleware
+    let csrf_resp = client
+        .post(format!("{base}/api/backup/export"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "passphrase": "backup-csrf-test-pass" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Loopback GET /api/vault/status returns sanitized VaultPublicStatus
+    let status_resp = client
+        .get(format!("{base}/api/vault/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_body: Value = status_resp.json().await.unwrap();
+    assert!(status_body.get("mode").is_some());
+    assert!(status_body.get("wrappedDekPassphrase").is_none());
+
+    // 4. Loopback POST /api/backup/export -> POST /api/backup/preview round-trip works & hides secrets
+    let exp_resp = client
+        .post(format!("{base}/api/backup/export"))
+        .json(&json!({
+            "passphrase": "rest-backup-roundtrip-2026",
+            "options": {
+                "includeHostSecrets": false,
+                "includeAiProviders": false,
+                "includePlaybooks": true,
+                "includePreferences": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+    let exp_val: Value = exp_resp.json().await.unwrap();
+    assert_eq!(exp_val["format"], "versyxdesk-backup");
+
+    let prev_resp = client
+        .post(format!("{base}/api/backup/preview"))
+        .json(&json!({
+            "passphrase": "rest-backup-roundtrip-2026",
+            "backup": exp_val
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_body: Value = prev_resp.json().await.unwrap();
+    assert_eq!(prev_body["includesHostSecrets"], false);
+    assert_eq!(prev_body["includesAiProviders"], false);
+
+    // Wrong passphrase on /api/backup/preview returns 400 Bad Request
+    let bad_resp = client
+        .post(format!("{base}/api/backup/preview"))
+        .json(&json!({
+            "passphrase": "wrong-passphrase-123",
+            "backup": exp_val
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. MCP must never expose human-only SSH probe/bastion tools, and /api/hosts/ssh/probe enforces Origin guard
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap_or("");
+        assert!(
+            !name.contains("ssh"),
+            "MCP must never expose human-only SSH tool: {name}"
+        );
+    }
+    let ssh_csrf = client
+        .post(format!("{base}/api/hosts/ssh/probe"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "jumpHost": "127.0.0.1", "jumpPort": 22 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ssh_csrf.status(), StatusCode::FORBIDDEN);
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
+    use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
+    use russh::server::{Auth, Handler as SshServerHandler, VerifiedPublicKey};
+    use std::sync::Arc;
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage, ServerHelloPayload,
+        build_server_tls_config, cert_sha256_bytes, compute_server_auth_hmac,
+        load_or_generate_host_cert, read_native_message, verify_client_auth_hmac,
+        write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::desktop::ssh_tunnel::{
+        probe_host_transport, probe_ssh_host_key,
+    };
+    use versyxdesk_core::store::backup::{
+        BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    };
+    use versyxdesk_core::store::config::{ConfigStore, UpsertHostInput};
+    use versyxdesk_core::store::vault::{DPAPI_PREFIX, dpapi_supported};
+    use versyxdesk_core::types::{
+        HostConfig, HostProtocol, MonitorInfo, SshAuthMethod, SshTunnelConfig,
+    };
+
+    struct TestBastionHandler {
+        allowed_user: String,
+        allowed_pubkey: PublicKey,
+        allowed_password: String,
+    }
+
+    impl SshServerHandler for TestBastionHandler {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            if user == self.allowed_user && key.public_key == &self.allowed_pubkey {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::reject())
+            }
+        }
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<Auth, Self::Error> {
+            if user == self.allowed_user && password == self.allowed_password {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::reject())
+            }
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            host_to_connect: &str,
+            port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            match tokio::net::TcpStream::connect((host_to_connect, port_to_connect as u16)).await {
+                Ok(mut target_tcp) => {
+                    reply.accept().await;
+                    tokio::spawn(async move {
+                        let mut ch_stream = channel.into_stream();
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut ch_stream, &mut target_tcp).await;
+                    });
+                    Ok(())
+                }
+                Err(_) => {
+                    reply
+                        .reject(russh::ChannelOpenFailure::ConnectFailed)
+                        .await;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m10-p4-ssh-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // 1. Generate ephemeral Ed25519 host key + client key (saved as OpenSSH PEM)
+    let mut rng = russh::keys::key::safe_rng();
+    let bastion_host_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let expected_bastion_fp = bastion_host_key
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+
+    let client_priv = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let client_pub = client_priv.public_key().clone();
+    let client_key_path = tmp_dir.join("id_ed25519");
+    let client_pem = client_priv
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .unwrap();
+    std::fs::write(&client_key_path, client_pem.as_bytes()).unwrap();
+
+    // 2. Start in-process russh bastion on 127.0.0.1:0
+    let mut ssh_srv_cfg = russh::server::Config::default();
+    ssh_srv_cfg.auth_rejection_time = std::time::Duration::from_millis(50);
+    ssh_srv_cfg.keys.push(bastion_host_key);
+    let ssh_srv_cfg = Arc::new(ssh_srv_cfg);
+
+    let bastion_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bastion_port = bastion_listener.local_addr().unwrap().port();
+    let bastion_pub = client_pub.clone();
+    let bastion_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = bastion_listener.accept().await {
+            let cfg = ssh_srv_cfg.clone();
+            let handler = TestBastionHandler {
+                allowed_user: "ops".into(),
+                allowed_pubkey: bastion_pub.clone(),
+                allowed_password: "bastion-pass-2026".into(),
+            };
+            tokio::spawn(async move {
+                if let Ok(running) = russh::server::run_stream(cfg, tcp, handler).await {
+                    let _ = running.await;
+                }
+            });
+        }
+    });
+
+    // 3. Start loopback Versyx Native TLS 1.3 mock host on 127.0.0.1:0
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_fp = cert_sha256_bytes(&cert_der);
+    let tls_acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let native_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let native_port = native_listener.local_addr().unwrap().port();
+    let native_secret = "VXD-DEMO-SSH4-TEST-9999".to_string();
+    let native_secret_srv = native_secret.clone();
+
+    let native_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = native_listener.accept().await {
+            let acc = tls_acceptor.clone();
+            let sec = native_secret_srv.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let (raw_r, mut w) = tokio::io::split(tls);
+                let mut r = BufReader::new(raw_r);
+                let nonce = [0x5Au8; 32];
+                let _ = write_native_message(
+                    &mut w,
+                    &NativeMessage::ServerHello(ServerHelloPayload {
+                        version: NATIVE_PROTOCOL_VERSION,
+                        host_name: String::new(),
+                        nonce,
+                        monitors: Vec::new(),
+                        active_monitor: 0,
+                        width: 0,
+                        height: 0,
+                    }),
+                )
+                .await;
+                let _ = w.flush().await;
+                let Ok(NativeMessage::ClientAuth(auth)) = read_native_message(&mut r).await else {
+                    return;
+                };
+                let ok = verify_client_auth_hmac(
+                    &sec,
+                    &cert_fp,
+                    &nonce,
+                    &auth.client_nonce,
+                    &auth.hmac_sha256,
+                );
+                let server_hmac =
+                    compute_server_auth_hmac(&sec, &cert_fp, &nonce, &auth.client_nonce);
+                let _ = write_native_message(
+                    &mut w,
+                    &NativeMessage::AuthResult(AuthResultPayload {
+                        ok,
+                        message: "Authenticated".into(),
+                        server_hmac,
+                        host_name: "Bastion-Target-PC".into(),
+                        host_version: "0.1.22".into(),
+                        monitors: vec![MonitorInfo {
+                            index: 0,
+                            name: "DISPLAY1".into(),
+                            width: 1280,
+                            height: 720,
+                            x: 0,
+                            y: 0,
+                            primary: true,
+                        }],
+                        active_monitor: 0,
+                        width: 1280,
+                        height: 720,
+                        token_label: Some("Owner".into()),
+                        token_role: Some(versyxdesk_core::types::TokenRole::Owner),
+                        token_expires_at: None,
+                        input_allowed: Some(true),
+                        clipboard_allowed: Some(true),
+                        files_allowed: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .await;
+                let _ = w.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            });
+        }
+    });
+
+    // 4. Probe SSH host key without authenticating
+    let probed = probe_ssh_host_key("127.0.0.1", bastion_port, std::time::Duration::from_secs(5))
+        .await
+        .expect("probe_ssh_host_key succeeds");
+    assert_eq!(probed.algorithm, "ssh-ed25519");
+    assert_eq!(probed.fingerprint_sha256, expected_bastion_fp);
+
+    // Helper to build a Native host tunneled through our in-process bastion
+    let make_tunneled_host = |ssh: SshTunnelConfig| HostConfig {
+        id: "host-ssh-e2e".into(),
+        name: "Bastion Target".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port: native_port,
+        username: None,
+        password: Some(native_secret.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: Some(ssh),
+        width: Some(1280),
+        height: Some(720),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 5a. Wrong host key pin MUST fail closed AND halt DesktopSession auto-reconnect immediately!
+    let bad_pin_host = make_tunneled_host(SshTunnelConfig {
+        enabled: true,
+        jump_host: "127.0.0.1".into(),
+        jump_port: bastion_port,
+        username: "ops".into(),
+        auth_method: SshAuthMethod::PrivateKey,
+        private_key_path: Some(client_key_path.to_string_lossy().to_string()),
+        key_passphrase: None,
+        password: None,
+        pinned_host_key_sha256: Some("00".repeat(32)),
+        use_known_hosts: false,
+    });
+    let (ok, _, err) = probe_host_transport(&bad_pin_host, std::time::Duration::from_secs(5)).await;
+    assert!(!ok);
+    assert!(
+        err.as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("ssh host key mismatch"),
+        "wrong pin must fail closed: {err:?}"
+    );
+    let bad_sess = DesktopSession::new(bad_pin_host, None, None);
+    let bad_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while bad_sess.is_connecting() && tokio::time::Instant::now() < bad_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let bad_info = bad_sess.get_info();
+    assert!(!bad_info.connected);
+    assert!(
+        bad_info.reconnect.is_none(),
+        "SSH host key mismatch must halt auto-reconnect immediately"
+    );
+    assert!(
+        bad_sess
+            .last_error()
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("ssh host key mismatch")
+    );
+    bad_sess.dispose();
+
+    // 5b. Unpinned with use_known_hosts=false MUST fail closed
+    let unpinned_host = make_tunneled_host(SshTunnelConfig {
+        enabled: true,
+        jump_host: "127.0.0.1".into(),
+        jump_port: bastion_port,
+        username: "ops".into(),
+        auth_method: SshAuthMethod::Password,
+        private_key_path: None,
+        key_passphrase: None,
+        password: Some("bastion-pass-2026".into()),
+        pinned_host_key_sha256: None,
+        use_known_hosts: false,
+    });
+    let (ok, _, err) =
+        probe_host_transport(&unpinned_host, std::time::Duration::from_secs(5)).await;
+    assert!(!ok);
+    assert!(
+        err.as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("unknown ssh host key"),
+        "unpinned host must fail closed: {err:?}"
+    );
+
+    // 5c. Valid pin + Password auth probe succeeds
+    let pw_host = make_tunneled_host(SshTunnelConfig {
+        enabled: true,
+        jump_host: "127.0.0.1".into(),
+        jump_port: bastion_port,
+        username: "ops".into(),
+        auth_method: SshAuthMethod::Password,
+        private_key_path: None,
+        key_passphrase: None,
+        password: Some("bastion-pass-2026".into()),
+        pinned_host_key_sha256: Some(expected_bastion_fp.clone()),
+        use_known_hosts: false,
+    });
+    let (ok, latency_ms, err) =
+        probe_host_transport(&pw_host, std::time::Duration::from_secs(5)).await;
+    assert!(ok, "password SSH tunnel probe must succeed: {err:?}");
+    assert!(latency_ms.is_some());
+
+    // 5d. Valid pin + Ed25519 private key connects DesktopSession end-to-end over Versyx Native TLS 1.3!
+    let key_host = make_tunneled_host(SshTunnelConfig {
+        enabled: true,
+        jump_host: "127.0.0.1".into(),
+        jump_port: bastion_port,
+        username: "ops".into(),
+        auth_method: SshAuthMethod::PrivateKey,
+        private_key_path: Some(client_key_path.to_string_lossy().to_string()),
+        key_passphrase: None,
+        password: None,
+        pinned_host_key_sha256: Some(expected_bastion_fp.clone()),
+        use_known_hosts: false,
+    });
+    let session = DesktopSession::new(key_host, None, None);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    while !session.get_info().connected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let info = session.get_info();
+    assert!(
+        info.connected,
+        "DesktopSession must connect end-to-end through SSH direct-tcpip tunnel; last_error={:?}",
+        session.last_error()
+    );
+    assert_eq!(
+        info.ssh_jump_via.as_deref(),
+        Some(format!("ops@127.0.0.1:{bastion_port}").as_str())
+    );
+    session.dispose();
+
+    // 6. Verify ConfigStore Vault DPAPI sealing, public masking & .vxdbackup template Merge
+    let store_dir = tmp_dir.join("store");
+    let store = ConfigStore::new_at(store_dir.clone());
+    let saved = store.upsert_host(UpsertHostInput {
+        id: Some("host-ssh-vault".into()),
+        name: "Private Prod PC".into(),
+        protocol: Some(HostProtocol::Native),
+        hostname: "192.0.2.99".into(),
+        port: Some(4685),
+        password: Some("VXD-DEMO-VAUL-T999-0001".into()),
+        ssh_tunnel: Some(SshTunnelConfig {
+            enabled: true,
+            jump_host: "198.51.100.10".into(),
+            jump_port: 2222,
+            username: "ops".into(),
+            auth_method: SshAuthMethod::PrivateKey,
+            private_key_path: Some("~/.ssh/id_ed25519".into()),
+            key_passphrase: Some("super-secret-key-pass".into()),
+            password: Some("super-secret-ssh-pw".into()),
+            pinned_host_key_sha256: Some(expected_bastion_fp.clone()),
+            use_known_hosts: true,
+        }),
+        ..Default::default()
+    });
+    let raw_disk = std::fs::read_to_string(store_dir.join("config.json")).unwrap();
+    if dpapi_supported() {
+        assert!(!raw_disk.contains("super-secret-key-pass"));
+        assert!(!raw_disk.contains("super-secret-ssh-pw"));
+        assert!(raw_disk.contains(DPAPI_PREFIX));
+    }
+    let pub_host = ConfigStore::to_public_host(&saved);
+    let pub_json = serde_json::to_string(&pub_host).unwrap();
+    assert!(!pub_json.contains("super-secret-key-pass"));
+    assert!(!pub_json.contains("super-secret-ssh-pw"));
+    let pub_ssh = pub_host.ssh_tunnel.expect("public ssh_tunnel");
+    assert!(pub_ssh.has_password);
+    assert!(pub_ssh.has_key_passphrase);
+
+    // Template backup (include_host_secrets=false) strips SSH secrets & Merge preserves local ones
+    let tpl_bytes = export_backup_bytes(
+        &store,
+        &BackupExportOptions {
+            include_host_secrets: false,
+            include_ai_providers: false,
+            include_playbooks: false,
+            include_preferences: false,
+        },
+        "ssh-backup-template-pass",
+    )
+    .unwrap();
+    let dec = decrypt_and_preview_backup(&store, &tpl_bytes, "ssh-backup-template-pass").unwrap();
+    let tpl_host = dec
+        .payload
+        .hosts
+        .iter()
+        .find(|h| h.id == "host-ssh-vault")
+        .unwrap();
+    assert!(tpl_host.ssh_tunnel.as_ref().unwrap().password.is_none());
+    assert!(tpl_host.ssh_tunnel.as_ref().unwrap().key_passphrase.is_none());
+    store.apply_backup(dec.payload, BackupImportMode::Merge).unwrap();
+    let merged = store.get_host("host-ssh-vault").unwrap();
+    assert_eq!(
+        merged.ssh_tunnel.as_ref().unwrap().password.as_deref(),
+        Some("super-secret-ssh-pw")
+    );
+    assert_eq!(
+        merged
+            .ssh_tunnel
+            .as_ref()
+            .unwrap()
+            .key_passphrase
+            .as_deref(),
+        Some("super-secret-key-pass")
+    );
+
+    bastion_task.abort();
+    native_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 
 
 

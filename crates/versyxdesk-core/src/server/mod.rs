@@ -7,7 +7,13 @@ use crate::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
 use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use crate::mcp::handle_mcp_json_rpc_with_context;
 use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
+use crate::store::backup::{
+    BackupExportOptions, BackupImportMode, EncryptedBackupEnvelope, decrypt_and_preview_envelope,
+    export_backup_bytes,
+};
+use crate::store::config::CONFIG_STORE;
 use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
+use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Query;
@@ -71,6 +77,16 @@ pub(crate) fn parse_optional_json_body<T: Default>(
 pub fn build_router(web_dist: Option<&Path>) -> Router {
     let mut app = Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/vault/status", get(vault_status_handler))
+        .route("/api/backup/export", post(backup_export_handler))
+        .route(
+            "/api/backup/preview",
+            post(backup_preview_handler).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route(
+            "/api/backup/import",
+            post(backup_import_handler).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .merge(hosts::router())
         .merge(playbooks::router())
         .merge(providers::router())
@@ -243,7 +259,38 @@ async fn security_guard_middleware(
         }
     }
 
+    // 4. Fail-closed Vault Lock gate: while the user's client vault is locked, only `/api/health`
+    //    (which discloses zero secrets/hosts) remains reachable; all other `/api/*`, `/mcp`, and
+    //    `/ws/*` routes return `423 Locked`.
+    if let Some(resp) = vault_lock_gate_response(req.uri().path(), CONFIG_STORE.is_vault_locked()) {
+        return resp;
+    }
+
     next.run(req).await
+}
+
+pub(crate) fn vault_lock_gate_response(path: &str, locked: bool) -> Option<Response> {
+    if !locked {
+        return None;
+    }
+    let protected = path.starts_with("/api/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
+        || path.starts_with("/ws/");
+    if protected && path != "/api/health" {
+        Some(
+            (
+                StatusCode::LOCKED,
+                Json(json!({
+                    "error": "VersyxDesk vault is locked. Unlock in the desktop app to continue.",
+                    "vaultLocked": true,
+                })),
+            )
+                .into_response(),
+        )
+    } else {
+        None
+    }
 }
 
 async fn nocache_pwa_middleware(
@@ -264,23 +311,120 @@ async fn nocache_pwa_middleware(
 }
 
 async fn health_handler() -> impl IntoResponse {
+    let vault_locked = CONFIG_STORE.is_vault_locked();
     let active_sessions = SESSION_MANAGER.session_count();
-    let active_agent_run = AGENT_RUNNER.get_active_run().map(|run| {
-        json!({
-            "runId": run.run_id,
-            "status": run.status,
-            "stepCount": run.steps.len(),
-            "goal": run.goal,
+    let active_agent_run = if vault_locked {
+        None
+    } else {
+        AGENT_RUNNER.get_active_run().map(|run| {
+            json!({
+                "runId": run.run_id,
+                "status": run.status,
+                "stepCount": run.steps.len(),
+                "goal": run.goal,
+            })
         })
-    });
+    };
     Json(json!({
         "ok": true,
         "engine": "rust",
         "transport": "direct",
         "version": crate::core_version(),
+        "vaultLocked": vault_locked,
         "activeSessions": active_sessions,
         "activeAgentRun": active_agent_run,
     }))
+}
+
+async fn vault_status_handler() -> impl IntoResponse {
+    Json(CONFIG_STORE.get_vault_status())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupExportRequest {
+    passphrase: String,
+    #[serde(default)]
+    options: BackupExportOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupPreviewRequest {
+    passphrase: String,
+    backup: EncryptedBackupEnvelope,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupImportRequest {
+    passphrase: String,
+    backup: EncryptedBackupEnvelope,
+    #[serde(default)]
+    mode: BackupImportMode,
+}
+
+async fn backup_export_handler(Json(req): Json<BackupExportRequest>) -> Response {
+    let passphrase = zeroize::Zeroizing::new(req.passphrase);
+    let options = req.options;
+    let res = tokio::task::spawn_blocking(move || {
+        export_backup_bytes(&CONFIG_STORE, &options, passphrase.as_str())
+    })
+    .await
+    .map_err(|e| format!("Backup export worker failed: {e}"))
+    .and_then(|r| r);
+
+    match res {
+        Ok(bytes) => {
+            let stamp = chrono::Utc::now().format("%Y%m%d");
+            let disp = format!("attachment; filename=\"versyxdesk-backup-{stamp}.vxdbackup\"");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+                    (header::CONTENT_DISPOSITION, disp),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn backup_preview_handler(Json(req): Json<BackupPreviewRequest>) -> Response {
+    let passphrase = zeroize::Zeroizing::new(req.passphrase);
+    let envelope = req.backup;
+    let res = tokio::task::spawn_blocking(move || {
+        decrypt_and_preview_envelope(&CONFIG_STORE, &envelope, passphrase.as_str())
+            .map(|dec| dec.summary)
+    })
+    .await
+    .map_err(|e| format!("Backup preview worker failed: {e}"))
+    .and_then(|r| r);
+
+    match res {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn backup_import_handler(Json(req): Json<BackupImportRequest>) -> Response {
+    let passphrase = zeroize::Zeroizing::new(req.passphrase);
+    let envelope = req.backup;
+    let mode = req.mode;
+    let res = tokio::task::spawn_blocking(move || {
+        let dec = decrypt_and_preview_envelope(&CONFIG_STORE, &envelope, passphrase.as_str())?;
+        CONFIG_STORE.apply_backup(dec.payload, mode)
+    })
+    .await
+    .map_err(|e| format!("Backup restore worker failed: {e}"))
+    .and_then(|r| r);
+
+    match res {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
 }
 
 async fn get_agent_run() -> impl IntoResponse {
@@ -734,4 +878,33 @@ pub async fn start_server(
         local_addr,
         shutdown_tx: Some(tx),
     })
+}
+
+#[cfg(test)]
+mod vault_gate_tests {
+    use super::*;
+
+    #[test]
+    fn vault_lock_gate_blocks_api_mcp_ws_with_423_and_allows_health() {
+        assert!(vault_lock_gate_response("/api/hosts", false).is_none());
+        assert!(vault_lock_gate_response("/api/health", true).is_none());
+
+        for path in [
+            "/api/vault/status",
+            "/api/backup/export",
+            "/api/backup/preview",
+            "/api/backup/import",
+            "/api/hosts",
+            "/api/sessions",
+            "/api/providers",
+            "/api/playbooks",
+            "/mcp",
+            "/ws/events",
+            "/ws/stream",
+        ] {
+            let resp = vault_lock_gate_response(path, true)
+                .unwrap_or_else(|| panic!("expected 423 Locked for {path}"));
+            assert_eq!(resp.status(), StatusCode::LOCKED);
+        }
+    }
 }

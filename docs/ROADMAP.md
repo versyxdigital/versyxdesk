@@ -1,6 +1,6 @@
 # VersyxDesk Product & Engineering Roadmap
 
-This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.21**).
+This document tracks prioritized features, protocol upgrades, AI/MCP enhancements, and platform improvements for **VersyxDesk** (current release: **v0.1.22**).
 
 > **For contributors & AI coding agents:** Consult this roadmap before planning or scoping new feature work, work through prioritized milestones in order unless redirected, and keep item statuses, checkboxes, and release versions up to date as items move from planning to shipped releases.
 
@@ -127,17 +127,17 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 10. Security Vault & Scoped Access *(Next Up)*
+## 10. Security Vault & Scoped Access *(Shipped in v0.1.22)*
 
-- `[ ]` **Windows DPAPI Encryption at Rest & Optional Windows Hello Unlock**
+- `[x]` **Windows DPAPI Encryption at Rest & Optional Windows Hello Unlock** *(v0.1.22)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Encrypt stored secrets (`api_key`, RDP/VNC passwords, OAuth tokens, and host access tokens) inside `config.json` and `host.json` at rest using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, scoped to the owning user or machine/`SYSTEM` service context) on top of existing owner-only NTFS ACLs, with optional Windows Hello or passphrase unlock on client launch.
-- `[ ]` **Multi-Token Scoped Access & Expiring Guest Links**
+  - **Scope:** Transparent Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, strictly account-scoped — interactive user DPAPI for client/standalone host and `NT AUTHORITY\SYSTEM` DPAPI + `SYSTEM`/`Administrators` Protected DACL in Windows Service mode with automatic token re-sealing on migration, never `CRYPTPROTECT_LOCAL_MACHINE`) encrypting all saved secrets inside `config.json` and `host.json` at rest, paired with opt-in **Windows Hello** (`UserConsentVerifier`) or **Master Passphrase** (`Argon2id` + `XChaCha20-Poly1305`) startup lock, auto-lock idle timeout, optional disconnect-on-lock, and fail-closed `423 Locked` API/MCP/WS gating.
+- `[x]` **Multi-Token Scoped Access & Expiring Guest Links** *(v0.1.22)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
-  - **Scope:** Extend `versyxdesk-host` beyond a single shared `VXD-...` token to support multiple named, individually revocable access tokens with per-token capability scopes (Owner Full, View-Only Observer, AI/MCP-Scoped, and time-limited Expiring Support Links) managed live from the Host Card without disconnecting unrelated sessions.
-- `[ ]` **Encrypted Config Backup / Migration (`.vxdbackup`) & SSH Jump-Host Tunnels**
+  - **Scope:** Extended `versyxdesk-host` beyond a single shared `VXD-...` token to support up to 16 named, individually revocable DPAPI-sealed scoped tokens (`Owner`, `View-Only`, `AI Agent`, `Guest`, `Custom`) with per-token capability enforcement (`input`, `clipboard`, `files`, `audio`, `ui_automation`), optional expiry & single/multi-use caps, constant-time multi-token HMAC auth, targeted single-token/single-client disconnection (`TokenRevoked` / `TokenExpired`), 3-tab `Overview | Access | Activity` Host Card UI (`408 × 712`), and client TopBar scope badge with automatic Watch-mode / affordance gating.
+- `[x]` **Encrypted Config Backup / Migration (`.vxdbackup`) & SSH Jump-Host Tunnels** *(v0.1.22)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
-  - **Scope:** Export and import passphrase-encrypted `.vxdbackup` bundles containing saved hosts, named regions, guardrails, and Playbooks for painless workstation migration, plus per-host optional SSH jump-host / bastion port forwarding for reaching Windows PCs behind corporate networks where Tailscale is not permitted.
+  - **Scope:** Passphrase-encrypted `.vxdbackup` archive export, dry-run preview, and `Merge`/`Replace` restore (`Argon2id` + `XChaCha20-Poly1305` with strict AAD header binding, 16 MiB cap, NTFS reparse/junction guards, automatic re-sealing into the active Vault, and strict human-only MCP exclusion), plus pure-Rust in-process SSH jump-host / bastion tunneling (`russh` over `ring`, zero local TCP listening ports via in-memory `DuplexStream`, fail-closed SHA-256 host key pinning with 1-click **Probe & Pin** and `~/.ssh/known_hosts` verification across Versyx Native, Direct RDP, and Direct VNC).
 
 ---
 

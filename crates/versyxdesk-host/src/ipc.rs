@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
-use versyxdesk_core::desktop::native_proto::HeadlessDisplayStatus;
+use versyxdesk_core::desktop::native_proto::{
+    HeadlessDisplayStatus, TokenPermissions, TokenRole,
+};
 use versyxdesk_core::types::MonitorInfo;
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\VersyxDeskHostControl";
@@ -43,6 +45,10 @@ pub struct PendingKnockDto {
     pub client_name: String,
     pub peer: String,
     pub remaining_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_role: Option<TokenRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +58,34 @@ pub struct ConnectedClientDto {
     pub peer: String,
     pub client_name: String,
     pub connected_secs: u64,
+    #[serde(default)]
+    pub token_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    #[serde(default)]
+    pub token_role: TokenRole,
+}
+
+/// Non-secret metadata for an active scoped / expiring guest access token.
+/// Raw token secrets NEVER appear in `HostSnapshot` and only cross IPC on explicit
+/// `CreateScopedToken` or `CopyScopedTokenLink` requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedTokenDto {
+    pub id: String,
+    pub label: String,
+    pub role: TokenRole,
+    pub permissions: TokenPermissions,
+    pub token_preview: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub use_count: u32,
+    #[serde(default)]
+    pub active_clients: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +140,8 @@ pub struct HostSnapshot {
     pub active_desktop: String,
     pub clients: Vec<ConnectedClientDto>,
     #[serde(default)]
+    pub scoped_tokens: Vec<ScopedTokenDto>,
+    #[serde(default)]
     pub recent_sessions: Vec<SessionAuditEntry>,
 }
 
@@ -119,6 +155,9 @@ impl HostSnapshot {
                 peer: c.peer.to_string(),
                 client_name: c.client_name,
                 connected_secs: c.connected_at.elapsed().as_secs(),
+                token_id: c.token_id,
+                token_label: c.token_label,
+                token_role: c.token_role,
             })
             .collect();
 
@@ -168,6 +207,7 @@ impl HostSnapshot {
             running_as_service: shared.running_as_service,
             active_desktop,
             clients,
+            scoped_tokens: shared.scoped_tokens_snapshot(),
             recent_sessions: shared.recent_audit_sessions_snapshot(MAX_SNAPSHOT_AUDIT_ENTRIES),
         }
     }
@@ -209,6 +249,24 @@ pub enum IpcRequest {
         approve: bool,
     },
     DisablePrivacyCurtain,
+    CreateScopedToken {
+        label: String,
+        role: TokenRole,
+        permissions: TokenPermissions,
+        #[serde(default)]
+        ttl_minutes: Option<u64>,
+        #[serde(default)]
+        max_uses: Option<u32>,
+    },
+    RevokeScopedToken {
+        token_id: String,
+    },
+    CopyScopedTokenLink {
+        token_id: String,
+    },
+    DisconnectClient {
+        client_id: u64,
+    },
     ReadLog {
         #[serde(default)]
         max_bytes: usize,
@@ -220,6 +278,14 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     State {
         snapshot: Box<HostSnapshot>,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    PairingLink {
+        snapshot: Box<HostSnapshot>,
+        token_id: String,
+        uri: String,
+        token: String,
         #[serde(default)]
         message: Option<String>,
     },
@@ -344,6 +410,56 @@ fn dispatch_ipc_request(shared: &SharedHostState, req: IpcRequest) -> IpcRespons
                     "Disabled Privacy Curtain".into()
                 } else {
                     "Privacy Curtain is already off".into()
+                }),
+            }
+        }
+        IpcRequest::CreateScopedToken {
+            label,
+            role,
+            permissions,
+            ttl_minutes,
+            max_uses,
+        } => match shared.create_scoped_token(label, role, permissions, ttl_minutes, max_uses) {
+            Ok((created, uri)) => IpcResponse::PairingLink {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                token_id: created.id,
+                uri,
+                token: created.token,
+                message: Some(format!("Created scoped token \"{}\"", created.label)),
+            },
+            Err(err) => IpcResponse::Error { message: err },
+        },
+        IpcRequest::RevokeScopedToken { token_id } => match shared.revoke_scoped_token(&token_id) {
+            Ok(revoked) => IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if revoked {
+                    "Revoked scoped access token".into()
+                } else {
+                    "Scoped access token already revoked or expired".into()
+                }),
+            },
+            Err(err) => IpcResponse::Error { message: err },
+        },
+        IpcRequest::CopyScopedTokenLink { token_id } => {
+            match shared.scoped_token_pairing_uri(&token_id) {
+                Ok((uri, token)) => IpcResponse::PairingLink {
+                    snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                    token_id,
+                    uri,
+                    token,
+                    message: Some("Copied scoped pairing link".into()),
+                },
+                Err(err) => IpcResponse::Error { message: err },
+            }
+        }
+        IpcRequest::DisconnectClient { client_id } => {
+            let disconnected = shared.disconnect_client(client_id);
+            IpcResponse::State {
+                snapshot: Box::new(HostSnapshot::from_shared(shared)),
+                message: Some(if disconnected {
+                    "Disconnected client".into()
+                } else {
+                    "Client already disconnected".into()
                 }),
             }
         }
@@ -1956,5 +2072,96 @@ mod tests {
         assert!(!legacy_snap.allow_privacy_curtain);
         assert!(!legacy_snap.require_approval_to_connect);
         assert!(legacy_snap.pending_knocks.is_empty());
+    }
+
+    #[test]
+    fn m10_p2_ipc_scoped_token_lifecycle_never_leaks_raw_secrets_in_snapshot() {
+        use versyxdesk_core::desktop::native_proto::{TokenPermissions, TokenRole};
+
+        let fixture = SharedHostState::new_test_fixture();
+
+        // 1. CreateScopedToken via framed IPC returns PairingLink with raw token + sanitized snapshot
+        let create_req = IpcRequest::CreateScopedToken {
+            label: "Vendor Support".into(),
+            role: TokenRole::SupportGuest,
+            permissions: TokenPermissions::support_guest(),
+            ttl_minutes: Some(60),
+            max_uses: Some(1),
+        };
+        let wire = encode_framed_json(&create_req, MAX_IPC_REQUEST_BYTES).expect("encode create");
+        let decoded: IpcRequest =
+            decode_framed_json(&wire, MAX_IPC_REQUEST_BYTES).expect("decode create");
+        let (created_id, raw_secret) = match dispatch_ipc_request(&fixture, decoded) {
+            IpcResponse::PairingLink {
+                snapshot,
+                token_id,
+                uri,
+                token,
+                ..
+            } => {
+                assert!(uri.starts_with("versyxdesk://pair?"));
+                assert!(uri.contains(&token));
+                assert_eq!(snapshot.scoped_tokens.len(), 1);
+                assert_eq!(snapshot.scoped_tokens[0].id, token_id);
+                assert_eq!(snapshot.scoped_tokens[0].label, "Vendor Support");
+                assert_eq!(snapshot.scoped_tokens[0].role, TokenRole::SupportGuest);
+                assert_eq!(snapshot.scoped_tokens[0].max_uses, Some(1));
+                let snap_json = serde_json::to_string(&snapshot.scoped_tokens).unwrap();
+                assert!(
+                    !snap_json.contains(&token),
+                    "HostSnapshot.scoped_tokens must NEVER expose raw scoped token secrets"
+                );
+                (token_id, token)
+            }
+            other => panic!("expected PairingLink response, got {other:?}"),
+        };
+
+        // 2. CopyScopedTokenLink retrieves exact matching pairing link on explicit request
+        let copy_wire = encode_framed_json(
+            &IpcRequest::CopyScopedTokenLink {
+                token_id: created_id.clone(),
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let copy_dec: IpcRequest = decode_framed_json(&copy_wire, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, copy_dec) {
+            IpcResponse::PairingLink { uri, token, .. } => {
+                assert_eq!(token, raw_secret);
+                assert!(uri.contains(&raw_secret));
+            }
+            other => panic!("expected PairingLink on copy, got {other:?}"),
+        }
+
+        // 3. RevokeScopedToken removes token from snapshot and rejects subsequent CopyScopedTokenLink
+        let rev_wire = encode_framed_json(
+            &IpcRequest::RevokeScopedToken {
+                token_id: created_id.clone(),
+            },
+            MAX_IPC_REQUEST_BYTES,
+        )
+        .unwrap();
+        let rev_dec: IpcRequest = decode_framed_json(&rev_wire, MAX_IPC_REQUEST_BYTES).unwrap();
+        match dispatch_ipc_request(&fixture, rev_dec) {
+            IpcResponse::State { snapshot, .. } => {
+                assert!(snapshot.scoped_tokens.is_empty());
+            }
+            other => panic!("expected State on revoke, got {other:?}"),
+        }
+        assert!(matches!(
+            dispatch_ipc_request(
+                &fixture,
+                IpcRequest::CopyScopedTokenLink {
+                    token_id: created_id,
+                }
+            ),
+            IpcResponse::Error { .. }
+        ));
+
+        // 4. DisconnectClient handles nonexistent client gracefully
+        assert!(matches!(
+            dispatch_ipc_request(&fixture, IpcRequest::DisconnectClient { client_id: 9999 }),
+            IpcResponse::State { .. }
+        ));
     }
 }

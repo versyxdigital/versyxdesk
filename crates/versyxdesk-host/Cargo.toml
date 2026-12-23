@@ -29,6 +29,7 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wasapi.workspace = true

@@ -1,3 +1,4 @@
+use crate::desktop::ssh_tunnel::connect_host_transport;
 use crate::types::{HostConfig, RgbaFrame};
 use des::Des;
 use des::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
@@ -589,12 +590,16 @@ async fn run_vnc_session(
     tracing::info!("Direct VNC connecting to {addr}...");
 
     let handshake_fut = async {
-        let tcp = TcpStream::connect((host.hostname.as_str(), host.port))
+        let transport_timeout = if host.ssh_tunnel.as_ref().is_some_and(|s| s.enabled) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(10)
+        };
+        let transport = connect_host_transport(&host, transport_timeout)
             .await
             .map_err(|e| format!("Failed to connect to VNC host {addr}: {e}"))?;
-        let _ = tcp.set_nodelay(true);
 
-        let (read_half, mut write_half) = tcp.into_split();
+        let (read_half, mut write_half) = tokio::io::split(transport);
         let mut reader = BufReader::with_capacity(256 * 1024, read_half);
 
         // 1. RFB ProtocolVersion handshake

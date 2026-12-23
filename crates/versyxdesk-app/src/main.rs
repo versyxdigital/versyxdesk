@@ -20,7 +20,7 @@ mod viewport;
 
 use versyxdesk_core::server::start_server;
 use gpui::{
-    App, AppContext as _, Application, Bounds, Context, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement,
     KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     Render, Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
     prelude::FluentBuilder as _, px, rgba, size,
@@ -329,7 +329,7 @@ fn main() -> anyhow::Result<()> {
     // session/agent call always has a live Tokio reactor.
     let _tokio_guard = tokio_rt.enter();
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(assets::VersyxAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
@@ -344,7 +344,7 @@ fn main() -> anyhow::Result<()> {
 
             let bounds = Bounds::centered(None, size(px(1540.), px(940.)), cx);
             let rt_clone = tokio_rt.clone();
-            cx.open_window(
+            let open_task = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -371,9 +371,16 @@ fn main() -> anyhow::Result<()> {
                     });
                     cx.new(|cx| Root::new(wb, window, cx))
                 },
-            )
-            .expect("open main VersyxDesk window");
-            cx.activate(true);
+            );
+            cx.spawn(async move |cx| {
+                if let Err(err) = open_task.await {
+                    tracing::error!("Failed to open main VersyxDesk window: {err}");
+                    cx.update(|app| app.quit());
+                } else {
+                    cx.update(|app| app.activate(true));
+                }
+            })
+            .detach();
         });
 
     versyxdesk_core::desktop::session_manager::SESSION_MANAGER.dispose_all();

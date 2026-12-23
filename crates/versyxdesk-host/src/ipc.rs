@@ -45,7 +45,7 @@ pub struct PendingKnockDto {
     pub remaining_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectedClientDto {
     pub id: u64,
@@ -54,7 +54,7 @@ pub struct ConnectedClientDto {
     pub connected_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSnapshot {
     #[serde(default)]
@@ -81,6 +81,8 @@ pub struct HostSnapshot {
     pub allow_discovery: bool,
     #[serde(default)]
     pub allow_power_actions: bool,
+    #[serde(default = "default_true")]
+    pub shutdown_privilege_available: bool,
     #[serde(default)]
     pub allow_display_resize: bool,
     #[serde(default)]
@@ -137,7 +139,7 @@ impl HostSnapshot {
             transfers_dir: shared.current_transfers_dir().to_string_lossy().to_string(),
             log_path: shared.log_path.to_string_lossy().to_string(),
             fps: shared.fps,
-            monitors: shared.monitors.clone(),
+            monitors: shared.monitors_snapshot(),
             allow_input: shared.allow_input.load(Ordering::Relaxed),
             allow_clipboard: shared.allow_clipboard.load(Ordering::Relaxed),
             allow_files: shared.allow_files.load(Ordering::Relaxed),
@@ -146,6 +148,7 @@ impl HostSnapshot {
             allow_remote_update: shared.allow_remote_update.load(Ordering::Relaxed),
             allow_discovery: shared.allow_discovery.load(Ordering::Relaxed),
             allow_power_actions: shared.allow_power_actions.load(Ordering::Relaxed),
+            shutdown_privilege_available: shared.shutdown_privilege_available,
             allow_display_resize: shared.allow_display_resize.load(Ordering::Relaxed),
             allow_privacy_curtain: shared.allow_privacy_curtain.load(Ordering::Relaxed),
             privacy_curtain_active: curtain_snap.active,
@@ -409,10 +412,11 @@ pub(crate) fn read_log_tail(path: &Path, max_bytes: usize) -> Result<(String, bo
 pub fn spawn_ipc_server(shared: Arc<SharedHostState>, shutdown: watch::Receiver<bool>) {
     #[cfg(target_os = "windows")]
     {
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
         std::thread::Builder::new()
             .name("versyxdesk-host-ipc".into())
             .spawn(move || {
-                win_pipe::run_server(shared, shutdown);
+                win_pipe::run_server(shared, shutdown, rt_handle);
             })
             .ok();
     }
@@ -477,7 +481,9 @@ mod win_pipe {
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
     };
-    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
     use windows::core::{PCWSTR, w};
 
     const IPC_CONNECT_POLL_MS: u32 = 500;
@@ -485,6 +491,10 @@ mod win_pipe {
     const IPC_DRAIN_TIMEOUT_MS: u32 = 1_000;
 
     struct OwnedEvent(HANDLE);
+
+    // SAFETY: Win32 kernel Event handles are safe to signal, wait on, and close from any thread.
+    unsafe impl Send for OwnedEvent {}
+    unsafe impl Sync for OwnedEvent {}
 
     impl OwnedEvent {
         fn new_manual_reset() -> Result<Self, String> {
@@ -495,6 +505,12 @@ mod win_pipe {
 
         fn handle(&self) -> HANDLE {
             self.0
+        }
+
+        fn signal(&self) {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
         }
     }
 
@@ -658,6 +674,7 @@ mod win_pipe {
     fn connect_named_pipe_overlapped(
         pipe: HANDLE,
         shutdown: &watch::Receiver<bool>,
+        shutdown_event: Option<HANDLE>,
     ) -> Result<bool, String> {
         let event = OwnedEvent::new_manual_reset()?;
         let mut ov = OVERLAPPED {
@@ -678,12 +695,25 @@ mod win_pipe {
                         }
                         return Ok(false);
                     }
-                    let wait = unsafe { WaitForSingleObject(event.handle(), IPC_CONNECT_POLL_MS) };
+                    let wait = if let Some(sh_ev) = shutdown_event {
+                        let handles = [event.handle(), sh_ev];
+                        unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }
+                    } else {
+                        unsafe { WaitForSingleObject(event.handle(), IPC_CONNECT_POLL_MS) }
+                    };
                     if wait == WAIT_OBJECT_0 {
                         let mut ignored = 0u32;
                         return unsafe { GetOverlappedResult(pipe, &ov, &mut ignored, false) }
                             .map(|()| true)
                             .map_err(|e| format!("ConnectNamedPipe completion failed: {e}"));
+                    }
+                    if shutdown_event.is_some() && wait == windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                        unsafe {
+                            let _ = CancelIoEx(pipe, Some(&ov));
+                            let mut ignored = 0u32;
+                            let _ = GetOverlappedResult(pipe, &ov, &mut ignored, true);
+                        }
+                        return Ok(false);
                     }
                     if wait != WAIT_TIMEOUT {
                         unsafe {
@@ -738,7 +768,11 @@ mod win_pipe {
         handle_pipe_client_with_timeout(pipe, IPC_IO_TIMEOUT_MS, handler)
     }
 
-    pub fn run_server(shared: Arc<SharedHostState>, shutdown: watch::Receiver<bool>) {
+    pub fn run_server(
+        shared: Arc<SharedHostState>,
+        shutdown: watch::Receiver<bool>,
+        rt_handle: Option<tokio::runtime::Handle>,
+    ) {
         let wide_name = to_wide_null(CONTROL_PIPE_NAME);
         // Explicit SYSTEM owner (`O:SY`) + Protected local-only DACL (`D:P`):
         // SYSTEM (Full), Built-in Administrators (Full), Interactive console users (R/W).
@@ -760,6 +794,56 @@ mod win_pipe {
         }
 
         let mut pipe_handle: Option<HANDLE> = None;
+
+        // Bridge `shutdown: watch::Receiver<bool>` to an `Arc<OwnedEvent>` Win32 manual-reset
+        // event so `ConnectNamedPipe` parks at 0 wakeups/sec (`INFINITE`) while idle. Prefer
+        // reusing the host's Tokio runtime (zero extra thread/runtime); fall back to a dedicated
+        // thread only when invoked outside Tokio, never signaling unless shutdown actually fires.
+        let shutdown_ev = OwnedEvent::new_manual_reset().ok().map(Arc::new);
+        let mut shutdown_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut shutdown_bridge: Option<std::thread::JoinHandle<()>> = None;
+        let mut bridge_active = false;
+        if let Some(ref ev) = shutdown_ev {
+            if let Some(rt) = rt_handle {
+                let mut sh_rx = shutdown.clone();
+                let ev_c = Arc::clone(ev);
+                shutdown_task = Some(rt.spawn(async move {
+                    while !*sh_rx.borrow() {
+                        if sh_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    ev_c.signal();
+                }));
+                bridge_active = true;
+            } else if let Ok(fallback_rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                let mut sh_rx = shutdown.clone();
+                let ev_c = Arc::clone(ev);
+                if let Ok(th) = std::thread::Builder::new()
+                    .name("versyxdesk-ipc-shutdown".into())
+                    .spawn(move || {
+                        fallback_rt.block_on(async move {
+                            while !*sh_rx.borrow() {
+                                if sh_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        ev_c.signal();
+                    })
+                {
+                    shutdown_bridge = Some(th);
+                    bridge_active = true;
+                }
+            }
+        }
+        let shutdown_ev_handle = shutdown_ev
+            .as_ref()
+            .filter(|_| bridge_active)
+            .map(|e| e.handle());
 
         while !*shutdown.borrow() {
             let pipe = match pipe_handle {
@@ -806,7 +890,7 @@ mod win_pipe {
                 }
             };
 
-            match connect_named_pipe_overlapped(pipe, &shutdown) {
+            match connect_named_pipe_overlapped(pipe, &shutdown, shutdown_ev_handle) {
                 Ok(true) if !*shutdown.borrow() => {
                     let _ = handle_pipe_client(pipe, |req| dispatch_ipc_request(&shared, req));
                     unsafe {
@@ -822,6 +906,16 @@ mod win_pipe {
                     pipe_handle = None;
                 }
             }
+        }
+
+        if let Some(ev) = &shutdown_ev {
+            ev.signal();
+        }
+        if let Some(task) = shutdown_task {
+            task.abort();
+        }
+        if let Some(bridge) = shutdown_bridge {
+            let _ = bridge.join();
         }
 
         if let Some(h) = pipe_handle.take()
@@ -979,7 +1073,7 @@ mod win_pipe {
         let _ = ready.send(());
 
         let (_tx, shutdown_rx) = watch::channel(false);
-        let res = match connect_named_pipe_overlapped(pipe, &shutdown_rx) {
+        let res = match connect_named_pipe_overlapped(pipe, &shutdown_rx, None) {
             Ok(true) => handle_pipe_client(pipe, handler),
             Ok(false) => Err("ConnectNamedPipe cancelled in test".into()),
             Err(e) => Err(e),
@@ -1023,7 +1117,7 @@ mod win_pipe {
         let _ = ready.send(());
 
         let (_tx, shutdown_rx) = watch::channel(false);
-        let first = match connect_named_pipe_overlapped(pipe, &shutdown_rx) {
+        let first = match connect_named_pipe_overlapped(pipe, &shutdown_rx, None) {
             Ok(true) => handle_pipe_client_with_timeout(pipe, io_timeout_ms, &mut handler),
             Ok(false) => Err("cancelled".into()),
             Err(e) => Err(e),
@@ -1032,7 +1126,7 @@ mod win_pipe {
             let _ = DisconnectNamedPipe(pipe);
         }
 
-        let second = match connect_named_pipe_overlapped(pipe, &shutdown_rx) {
+        let second = match connect_named_pipe_overlapped(pipe, &shutdown_rx, None) {
             Ok(true) => handle_pipe_client_with_timeout(pipe, io_timeout_ms, &mut handler),
             Ok(false) => Err("cancelled".into()),
             Err(e) => Err(e),

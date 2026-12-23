@@ -550,7 +550,7 @@ pub fn render_session_tabbar(
                         .h(px(22.))
                         .min_w(px(76.))
                         .max_w(px(210.))
-                        .flex_shrink()
+                        .flex_shrink(1.)
                         .pl(px(8.))
                         .pr(px(4.))
                         .rounded(px(theme::RADIUS_SM))
@@ -804,7 +804,7 @@ pub fn render_topbar(
                             if next {
                                 this.release_held_modifiers(cx);
                             } else {
-                                this.restore_viewport_focus_if_unblocked(window);
+                                this.restore_viewport_focus_if_unblocked(window, cx);
                             }
                             cx.notify();
                         }))
@@ -945,7 +945,7 @@ pub fn render_topbar(
                                 if next {
                                     this.release_held_modifiers(cx);
                                 } else {
-                                    this.restore_viewport_focus_if_unblocked(window);
+                                    this.restore_viewport_focus_if_unblocked(window, cx);
                                 }
                                 cx.notify();
                             }))
@@ -1216,7 +1216,7 @@ pub fn render_topbar(
                                             });
                                         }
                                     } else {
-                                        this.restore_viewport_focus_if_unblocked(window);
+                                        this.restore_viewport_focus_if_unblocked(window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1283,7 +1283,7 @@ pub fn render_topbar(
                                         this.release_held_modifiers(cx);
                                         this.sync_grid_color_inputs(true, true, window, cx);
                                     } else {
-                                        this.restore_viewport_focus_if_unblocked(window);
+                                        this.restore_viewport_focus_if_unblocked(window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1379,7 +1379,7 @@ pub fn render_topbar(
                                         this.refresh_active_host_cache();
                                         this.release_held_modifiers(cx);
                                     } else {
-                                        this.restore_viewport_focus_if_unblocked(window);
+                                        this.restore_viewport_focus_if_unblocked(window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1490,7 +1490,7 @@ pub fn render_topbar(
                                                             this.release_held_modifiers(cx);
                                                         } else {
                                                             this.restore_viewport_focus_if_unblocked(
-                                                                window,
+                                                                window, cx,
                                                             );
                                                         }
                                                         cx.notify();
@@ -1508,7 +1508,7 @@ pub fn render_topbar(
                                                             this.release_held_modifiers(cx);
                                                         } else {
                                                             this.restore_viewport_focus_if_unblocked(
-                                                                window,
+                                                                window, cx,
                                                             );
                                                         }
                                                         cx.notify();
@@ -1574,7 +1574,7 @@ pub fn render_topbar(
                                                         this.release_held_modifiers(cx);
                                                     } else {
                                                         this.restore_viewport_focus_if_unblocked(
-                                                            window,
+                                                            window, cx,
                                                         );
                                                     }
                                                     cx.notify();
@@ -1679,7 +1679,7 @@ pub fn render_topbar(
                                             });
                                         }
                                     } else {
-                                        this.restore_viewport_focus_if_unblocked(window);
+                                        this.restore_viewport_focus_if_unblocked(window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1900,7 +1900,7 @@ pub fn render_topbar(
                             if next {
                                 this.release_held_modifiers(cx);
                             } else {
-                                this.restore_viewport_focus_if_unblocked(window);
+                                this.restore_viewport_focus_if_unblocked(window, cx);
                             }
                             cx.notify();
                         }))
@@ -2184,7 +2184,7 @@ pub fn render_topbar_popovers(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
-                this.restore_viewport_focus_if_unblocked(window);
+                this.restore_viewport_focus_if_unblocked(window, cx);
                 cx.notify();
             }),
         )
@@ -2192,7 +2192,7 @@ pub fn render_topbar_popovers(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {
                 this.close_topbar_popovers();
-                this.restore_viewport_focus_if_unblocked(window);
+                this.restore_viewport_focus_if_unblocked(window, cx);
                 cx.notify();
             }),
         )
@@ -2596,7 +2596,7 @@ pub fn render_topbar_popovers(
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.telemetry_popover_open = false;
-                                            this.restore_viewport_focus_if_unblocked(window);
+                                            this.restore_viewport_focus_if_unblocked(window, cx);
                                             cx.notify();
                                         }))
                                         .child(
@@ -3585,7 +3585,7 @@ pub fn render_topbar_popovers(
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clipboard_popover_open = false;
-                                            this.restore_viewport_focus_if_unblocked(window);
+                                            this.restore_viewport_focus_if_unblocked(window, cx);
                                             cx.notify();
                                         }))
                                         .child(
@@ -3812,7 +3812,7 @@ pub fn render_topbar_popovers(
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.display_popover_open = false;
-                                    this.restore_viewport_focus_if_unblocked(window);
+                                    this.restore_viewport_focus_if_unblocked(window, cx);
                                     cx.notify();
                                 }))
                                 .child(

@@ -56,13 +56,16 @@ pub enum CurtainHookDecision {
 
 /// Lock-free state tracked exclusively on the curtain's Win32 hook thread.
 ///
-/// Tracks `swallowed_vks` so any physical key that was ALREADY held down before the curtain
-/// activated still delivers its matching key-up edge (preventing stuck local keys), while any
-/// key-down swallowed by the curtain also swallows its matching key-up edge.
+/// Tracks `swallowed_vks` and `swallowed_mouse_buttons` so any physical key or mouse button that
+/// was ALREADY held down before the curtain activated still delivers its matching up edge
+/// (preventing stuck local keys/drags), while any down edge swallowed by the curtain also swallows
+/// its matching up edge.
 pub struct LocalInputFilterState {
     phys_down: [bool; 256],
     swallowed_vks: [bool; 256],
+    swallowed_mouse_buttons: u8,
     altgr_fake_lctrl_down: bool,
+    altgr_fake_lctrl_swallowed: bool,
 }
 
 impl Default for LocalInputFilterState {
@@ -76,7 +79,9 @@ impl LocalInputFilterState {
         Self {
             phys_down: [false; 256],
             swallowed_vks: [false; 256],
+            swallowed_mouse_buttons: 0,
             altgr_fake_lctrl_down: false,
+            altgr_fake_lctrl_swallowed: false,
         }
     }
 
@@ -90,8 +95,13 @@ impl LocalInputFilterState {
     #[inline]
     pub fn alt_held(&self) -> bool {
         self.phys_down[VK_LMENU as usize]
-            || (!self.altgr_fake_lctrl_down && self.phys_down[VK_RMENU as usize])
+            || self.phys_down[VK_RMENU as usize]
             || self.phys_down[VK_MENU as usize]
+    }
+
+    #[inline]
+    pub fn is_altgr_fake_lctrl_down(&self) -> bool {
+        self.altgr_fake_lctrl_down
     }
 }
 
@@ -114,19 +124,21 @@ pub fn classify_keyboard_hook_event(
         return CurtainHookDecision::PassThrough;
     }
 
-    // Track Windows' synthetic AltGr LCTRL so European AltGr never falsely fires `Ctrl+Alt+Esc`.
+    // Track Windows' synthetic AltGr LCTRL separately from `phys_down[VK_LCONTROL]` and
+    // `swallowed_vks[VK_LCONTROL]` so European lone `AltGr+Esc` never falsely fires `Ctrl+Alt+Esc`,
+    // real `Ctrl+AltGr+Esc` still works, and a pre-held physical Left Ctrl never gets its key-up
+    // swallowed by a concurrent AltGr press.
     if vk == VK_LCONTROL && scan_code == WIN_ALTGR_SYNTHETIC_LCTRL_SCAN {
         state.altgr_fake_lctrl_down = is_down;
         if !is_down {
-            state.phys_down[VK_LCONTROL as usize] = false;
-            if state.swallowed_vks[vki] {
-                state.swallowed_vks[vki] = false;
+            if state.altgr_fake_lctrl_swallowed {
+                state.altgr_fake_lctrl_swallowed = false;
                 return CurtainHookDecision::Swallow;
             }
             return CurtainHookDecision::PassThrough;
         }
         if lock_local_input {
-            state.swallowed_vks[vki] = true;
+            state.altgr_fake_lctrl_swallowed = true;
             return CurtainHookDecision::Swallow;
         }
         return CurtainHookDecision::PassThrough;
@@ -161,7 +173,75 @@ pub fn classify_keyboard_hook_event(
     }
 }
 
+/// Mouse message button classification helper for `WH_MOUSE_LL`.
+pub const WM_LBUTTONDOWN_U32: u32 = 0x0201;
+pub const WM_LBUTTONUP_U32: u32 = 0x0202;
+pub const WM_RBUTTONDOWN_U32: u32 = 0x0204;
+pub const WM_RBUTTONUP_U32: u32 = 0x0205;
+pub const WM_MBUTTONDOWN_U32: u32 = 0x0207;
+pub const WM_MBUTTONUP_U32: u32 = 0x0208;
+pub const WM_XBUTTONDOWN_U32: u32 = 0x020B;
+pub const WM_XBUTTONUP_U32: u32 = 0x020C;
+
+fn mouse_msg_button_bit(msg: u32, mouse_data: u32) -> Option<(u8, bool)> {
+    match msg {
+        WM_LBUTTONDOWN_U32 => Some((1 << 0, true)),
+        WM_LBUTTONUP_U32 => Some((1 << 0, false)),
+        WM_RBUTTONDOWN_U32 => Some((1 << 1, true)),
+        WM_RBUTTONUP_U32 => Some((1 << 1, false)),
+        WM_MBUTTONDOWN_U32 => Some((1 << 2, true)),
+        WM_MBUTTONUP_U32 => Some((1 << 2, false)),
+        WM_XBUTTONDOWN_U32 => {
+            let xbtn = (mouse_data >> 16) & 0xFFFF;
+            let bit = if xbtn == 2 { 1 << 4 } else { 1 << 3 };
+            Some((bit, true))
+        }
+        WM_XBUTTONUP_U32 => {
+            let xbtn = (mouse_data >> 16) & 0xFFFF;
+            let bit = if xbtn == 2 { 1 << 4 } else { 1 << 3 };
+            Some((bit, false))
+        }
+        _ => None,
+    }
+}
+
+/// Classifies a `WH_MOUSE_LL` event while allowing any physical button ALREADY held down before
+/// `lock_local_input` activated to deliver its button-up edge cleanly (no stuck drag/clicks).
+pub fn classify_mouse_hook_event_stateful(
+    msg: u32,
+    mouse_data: u32,
+    flags: u32,
+    lock_local_input: bool,
+    state: &mut LocalInputFilterState,
+) -> CurtainHookDecision {
+    // Always pass through injected (`SendInput`) remote mouse moves/clicks/scrolls.
+    if (flags & (LLMHF_INJECTED_BIT | LLMHF_LOWER_IL_INJECTED_BIT)) != 0 {
+        return CurtainHookDecision::PassThrough;
+    }
+    if let Some((bit, is_down)) = mouse_msg_button_bit(msg, mouse_data) {
+        if is_down {
+            if lock_local_input {
+                state.swallowed_mouse_buttons |= bit;
+                return CurtainHookDecision::Swallow;
+            }
+            return CurtainHookDecision::PassThrough;
+        } else {
+            if (state.swallowed_mouse_buttons & bit) != 0 {
+                state.swallowed_mouse_buttons &= !bit;
+                return CurtainHookDecision::Swallow;
+            }
+            return CurtainHookDecision::PassThrough;
+        }
+    }
+    if lock_local_input {
+        CurtainHookDecision::Swallow
+    } else {
+        CurtainHookDecision::PassThrough
+    }
+}
+
 /// Classifies a `WH_MOUSE_LL` event against the active Privacy Curtain filter.
+#[cfg(test)]
 pub fn classify_mouse_hook_event(flags: u32, lock_local_input: bool) -> CurtainHookDecision {
     // Always pass through injected (`SendInput`) remote mouse moves/clicks/scrolls.
     if (flags & (LLMHF_INJECTED_BIT | LLMHF_LOWER_IL_INJECTED_BIT)) != 0 {
@@ -193,6 +273,9 @@ struct CurtainInner {
 /// Thread-safe, RAII-guarded manager for host-wide Privacy Curtain blackout overlay(s) and
 /// optional local physical input suppression.
 pub struct HostCurtainManager {
+    /// Serializes concurrent `enable()` / `disable()` transitions outside `inner` so
+    /// `RunningCurtain::start` / `stop` never overlap (NEVER acquired inside `auto_exit_cb`).
+    op_lock: Mutex<()>,
     inner: Arc<Mutex<CurtainInner>>,
 }
 
@@ -205,6 +288,7 @@ impl Default for HostCurtainManager {
 impl HostCurtainManager {
     pub fn new() -> Self {
         Self {
+            op_lock: Mutex::new(()),
             inner: Arc::new(Mutex::new(CurtainInner {
                 active: false,
                 local_input_locked: false,
@@ -250,6 +334,7 @@ impl HostCurtainManager {
     ) -> Result<CurtainStateSnapshot, String> {
         #[cfg(target_os = "windows")]
         {
+            let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             if crate::desktop_switch::is_input_desktop_secure() {
                 return Err(
                     "Privacy Curtain cannot be enabled while the Secure Desktop (UAC or Lock Screen) is active."
@@ -316,14 +401,16 @@ impl HostCurtainManager {
             let expected_gen = stale.1;
             let inner_cb = self.inner.clone();
             let auto_exit_cb: AutoExitCallback = Arc::new(move |reason: String| {
-                let should_fire = {
+                let (should_fire, _exited_session) = {
                     let mut g = inner_cb.lock().unwrap_or_else(|e| e.into_inner());
                     if g.generation == expected_gen && g.active {
                         g.active = false;
                         g.local_input_locked = false;
-                        true
+                        // Drop the exited `RunningCurtain` Arc outside the lock (does NOT join
+                        // its own thread).
+                        (true, g.session.take())
                     } else {
-                        false
+                        (false, None)
                     }
                 };
                 if should_fire {
@@ -360,12 +447,38 @@ impl HostCurtainManager {
         }
     }
 
+    /// Non-blocking stop signal for shutdown paths (`SharedHostState::request_shutdown`) called
+    /// from GPUI UI or Tokio async threads where joining the Win32 curtain thread would block.
+    /// The blocking `disable()` during final shutdown / Drop joins the thread cleanly.
+    pub fn signal_stop(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let session = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.active = false;
+                g.local_input_locked = false;
+                g.generation = g.generation.wrapping_add(1);
+                g.session.clone()
+            };
+            if let Some(s) = session {
+                s.signal_stop_nonblocking();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.active = false;
+            g.local_input_locked = false;
+        }
+    }
+
     /// Disables Privacy Curtain Mode cleanly, destroying all blackout windows and unhooking local
     /// input outside the internal mutex (zero deadlock risk). Returns `true` if the curtain was
     /// active prior to this call.
     pub fn disable(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
+            let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (was_active, prev_session) = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let was = g.active;
@@ -382,6 +495,7 @@ impl HostCurtainManager {
 
         #[cfg(not(target_os = "windows"))]
         {
+            let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let was = g.active;
             g.active = false;
@@ -414,8 +528,9 @@ impl Drop for HostCurtainManager {
 #[cfg(target_os = "windows")]
 mod win_curtain {
     use super::{
-        AutoExitCallback, CurtainHookDecision, LocalInputFilterState, classify_keyboard_hook_event,
-        classify_mouse_hook_event,
+        AutoExitCallback, CurtainHookDecision, LLKHF_INJECTED_BIT, LLKHF_LOWER_IL_INJECTED_BIT,
+        LocalInputFilterState, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_RMENU,
+        classify_keyboard_hook_event, classify_mouse_hook_event_stateful,
     };
     use std::cell::RefCell;
     use std::sync::Arc;
@@ -427,18 +542,19 @@ mod win_curtain {
         BeginPaint, CreateFontW, CreateSolidBrush, DT_CENTER, DT_NOCLIP, DT_SINGLELINE,
         DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FONT_CHARSET, FONT_CLIP_PRECISION,
         FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW,
-        HDC, HMONITOR, MONITORINFO, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor,
-        TRANSPARENT,
+        HBRUSH, HDC, HFONT, HMONITOR, MONITORINFO, PAINTSTRUCT, SelectObject, SetBkMode,
+        SetTextColor, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetMessageW, GetWindowDisplayAffinity, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-        KillTimer, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
-        PostThreadMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+        KillTimer, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
+        SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
         WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DISPLAYCHANGE,
         WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_PAINT, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
         WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -468,6 +584,9 @@ mod win_curtain {
         exit_reason: Option<String>,
         hinst: HINSTANCE,
         stop_requested: Arc<AtomicBool>,
+        bg_brush: HBRUSH,
+        title_font: HFONT,
+        sub_font: HFONT,
     }
 
     thread_local! {
@@ -562,6 +681,15 @@ mod win_curtain {
                         WPARAM(0),
                         LPARAM(0),
                     );
+                }
+            }
+        }
+
+        pub fn signal_stop_nonblocking(&self) {
+            self.stop_requested.store(true, Ordering::Release);
+            if self.is_alive() {
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -795,18 +923,34 @@ mod win_curtain {
         on_auto_exit: AutoExitCallback,
     ) {
         // In SYSTEM service Session-1 worker mode, explicitly attach this fresh OS thread to the
-        // active interactive desktop BEFORE creating any Win32 windows or hooks, and fail closed
-        // if the active desktop is Secure (Winlogon / UAC / Lock Screen).
-        let mut desktop_tracker = crate::desktop_switch::InputDesktopTracker::new();
-        if let Ok(_) = desktop_tracker.sync_to_input_desktop()
-            && desktop_tracker.is_secure_desktop()
-        {
+        // active interactive desktop BEFORE creating any Win32 windows or hooks, and fail CLOSED
+        // whenever the active desktop is Secure (`Winlogon` / `Screen-saver` / unreadable).
+        if crate::desktop_switch::is_input_desktop_secure() {
             alive.store(false, Ordering::Release);
             let _ = ready_tx.send(Err(
                 "Privacy Curtain cannot be enabled while the Secure Desktop (UAC or Lock Screen) is active."
                     .into(),
             ));
             return;
+        }
+        let mut desktop_tracker = crate::desktop_switch::InputDesktopTracker::new();
+        match desktop_tracker.sync_to_input_desktop() {
+            Ok(_) if desktop_tracker.current_desktop_name().eq_ignore_ascii_case("Default") => {}
+            Ok(_) => {
+                alive.store(false, Ordering::Release);
+                let _ = ready_tx.send(Err(
+                    "Privacy Curtain cannot be enabled while the Secure Desktop (UAC or Lock Screen) is active."
+                        .into(),
+                ));
+                return;
+            }
+            Err(err) => {
+                alive.store(false, Ordering::Release);
+                let _ = ready_tx.send(Err(format!(
+                    "Privacy Curtain cannot attach to the interactive desktop (fail-closed): {err}"
+                )));
+                return;
+            }
         }
 
         // Ensure thread message queue exists BEFORE signaling ready so PostThreadMessageW never races.
@@ -882,6 +1026,46 @@ mod win_curtain {
             None
         };
 
+        // Cache GDI brush & fonts once for the lifetime of the curtain thread (zero per-WM_PAINT
+        // GDI object churn).
+        let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x000B_0909)) }; // #09090B (BGR)
+        let title_font = unsafe {
+            CreateFontW(
+                -22,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5), // CLEARTYPE_QUALITY
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        let sub_font = unsafe {
+            CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                w!("Segoe UI"),
+            )
+        };
+
         CURTAIN_TLS.with(|cell| {
             *cell.borrow_mut() = Some(CurtainThreadState {
                 windows,
@@ -892,6 +1076,9 @@ mod win_curtain {
                 exit_reason: None,
                 hinst,
                 stop_requested,
+                bg_brush,
+                title_font,
+                sub_font,
             });
         });
 
@@ -902,6 +1089,20 @@ mod win_curtain {
             if msg.hwnd.0.is_null() {
                 match msg.message {
                     WM_CURTAIN_SYNC_GEOMETRY => {
+                        // Coalesce burst `WM_DISPLAYCHANGE` + explicit `sync_geometry()` messages
+                        // so multi-monitor topology changes only rebuild curtain windows once.
+                        let mut dup = MSG::default();
+                        while unsafe {
+                            PeekMessageW(
+                                &mut dup,
+                                None,
+                                WM_CURTAIN_SYNC_GEOMETRY,
+                                WM_CURTAIN_SYNC_GEOMETRY,
+                                PM_REMOVE,
+                            )
+                        }
+                        .as_bool()
+                        {}
                         if let Err(err) = rebuild_curtain_windows_in_tls() {
                             tracing::warn!(
                                 "Privacy Curtain failed fail-closed display re-sync: {err}"
@@ -949,6 +1150,17 @@ mod win_curtain {
                 }
             }
             destroy_windows(&mut st.windows);
+            unsafe {
+                if !st.bg_brush.0.is_null() {
+                    let _ = DeleteObject(st.bg_brush.into());
+                }
+                if !st.title_font.0.is_null() {
+                    let _ = DeleteObject(st.title_font.into());
+                }
+                if !st.sub_font.0.is_null() {
+                    let _ = DeleteObject(st.sub_font.into());
+                }
+            }
             st.exit_reason
         } else {
             None
@@ -978,7 +1190,7 @@ mod win_curtain {
         let scan_code = (kb.scanCode & 0xFFFF) as u16;
         let flags = kb.flags.0;
 
-        let decision = CURTAIN_TLS.with(|cell| {
+        let mut decision = CURTAIN_TLS.with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else {
                 return CurtainHookDecision::PassThrough;
             };
@@ -988,6 +1200,36 @@ mod win_curtain {
             let lock = st.lock_local_input;
             classify_keyboard_hook_event(vk, scan_code, flags, is_down, lock, &mut st.filter)
         });
+
+        // Safety fallback: if Ctrl or Alt was ALREADY held before the curtain hook installed,
+        // `phys_down` wouldn't have seen the down edge. On physical Escape key-down, also consult
+        // `GetAsyncKeyState` (guarding against lone AltGr synthetic LCTRL).
+        if decision != CurtainHookDecision::EmergencyEscape
+            && is_down
+            && vk == VK_ESCAPE
+            && (flags & (LLKHF_INJECTED_BIT | LLKHF_LOWER_IL_INJECTED_BIT)) == 0
+        {
+            let async_ctrl = unsafe {
+                (GetAsyncKeyState(VK_LCONTROL as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RCONTROL as i32) as u16 & 0x8000) != 0
+            };
+            let async_alt = unsafe {
+                (GetAsyncKeyState(VK_LMENU as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0
+            };
+            let lone_altgr = CURTAIN_TLS.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|st| st.filter.is_altgr_fake_lctrl_down() && !st.filter.ctrl_held())
+                    })
+                    .unwrap_or(false)
+            });
+            if async_ctrl && async_alt && !lone_altgr {
+                decision = CurtainHookDecision::EmergencyEscape;
+            }
+        }
 
         match decision {
             CurtainHookDecision::PassThrough => unsafe {
@@ -1012,13 +1254,18 @@ mod win_curtain {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        let lock = CURTAIN_TLS.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|g| g.as_ref().map(|st| st.lock_local_input))
-                .unwrap_or(false)
+        let msg = wparam.0 as u32;
+        let decision = CURTAIN_TLS.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return CurtainHookDecision::PassThrough;
+            };
+            let Some(st) = guard.as_mut() else {
+                return CurtainHookDecision::PassThrough;
+            };
+            let lock = st.lock_local_input;
+            classify_mouse_hook_event_stateful(msg, ms.mouseData, ms.flags, lock, &mut st.filter)
         });
-        match classify_mouse_hook_event(ms.flags, lock) {
+        match decision {
             CurtainHookDecision::PassThrough => unsafe {
                 CallNextHookEx(None, code, wparam, lparam)
             },
@@ -1038,12 +1285,20 @@ mod win_curtain {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !hdc.0.is_null() {
+                    let (bg_brush, title_font, sub_font) = CURTAIN_TLS.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref()
+                                    .map(|st| (st.bg_brush, st.title_font, st.sub_font))
+                            })
+                            .unwrap_or((HBRUSH::default(), HFONT::default(), HFONT::default()))
+                    });
+
                     let rc = ps.rcPaint;
-                    let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x000B_0909)) }; // #09090B (BGR)
                     if !bg_brush.0.is_null() {
                         unsafe {
                             let _ = FillRect(hdc, &rc, bg_brush);
-                            let _ = DeleteObject(bg_brush.into());
                         }
                     }
 
@@ -1057,24 +1312,6 @@ mod win_curtain {
                         SetBkMode(hdc, TRANSPARENT);
                     }
 
-                    let title_font = unsafe {
-                        CreateFontW(
-                            -22,
-                            0,
-                            0,
-                            0,
-                            FW_SEMIBOLD.0 as i32,
-                            0,
-                            0,
-                            0,
-                            FONT_CHARSET(0),
-                            FONT_OUTPUT_PRECISION(0),
-                            FONT_CLIP_PRECISION(0),
-                            FONT_QUALITY(5), // CLEARTYPE_QUALITY
-                            0,
-                            w!("Segoe UI"),
-                        )
-                    };
                     if !title_font.0.is_null() {
                         let old = unsafe { SelectObject(hdc, title_font.into()) };
                         unsafe {
@@ -1096,28 +1333,9 @@ mod win_curtain {
                                 DT_CENTER | DT_SINGLELINE | DT_NOCLIP,
                             );
                             let _ = SelectObject(hdc, old);
-                            let _ = DeleteObject(title_font.into());
                         }
                     }
 
-                    let sub_font = unsafe {
-                        CreateFontW(
-                            -14,
-                            0,
-                            0,
-                            0,
-                            FW_NORMAL.0 as i32,
-                            0,
-                            0,
-                            0,
-                            FONT_CHARSET(0),
-                            FONT_OUTPUT_PRECISION(0),
-                            FONT_CLIP_PRECISION(0),
-                            FONT_QUALITY(5),
-                            0,
-                            w!("Segoe UI"),
-                        )
-                    };
                     if !sub_font.0.is_null() {
                         let old = unsafe { SelectObject(hdc, sub_font.into()) };
                         unsafe {
@@ -1141,7 +1359,6 @@ mod win_curtain {
                                 DT_CENTER | DT_SINGLELINE | DT_NOCLIP,
                             );
                             let _ = SelectObject(hdc, old);
-                            let _ = DeleteObject(sub_font.into());
                         }
                     }
 
@@ -1306,6 +1523,70 @@ mod tests {
             classify_keyboard_hook_event(VK_ESCAPE, 0x01, 0, true, false, &mut st),
             CurtainHookDecision::PassThrough
         );
+
+        // Holding REAL Left Ctrl + AltGr (synthetic LCTRL + RMENU) + Esc MUST trigger EmergencyEscape!
+        let mut st2 = LocalInputFilterState::new();
+        assert_eq!(
+            classify_keyboard_hook_event(VK_LCONTROL, 0x1D, 0, true, true, &mut st2),
+            CurtainHookDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_hook_event(
+                VK_LCONTROL,
+                WIN_ALTGR_SYNTHETIC_LCTRL_SCAN,
+                0,
+                true,
+                true,
+                &mut st2
+            ),
+            CurtainHookDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_hook_event(VK_RMENU, 0x38, 0, true, true, &mut st2),
+            CurtainHookDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_hook_event(VK_ESCAPE, 0x01, 0, true, true, &mut st2),
+            CurtainHookDecision::EmergencyEscape
+        );
+
+        // Pre-held physical Left Ctrl before lock + AltGr pressed during lock: releasing physical
+        // Left Ctrl BEFORE AltGr MUST pass through (never swallowed by AltGr's synthetic LCTRL)!
+        let mut st3 = LocalInputFilterState::new();
+        // Physical LCTRL was already held before curtain locked (`swallowed_vks[VK_LCONTROL] == false`).
+        // AltGr down emits synthetic LCTRL (scan 0x021D) + RMENU while locked:
+        assert_eq!(
+            classify_keyboard_hook_event(
+                VK_LCONTROL,
+                WIN_ALTGR_SYNTHETIC_LCTRL_SCAN,
+                0,
+                true,
+                true,
+                &mut st3
+            ),
+            CurtainHookDecision::Swallow
+        );
+        assert_eq!(
+            classify_keyboard_hook_event(VK_RMENU, 0x38, 0, true, true, &mut st3),
+            CurtainHookDecision::Swallow
+        );
+        // Releasing pre-held physical LCTRL (scan 0x1D) must PassThrough!
+        assert_eq!(
+            classify_keyboard_hook_event(VK_LCONTROL, 0x1D, 0, false, true, &mut st3),
+            CurtainHookDecision::PassThrough
+        );
+        // Releasing AltGr synthetic LCTRL (scan 0x021D) must still Swallow cleanly!
+        assert_eq!(
+            classify_keyboard_hook_event(
+                VK_LCONTROL,
+                WIN_ALTGR_SYNTHETIC_LCTRL_SCAN,
+                0,
+                false,
+                true,
+                &mut st3
+            ),
+            CurtainHookDecision::Swallow
+        );
     }
 
     #[test]
@@ -1324,6 +1605,26 @@ mod tests {
         );
         assert_eq!(
             classify_mouse_hook_event(0, false),
+            CurtainHookDecision::PassThrough
+        );
+
+        // Stateful mouse hook: pre-held button-up passes through so OS drag state never sticks,
+        // while a new click initiated under curtain swallows both down & up edges cleanly.
+        let mut st = LocalInputFilterState::new();
+        assert_eq!(
+            classify_mouse_hook_event_stateful(WM_LBUTTONUP_U32, 0, 0, true, &mut st),
+            CurtainHookDecision::PassThrough
+        );
+        assert_eq!(
+            classify_mouse_hook_event_stateful(WM_LBUTTONDOWN_U32, 0, 0, true, &mut st),
+            CurtainHookDecision::Swallow
+        );
+        assert_eq!(
+            classify_mouse_hook_event_stateful(WM_LBUTTONUP_U32, 0, 0, true, &mut st),
+            CurtainHookDecision::Swallow
+        );
+        assert_eq!(
+            classify_mouse_hook_event_stateful(WM_LBUTTONUP_U32, 0, 0, true, &mut st),
             CurtainHookDecision::PassThrough
         );
     }

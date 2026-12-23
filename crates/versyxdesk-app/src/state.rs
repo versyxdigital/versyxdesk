@@ -55,7 +55,7 @@ use versyxdesk_core::types::{
     ActionSequenceStepInput, ActionSource, AgentRunState, AgentRunStatus, AutonomyMode,
     ControlMode, DesktopAction, DvrExportFormat, DvrExportOptions, FileTransferProgressInfo,
     FileTransferState, HarnessMode, HarnessPreset, HostGuardrails, HostProtocol, HostPublicConfig,
-    KeyboardGrabEscapeChord, McpActivityRecord, McpActivityStatus, MonitorInfo, NewlineMode,
+    KeyboardGrabEscapeChord, McpActivityRecord, MonitorInfo, NewlineMode,
     OpenAISubMode, Playbook, PlaybookKind, PlaybookParam, ProtectedZone, ProviderId, RdpSecurity,
     RecordedAction, ResizeMethod, SanitizedConfig, SavedRegion, ScreenRegion, SessionInfo,
     SessionStreamEvent, TimelineFrame, TransferredFileInfo, TypeMethod,
@@ -72,7 +72,7 @@ use gpui::{
     div, point, px, rgba, size,
 };
 use gpui_component::Root;
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::resizable::ResizableState;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -209,6 +209,7 @@ impl Render for DesktopFrameView {
                 move |bounds, _, window, _cx| {
                     let _ = window.paint_image(
                         bounds,
+                        bounds,
                         Corners::default(),
                         render_img.clone(),
                         0,
@@ -224,8 +225,9 @@ impl Render for DesktopFrameView {
     }
 }
 
-/// Maps the 7 Windows system cursors that GPUI natively backs with real OS hardware cursors
-/// (`IDC_ARROW`, `IDC_IBEAM`, `IDC_HAND`, `IDC_CROSS`, `IDC_SIZEWE`, `IDC_SIZENS`, `IDC_NO`).
+/// Maps the 9 Windows system cursors that GPUI 0.3 natively backs with real OS hardware cursors
+/// (`IDC_ARROW`, `IDC_IBEAM`, `IDC_HAND`, `IDC_CROSS`, `IDC_SIZEWE`, `IDC_SIZENS`, `IDC_SIZENWSE`,
+/// `IDC_SIZENESW`, `IDC_NO`).
 /// Returns `None` for extended/custom cursors (rendered via `RemoteCursorView` at zero-lag local coordinates).
 pub fn standard_cursor_to_gpui(kind: StandardCursorKind) -> Option<CursorStyle> {
     match kind {
@@ -235,6 +237,8 @@ pub fn standard_cursor_to_gpui(kind: StandardCursorKind) -> Option<CursorStyle> 
         StandardCursorKind::Crosshair => Some(CursorStyle::Crosshair),
         StandardCursorKind::ResizeWe => Some(CursorStyle::ResizeLeftRight),
         StandardCursorKind::ResizeNs => Some(CursorStyle::ResizeUpDown),
+        StandardCursorKind::ResizeNwse => Some(CursorStyle::ResizeUpLeftDownRight),
+        StandardCursorKind::ResizeNesw => Some(CursorStyle::ResizeUpRightDownLeft),
         StandardCursorKind::NotAllowed => Some(CursorStyle::OperationNotAllowed),
         _ => None,
     }
@@ -392,8 +396,10 @@ impl Render for RemoteCursorView {
         canvas(
             |bounds, _, _| bounds,
             move |_bounds, _, window, _cx| {
+                let dst = Bounds::new(point(px(draw_x), px(draw_y)), size(px(draw_w), px(draw_h)));
                 let _ = window.paint_image(
-                    Bounds::new(point(px(draw_x), px(draw_y)), size(px(draw_w), px(draw_h))),
+                    dst,
+                    dst,
                     Corners::default(),
                     img.clone(),
                     0,
@@ -801,7 +807,7 @@ pub struct HostModalInputs {
 }
 
 pub struct ControlInputs {
-    pub type_text: Entity<InputState>,
+    pub type_text: Entity<TextareaState>,
     pub region_name: Entity<InputState>,
     pub region_x: Entity<InputState>,
     pub region_y: Entity<InputState>,
@@ -856,7 +862,7 @@ pub enum PlaybookEditorKind {
 pub struct PlaybookEditorInputs {
     pub name: Entity<InputState>,
     pub description: Entity<InputState>,
-    pub body: Entity<InputState>,
+    pub body: Entity<TextareaState>,
 }
 
 pub struct PlaybookEditorParamDraft {
@@ -1012,12 +1018,15 @@ pub struct VersyxDeskWorkbench {
     remote_cursor_sync_tx: tokio::sync::watch::Sender<bool>,
     pub remote_cursor_style: CursorStyle,
     pub remote_cursor_has_custom_image: bool,
+    pub remote_cursor_hide_os: bool,
+    pub viewport_canvas_hovered: bool,
     pub hover_coords_view: Entity<HoverCoordsView>,
     frame_watcher_task: Option<Task<()>>,
     cursor_watcher_task: Option<Task<()>>,
 
     // Multi-monitor simultaneous viewing (Pop-Out windows & Side-by-Side stage)
     pub open_monitor_windows: HashMap<(String, u32), OpenMonitorWindowEntry>,
+    pending_monitor_windows: HashMap<(String, u32), usize>,
     pub side_by_side_monitors: Vec<u32>,
     pub secondary_frame_views: HashMap<u32, Entity<DesktopFrameView>>,
     secondary_frame_tasks: HashMap<u32, Task<()>>,
@@ -1181,7 +1190,7 @@ pub struct VersyxDeskWorkbench {
     wol_last_sent: HashMap<String, Instant>,
 
     // Topbar inputs
-    pub clipboard_input: Entity<InputState>,
+    pub clipboard_input: Entity<TextareaState>,
     pub resize_w_input: Entity<InputState>,
     pub resize_h_input: Entity<InputState>,
 
@@ -1191,7 +1200,7 @@ pub struct VersyxDeskWorkbench {
     pub copied_badge: Option<(String, Instant)>,
 
     // Agent tab state
-    pub agent_goal_input: Entity<InputState>,
+    pub agent_goal_input: Entity<TextareaState>,
     pub agent_autonomy_mode: AutonomyMode,
     pub agent_max_steps: u32,
     pub agent_grid_overlay: bool,
@@ -1287,6 +1296,13 @@ pub struct VersyxDeskWorkbench {
     pub oauth_status: OAuthFlowStatus,
     pub device_code: Option<DeviceCodeResponse>,
 
+    remote_files_req_gen: u64,
+    privacy_curtain_in_flight: Option<(String, Instant)>,
+    last_seen_config_rev: u64,
+    last_seen_sessions_rev: u64,
+    active_host_cache_id: Option<String>,
+    last_rendered_countdown_secs: Option<u64>,
+
     event_rx: Option<broadcast::Receiver<SessionStreamEvent>>,
 }
 
@@ -1313,10 +1329,9 @@ fn multi_input(
     rows: usize,
     window: &mut Window,
     cx: &mut App,
-) -> Entity<InputState> {
+) -> Entity<TextareaState> {
     cx.new(|cx| {
-        InputState::new(window, cx)
-            .multi_line(true)
+        TextareaState::new(window, cx)
             .soft_wrap(true)
             .rows(rows)
             .placeholder(placeholder.to_string())
@@ -1592,10 +1607,13 @@ impl VersyxDeskWorkbench {
             remote_cursor_sync_tx,
             remote_cursor_style: CursorStyle::Arrow,
             remote_cursor_has_custom_image: false,
+            remote_cursor_hide_os: false,
+            viewport_canvas_hovered: false,
             hover_coords_view,
             frame_watcher_task: None,
             cursor_watcher_task: None,
             open_monitor_windows: HashMap::new(),
+            pending_monitor_windows: HashMap::new(),
             side_by_side_monitors: Vec::new(),
             secondary_frame_views: HashMap::new(),
             secondary_frame_tasks: HashMap::new(),
@@ -1811,6 +1829,12 @@ impl VersyxDeskWorkbench {
             ollama_discovery: None,
             oauth_status: openai_sub::get_openai_oauth_flow_status(),
             device_code: None,
+            remote_files_req_gen: 0,
+            privacy_curtain_in_flight: None,
+            last_seen_config_rev: CONFIG_STORE.config_revision(),
+            last_seen_sessions_rev: SESSION_MANAGER.sessions_revision(),
+            active_host_cache_id: None,
+            last_rendered_countdown_secs: None,
             event_rx: None,
         };
 
@@ -1976,7 +2000,7 @@ impl VersyxDeskWorkbench {
             {
                 cx.stop_propagation();
             } else if (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
-                && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary())
+                && (evt.keystroke.modifiers.control || evt.keystroke.modifiers.secondary(cx))
                 && !evt.keystroke.modifiers.alt
                 && let Ok(handled) = wb_weak_keys.update(cx, |this, cx| {
                     if !this.agent_goal_input.read(cx).focus_handle(cx).is_focused(window) {
@@ -2002,7 +2026,7 @@ impl VersyxDeskWorkbench {
             &wb.agent_goal_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary: true } = ev {
+                if let InputEvent::PressEnter { secondary: true, .. } = ev {
                     this.submit_agent_goal_shortcut(window, cx);
                 }
             },
@@ -2381,20 +2405,25 @@ impl VersyxDeskWorkbench {
                             cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
                             this.remote_cursor_style = CursorStyle::Arrow;
                             this.remote_cursor_has_custom_image = false;
+                            this.remote_cursor_hide_os = false;
+                            crate::keyboard_grab::set_window_os_cursor_hidden(
+                                this.window_hwnd,
+                                false,
+                            );
                             return true;
                         }
-                        let (next_style, next_custom) = match ready {
+                        let (next_style, next_custom, next_hide_os) = match ready {
                             ReadyCursor::Reset => {
                                 cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
-                                (CursorStyle::Arrow, false)
+                                (CursorStyle::Arrow, false, false)
                             }
                             ReadyCursor::Hidden => {
                                 cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
-                                (CursorStyle::None, false)
+                                (CursorStyle::Arrow, false, true)
                             }
                             ReadyCursor::Os(style) => {
                                 cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
-                                (style, false)
+                                (style, false, false)
                             }
                             ReadyCursor::Custom {
                                 img,
@@ -2408,14 +2437,25 @@ impl VersyxDeskWorkbench {
                                         img, width, height, hotspot_x, hotspot_y, cx,
                                     );
                                 });
-                                (CursorStyle::None, true)
+                                (CursorStyle::Arrow, true, true)
                             }
                         };
                         if this.remote_cursor_style != next_style
                             || this.remote_cursor_has_custom_image != next_custom
+                            || this.remote_cursor_hide_os != next_hide_os
                         {
                             this.remote_cursor_style = next_style;
                             this.remote_cursor_has_custom_image = next_custom;
+                            this.remote_cursor_hide_os = next_hide_os;
+                            let should_hide = this.viewport_canvas_hovered
+                                && next_hide_os
+                                && this.side_by_side_monitors.is_empty()
+                                && this.viewport_draw.is_none()
+                                && this.remote_cursor_render_ctx.get().0;
+                            crate::keyboard_grab::set_window_os_cursor_hidden(
+                                this.window_hwnd,
+                                should_hide,
+                            );
                             cx.notify();
                         }
                         true
@@ -2465,6 +2505,8 @@ impl VersyxDeskWorkbench {
         if !next {
             self.remote_cursor_style = CursorStyle::Arrow;
             self.remote_cursor_has_custom_image = false;
+            self.remote_cursor_hide_os = false;
+            crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
             self.remote_cursor_view
                 .update(cx, |cv, cx| cv.clear_custom_shape(cx));
         }
@@ -2553,14 +2595,14 @@ impl VersyxDeskWorkbench {
                                 }
                             } else {
                                 self.pending_fullscreen_auto_grab = true;
-                                self.restore_viewport_focus_if_unblocked(window);
+                                self.restore_viewport_focus_if_unblocked(window, cx);
                             }
                         } else {
-                            self.restore_viewport_focus_if_unblocked(window);
+                            self.restore_viewport_focus_if_unblocked(window, cx);
                         }
                     }
                 } else {
-                    self.restore_viewport_focus_if_unblocked(window);
+                    self.restore_viewport_focus_if_unblocked(window, cx);
                 }
             } else {
                 self.fullscreen_pill_visible = false;
@@ -2705,7 +2747,7 @@ impl VersyxDeskWorkbench {
             self.keyboard_grab_enabled = true;
             self.keyboard_grab_auto_engaged = auto_engaged;
             if let Some(w) = window {
-                self.restore_viewport_focus_if_unblocked(w);
+                self.restore_viewport_focus_if_unblocked(w, cx);
                 self.sync_keyboard_grab_arming(w);
             }
         } else {
@@ -2784,7 +2826,7 @@ impl VersyxDeskWorkbench {
         } else if !self.fullscreen_pill_hovered {
             self.fullscreen_pill_hide_at = Some(Instant::now() + Duration::from_millis(1200));
         }
-        self.restore_viewport_focus_if_unblocked(window);
+        self.restore_viewport_focus_if_unblocked(window, cx);
         cx.notify();
     }
 
@@ -2852,7 +2894,7 @@ impl VersyxDeskWorkbench {
                     "info",
                     cx,
                 );
-                self.restore_viewport_focus_if_unblocked(window);
+                self.restore_viewport_focus_if_unblocked(window, cx);
                 cx.notify();
             }
         }
@@ -2911,7 +2953,7 @@ impl VersyxDeskWorkbench {
         if !self.side_by_side_monitors.is_empty() {
             self.exit_side_by_side_monitors(window, cx);
             self.display_popover_open = false;
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             self.show_toast("Switched back to Single Monitor view", "info", cx);
             cx.notify();
             return;
@@ -2946,10 +2988,12 @@ impl VersyxDeskWorkbench {
         );
         let count = indices.len();
         self.side_by_side_monitors = indices;
+        self.viewport_canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         self.sync_secondary_frame_watchers(sess.clone(), window, cx);
         self.sync_multi_monitor_subscriptions_for_session(&sess);
         self.display_popover_open = false;
-        self.restore_viewport_focus_if_unblocked(window);
+        self.restore_viewport_focus_if_unblocked(window, cx);
         self.show_toast(format!("Side-by-Side view ({count} displays)"), "info", cx);
         cx.notify();
     }
@@ -2984,7 +3028,7 @@ impl VersyxDeskWorkbench {
             sess.select_monitor(monitor_index);
             self.sync_multi_monitor_subscriptions_for_session(&sess);
             self.display_popover_open = false;
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             self.refresh_all_snapshots(cx);
         }
     }
@@ -3008,6 +3052,9 @@ impl VersyxDeskWorkbench {
             return;
         }
         let key = (sess.id.clone(), monitor_index);
+        if self.pending_monitor_windows.contains_key(&key) {
+            return;
+        }
         if let Some(existing) = self.open_monitor_windows.get(&key) {
             let handle = existing.window;
             let ok = cx.update_window(handle, |_, win, _| win.activate_window()).is_ok();
@@ -3023,6 +3070,7 @@ impl VersyxDeskWorkbench {
             .open_monitor_windows
             .values()
             .map(|e| e.grab_slot)
+            .chain(self.pending_monitor_windows.values().copied())
             .collect();
         let Some(grab_slot) = (1..MAX_GRAB_WINDOWS).find(|s| !used_slots.contains(s)) else {
             self.show_toast(
@@ -3048,7 +3096,11 @@ impl VersyxDeskWorkbench {
                 }
             }
         }
-        for (sid, mon_idx) in self.open_monitor_windows.keys() {
+        for (sid, mon_idx) in self
+            .open_monitor_windows
+            .keys()
+            .chain(self.pending_monitor_windows.keys())
+        {
             if sid == &sess.id && valid_mon(*mon_idx) {
                 active_set.insert(*mon_idx);
             }
@@ -3088,7 +3140,9 @@ impl VersyxDeskWorkbench {
         let created_view: Rc<RefCell<CreatedPopout>> = Rc::new(RefCell::new(None));
         let created_view_c = created_view.clone();
 
-        match cx.open_window(
+        self.pending_monitor_windows.insert(key.clone(), grab_slot);
+
+        let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -3123,34 +3177,65 @@ impl VersyxDeskWorkbench {
                 *created_view_c.borrow_mut() = Some((view.clone(), pop_hwnd));
                 cx.new(|cx| Root::new(view, win, cx))
             },
-        ) {
-            Ok(win_handle) => {
-                if let Some((view, pop_hwnd)) = created_view.borrow_mut().take() {
-                    self.open_monitor_windows.insert(
-                        key,
-                        OpenMonitorWindowEntry {
-                            window: win_handle.into(),
-                            view,
-                            window_hwnd: pop_hwnd,
-                            grab_slot,
-                            grab_enabled: grab_enabled_flag,
-                        },
-                    );
-                    self.sync_multi_monitor_subscriptions_for_session(&sess);
-                    self.display_popover_open = false;
-                    self.restore_viewport_focus_if_unblocked(window);
-                    self.show_toast(format!("Popped out {mon_label}"), "info", cx);
-                    cx.notify();
-                }
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let open_res = open_task.await;
+            let mut orphan_to_close: Option<gpui::AnyWindowHandle> = None;
+            let wb_alive = weak
+                .update_in(cx, |this, window, cx| {
+                    this.pending_monitor_windows.remove(&key);
+                    match &open_res {
+                        Ok(win_handle) => {
+                            let session_gone = sess.is_disposed()
+                                || SESSION_MANAGER.get_session(&key.0).is_none();
+                            if session_gone || this.open_monitor_windows.contains_key(&key) {
+                                orphan_to_close = Some((*win_handle).into());
+                                return;
+                            }
+                            if let Some((view, pop_hwnd)) = created_view.borrow_mut().take() {
+                                this.open_monitor_windows.insert(
+                                    key.clone(),
+                                    OpenMonitorWindowEntry {
+                                        window: (*win_handle).into(),
+                                        view,
+                                        window_hwnd: pop_hwnd,
+                                        grab_slot,
+                                        grab_enabled: grab_enabled_flag,
+                                    },
+                                );
+                                this.sync_multi_monitor_subscriptions_for_session(&sess);
+                                this.display_popover_open = false;
+                                this.restore_viewport_focus_if_unblocked(window, cx);
+                                this.show_toast(format!("Popped out {mon_label}"), "info", cx);
+                                cx.notify();
+                            }
+                        }
+                        Err(err) => {
+                            this.show_toast(
+                                format!("Failed opening pop-out display window: {err}"),
+                                "error",
+                                cx,
+                            );
+                        }
+                    }
+                })
+                .is_ok();
+            if !wb_alive
+                && let Ok(win_handle) = open_res
+            {
+                orphan_to_close = Some(win_handle.into());
             }
-            Err(err) => {
-                self.show_toast(
-                    format!("Failed opening pop-out display window: {err}"),
-                    "error",
-                    cx,
-                );
+            if let Some(handle) = orphan_to_close {
+                let orphan_view = created_view.borrow_mut().take().map(|(v, _)| v);
+                let _ = cx.update_window(handle, |_, win, cx| {
+                    if let Some(v) = orphan_view {
+                        v.update(cx, |mv, cx| mv.cleanup_before_close(false, win, cx));
+                    }
+                    win.remove_window();
+                });
             }
-        }
+        })
+        .detach();
     }
 
     pub fn on_monitor_window_closed(
@@ -3514,10 +3599,24 @@ impl VersyxDeskWorkbench {
             || self.dvr_playing
             || self.oauth_status.state == "pending";
 
-        // Poll global session list at ~4 Hz
+        // Poll global session list: event-driven `SessionStreamEvent::SessionUpdate` keeps the
+        // active session fresh at 20 Hz, so skip 4 Hz full `list_sessions()` cloning when only a
+        // single active session exists and `sessions_revision` has not changed (falling back to
+        // 1 Hz safety reconciliation).
         let mut sessions_polled_changed = false;
-        let poll_sessions_every = if has_active_work { 5 } else { 1 };
-        if self.tick_counter.is_multiple_of(poll_sessions_every) {
+        let current_sessions_rev = SESSION_MANAGER.sessions_revision();
+        let sessions_rev_changed = current_sessions_rev != self.last_seen_sessions_rev;
+        let single_active_steady =
+            self.active_session.is_some() && self.sessions.len() <= 1 && !sessions_rev_changed;
+        let poll_sessions_every = if !has_active_work {
+            1
+        } else if single_active_steady {
+            20
+        } else {
+            5
+        };
+        if sessions_rev_changed || self.tick_counter.is_multiple_of(poll_sessions_every) {
+            self.last_seen_sessions_rev = current_sessions_rev;
             let next_sessions = SESSION_MANAGER.list_sessions();
             if next_sessions.len() != self.sessions.len()
                 || next_sessions
@@ -3551,6 +3650,8 @@ impl VersyxDeskWorkbench {
                             || a.subscribed_monitors != b.subscribed_monitors
                             || a.remote_monitors != b.remote_monitors
                             || a.active_monitor_index != b.active_monitor_index
+                            || a.file_transfer_v2_supported != b.file_transfer_v2_supported
+                            || a.max_chunked_file_bytes != b.max_chunked_file_bytes
                             || a.power_actions_supported != b.power_actions_supported
                             || a.power_actions_allowed != b.power_actions_allowed
                             || a.host_mac_address != b.host_mac_address
@@ -3566,6 +3667,7 @@ impl VersyxDeskWorkbench {
                             || a.approval_pending != b.approval_pending
                             || a.video_codec_supported != b.video_codec_supported
                             || a.video_codec != b.video_codec
+                            || a.video_decoder_diag != b.video_decoder_diag
                             || a.remote_update != b.remote_update
                             || a.reconnect != b.reconnect
                     })
@@ -3592,18 +3694,8 @@ impl VersyxDeskWorkbench {
                     {
                         self.disarm_keyboard_grab_and_release(cx);
                         if !active_info.connected {
-                            self.pending_power_action = None;
                             let sid = active_info.id.clone();
-                            self.display_modes_cache.retain(|(k, _), _| k != &sid);
-                            self.display_modes_loading.retain(|(k, _)| k != &sid);
-                            self.display_modes_attempted.retain(|(k, _)| k != &sid);
-                            if self
-                                .pending_display_confirm
-                                .as_ref()
-                                .is_some_and(|p| p.session_id == sid)
-                            {
-                                self.pending_display_confirm = None;
-                            }
+                            self.clear_transient_session_ui_on_disconnect(&sid);
                         }
                     } else if self.pending_fullscreen_auto_grab
                         && self.is_fullscreen
@@ -3623,47 +3715,37 @@ impl VersyxDeskWorkbench {
                 sessions_polled_changed = true;
                 changed = true;
             }
-            let store_uia = CONFIG_STORE.ui_automation_for_agent();
-            if store_uia != self.agent_ui_automation {
-                self.agent_ui_automation = store_uia;
-                self.sanitized_config.agent.ui_automation_for_agent = store_uia;
-                changed = true;
-            }
-            let awaiting_approval = self
-                .active_run
-                .as_ref()
-                .is_some_and(|r| r.status == AgentRunStatus::AwaitingApproval)
-                || self
-                    .mcp_activities
-                    .iter()
-                    .any(|m| m.status == McpActivityStatus::AwaitingApproval);
-            if self.show_sidebar
-                && self.sidebar_tab == SidebarTab::Agent
-                && self.refresh_playbooks_cache()
-            {
-                changed = true;
-            }
-            if self.active_session.is_some()
-                && (self.show_overlays
-                    || self.viewport_draw.is_some()
-                    || awaiting_approval
-                    || (self.show_sidebar
-                        && self.sidebar_tab == SidebarTab::Dvr
-                        && self.dvr_export_panel_open))
-                && self.refresh_active_host_cache()
-            {
-                changed = true;
+            let current_cfg_rev = CONFIG_STORE.config_revision();
+            let cfg_changed = current_cfg_rev != self.last_seen_config_rev;
+            let active_host_id = self.active_session.as_ref().map(|s| s.host.id.as_str());
+            let active_host_switched = self.active_host_cache_id.as_deref() != active_host_id;
+            if cfg_changed || active_host_switched {
+                let store_uia = CONFIG_STORE.ui_automation_for_agent();
+                if store_uia != self.agent_ui_automation {
+                    self.agent_ui_automation = store_uia;
+                    self.sanitized_config.agent.ui_automation_for_agent = store_uia;
+                    changed = true;
+                }
+                if self.refresh_playbooks_cache() {
+                    changed = true;
+                }
+                if self.refresh_active_host_cache() {
+                    changed = true;
+                }
+                self.last_seen_config_rev = current_cfg_rev;
             }
         }
 
         // Properly drain broadcast channel even on Lagged(_) without aborting!
         let mut collected = Vec::new();
         let mut rx_closed = false;
+        let mut rx_lagged = false;
         if let Some(ref mut rx) = self.event_rx {
             loop {
                 match rx.try_recv() {
                     Ok(evt) => collected.push(evt),
                     Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                        rx_lagged = true;
                         changed = true;
                         continue;
                     }
@@ -3680,14 +3762,19 @@ impl VersyxDeskWorkbench {
         }
 
         // Coalesce bursty session events so large snapshots (e.g. 120 DVR frames) are cloned at most ONCE per tick
-        let mut need_files_refresh = false;
-        let mut need_remote_files_refresh = false;
-        let mut need_mcp_refresh = false;
-        let mut need_timeline_refresh = false;
-        let mut need_recorded_refresh = false;
-        let mut need_run_refresh = false;
-        let mut need_history_refresh = false;
-        let mut saw_session_update = false;
+        let mut need_files_refresh = rx_lagged;
+        let mut need_remote_files_refresh = rx_lagged;
+        let mut need_mcp_refresh = rx_lagged;
+        let mut need_timeline_refresh = rx_lagged;
+        let mut need_recorded_refresh = rx_lagged;
+        let mut need_run_refresh = rx_lagged;
+        let mut need_history_refresh = rx_lagged;
+        let mut saw_session_update = rx_lagged;
+        if rx_lagged
+            && let Some(ref s) = self.active_session
+        {
+            self.active_transfers = s.list_transfers();
+        }
 
         for evt in collected {
             changed = true;
@@ -3807,6 +3894,7 @@ impl VersyxDeskWorkbench {
                             self.viewport_draw = None;
                         }
                         if !is_connected {
+                            self.clear_transient_session_ui_on_disconnect(&session_id);
                             self.remote_files_loaded = false;
                             self.remote_files_error = None;
                         } else if file_transfer_v2_supported
@@ -3917,6 +4005,13 @@ impl VersyxDeskWorkbench {
                 }
                 SessionStreamEvent::PrivacyCurtainStatus { status } => {
                     if let Some(ref sid) = self.active_session_id {
+                        if self
+                            .privacy_curtain_in_flight
+                            .as_ref()
+                            .is_some_and(|(s, _)| s == sid)
+                        {
+                            self.privacy_curtain_in_flight = None;
+                        }
                         if let Some(existing) = self.sessions.iter_mut().find(|s| &s.id == sid) {
                             existing.privacy_curtain_allowed = status.allowed;
                             existing.privacy_curtain_active = status.active;
@@ -3949,12 +4044,8 @@ impl VersyxDeskWorkbench {
                         }
                         let entry = self.session_video_configs.entry(sid.clone()).or_default();
                         entry.lossless_text_refinement = status.lossless_text_refinement;
-                        if status.active_codec == versyxdesk_core::types::ActiveVideoCodec::Tiles
-                            && status.message.is_some()
-                        {
-                            // Sync UI mode pill when host/client automatically degrades to Tiles.
-                            entry.mode = versyxdesk_core::types::VideoCodecMode::Tiles;
-                        }
+                        // Keep `entry.mode` as the user's explicit preference (`Auto` stays `Auto`
+                        // even when the host transiently pauses or falls back to Tiles).
                     }
                     if let Some(msg) = status.message {
                         self.hud_toast = Some(HudToast {
@@ -4079,16 +4170,19 @@ impl VersyxDeskWorkbench {
             self.pending_power_action = None;
             changed = true;
         }
+        if let Some((_, exp)) = self.privacy_curtain_in_flight
+            && now >= exp
+        {
+            self.privacy_curtain_in_flight = None;
+        }
         if let Some(ref mut confirm) = self.pending_display_confirm {
             if now >= confirm.expires_at {
                 self.pending_display_confirm = None;
                 changed = true;
             } else {
-                let rem = confirm
-                    .expires_at
-                    .saturating_duration_since(now)
-                    .as_secs()
-                    .saturating_add(1);
+                let rem = (confirm.expires_at.saturating_duration_since(now).as_millis() as u64)
+                    .div_ceil(1000)
+                    .clamp(1, 60);
                 if rem != confirm.last_rendered_secs {
                     confirm.last_rendered_secs = rem;
                     changed = true;
@@ -4096,12 +4190,13 @@ impl VersyxDeskWorkbench {
             }
         }
         // Auto-fetch display modes once for connected Native sessions supporting dynamic display resize
-        // when the Controls sidebar is open and this monitor has not been queried yet.
+        // when the Controls sidebar is open and this monitor has not been queried yet (read cached
+        // `self.sessions` instead of cloning `SessionInfo` at 20 Hz).
         if self.show_sidebar
             && self.sidebar_tab == SidebarTab::Controls
-            && let Some(ref sess) = self.active_session
+            && let Some(active_sid) = self.active_session_id.as_deref()
+            && let Some(info) = self.sessions.iter().find(|s| s.id == active_sid)
         {
-            let info = sess.get_info();
             let key = (info.id.clone(), info.active_monitor_index);
             if info.protocol == HostProtocol::Native
                 && info.connected
@@ -4158,14 +4253,31 @@ impl VersyxDeskWorkbench {
             }
         }
 
-        // Tick live auto-reconnect or Knock-to-Connect approval countdown ~4 Hz ONLY while active.
-        if self.tick_counter.is_multiple_of(5)
-            && self.active_session.as_ref().is_some_and(|s| {
-                let i = s.get_info();
-                i.reconnect.is_some() || i.approval_pending.is_some()
-            })
-        {
-            changed = true;
+        // Tick live auto-reconnect or Knock-to-Connect approval countdown strictly at 1 Hz (only
+        // when the displayed integer second changes), reading cached `self.sessions` instead of
+        // calling `sess.get_info()`.
+        let countdown_sec = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.sessions.iter().find(|s| s.id == sid))
+            .and_then(|info| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if let Some(ref ap) = info.approval_pending {
+                    Some(((ap.expires_at_ms - now_ms).max(0) as u64).div_ceil(1000))
+                } else {
+                    info.reconnect
+                        .as_ref()
+                        .map(|rec| ((rec.next_retry_at_ms - now_ms).max(0) as u64).div_ceil(1000))
+                }
+            });
+        if countdown_sec != self.last_rendered_countdown_secs {
+            self.last_rendered_countdown_secs = countdown_sec;
+            if countdown_sec.is_some() {
+                changed = true;
+            }
         }
 
         // Refresh Mission Control live 320×180 session thumbnails every ~2s ONLY while Mission
@@ -4346,9 +4458,19 @@ impl VersyxDeskWorkbench {
             return;
         }
 
-        // Lazily decode DVR thumbnails off-thread ONLY when DVR tab or zoom lightbox is visible
+        // Lazily decode DVR thumbnails off-thread ONLY when DVR tab or zoom lightbox is visible;
+        // drop resident DVR preview GPU texture immediately when hidden so VRAM stays flat.
         let dvr_visible = (self.show_sidebar && self.sidebar_tab == SidebarTab::Dvr)
             || self.dvr_zoom_open;
+        if !dvr_visible {
+            if let Some(prev) = self.dvr_preview_image.take() {
+                let _ = window.drop_image(prev);
+            }
+            self.dvr_preview_id = None;
+            self.dvr_preview_loading_id = None;
+            self.pending_dvr_preview = None;
+            return;
+        }
         if dvr_visible {
             let target_frame = self
                 .dvr_selected_index
@@ -4425,6 +4547,7 @@ impl VersyxDeskWorkbench {
     }
 
     pub fn refresh_active_host_cache(&mut self) -> bool {
+        self.active_host_cache_id = self.active_session.as_ref().map(|s| s.host.id.clone());
         let (next_regions, next_guardrails) = if let Some(ref s) = self.active_session
             && let Some(host) = CONFIG_STORE.get_host(&s.host.id)
         {
@@ -4541,7 +4664,7 @@ impl VersyxDeskWorkbench {
             }
         {
             self.close_topbar_popovers();
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             cx.notify();
             return;
         }
@@ -4608,6 +4731,9 @@ impl VersyxDeskWorkbench {
         self.cursor_watcher_task = None;
         self.remote_cursor_style = CursorStyle::Arrow;
         self.remote_cursor_has_custom_image = false;
+        self.remote_cursor_hide_os = false;
+        self.viewport_canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         self.desktop_frame_view
             .update(cx, |fv, cx| fv.clear(window, cx));
         self.remote_cursor_view
@@ -4636,6 +4762,12 @@ impl VersyxDeskWorkbench {
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
         self.pending_power_action = None;
+        self.privacy_curtain_in_flight = None;
+        // Invalidate cached display modes on re-attach so external/host display changes refresh.
+        self.display_modes_cache
+            .retain(|(sid, _), _| sid != &sess.id);
+        self.display_modes_attempted
+            .retain(|(sid, _)| sid != &sess.id);
 
         self.active_session_id = Some(sess.id.clone());
         self.event_rx = Some(sess.subscribe_events());
@@ -4670,7 +4802,7 @@ impl VersyxDeskWorkbench {
         if initial_info.connected && initial_info.file_transfer_v2_supported {
             self.refresh_remote_files_async(cx);
         }
-        window.focus(&self.viewport_focus);
+        window.focus(&self.viewport_focus, cx);
         self.pending_fullscreen_auto_grab = false;
         if self.is_fullscreen {
             self.reveal_fullscreen_pill(Duration::from_millis(2500), cx);
@@ -4694,10 +4826,40 @@ impl VersyxDeskWorkbench {
         }
     }
 
+    fn clear_transient_session_ui_on_disconnect(&mut self, sid: &str) {
+        if self
+            .pending_power_action
+            .as_ref()
+            .is_some_and(|(s, _, _)| s == sid)
+        {
+            self.pending_power_action = None;
+        }
+        self.display_modes_cache.retain(|(k, _), _| k != sid);
+        self.display_modes_loading.retain(|(k, _)| k != sid);
+        self.display_modes_attempted.retain(|(k, _)| k != sid);
+        self.display_mode_in_flight.remove(sid);
+        if self
+            .pending_display_confirm
+            .as_ref()
+            .is_some_and(|p| p.session_id == sid)
+        {
+            self.pending_display_confirm = None;
+        }
+        self.session_video_configs.remove(sid);
+        if self
+            .privacy_curtain_in_flight
+            .as_ref()
+            .is_some_and(|(s, _)| s == sid)
+        {
+            self.privacy_curtain_in_flight = None;
+        }
+    }
+
     pub fn reconnect_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _tokio_guard = self.tokio_rt.enter();
         if let Some(s) = self.active_session.clone() {
             self.release_held_modifiers(cx);
+            self.clear_transient_session_ui_on_disconnect(&s.id);
             self.viewport_draw = None;
             self.hovered_overlay = None;
             self.suppressed_keyups.clear();
@@ -4714,6 +4876,8 @@ impl VersyxDeskWorkbench {
             self.cursor_watcher_task = None;
             self.remote_cursor_style = CursorStyle::Arrow;
             self.remote_cursor_has_custom_image = false;
+            self.remote_cursor_hide_os = false;
+            crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
             self.desktop_frame_view
                 .update(cx, |fv, cx| fv.clear(window, cx));
             self.remote_cursor_view
@@ -4764,11 +4928,15 @@ impl VersyxDeskWorkbench {
                 && info.connected
                 && info.audio_supported
                 && info.audio_allowed
-                && (info.protocol != HostProtocol::Rdp || info.audio_active);
+                && info.audio_active;
             // Queue the FlushBarrier BEFORE attaching the replacement session sink so any stale
             // packets still in `packet_rx` from the previous tab are discarded cleanly.
             self.audio_player.reset_for_session(play_now);
-            sess.attach_audio_sink(self.audio_player.sender(), wants_audio);
+            sess.attach_audio_sink_with_depth(
+                self.audio_player.sender(),
+                Some(self.audio_player.queued_ms_handle()),
+                wants_audio,
+            );
         } else {
             self.audio_player.set_active(false);
             sess.detach_audio_sink();
@@ -4777,7 +4945,7 @@ impl VersyxDeskWorkbench {
 
     /// Reconciles the local `cpal` output stream with live session state so ZERO OS audio output
     /// handles are held while connecting, disconnected, muted, at steady-state 0%, legacy `< v0.1.7`,
-    /// blocked/disabled on host, or while an RDP server has not negotiated RDPSND.
+    /// blocked/disabled on host, or while host/RDP audio capture is inactive.
     pub fn sync_audio_player_active(&self) {
         let should_play = self
             .active_session
@@ -4795,7 +4963,7 @@ impl VersyxDeskWorkbench {
                     && info.audio_supported
                     && info.audio_allowed
                     && info.audio_streaming
-                    && (info.protocol != HostProtocol::Rdp || info.audio_active)
+                    && info.audio_active
                     && !self.audio_muted
                     && (self.audio_volume_percent > 0 || self.audio_volume_dragging)
             });
@@ -4849,7 +5017,11 @@ impl VersyxDeskWorkbench {
             && Self::protocol_supports_audio(s.host.protocol)
         {
             if !muted {
-                s.attach_audio_sink(self.audio_player.sender(), true);
+                s.attach_audio_sink_with_depth(
+                    self.audio_player.sender(),
+                    Some(self.audio_player.queued_ms_handle()),
+                    true,
+                );
             } else {
                 s.set_audio_streaming(false);
             }
@@ -4880,7 +5052,11 @@ impl VersyxDeskWorkbench {
                 && Self::protocol_supports_audio(s.host.protocol)
                 && !s.is_audio_streaming()
             {
-                s.attach_audio_sink(self.audio_player.sender(), true);
+                s.attach_audio_sink_with_depth(
+                    self.audio_player.sender(),
+                    Some(self.audio_player.queued_ms_handle()),
+                    true,
+                );
             }
             self.sync_audio_player_active();
         }
@@ -4953,6 +5129,9 @@ impl VersyxDeskWorkbench {
         self.cursor_watcher_task = None;
         self.remote_cursor_style = CursorStyle::Arrow;
         self.remote_cursor_has_custom_image = false;
+        self.remote_cursor_hide_os = false;
+        self.viewport_canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         self.active_session_id = None;
         self.active_session = None;
         if !had_sbs && let Some(prev) = prev_session.as_ref() {
@@ -5002,6 +5181,7 @@ impl VersyxDeskWorkbench {
         self.openai_model_dropdown_open = false;
         self.pending_delete_host = None;
         self.pending_power_action = None;
+        self.privacy_curtain_in_flight = None;
         self.refresh_all_snapshots(cx);
     }
 
@@ -5043,6 +5223,13 @@ impl VersyxDeskWorkbench {
             .is_some_and(|(sid, _, _)| sid == session_id)
         {
             self.pending_power_action = None;
+        }
+        if self
+            .privacy_curtain_in_flight
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == session_id)
+        {
+            self.privacy_curtain_in_flight = None;
         }
         SESSION_MANAGER.delete_session(session_id);
         if is_active {
@@ -5099,7 +5286,7 @@ impl VersyxDeskWorkbench {
             || self.audio_popover_open
             || self.help_popover_open;
         if !was_focused {
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
         }
         if had_popover {
             self.close_topbar_popovers();
@@ -5165,9 +5352,9 @@ impl VersyxDeskWorkbench {
         self.has_blocking_modal_or_popover() || self.viewport_draw.is_some()
     }
 
-    pub fn restore_viewport_focus_if_unblocked(&self, window: &mut Window) {
+    pub fn restore_viewport_focus_if_unblocked(&self, window: &mut Window, cx: &mut App) {
         if self.active_session.is_some() && !self.has_active_overlay() {
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
         }
     }
 
@@ -5288,7 +5475,7 @@ impl VersyxDeskWorkbench {
             dismissed = true;
         }
         if dismissed {
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             cx.notify();
         }
         dismissed
@@ -5330,7 +5517,7 @@ impl VersyxDeskWorkbench {
             self.hosts = CONFIG_STORE.list_public_hosts();
         }
         self.close_topbar_popovers();
-        self.restore_viewport_focus_if_unblocked(window);
+        self.restore_viewport_focus_if_unblocked(window, cx);
         let has_live_sandbox_session = self
             .active_session
             .as_ref()
@@ -5809,7 +5996,7 @@ impl VersyxDeskWorkbench {
 
     pub fn close_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_and_close_host_modal(window, cx);
-        self.restore_viewport_focus_if_unblocked(window);
+        self.restore_viewport_focus_if_unblocked(window, cx);
         cx.notify();
     }
 
@@ -6447,7 +6634,7 @@ impl VersyxDeskWorkbench {
         }
 
         self.reset_and_close_host_modal(window, cx);
-        self.restore_viewport_focus_if_unblocked(window);
+        self.restore_viewport_focus_if_unblocked(window, cx);
         self.refresh_all_snapshots(cx);
         let save_msg = if rdp_audio_reconnect_hint {
             format!("Saved \"{}\" — reconnect to open RDP audio channel", saved.name)
@@ -6883,6 +7070,9 @@ impl VersyxDeskWorkbench {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        if self.display_mode_in_flight.contains_key(&sess.id) {
+            return;
+        }
         let mon_idx = self
             .pending_display_confirm
             .as_ref()
@@ -6937,6 +7127,9 @@ impl VersyxDeskWorkbench {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        if self.display_mode_in_flight.contains_key(&sess.id) {
+            return;
+        }
         let mon_idx = self
             .pending_display_confirm
             .as_ref()
@@ -6990,6 +7183,9 @@ impl VersyxDeskWorkbench {
         let Some(sess) = self.active_session.clone() else {
             return;
         };
+        if self.display_mode_in_flight.contains_key(&sess.id) {
+            return;
+        }
         let mon_idx = self
             .pending_display_confirm
             .as_ref()
@@ -8006,7 +8202,7 @@ impl VersyxDeskWorkbench {
             }
             s.set_clipboard(&text);
             self.clipboard_popover_open = false;
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             self.show_toast("Clipboard pushed to remote machine", "info", cx);
         }
     }
@@ -8375,25 +8571,8 @@ impl VersyxDeskWorkbench {
                 .await;
 
             // Use GPUI's native Windows STA foreground Save dialog (never spawn rfd on MTA executor!).
-            let prompt_rx = match cx
-                .update(|app| app.prompt_for_new_path(&default_dir, Some(&default_name)))
-            {
-                Ok(rx) => rx,
-                Err(err) => {
-                    cx.background_executor()
-                        .spawn(async move { drop(snapshot) })
-                        .detach();
-                    let _ = weak.update(cx, |this, cx| {
-                        this.dvr_exporting = false;
-                        this.show_toast(
-                            format!("Could not open Save dialog: {err}"),
-                            "warning",
-                            cx,
-                        );
-                    });
-                    return;
-                }
-            };
+            let prompt_rx =
+                cx.update(|app| app.prompt_for_new_path(&default_dir, Some(&default_name)));
             let picked = match prompt_rx.await {
                 Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) | Err(_) => {
@@ -8567,12 +8746,9 @@ impl VersyxDeskWorkbench {
                 .filter(|p| p.is_dir())
                 .unwrap_or_default();
             // Use GPUI's native STA foreground save dialog (parented to the active window).
-            let picked = match cx.update(|app| {
-                app.prompt_for_new_path(&default_dir, Some(&default_name))
-            }) {
-                Ok(rx) => rx.await.ok().and_then(|res| res.ok()).flatten(),
-                Err(_) => None,
-            };
+            let prompt_rx =
+                cx.update(|app| app.prompt_for_new_path(&default_dir, Some(&default_name)));
+            let picked = prompt_rx.await.ok().and_then(|res| res.ok()).flatten();
             if let Some(path) = picked {
                 let write_path = path.clone();
                 let buf = shot.buffer;
@@ -8661,14 +8837,74 @@ impl VersyxDeskWorkbench {
                     let mut legacy_n = 0usize;
                     let mut errs = 0usize;
                     let mut first_error: Option<String> = None;
-                    for path in paths {
-                        match sess.upload_file_from_path(path).await {
-                            Ok(UploadPathOutcome::Chunked(_)) => chunked_n += 1,
-                            Ok(UploadPathOutcome::Legacy(_)) => legacy_n += 1,
-                            Err(err) => {
-                                errs += 1;
+                    let max_slots =
+                        versyxdesk_core::desktop::native_proto::MAX_CONCURRENT_FILE_TRANSFERS;
+                    let total_paths = paths.len();
+                    'paths: for (idx, path) in paths.into_iter().enumerate() {
+                        // Queue multi-file drops cleanly behind active chunked transfer slots so
+                        // dropping 3+ files never fails files 3..N with a concurrency-cap error,
+                        // and abort the remaining batch cleanly if the session disconnects.
+                        let mut slot_retries = 0u32;
+                        loop {
+                            if v2_supported {
+                                loop {
+                                    if sess.is_disposed() || !sess.get_info().connected {
+                                        let remaining = total_paths - idx;
+                                        errs += remaining;
+                                        if first_error.is_none() {
+                                            first_error = Some(
+                                                "Session disconnected before remaining files could upload."
+                                                    .into(),
+                                            );
+                                        }
+                                        break 'paths;
+                                    }
+                                    let active_now = sess
+                                        .list_transfers()
+                                        .iter()
+                                        .filter(|t| t.status.is_active())
+                                        .count();
+                                    if active_now < max_slots {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                }
+                            } else if sess.is_disposed() || !sess.get_info().connected {
+                                let remaining = total_paths - idx;
+                                errs += remaining;
                                 if first_error.is_none() {
-                                    first_error = Some(err);
+                                    first_error = Some(
+                                        "Session disconnected before remaining files could upload."
+                                            .into(),
+                                    );
+                                }
+                                break 'paths;
+                            }
+                            match sess.upload_file_from_path(path.clone()).await {
+                                Ok(UploadPathOutcome::Chunked(_)) => {
+                                    chunked_n += 1;
+                                    break;
+                                }
+                                Ok(UploadPathOutcome::Legacy(_)) => {
+                                    legacy_n += 1;
+                                    break;
+                                }
+                                Err(err)
+                                    if v2_supported
+                                        && slot_retries < 8
+                                        && err.contains("concurrent file transfers")
+                                        && !sess.is_disposed()
+                                        && sess.get_info().connected =>
+                                {
+                                    slot_retries += 1;
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                }
+                                Err(err) => {
+                                    errs += 1;
+                                    if first_error.is_none() {
+                                        first_error = Some(err);
+                                    }
+                                    break;
                                 }
                             }
                         }
@@ -8739,6 +8975,8 @@ impl VersyxDeskWorkbench {
             return;
         }
         let expected_sid = sess.id.clone();
+        self.remote_files_req_gen = self.remote_files_req_gen.wrapping_add(1);
+        let req_gen = self.remote_files_req_gen;
         self.remote_files_loading = true;
         self.remote_files_error = None;
         cx.notify();
@@ -8750,7 +8988,9 @@ impl VersyxDeskWorkbench {
                 .await
                 .unwrap_or_else(|e| Err(format!("Remote file list failed: {e}")));
             let _ = weak.update(cx, |this, cx| {
-                if this.active_session_id.as_deref() != Some(expected_sid.as_str()) {
+                if this.active_session_id.as_deref() != Some(expected_sid.as_str())
+                    || this.remote_files_req_gen != req_gen
+                {
                     return;
                 }
                 this.remote_files_loading = false;
@@ -8811,10 +9051,9 @@ impl VersyxDeskWorkbench {
         let Some(ref sess) = self.active_session else {
             return;
         };
-        if sess.cancel_transfer(transfer_id) {
-            self.active_transfers = sess.list_transfers();
-            cx.notify();
-        }
+        let _ = sess.cancel_transfer(transfer_id);
+        self.active_transfers = sess.list_transfers();
+        cx.notify();
     }
 
     pub fn active_privacy_curtain_lock_local_input(&self) -> bool {
@@ -8849,10 +9088,20 @@ impl VersyxDeskWorkbench {
             self.show_toast("Connect to a Windows target first", "warning", cx);
             return;
         };
+        let sid = s.id.clone();
+        let now = Instant::now();
+        if self
+            .privacy_curtain_in_flight
+            .as_ref()
+            .is_some_and(|(in_sid, exp)| in_sid == &sid && now < *exp)
+        {
+            return;
+        }
         let lock_local = self.active_privacy_curtain_lock_local_input();
         if let Err(err) = s.set_privacy_curtain(enabled, lock_local) {
             self.show_toast(err, "warning", cx);
         } else {
+            self.privacy_curtain_in_flight = Some((sid, now + Duration::from_secs(4)));
             cx.notify();
         }
     }
@@ -9240,7 +9489,7 @@ impl VersyxDeskWorkbench {
             self.draw_name_input
                 .update(cx, |st, cx| st.focus(window, cx));
         } else {
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
         }
         cx.notify();
     }
@@ -9313,7 +9562,7 @@ impl VersyxDeskWorkbench {
         self.update_hover_coords_now(rx, ry, cx);
         // Move focus off any sidebar/HUD text box while rubber-banding
         if !self.viewport_focus.is_focused(window) {
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
         }
         cx.notify();
     }
@@ -9382,14 +9631,14 @@ impl VersyxDeskWorkbench {
             draw.drag_start = None;
             draw.drag_current = None;
             draw.draft_rect = None;
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
             cx.notify();
         }
     }
 
     pub fn cancel_viewport_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.viewport_draw.take().is_some() {
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             cx.notify();
         }
     }
@@ -9473,7 +9722,7 @@ impl VersyxDeskWorkbench {
                         self.hovered_overlay = None;
                         self.refresh_all_snapshots(cx);
                         if !self.has_active_overlay() {
-                            window.focus(&self.viewport_focus);
+                            window.focus(&self.viewport_focus, cx);
                         }
                         self.show_toast(
                             format!(
@@ -9534,7 +9783,7 @@ impl VersyxDeskWorkbench {
                         self.hovered_overlay = None;
                         self.refresh_all_snapshots(cx);
                         if !self.has_active_overlay() {
-                            window.focus(&self.viewport_focus);
+                            window.focus(&self.viewport_focus, cx);
                         }
                         self.show_toast(
                             format!(
@@ -10058,7 +10307,7 @@ impl VersyxDeskWorkbench {
         }
         self.update_modal_open = false;
         if self.active_session.is_some() && !self.has_active_overlay() {
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
         }
         cx.notify();
     }
@@ -10357,7 +10606,7 @@ impl VersyxDeskWorkbench {
         self.sanitized_config = CONFIG_STORE.get_sanitized_config();
         self.update_modal_open = false;
         if self.active_session.is_some() && !self.has_active_overlay() {
-            window.focus(&self.viewport_focus);
+            window.focus(&self.viewport_focus, cx);
         }
         self.show_toast(
             format!("Skipped v{version} — open Help menu anytime to check again"),
@@ -10414,7 +10663,7 @@ impl VersyxDeskWorkbench {
     pub fn close_help_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.help_drawer_open {
             self.help_drawer_open = false;
-            self.restore_viewport_focus_if_unblocked(window);
+            self.restore_viewport_focus_if_unblocked(window, cx);
             cx.notify();
         }
     }
@@ -10593,7 +10842,7 @@ impl VersyxDeskWorkbench {
                 .await;
             match res {
                 Ok(()) => {
-                    let _ = cx.update(|app| app.quit());
+                    cx.update(|app| app.quit());
                 }
                 Err(err) => {
                     let _ = weak.update(cx, |this, cx| {
@@ -10798,9 +11047,15 @@ mod cursor_tests {
             standard_cursor_to_gpui(StandardCursorKind::NotAllowed),
             Some(CursorStyle::OperationNotAllowed)
         );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::ResizeNwse),
+            Some(CursorStyle::ResizeUpLeftDownRight)
+        );
+        assert_eq!(
+            standard_cursor_to_gpui(StandardCursorKind::ResizeNesw),
+            Some(CursorStyle::ResizeUpRightDownLeft)
+        );
         // Extended & custom shapes return None so they render via RemoteCursorView custom bitmap
-        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::ResizeNwse), None);
-        assert_eq!(standard_cursor_to_gpui(StandardCursorKind::ResizeNesw), None);
         assert_eq!(standard_cursor_to_gpui(StandardCursorKind::ResizeAll), None);
         assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Wait), None);
         assert_eq!(standard_cursor_to_gpui(StandardCursorKind::Custom), None);

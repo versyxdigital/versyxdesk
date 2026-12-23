@@ -1,11 +1,19 @@
 use crate::capture::{EnumeratedMonitor, enumerate_monitors};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use versyxdesk_core::desktop::native_proto::{
     DISPLAY_MODE_CONFIRM_TIMEOUT_SECS, DisplayModeEntry, DisplayModeErrorCode,
     DisplayModeResponsePayload, HeadlessDisplayStatus, MAX_DISPLAY_MODES_PER_RESPONSE,
     SUPPORTED_DPI_SCALE_PRESETS,
 };
+
+/// Windows' DisplayConfig discrete DPI scale percentages (100%..=500%).
+/// Used both for DisplayConfig queries/restores (so 4K HiDPI hosts at 225%/250%/300% always
+/// restore cleanly) while inbound `ApplyMode` requests remain bounded by `SUPPORTED_DPI_SCALE_PRESETS`.
+pub(crate) const DPI_SCALE_VALUES: [u32; 12] = [
+    100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
+];
 
 /// Standard resolutions prioritized when a monitor reports more than `MAX_DISPLAY_MODES_PER_RESPONSE`
 /// discrete modes so common 16:9 / 16:10 / ultrawide targets are never truncated away.
@@ -53,11 +61,13 @@ pub fn classify_vdd_adapter_name(adapter_string: &str, device_id: &str) -> Optio
     }
 
     if name.contains("virtual display driver")
+        || name.contains("vdd by mtt")
         || name.contains("iddsampledriver")
         || name.contains("mttvdd")
         || name.contains("mikethetech")
         || id.contains("mttvdd")
         || id.contains("mtt\\")
+        || id.contains("root\\vdd")
         || id.contains("iddsampledriver")
     {
         return Some("Virtual Display Driver (VDD)");
@@ -66,8 +76,10 @@ pub fn classify_vdd_adapter_name(adapter_string: &str, device_id: &str) -> Optio
     if name.contains("amyuni")
         || name.contains("spacedesk")
         || name.contains("luminon")
-        || name.contains("suda") && name.contains("virtual")
-        || name.contains("rustdesk") && name.contains("virtual")
+        || name.contains("sudovda")
+        || (name.contains("sudo") && name.contains("virtual"))
+        || id.contains("sudovda")
+        || (name.contains("rustdesk") && name.contains("virtual"))
         || name.contains("virtual monitor")
     {
         return Some("Virtual Display Adapter");
@@ -208,6 +220,8 @@ pub struct PendingConfirmation {
     pub revert_dpi_scale_pct: Option<u32>,
     /// True when this pending change originally created the monitor's baseline entry.
     pub created_baseline: bool,
+    /// Desired `auto_restore_on_disconnect` preference committed to `MonitorBaseline` on `confirm()`.
+    pub pending_auto_restore: bool,
 }
 
 /// Target settings to restore when the last client disconnects or the host shuts down.
@@ -279,7 +293,8 @@ impl DisplayResizeTracker {
         let key = canonical_device_key(device_name);
         let created_baseline = if let Some(existing) = self.baselines.get_mut(&key) {
             existing.monitor_index = monitor_index;
-            existing.auto_restore_on_disconnect = auto_restore_on_disconnect;
+            // Defer updating `existing.auto_restore_on_disconnect` until `confirm()` so a reverted
+            // or timed-out second resize never clobbers the confirmed baseline's restore preference.
             false
         } else {
             self.baselines.insert(
@@ -321,6 +336,7 @@ impl DisplayResizeTracker {
                 revert_mode,
                 revert_dpi_scale_pct: revert_dpi,
                 created_baseline: pend_created_baseline,
+                pending_auto_restore: auto_restore_on_disconnect,
             },
         );
         generation
@@ -329,9 +345,64 @@ impl DisplayResizeTracker {
     /// Confirms the active pending resize for `device_name`, cancelling its 15-second rollback
     /// timer while retaining the pre-session baseline for future `RestoreOriginal` / disconnect.
     pub fn confirm(&mut self, device_name: &str) -> bool {
+        let key = canonical_device_key(device_name);
+        let Some(pend) = self.pending.remove(&key) else {
+            return false;
+        };
+        if let Some(baseline) = self.baselines.get_mut(&key) {
+            baseline.auto_restore_on_disconnect = pend.pending_auto_restore;
+        }
+        true
+    }
+
+    /// Drops a timed-out pending confirmation whose OS revert failed (e.g. UAC / Lock Screen)
+    /// without committing `pending_auto_restore`, forcing `auto_restore_on_disconnect = true` on
+    /// the retained baseline so disconnect auto-restore always recovers the monitor safely.
+    pub fn abandon_expired_pending_force_auto_restore(
+        &mut self,
+        device_name: &str,
+        expected_gen: u64,
+    ) -> bool {
+        let key = canonical_device_key(device_name);
+        let matches = self
+            .pending
+            .get(&key)
+            .is_some_and(|p| p.generation == expected_gen);
+        if !matches {
+            return false;
+        }
+        self.pending.remove(&key);
+        if let Some(baseline) = self.baselines.get_mut(&key) {
+            baseline.auto_restore_on_disconnect = true;
+        }
+        true
+    }
+
+    /// Re-inserts a baseline whose disconnect auto-restore failed transiently (e.g. Lock Screen),
+    /// ensuring a subsequent disconnect or explicit `RestoreOriginal` can still recover it.
+    pub fn restore_failed_disconnect_baseline(&mut self, target: DisconnectRestoreTarget) {
+        let key = canonical_device_key(&target.device_name);
+        self.baselines.entry(key).or_insert(MonitorBaseline {
+            device_name: target.device_name,
+            monitor_index: target.monitor_index,
+            mode: target.mode,
+            dpi_scale_pct: target.dpi_scale_pct,
+            auto_restore_on_disconnect: true,
+        });
+    }
+
+    /// Peeks at a pending confirmation if its generation matches `expected_gen` without mutating
+    /// tracker state yet (so a transient OS restore failure under UAC/Lock Screen retains it).
+    pub fn peek_expired_pending(
+        &self,
+        device_name: &str,
+        expected_gen: u64,
+    ) -> Option<PendingConfirmation> {
+        let key = canonical_device_key(device_name);
         self.pending
-            .remove(&canonical_device_key(device_name))
-            .is_some()
+            .get(&key)
+            .filter(|p| p.generation == expected_gen)
+            .cloned()
     }
 
     /// Consumes a pending confirmation if and only if its generation matches `expected_gen`.
@@ -356,6 +427,11 @@ impl DisplayResizeTracker {
         Some(expired)
     }
 
+    /// Peeks at the currently pending unconfirmed resize without mutating tracker state.
+    pub fn peek_pending_revert(&self, device_name: &str) -> Option<PendingConfirmation> {
+        self.pending.get(&canonical_device_key(device_name)).cloned()
+    }
+
     /// Consumes the currently pending unconfirmed resize for `device_name` (used by explicit
     /// `RevertPending` clicks in the 15-second Keep/Revert banner). Removes the baseline ONLY
     /// if the reverted change was the first resize that created it.
@@ -366,6 +442,11 @@ impl DisplayResizeTracker {
             self.baselines.remove(&key);
         }
         Some(pend)
+    }
+
+    /// Peeks at the pre-session baseline for `RestoreOriginal` without removing it yet.
+    pub fn peek_restore_original(&self, device_name: &str) -> Option<MonitorBaseline> {
+        self.baselines.get(&canonical_device_key(device_name)).cloned()
     }
 
     /// Removes and returns the pre-session baseline for `RestoreOriginal`, also cancelling any
@@ -587,8 +668,67 @@ impl HostDisplayManager {
         refresh_hz: Option<u32>,
         dpi_scale_pct: Option<u32>,
         auto_restore_on_disconnect: bool,
+        allow_display_resize: &AtomicBool,
     ) -> ApplyModeOutcome {
         let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let resize_allowed = allow_display_resize.load(Ordering::Acquire);
+        if !resize_allowed {
+            let (modified, awaiting_confirm) = {
+                let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                (tr.has_any_modified(), tr.has_any_awaiting_confirm())
+            };
+            return ApplyModeOutcome {
+                response: DisplayModeResponsePayload {
+                    request_id,
+                    ok: false,
+                    monitor_index,
+                    current_mode: None,
+                    current_dpi_scale_pct: None,
+                    supported_modes: Vec::new(),
+                    modified,
+                    awaiting_confirm,
+                    confirm_timeout_secs: if awaiting_confirm {
+                        DISPLAY_MODE_CONFIRM_TIMEOUT_SECS
+                    } else {
+                        0
+                    },
+                    resize_allowed: Some(false),
+                    headless_status: None,
+                    message: None,
+                    error: Some(
+                        "Remote display resizing is disabled on this host. Enable \"Dynamic display resize\" in Host Card Settings."
+                            .into(),
+                    ),
+                    code: Some(DisplayModeErrorCode::PolicyDisabled),
+                },
+                changed_os_mode: false,
+                pending_rollback: None,
+            };
+        }
+        if let Some(target_dpi) = dpi_scale_pct
+            && !SUPPORTED_DPI_SCALE_PRESETS.contains(&target_dpi)
+        {
+            return ApplyModeOutcome {
+                response: DisplayModeResponsePayload {
+                    request_id,
+                    ok: false,
+                    monitor_index,
+                    current_mode: None,
+                    current_dpi_scale_pct: None,
+                    supported_modes: Vec::new(),
+                    modified: false,
+                    awaiting_confirm: false,
+                    confirm_timeout_secs: 0,
+                    resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
+                    headless_status: None,
+                    message: None,
+                    error: Some(format!("Unsupported DPI scale preset {target_dpi}%.")),
+                    code: Some(DisplayModeErrorCode::UnsupportedMode),
+                },
+                changed_os_mode: false,
+                pending_rollback: None,
+            };
+        }
         let headless = detect_headless_display_status();
         let monitors = enumerate_monitors();
         let Some(mon) = Self::resolve_monitor(&monitors, monitor_index) else {
@@ -603,7 +743,7 @@ impl HostDisplayManager {
                     modified: false,
                     awaiting_confirm: false,
                     confirm_timeout_secs: 0,
-                    resize_allowed: Some(true),
+                    resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
                     headless_status: Some(headless),
                     message: None,
                     error: Some(format!("Monitor {} was not found on this host.", monitor_index + 1)),
@@ -628,7 +768,7 @@ impl HostDisplayManager {
                         modified: false,
                         awaiting_confirm: false,
                         confirm_timeout_secs: 0,
-                        resize_allowed: Some(true),
+                        resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
                         headless_status: Some(headless),
                         message: None,
                         error: Some(err),
@@ -670,7 +810,7 @@ impl HostDisplayManager {
                     } else {
                         0
                     },
-                    resize_allowed: Some(true),
+                    resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
                     headless_status: Some(headless),
                     message: Some(format!(
                         "Display is already at {}×{} ({} Hz).",
@@ -714,7 +854,7 @@ impl HostDisplayManager {
                             } else {
                                 0
                             },
-                            resize_allowed: Some(true),
+                            resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
                             headless_status: Some(headless),
                             message: None,
                             error: Some(err),
@@ -728,12 +868,9 @@ impl HostDisplayManager {
         }
 
         let mut dpi_note: Option<String> = None;
-        let mut applied_dpi = os_get_dpi_scale_pct(&mon.device_name);
-        if let Some(target_dpi) = dpi_scale_pct {
+        let applied_dpi = if let Some(target_dpi) = dpi_scale_pct {
             match os_set_dpi_scale_pct(&mon.device_name, target_dpi) {
-                Ok(actual) => {
-                    applied_dpi = Some(actual);
-                }
+                Ok(actual) => Some(actual),
                 Err(err) => {
                     if !res_differs {
                         // DPI-only request failed cleanly: report error without modifying baseline.
@@ -760,7 +897,7 @@ impl HostDisplayManager {
                                 } else {
                                     0
                                 },
-                                resize_allowed: Some(true),
+                                resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
                                 headless_status: Some(headless),
                                 message: None,
                                 error: Some(err),
@@ -775,9 +912,12 @@ impl HostDisplayManager {
                         mon.device_name
                     );
                     dpi_note = Some(format!("DPI {target_dpi}% not supported by display driver"));
+                    os_get_dpi_scale_pct(&mon.device_name)
                 }
             }
-        }
+        } else {
+            os_get_dpi_scale_pct(&mon.device_name)
+        };
 
         let generation = {
             let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,7 +966,7 @@ impl HostDisplayManager {
                 modified: true,
                 awaiting_confirm: true,
                 confirm_timeout_secs: DISPLAY_MODE_CONFIRM_TIMEOUT_SECS,
-                resize_allowed: Some(true),
+                resize_allowed: Some(allow_display_resize.load(Ordering::Acquire)),
                 headless_status: Some(headless),
                 message: Some(msg),
                 error: None,
@@ -948,9 +1088,9 @@ impl HostDisplayManager {
             );
         };
 
-        let (pend, still_modified) = {
-            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(p) = tr.take_pending_revert(&device_name) else {
+        let pend = {
+            let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = tr.peek_pending_revert(&device_name) else {
                 let is_mod = tr.is_modified(&device_name);
                 drop(tr);
                 let current_mode = os_get_current_mode(&device_name).ok();
@@ -976,7 +1116,7 @@ impl HostDisplayManager {
                     false,
                 );
             };
-            (p, tr.is_modified(&device_name))
+            p
         };
 
         let res_err = os_apply_resolution_safe(
@@ -995,6 +1135,44 @@ impl HostDisplayManager {
         })
         .err();
 
+        if let Some((_, err)) = res_err {
+            // Keep pending & baseline intact on OS failure (e.g., transient UAC / Lock Screen)
+            // so a retry or disconnect auto-restore can still recover the monitor cleanly.
+            let (is_mod, is_awaiting) = {
+                let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    tr.is_modified(&pend.device_name),
+                    tr.is_awaiting_confirm(&pend.device_name),
+                )
+            };
+            let current_mode = os_get_current_mode(&pend.device_name).ok();
+            let current_dpi = os_get_dpi_scale_pct(&pend.device_name);
+            let supported_modes = os_enumerate_modes(&pend.device_name, current_mode);
+            return (
+                DisplayModeResponsePayload {
+                    request_id,
+                    ok: false,
+                    monitor_index,
+                    current_mode,
+                    current_dpi_scale_pct: current_dpi,
+                    supported_modes,
+                    modified: is_mod,
+                    awaiting_confirm: is_awaiting,
+                    confirm_timeout_secs: if is_awaiting {
+                        DISPLAY_MODE_CONFIRM_TIMEOUT_SECS
+                    } else {
+                        0
+                    },
+                    resize_allowed: Some(resize_allowed),
+                    headless_status: Some(headless),
+                    message: None,
+                    error: Some(format!("Failed reverting display mode: {err}")),
+                    code: Some(DisplayModeErrorCode::OsFailed),
+                },
+                false,
+            );
+        }
+
         if let Some(dpi) = pend.revert_dpi_scale_pct
             && let Err(err) = os_set_dpi_scale_pct(&pend.device_name, dpi)
         {
@@ -1004,34 +1182,18 @@ impl HostDisplayManager {
             );
         }
 
+        let still_modified = {
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tr.take_pending_revert(&pend.device_name);
+            tr.is_modified(&pend.device_name)
+        };
+
         let current_mode = os_get_current_mode(&pend.device_name)
             .ok()
             .or(Some(pend.revert_mode));
         let current_dpi =
             os_get_dpi_scale_pct(&pend.device_name).or(pend.revert_dpi_scale_pct);
         let supported_modes = os_enumerate_modes(&pend.device_name, current_mode);
-
-        if let Some((_, err)) = res_err {
-            return (
-                DisplayModeResponsePayload {
-                    request_id,
-                    ok: false,
-                    monitor_index,
-                    current_mode,
-                    current_dpi_scale_pct: current_dpi,
-                    supported_modes,
-                    modified: still_modified,
-                    awaiting_confirm: false,
-                    confirm_timeout_secs: 0,
-                    resize_allowed: Some(resize_allowed),
-                    headless_status: Some(headless),
-                    message: None,
-                    error: Some(format!("Failed reverting display mode: {err}")),
-                    code: Some(DisplayModeErrorCode::OsFailed),
-                },
-                true,
-            );
-        }
 
         tracing::info!(
             "Reverted unconfirmed display change on {} to {}×{}@{}Hz (still_modified={still_modified})",
@@ -1106,8 +1268,8 @@ impl HostDisplayManager {
         };
 
         let baseline = {
-            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            tr.take_restore_original(&device_name)
+            let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tr.peek_restore_original(&device_name)
         };
         let Some(baseline) = baseline else {
             let current_mode = os_get_current_mode(&device_name).ok();
@@ -1150,22 +1312,16 @@ impl HostDisplayManager {
         })
         .err();
 
-        if let Some(orig_dpi) = baseline.dpi_scale_pct
-            && let Err(err) = os_set_dpi_scale_pct(&baseline.device_name, orig_dpi)
-        {
-            tracing::warn!(
-                "Failed restoring original DPI {orig_dpi}% on {}: {err}",
-                baseline.device_name
-            );
-        }
-
-        let current_mode = os_get_current_mode(&baseline.device_name)
-            .ok()
-            .or(Some(baseline.mode));
-        let current_dpi = os_get_dpi_scale_pct(&baseline.device_name).or(baseline.dpi_scale_pct);
-        let supported_modes = os_enumerate_modes(&baseline.device_name, current_mode);
-
         if let Some((_, err)) = res_err {
+            // Preserve the baseline in `tracker` so the operator can retry or disconnect auto-restore
+            // recovers the original mode once UAC/Lock Screen clears.
+            let is_awaiting = {
+                let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                tr.is_awaiting_confirm(&baseline.device_name)
+            };
+            let current_mode = os_get_current_mode(&baseline.device_name).ok();
+            let current_dpi = os_get_dpi_scale_pct(&baseline.device_name);
+            let supported_modes = os_enumerate_modes(&baseline.device_name, current_mode);
             tracing::warn!(
                 "Failed restoring original resolution on {}: {err}",
                 baseline.device_name
@@ -1178,18 +1334,42 @@ impl HostDisplayManager {
                     current_mode,
                     current_dpi_scale_pct: current_dpi,
                     supported_modes,
-                    modified: false,
-                    awaiting_confirm: false,
-                    confirm_timeout_secs: 0,
+                    modified: true,
+                    awaiting_confirm: is_awaiting,
+                    confirm_timeout_secs: if is_awaiting {
+                        DISPLAY_MODE_CONFIRM_TIMEOUT_SECS
+                    } else {
+                        0
+                    },
                     resize_allowed: Some(resize_allowed),
                     headless_status: Some(headless),
                     message: None,
                     error: Some(format!("Failed restoring original resolution: {err}")),
                     code: Some(DisplayModeErrorCode::OsFailed),
                 },
-                true,
+                false,
             );
         }
+
+        if let Some(orig_dpi) = baseline.dpi_scale_pct
+            && let Err(err) = os_set_dpi_scale_pct(&baseline.device_name, orig_dpi)
+        {
+            tracing::warn!(
+                "Failed restoring original DPI {orig_dpi}% on {}: {err}",
+                baseline.device_name
+            );
+        }
+
+        {
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tr.take_restore_original(&baseline.device_name);
+        }
+
+        let current_mode = os_get_current_mode(&baseline.device_name)
+            .ok()
+            .or(Some(baseline.mode));
+        let current_dpi = os_get_dpi_scale_pct(&baseline.device_name).or(baseline.dpi_scale_pct);
+        let supported_modes = os_enumerate_modes(&baseline.device_name, current_mode);
 
         tracing::info!(
             "Restored original display mode on {}: {}×{}@{}Hz (dpi={:?})",
@@ -1235,10 +1415,9 @@ impl HostDisplayManager {
         resize_allowed: bool,
     ) -> Option<DisplayModeResponsePayload> {
         let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (expired, still_modified) = {
-            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let expired = tr.take_expired_pending(device_name, expected_gen)?;
-            (expired, tr.is_modified(device_name))
+        let expired = {
+            let tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tr.peek_expired_pending(device_name, expected_gen)?
         };
 
         tracing::info!(
@@ -1250,7 +1429,7 @@ impl HostDisplayManager {
             expired.revert_mode.refresh_hz
         );
 
-        let _ = os_apply_resolution_safe(
+        let res_err = os_apply_resolution_safe(
             &expired.device_name,
             expired.revert_mode.width,
             expired.revert_mode.height,
@@ -1263,10 +1442,63 @@ impl HostDisplayManager {
                 expired.revert_mode.height,
                 None,
             )
-        });
-        if let Some(dpi) = expired.revert_dpi_scale_pct {
-            let _ = os_set_dpi_scale_pct(&expired.device_name, dpi);
+        })
+        .err();
+
+        if let Some((_, err)) = res_err {
+            tracing::warn!(
+                "Display mode timeout revert failed on {} (retaining baseline for recovery): {err}",
+                expired.device_name
+            );
+            // Clear the expired pending confirmation WITHOUT committing `pending_auto_restore` and
+            // force `auto_restore_on_disconnect = true` on the retained baseline so disconnect
+            // recovery or `RestoreOriginal` is guaranteed to restore the monitor once UAC clears.
+            let still_modified = {
+                let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tr.abandon_expired_pending_force_auto_restore(
+                    &expired.device_name,
+                    expected_gen,
+                );
+                tr.is_modified(&expired.device_name)
+            };
+            let current_mode = os_get_current_mode(&expired.device_name).ok();
+            let current_dpi = os_get_dpi_scale_pct(&expired.device_name);
+            let supported_modes = os_enumerate_modes(&expired.device_name, current_mode);
+            let headless = detect_headless_display_status();
+            return Some(DisplayModeResponsePayload {
+                request_id: 0,
+                ok: false,
+                monitor_index,
+                current_mode,
+                current_dpi_scale_pct: current_dpi,
+                supported_modes,
+                modified: still_modified,
+                awaiting_confirm: false,
+                confirm_timeout_secs: 0,
+                resize_allowed: Some(resize_allowed),
+                headless_status: Some(headless),
+                message: None,
+                error: Some(format!(
+                    "Display mode timed out, but Windows rejected auto-revert: {err}"
+                )),
+                code: Some(DisplayModeErrorCode::OsFailed),
+            });
         }
+
+        if let Some(dpi) = expired.revert_dpi_scale_pct
+            && let Err(err) = os_set_dpi_scale_pct(&expired.device_name, dpi)
+        {
+            tracing::warn!(
+                "Failed reverting DPI {dpi}% on timeout for {}: {err}",
+                expired.device_name
+            );
+        }
+
+        let still_modified = {
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tr.take_expired_pending(device_name, expected_gen);
+            tr.is_modified(device_name)
+        };
 
         let current_mode = os_get_current_mode(&expired.device_name)
             .ok()
@@ -1306,7 +1538,8 @@ impl HostDisplayManager {
             let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
             tr.take_disconnect_restores(force_all)
         };
-        let count = targets.len();
+        let mut restored_count = 0usize;
+        let mut failed_targets: Vec<DisconnectRestoreTarget> = Vec::new();
         for target in targets {
             tracing::info!(
                 "Auto-restoring display {} to {}×{}@{}Hz (dpi={:?}, shutdown={force_all})",
@@ -1316,7 +1549,7 @@ impl HostDisplayManager {
                 target.mode.refresh_hz,
                 target.dpi_scale_pct
             );
-            let _ = os_apply_resolution_safe(
+            let res = os_apply_resolution_safe(
                 &target.device_name,
                 target.mode.width,
                 target.mode.height,
@@ -1330,11 +1563,32 @@ impl HostDisplayManager {
                     None,
                 )
             });
-            if let Some(dpi) = target.dpi_scale_pct {
-                let _ = os_set_dpi_scale_pct(&target.device_name, dpi);
+            match res {
+                Ok(_) => {
+                    restored_count += 1;
+                    if let Some(dpi) = target.dpi_scale_pct {
+                        let _ = os_set_dpi_scale_pct(&target.device_name, dpi);
+                    }
+                }
+                Err((_, err)) => {
+                    tracing::warn!(
+                        "Failed auto-restoring display {} on {}: {err}",
+                        target.device_name,
+                        if force_all { "shutdown" } else { "disconnect" }
+                    );
+                    if !force_all {
+                        failed_targets.push(target);
+                    }
+                }
             }
         }
-        count
+        if !failed_targets.is_empty() {
+            let mut tr = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            for target in failed_targets {
+                tr.restore_failed_disconnect_baseline(target);
+            }
+        }
+        restored_count
     }
 }
 
@@ -1402,7 +1656,10 @@ fn os_get_dpi_scale_pct(device_name: &str) -> Option<u32> {
 }
 
 fn os_set_dpi_scale_pct(device_name: &str, target_pct: u32) -> Result<u32, String> {
-    if !SUPPORTED_DPI_SCALE_PRESETS.contains(&target_pct) {
+    // Allow restoring any valid Windows DisplayConfig DPI percentage (100%..=500%) so 4K HiDPI
+    // hosts (225%, 250%, 300%) always revert/restore cleanly; inbound ApplyMode requests are
+    // separately constrained to `SUPPORTED_DPI_SCALE_PRESETS`.
+    if !DPI_SCALE_VALUES.contains(&target_pct) {
         return Err(format!("Unsupported DPI scale {target_pct}%."));
     }
     #[cfg(target_os = "windows")]
@@ -1419,7 +1676,8 @@ fn os_set_dpi_scale_pct(device_name: &str, target_pct: u32) -> Result<u32, Strin
 #[cfg(target_os = "windows")]
 mod win_display {
     use super::{
-        classify_vdd_adapter_name, is_non_physical_fallback_adapter, normalize_display_modes,
+        DPI_SCALE_VALUES, classify_vdd_adapter_name, is_non_physical_fallback_adapter,
+        normalize_display_modes,
     };
     use versyxdesk_core::desktop::native_proto::{
         DisplayModeEntry, DisplayModeErrorCode, HeadlessDisplayStatus,
@@ -1430,22 +1688,24 @@ mod win_display {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
         GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
     };
-    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID};
     use windows::Win32::Graphics::Gdi::{
         CDS_TEST, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER,
         DISPLAY_DEVICE_STATE_FLAGS, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
         DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW,
         EnumDisplaySettingsExW,
     };
     use windows::core::PCWSTR;
 
-    /// Windows' internal DisplayConfig relative DPI scale table (100% = index 0).
-    const DPI_SCALE_VALUES: [u32; 12] = [
-        100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
-    ];
     const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
     const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+    /// Normalizes Windows' `0`/`1` "hardware default refresh rate" sentinel (common on VDDs) to 60 Hz.
+    #[inline]
+    fn normalize_devmode_hz(raw_hz: u32) -> u32 {
+        if raw_hz <= 1 { 60 } else { raw_hz }
+    }
 
     #[repr(C)]
     struct DisplayConfigSourceDpiScaleGet {
@@ -1495,10 +1755,14 @@ mod win_display {
             let adapter_str = wide_buf_to_string(&adapter.DeviceString);
             let adapter_id = wide_buf_to_string(&adapter.DeviceID);
 
-            let mut matched_vdd = classify_vdd_adapter_name(&adapter_str, &adapter_id);
-            if matched_vdd.is_none() {
+            let adapter_vdd = classify_vdd_adapter_name(&adapter_str, &adapter_id);
+            let mut active_child_vdd: Option<&'static str> = None;
+            let mut inactive_child_vdd: Option<&'static str> = None;
+            if adapter_vdd.is_none() {
                 // Also inspect child monitor devices under this adapter so Indirect Display Drivers
-                // exposing a virtual monitor child are recognized cleanly too.
+                // exposing a virtual monitor child are recognized cleanly, requiring
+                // `DISPLAY_DEVICE_ACTIVE` before treating a virtual monitor as active or
+                // suppressing physical monitor presence on the same adapter.
                 for mon_idx in 0u32..8 {
                     let mut mon = DISPLAY_DEVICEW {
                         cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
@@ -1514,13 +1778,19 @@ mod win_display {
                     let mon_str = wide_buf_to_string(&mon.DeviceString);
                     let mon_id = wide_buf_to_string(&mon.DeviceID);
                     if let Some(label) = classify_vdd_adapter_name(&mon_str, &mon_id) {
-                        matched_vdd = Some(label);
-                        break;
+                        let mon_active = (mon.StateFlags & DISPLAY_DEVICE_ACTIVE)
+                            != DISPLAY_DEVICE_STATE_FLAGS(0);
+                        if mon_active {
+                            active_child_vdd = Some(label);
+                            break;
+                        } else if inactive_child_vdd.is_none() {
+                            inactive_child_vdd = Some(label);
+                        }
                     }
                 }
             }
 
-            if let Some(label) = matched_vdd {
+            if let Some(label) = adapter_vdd.or(active_child_vdd) {
                 vdd_detected = true;
                 if attached {
                     virtual_monitor_active = true;
@@ -1528,8 +1798,16 @@ mod win_display {
                 } else if vdd_name.is_none() {
                     vdd_name = Some(label.to_string());
                 }
-            } else if attached && !is_non_physical_fallback_adapter(&adapter_str) {
-                has_physical_monitor = true;
+            } else {
+                if let Some(label) = inactive_child_vdd {
+                    vdd_detected = true;
+                    if vdd_name.is_none() {
+                        vdd_name = Some(label.to_string());
+                    }
+                }
+                if attached && !is_non_physical_fallback_adapter(&adapter_str) {
+                    has_physical_monitor = true;
+                }
             }
         }
 
@@ -1565,7 +1843,7 @@ mod win_display {
         Ok(DisplayModeEntry {
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,
-            refresh_hz: dm.dmDisplayFrequency.clamp(24, 360),
+            refresh_hz: normalize_devmode_hz(dm.dmDisplayFrequency).clamp(24, 360),
         })
     }
 
@@ -1598,7 +1876,7 @@ mod win_display {
             raw.push(DisplayModeEntry {
                 width: dm.dmPelsWidth,
                 height: dm.dmPelsHeight,
-                refresh_hz: dm.dmDisplayFrequency,
+                refresh_hz: normalize_devmode_hz(dm.dmDisplayFrequency),
             });
         }
         normalize_display_modes(&raw, current)
@@ -1637,8 +1915,9 @@ mod win_display {
             if dm.dmPelsWidth != width || dm.dmPelsHeight != height {
                 continue;
             }
+            let norm_hz = normalize_devmode_hz(dm.dmDisplayFrequency);
             if let Some(wanted_hz) = refresh_hz {
-                if dm.dmDisplayFrequency == wanted_hz {
+                if norm_hz == wanted_hz {
                     best_dm = Some(dm);
                     break;
                 }
@@ -1646,13 +1925,14 @@ mod win_display {
                 let replace = match best_dm {
                     None => true,
                     Some(prev) => {
+                        let prev_hz = normalize_devmode_hz(prev.dmDisplayFrequency);
                         let cur_hz = current.map(|c| c.refresh_hz);
-                        if cur_hz == Some(dm.dmDisplayFrequency) && cur_hz != Some(prev.dmDisplayFrequency) {
+                        if cur_hz == Some(norm_hz) && cur_hz != Some(prev_hz) {
                             true
-                        } else if cur_hz == Some(prev.dmDisplayFrequency) {
+                        } else if cur_hz == Some(prev_hz) {
                             false
                         } else {
-                            dm.dmDisplayFrequency > prev.dmDisplayFrequency
+                            norm_hz > prev_hz
                         }
                     }
                 };
@@ -1720,39 +2000,46 @@ mod win_display {
         Ok(get_current_mode(device_name).unwrap_or(DisplayModeEntry {
             width: candidate.dmPelsWidth,
             height: candidate.dmPelsHeight,
-            refresh_hz: candidate.dmDisplayFrequency.clamp(24, 360),
+            refresh_hz: normalize_devmode_hz(candidate.dmDisplayFrequency).clamp(24, 360),
         }))
     }
 
     fn find_display_config_source(device_name: &str) -> Option<(LUID, u32)> {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let err = unsafe {
-            GetDisplayConfigBufferSizes(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                &mut mode_count,
-            )
-        };
-        if err.0 != 0 || path_count == 0 {
-            return None;
+        let mut paths = Vec::new();
+        for _attempt in 0..3 {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            let err = unsafe {
+                GetDisplayConfigBufferSizes(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut path_count,
+                    &mut mode_count,
+                )
+            };
+            if err.0 != 0 || path_count == 0 {
+                return None;
+            }
+            paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let err = unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if err == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if err.0 != 0 {
+                return None;
+            }
+            paths.truncate(path_count as usize);
+            break;
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let err = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if err.0 != 0 {
-            return None;
-        }
-        paths.truncate(path_count as usize);
 
         for path in paths {
             let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
@@ -1791,23 +2078,29 @@ mod win_display {
         if rc != 0 {
             return None;
         }
+        // Validate only the invariant bounds on `[min_scale_rel, max_scale_rel]` — immediately
+        // after downscaling a HiDPI display (e.g. 4K@250% -> 1080p), Windows can transiently
+        // report `cur_scale_rel > max_scale_rel` while still allowing `SET_DPI_SCALE` to clamp it!
         let max_neg_min = -(DPI_SCALE_VALUES.len() as i32 - 1);
         if req.min_scale_rel > 0
             || req.min_scale_rel < max_neg_min
-            || req.cur_scale_rel < req.min_scale_rel
-            || req.cur_scale_rel > req.max_scale_rel
+            || req.max_scale_rel < req.min_scale_rel
         {
             return None;
         }
         Some((req.min_scale_rel, req.cur_scale_rel, req.max_scale_rel))
     }
 
-    pub fn get_dpi_scale_pct(device_name: &str) -> Option<u32> {
-        let (adapter_id, source_id) = find_display_config_source(device_name)?;
+    fn get_dpi_scale_pct_for_source(adapter_id: LUID, source_id: u32) -> Option<u32> {
         let (min_rel, cur_rel, _max_rel) = query_dpi_scale_info(adapter_id, source_id)?;
         let rec_idx = min_rel.checked_neg()?;
         let cur_idx = usize::try_from(rec_idx.checked_add(cur_rel)?).ok()?;
         DPI_SCALE_VALUES.get(cur_idx).copied()
+    }
+
+    pub fn get_dpi_scale_pct(device_name: &str) -> Option<u32> {
+        let (adapter_id, source_id) = find_display_config_source(device_name)?;
+        get_dpi_scale_pct_for_source(adapter_id, source_id)
     }
 
     pub fn set_dpi_scale_pct(device_name: &str, target_pct: u32) -> Result<u32, String> {
@@ -1852,7 +2145,7 @@ mod win_display {
                 "DisplayConfigSetDeviceInfo failed setting {target_pct}% DPI (code {rc})."
             ));
         }
-        Ok(get_dpi_scale_pct(device_name).unwrap_or(target_pct))
+        Ok(get_dpi_scale_pct_for_source(adapter_id, source_id).unwrap_or(target_pct))
     }
 }
 
@@ -1868,6 +2161,14 @@ mod tests {
         );
         assert_eq!(
             classify_vdd_adapter_name("IddSampleDriver Device HDR", "MTT\\IDD"),
+            Some("Virtual Display Driver (VDD)")
+        );
+        assert_eq!(
+            classify_vdd_adapter_name("SudoMaker Virtual Display Adapter", "ROOT\\SUDOVDA\\0000"),
+            Some("Virtual Display Adapter")
+        );
+        assert_eq!(
+            classify_vdd_adapter_name("Virtual Display Driver by MTT", "ROOT\\VDD\\0000"),
             Some("Virtual Display Driver (VDD)")
         );
         assert_eq!(
@@ -2025,5 +2326,73 @@ mod tests {
         // Pre-session baseline 2560x1440 must remain intact for RestoreOriginal / disconnect!
         assert!(tracker.is_modified(r"\\.\DISPLAY1"));
         assert_eq!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().mode, orig);
+    }
+
+    #[test]
+    fn tracker_defers_auto_restore_flag_until_confirm_and_dpi_restore_covers_4k_scales() {
+        let mut tracker = DisplayResizeTracker::default();
+        let orig = DisplayModeEntry { width: 3840, height: 2160, refresh_hz: 60 };
+        let fhd = DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 60 };
+
+        // 1. Confirm first resize with auto_restore = true and 4K 250% DPI baseline
+        let _g1 = tracker.record_apply(r"\\.\DISPLAY1", 0, orig, Some(250), true);
+        assert!(tracker.confirm(r"\\.\DISPLAY1"));
+        assert!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect);
+
+        // 2. Apply second resize with auto_restore = false, then REVERT it before confirmation:
+        // baseline's confirmed `auto_restore_on_disconnect` MUST remain `true`!
+        let _g2 = tracker.record_apply(r"\\.\DISPLAY1", 0, fhd, Some(100), false);
+        let _ = tracker
+            .take_pending_revert(r"\\.\DISPLAY1")
+            .expect("pending revert");
+        assert!(
+            tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect,
+            "reverted unconfirmed resize must NOT clobber confirmed baseline auto_restore"
+        );
+
+        // 3. Apply again with auto_restore = false and CONFIRM: now baseline updates to false
+        let _g3 = tracker.record_apply(r"\\.\DISPLAY1", 0, fhd, Some(100), false);
+        assert!(tracker.confirm(r"\\.\DISPLAY1"));
+        assert!(!tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect);
+
+        // 4. Windows DisplayConfig restore table supports 4K scales (225%/250%/300%) while
+        // inbound ApplyMode presets remain cleanly bounded to 100..=200%.
+        assert!(DPI_SCALE_VALUES.contains(&225));
+        assert!(DPI_SCALE_VALUES.contains(&250));
+        assert!(DPI_SCALE_VALUES.contains(&300));
+        assert_eq!(SUPPORTED_DPI_SCALE_PRESETS, [100, 125, 150, 175, 200]);
+    }
+
+    #[test]
+    fn abandon_expired_pending_forces_auto_restore_and_failed_disconnect_baseline_requeues() {
+        let mut tracker = DisplayResizeTracker::default();
+        let orig = DisplayModeEntry { width: 2560, height: 1440, refresh_hz: 60 };
+        let fhd = DisplayModeEntry { width: 1920, height: 1080, refresh_hz: 60 };
+
+        // First unconfirmed resize with `auto_restore = false` fails timeout revert under UAC:
+        // abandoning the expired pending confirmation MUST force `auto_restore_on_disconnect = true`
+        // so disconnecting still recovers the monitor instead of stranding it.
+        let g1 = tracker.record_apply(r"\\.\DISPLAY1", 0, orig, Some(150), false);
+        assert!(!tracker.abandon_expired_pending_force_auto_restore(r"\\.\DISPLAY1", g1 + 99));
+        assert!(tracker.is_awaiting_confirm(r"\\.\DISPLAY1"));
+        assert!(tracker.abandon_expired_pending_force_auto_restore(r"\\.\DISPLAY1", g1));
+        assert!(!tracker.is_awaiting_confirm(r"\\.\DISPLAY1"));
+        assert!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect);
+
+        // Chained unconfirmed resize (`auto_restore = false`) on top of confirmed `auto_restore = true`:
+        let g2 = tracker.record_apply(r"\\.\DISPLAY1", 0, fhd, Some(100), false);
+        assert!(tracker.abandon_expired_pending_force_auto_restore(r"\\.\DISPLAY1", g2));
+        assert!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect);
+
+        // Disconnect takes the baseline; if OS restore fails transiently, re-inserting preserves recovery.
+        let targets = tracker.take_disconnect_restores(false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].mode, orig);
+        assert!(!tracker.is_modified(r"\\.\DISPLAY1"));
+
+        tracker.restore_failed_disconnect_baseline(targets.into_iter().next().unwrap());
+        assert!(tracker.is_modified(r"\\.\DISPLAY1"));
+        assert_eq!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().mode, orig);
+        assert!(tracker.baseline_for(r"\\.\DISPLAY1").unwrap().auto_restore_on_disconnect);
     }
 }

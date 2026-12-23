@@ -23,7 +23,7 @@ use gpui::{
     AppContext as _, Bounds, Context, CursorStyle, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
-    RenderImage, ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity,
+    RenderImage, ScrollEvent, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity,
     Window, WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
@@ -62,6 +62,8 @@ pub struct MonitorWindowView {
     scale_mode: ScaleMode,
     remote_cursor_style: CursorStyle,
     remote_cursor_has_custom_image: bool,
+    remote_cursor_hide_os: bool,
+    canvas_hovered: bool,
     remote_cursor_sync: bool,
 
     is_fullscreen: bool,
@@ -192,6 +194,8 @@ impl MonitorWindowView {
             scale_mode: ScaleMode::Fit,
             remote_cursor_style: CursorStyle::Arrow,
             remote_cursor_has_custom_image: false,
+            remote_cursor_hide_os: false,
+            canvas_hovered: false,
             remote_cursor_sync,
             is_fullscreen: window.is_fullscreen(),
             fullscreen_pill_visible: false,
@@ -266,7 +270,7 @@ impl MonitorWindowView {
             true
         });
 
-        window.focus(&view.viewport_focus);
+        window.focus(&view.viewport_focus, cx);
         view
     }
 
@@ -329,12 +333,10 @@ impl MonitorWindowView {
                 let Some((seq, fw, fh, img)) = next else {
                     continue;
                 };
-                let ok = frame_view
-                    .update(cx, |fv, cx| fv.set_pending(seq, img, cx))
-                    .is_ok();
-                if !ok {
+                if weak.upgrade().is_none() {
                     break;
                 }
+                frame_view.update(cx, |fv, cx| fv.set_pending(seq, img, cx));
                 let dims_changed = last_dims != Some((fw, fh));
                 if !first_notified || dims_changed {
                     first_notified = true;
@@ -501,20 +503,25 @@ impl MonitorWindowView {
                             cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
                             this.remote_cursor_style = CursorStyle::Arrow;
                             this.remote_cursor_has_custom_image = false;
+                            this.remote_cursor_hide_os = false;
+                            crate::keyboard_grab::set_window_os_cursor_hidden(
+                                this.window_hwnd,
+                                false,
+                            );
                             return true;
                         }
-                        let (next_style, next_custom) = match ready {
+                        let (next_style, next_custom, next_hide_os) = match ready {
                             ReadyCur::Reset => {
                                 cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
-                                (CursorStyle::Arrow, false)
+                                (CursorStyle::Arrow, false, false)
                             }
                             ReadyCur::Hidden => {
                                 cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
-                                (CursorStyle::None, false)
+                                (CursorStyle::Arrow, false, true)
                             }
                             ReadyCur::Os(s) => {
                                 cursor_view.update(cx, |cv, cx| cv.clear_custom_shape(cx));
-                                (s, false)
+                                (s, false, false)
                             }
                             ReadyCur::Custom {
                                 img,
@@ -526,14 +533,20 @@ impl MonitorWindowView {
                                 cursor_view.update(cx, |cv, cx| {
                                     cv.set_custom_shape(img, width, height, hotspot_x, hotspot_y, cx);
                                 });
-                                (CursorStyle::None, true)
+                                (CursorStyle::Arrow, true, true)
                             }
                         };
                         if this.remote_cursor_style != next_style
                             || this.remote_cursor_has_custom_image != next_custom
+                            || this.remote_cursor_hide_os != next_hide_os
                         {
                             this.remote_cursor_style = next_style;
                             this.remote_cursor_has_custom_image = next_custom;
+                            this.remote_cursor_hide_os = next_hide_os;
+                            crate::keyboard_grab::set_window_os_cursor_hidden(
+                                this.window_hwnd,
+                                this.canvas_hovered && next_hide_os && this.cursor_render_ctx.get().0,
+                            );
                             cx.notify();
                         }
                         true
@@ -561,6 +574,8 @@ impl MonitorWindowView {
         if !remote_cursor_sync {
             self.remote_cursor_style = CursorStyle::Arrow;
             self.remote_cursor_has_custom_image = false;
+            self.remote_cursor_hide_os = false;
+            crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
             self.cursor_view
                 .update(cx, |cv, cx| cv.clear_custom_shape(cx));
         }
@@ -612,7 +627,10 @@ impl MonitorWindowView {
                 || !self.pressed_keys.is_empty()
                 || self.pressed_mouse_mask != 0
             {
-                self.release_held_modifiers(true, cx);
+                self.remote_cursor_hide_os = false;
+        self.canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+        self.release_held_modifiers(true, cx);
             }
         }
         if changed {
@@ -658,7 +676,7 @@ impl MonitorWindowView {
                 self.keyboard_grab_auto_engaged = auto_engaged;
                 self.grab_enabled_flag.store(true, Ordering::Release);
                 if let Some(w) = window {
-                    w.focus(&self.viewport_focus);
+                    w.focus(&self.viewport_focus, cx);
                     self.sync_grab_arming(w);
                 }
             }
@@ -671,7 +689,10 @@ impl MonitorWindowView {
             let _ = self.parent_wb.update(cx, |wb, cx| {
                 wb.maybe_stop_grab_hook_if_idle(cx);
             });
-            self.release_held_modifiers(true, cx);
+            self.remote_cursor_hide_os = false;
+        self.canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+        self.release_held_modifiers(true, cx);
         }
         cx.notify();
     }
@@ -687,7 +708,7 @@ impl MonitorWindowView {
                 if self.auto_grab_in_fullscreen && !self.keyboard_grab_enabled {
                     self.set_grab_enabled(true, true, Some(window), cx);
                 } else {
-                    window.focus(&self.viewport_focus);
+                    window.focus(&self.viewport_focus, cx);
                 }
             } else {
                 self.fullscreen_pill_visible = false;
@@ -830,6 +851,9 @@ impl MonitorWindowView {
         self.grab_enabled_flag.store(false, Ordering::Release);
         self.grab_handle
             .set_window_armed(self.grab_slot, self.window_hwnd, false);
+        self.remote_cursor_hide_os = false;
+        self.canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
         self.release_held_modifiers(true, cx);
         self.frame_view.update(cx, |fv, cx| fv.clear(window, cx));
         self.cursor_view.update(cx, |cv, cx| cv.clear(window, cx));
@@ -876,7 +900,10 @@ impl MonitorWindowView {
                 self.f11_key_held = true;
                 self.last_f11_event = Some(now);
                 self.suppressed_keyups.insert("f11".to_string());
-                self.release_held_modifiers(true, cx);
+                self.remote_cursor_hide_os = false;
+        self.canvas_hovered = false;
+        crate::keyboard_grab::set_window_os_cursor_hidden(self.window_hwnd, false);
+        self.release_held_modifiers(true, cx);
                 window.toggle_fullscreen();
                 cx.stop_propagation();
                 return;
@@ -1031,6 +1058,10 @@ impl Render for MonitorWindowView {
             && info.cursor_shape_supported
             && !matches!(info.control_mode, ControlMode::Watch);
         self.cursor_render_ctx.set((apply_cursor, remote_w, remote_h));
+        crate::keyboard_grab::set_window_os_cursor_hidden(
+            self.window_hwnd,
+            self.canvas_hovered && apply_cursor && self.remote_cursor_hide_os,
+        );
         let canvas_cursor = if apply_cursor {
             self.remote_cursor_style
         } else {
@@ -1071,6 +1102,11 @@ impl Render for MonitorWindowView {
             .overflow_hidden()
             .cursor(canvas_cursor)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.canvas_hovered = *hovered;
+                let hide = *hovered
+                    && this.remote_cursor_hide_os
+                    && this.cursor_render_ctx.get().0;
+                crate::keyboard_grab::set_window_os_cursor_hidden(this.window_hwnd, hide);
                 if !hovered {
                     this.update_cursor_local_pos(None, cx);
                 }
@@ -1121,7 +1157,7 @@ impl Render for MonitorWindowView {
                     if !can_interact {
                         return;
                     }
-                    window.focus(&this.viewport_focus);
+                    window.focus(&this.viewport_focus, cx);
                     this.pressed_mouse_mask |=
                         VersyxDeskWorkbench::mouse_button_bit(MouseButton::Left);
                     if let Some(cb) = cb_down_l.get()
@@ -1145,7 +1181,7 @@ impl Render for MonitorWindowView {
                     if !can_interact {
                         return;
                     }
-                    window.focus(&this.viewport_focus);
+                    window.focus(&this.viewport_focus, cx);
                     this.pressed_mouse_mask |=
                         VersyxDeskWorkbench::mouse_button_bit(MouseButton::Middle);
                     if let Some(cb) = cb_down_m.get()
@@ -1169,7 +1205,7 @@ impl Render for MonitorWindowView {
                     if !can_interact {
                         return;
                     }
-                    window.focus(&this.viewport_focus);
+                    window.focus(&this.viewport_focus, cx);
                     this.pressed_mouse_mask |=
                         VersyxDeskWorkbench::mouse_button_bit(MouseButton::Right);
                     if let Some(cb) = cb_down_r.get()
@@ -1292,7 +1328,7 @@ impl Render for MonitorWindowView {
                     }
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
                 if !can_interact {
                     return;
                 }
@@ -1463,7 +1499,7 @@ impl Render for MonitorWindowView {
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.scale_mode = m;
-                                                window.focus(&this.viewport_focus);
+                                                window.focus(&this.viewport_focus, cx);
                                                 cx.notify();
                                             }))
                                             .child(lbl)
@@ -1673,7 +1709,7 @@ impl Render for MonitorWindowView {
                                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1846,6 +1882,7 @@ impl Render for MonitorWindowView {
                                                                         };
                                                                     window.focus(
                                                                         &this.viewport_focus,
+                                                                        cx,
                                                                     );
                                                                     cx.notify();
                                                                 },

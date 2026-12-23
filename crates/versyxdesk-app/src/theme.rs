@@ -6,7 +6,7 @@ use gpui::{
     Keystroke, MouseButton, ParentElement as _, PathBuilder, RenderImage, Styled as _, Window,
     canvas, div, fill, point, px, rgba, size,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::{Theme, ThemeMode};
 use image::{Frame, ImageBuffer, Rgba};
 use smallvec::SmallVec;
@@ -477,11 +477,10 @@ pub fn styled_compact_input(state: &Entity<InputState>) -> Input {
 
 /// Strictly clipped, scrollable multiline textarea input.
 ///
-/// Wraps a borderless `Input` inside a padded container with `overflow_hidden()` on BOTH layers
-/// so wrapped lines and scrolled content can never bleed into outer padding or over sibling buttons
-/// (working around `gpui-component 0.5.1`'s `InputState::render` using `overflow_x_hidden()` only).
+/// Wraps a borderless `Textarea` inside a padded container with `overflow_hidden()` on BOTH layers
+/// so wrapped lines and scrolled content can never bleed into outer padding or over sibling buttons.
 pub fn styled_textarea(
-    state: &Entity<InputState>,
+    state: &Entity<TextareaState>,
     height: f32,
     window: &Window,
     cx: &App,
@@ -508,7 +507,7 @@ pub fn styled_textarea(
             }
         })
         .child(
-            Input::new(state)
+            Textarea::new(state)
                 .appearance(false)
                 .h_full()
                 .px(px(10.))

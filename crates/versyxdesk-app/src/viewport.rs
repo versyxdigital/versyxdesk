@@ -16,7 +16,7 @@ use versyxdesk_core::types::{
 use gpui::{
     AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
-    ScrollWheelEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, fill,
     point, prelude::FluentBuilder as _, px, rgba, size,
 };
 use gpui_component::scroll::ScrollableElement as _;
@@ -1250,7 +1250,7 @@ fn render_ghost_non_spatial_card(
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .into_any_element(),
     )
 }
@@ -1358,6 +1358,14 @@ pub fn render_viewport(
     let apply_remote_cursor = wb.should_apply_remote_cursor(info);
     wb.remote_cursor_render_ctx
         .set((apply_remote_cursor, remote_w, remote_h));
+    crate::keyboard_grab::set_window_os_cursor_hidden(
+        wb.window_hwnd,
+        wb.viewport_canvas_hovered
+            && !is_drawing
+            && !wb.is_side_by_side_active(info)
+            && apply_remote_cursor
+            && wb.remote_cursor_hide_os,
+    );
     let canvas_cursor = if is_drawing {
         gpui::CursorStyle::Crosshair
     } else if apply_remote_cursor {
@@ -1376,6 +1384,12 @@ pub fn render_viewport(
         .overflow_hidden()
         .cursor(canvas_cursor)
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            this.viewport_canvas_hovered = *hovered;
+            let hide = *hovered
+                && this.viewport_draw.is_none()
+                && this.remote_cursor_hide_os
+                && this.remote_cursor_render_ctx.get().0;
+            crate::keyboard_grab::set_window_os_cursor_hidden(this.window_hwnd, hide);
             if !hovered {
                 this.update_remote_cursor_local_pos(None, cx);
             }
@@ -1625,7 +1639,7 @@ pub fn render_viewport(
                 }
             }),
         )
-        .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
+        .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
             if this.viewport_draw.is_some() {
                 return;
             }
@@ -2487,7 +2501,7 @@ pub fn render_viewport(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w(px(430.))
@@ -2628,9 +2642,9 @@ pub fn render_viewport(
                     || (is_connecting && info.reconnect.is_none())),
             |stage| {
             let approval = info.approval_pending.as_ref();
-            let rem_secs = approval.map(|p| {
+            let rem_ms = approval.map(|p| {
                 let now_ms = chrono::Utc::now().timestamp_millis();
-                ((p.expires_at_ms - now_ms).max(0) as u64).div_ceil(1000).max(1)
+                (p.expires_at_ms - now_ms).max(0) as u64
             });
             stage.child(
                 div()
@@ -2645,7 +2659,7 @@ pub fn render_viewport(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w(px(380.))
@@ -2712,7 +2726,12 @@ pub fn render_viewport(
                                         }
                                     }),
                             )
-                            .when_some(rem_secs, |card, secs| {
+                            .when_some(rem_ms, |card, ms| {
+                                let label = if ms == 0 {
+                                    "Expiring…".to_string()
+                                } else {
+                                    format!("{}s remaining", ms.div_ceil(1000))
+                                };
                                 card.child(
                                     div()
                                         .px(px(8.))
@@ -2724,7 +2743,7 @@ pub fn render_viewport(
                                         .font_family(theme::MONO_FONT)
                                         .text_size(px(theme::TEXT_XS))
                                         .text_color(theme::amber_300())
-                                        .child(format!("{secs}s remaining")),
+                                        .child(label),
                                 )
                                 .child(
                                     div()
@@ -2774,10 +2793,16 @@ pub fn render_viewport(
                 div()
                     .absolute()
                     .inset_0()
+                    .occlude()
+                    .cursor_default()
                     .bg(rgba(0x060606e2))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .w(px(410.))
@@ -2928,7 +2953,7 @@ pub fn render_viewport(
                                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
                                         .flex()
@@ -3328,7 +3353,7 @@ pub fn render_viewport(
                     .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(banner);
 
                 stage.child(
@@ -3410,7 +3435,7 @@ pub fn render_viewport(
                     .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex_none()
@@ -3550,7 +3575,7 @@ pub fn render_viewport(
                             .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                             .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     })
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .child(div().flex_none().size(px(6.5)).rounded_full().bg(accent_dot))
                     .child(
                         div()
@@ -3701,7 +3726,7 @@ pub fn render_viewport(
                                                 cx.stop_propagation()
                                             })
                                         })
-                                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                        .on_scroll(|_, _, cx| cx.stop_propagation())
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
@@ -3885,7 +3910,7 @@ pub fn render_viewport(
                                                         }
                                                     };
                                                     this.restore_viewport_focus_if_unblocked(
-                                                        window,
+                                                        window, cx,
                                                     );
                                                     cx.notify();
                                                 }))
@@ -3922,7 +3947,7 @@ pub fn render_viewport(
                                                     if !this.show_sidebar {
                                                         this.hovered_overlay = None;
                                                         this.restore_viewport_focus_if_unblocked(
-                                                            window,
+                                                            window, cx,
                                                         );
                                                     }
                                                     cx.notify();
@@ -4086,7 +4111,7 @@ fn render_side_by_side_stage(
     let apply_cursor = wb.should_apply_remote_cursor(info);
     // Side-by-Side does not mount the single-monitor `RemoteCursorView` bitmap overlay, so
     // fall back to `Arrow` whenever the remote PC is showing a custom bitmap cursor (avoiding
-    // `CursorStyle::None` making the local pointer vanish completely!).
+    // hiding the local OS pointer with no replacement bitmap!).
     let canvas_cursor = if apply_cursor && !wb.remote_cursor_has_custom_image {
         wb.remote_cursor_style
     } else {
@@ -4482,7 +4507,7 @@ fn render_side_by_side_stage(
                             }
                         }),
                     )
-                    .on_scroll_wheel(cx.listener(move |this, evt: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(move |this, evt: &ScrollEvent, _, cx| {
                         let Some(cb) = cb_scroll.get() else {
                             return;
                         };
@@ -4589,7 +4614,7 @@ fn render_side_by_side_stage(
                         .hover(|s| s.bg(theme::bg_pill_hover()).text_color(theme::text_white()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.exit_side_by_side_monitors(window, cx);
-                            this.restore_viewport_focus_if_unblocked(window);
+                            this.restore_viewport_focus_if_unblocked(window, cx);
                             cx.notify();
                         }))
                         .child("Exit Side-by-Side"),

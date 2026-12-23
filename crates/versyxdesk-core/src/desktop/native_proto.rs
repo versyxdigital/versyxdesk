@@ -1432,6 +1432,10 @@ pub struct PowerActionResultPayload {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<PowerActionErrorCode>,
+    /// Optional live policy broadcast (`request_id: 0`) when the host toggles
+    /// `Remote power actions` in Host Card Settings mid-session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_actions_allowed: Option<bool>,
 }
 
 impl PowerActionResultPayload {
@@ -1443,6 +1447,7 @@ impl PowerActionResultPayload {
             message: sanitize_update_text(Some(self.message), 200).unwrap_or_default(),
             error: sanitize_update_text(self.error, 240),
             code: self.code,
+            power_actions_allowed: self.power_actions_allowed,
         }
     }
 }
@@ -1797,6 +1802,14 @@ impl ActiveVideoCodec {
             1 => Some(Self::H264),
             2 => Some(Self::Hevc),
             _ => None,
+        }
+    }
+
+    pub fn to_video_wire_id(self) -> Option<u8> {
+        match self {
+            Self::H264 => Some(1),
+            Self::Hevc => Some(2),
+            Self::Tiles => None,
         }
     }
 
@@ -2293,6 +2306,83 @@ pub async fn write_native_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &NativeMessage,
 ) -> Result<(), String> {
+    // Zero-copy fast path for 60 FPS H.264/HEVC video frames (avoids allocating and copying the
+    // Annex-B bitstream twice per frame).
+    if let NativeMessage::VideoFrame(vf) = msg {
+        if vf.width == 0
+            || vf.height == 0
+            || vf.width > MAX_NATIVE_FB_WIDTH
+            || vf.height > MAX_NATIVE_FB_HEIGHT
+        {
+            return Err("VideoFrame dimensions out of bounds".into());
+        }
+        if vf.data.is_empty() || vf.data.len() > MAX_VIDEO_FRAME_BYTES {
+            return Err(format!(
+                "VideoFrame payload size {} out of bounds (1..={MAX_VIDEO_FRAME_BYTES})",
+                vf.data.len()
+            ));
+        }
+        let codec_id = vf
+            .codec
+            .to_video_wire_id()
+            .ok_or_else(|| "VideoFrame cannot carry Tiles codec".to_string())?;
+        let total_len = 1usize
+            .checked_add(VIDEO_FRAME_HEADER_BYTES)
+            .and_then(|n| n.checked_add(vf.data.len()))
+            .ok_or_else(|| "Packet length overflow".to_string())?;
+        if total_len > MAX_NATIVE_PACKET_BYTES {
+            return Err(format!(
+                "Outbound native packet exceeds {} bytes ({total_len})",
+                MAX_NATIVE_PACKET_BYTES
+            ));
+        }
+        let mut hdr = [0u8; 5 + VIDEO_FRAME_HEADER_BYTES];
+        hdr[0..4].copy_from_slice(&(total_len as u32).to_be_bytes());
+        hdr[4] = TAG_VIDEO_FRAME;
+        hdr[5..13].copy_from_slice(&vf.seq.to_be_bytes());
+        hdr[13..17].copy_from_slice(&vf.monitor_index.to_be_bytes());
+        hdr[17..21].copy_from_slice(&vf.width.to_be_bytes());
+        hdr[21..25].copy_from_slice(&vf.height.to_be_bytes());
+        hdr[25] = codec_id;
+        hdr[26] = if vf.is_keyframe {
+            VIDEO_FRAME_FLAG_KEYFRAME
+        } else {
+            0
+        };
+        hdr[27..31].copy_from_slice(&vf.bitrate_kbps.min(VIDEO_MAX_BITRATE_KBPS).to_be_bytes());
+        // Vectored write coalesces header + Annex-B bitstream into a single TLS 1.3 record on
+        // unbuffered streams without copying the payload bytes.
+        let mut hdr_off = 0usize;
+        let mut data_off = 0usize;
+        while hdr_off < hdr.len() || data_off < vf.data.len() {
+            let written = if hdr_off < hdr.len() {
+                let bufs = [
+                    std::io::IoSlice::new(&hdr[hdr_off..]),
+                    std::io::IoSlice::new(&vf.data[data_off..]),
+                ];
+                writer.write_vectored(&bufs).await
+            } else {
+                writer.write(&vf.data[data_off..]).await
+            }
+            .map_err(|e| format!("Native video frame write failed: {e}"))?;
+            if written == 0 {
+                return Err("Native video frame write returned EOF (0 bytes written)".into());
+            }
+            let hdr_rem = hdr.len() - hdr_off;
+            if written <= hdr_rem {
+                hdr_off += written;
+            } else {
+                hdr_off = hdr.len();
+                data_off += written - hdr_rem;
+            }
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Native flush failed: {e}"))?;
+        return Ok(());
+    }
+
     let (tag, payload) = encode_native_payload(msg)?;
     let total_len = payload
         .len()
@@ -3470,6 +3560,24 @@ pub fn decode_native_payload(tag: u8, data: &[u8]) -> Result<NativeMessage, Stri
 pub struct TileEncodeScratch {
     rgb: Vec<u8>,
     rgba: Vec<u8>,
+    lz4_out: Vec<u8>,
+}
+
+impl TileEncodeScratch {
+    /// Reclaims oversized full-screen Tile buffers (> 8 MiB) when switching into Video mode where
+    /// lossless polish only encodes 256 px strips (~3.9 MiB).
+    pub fn shrink_for_video_mode(&mut self) {
+        const CAP_BYTES: usize = 8 * 1024 * 1024;
+        if self.rgb.capacity() > CAP_BYTES {
+            self.rgb = Vec::new();
+        }
+        if self.rgba.capacity() > CAP_BYTES {
+            self.rgba = Vec::new();
+        }
+        if self.lz4_out.capacity() > CAP_BYTES {
+            self.lz4_out = Vec::new();
+        }
+    }
 }
 
 /// Reusable client-side scratch buffer avoiding per-tile allocations during LZ4/JPEG decode.
@@ -3561,15 +3669,24 @@ pub fn encode_dirty_tile_from_bgra_with_scratch(
             dst[3] = 255;
         }
     }
-    let compressed = lz4_flex::compress_prepend_size(&scratch.rgba);
-    if compressed.len() < scratch.rgba.len() {
+    let max_lz4 = lz4_flex::block::get_maximum_output_size(scratch.rgba.len());
+    let needed = 4usize.checked_add(max_lz4)?;
+    if scratch.lz4_out.len() < needed {
+        scratch.lz4_out.resize(needed, 0);
+    }
+    let rgba_len_u32 = u32::try_from(scratch.rgba.len()).ok()?;
+    scratch.lz4_out[0..4].copy_from_slice(&rgba_len_u32.to_le_bytes());
+    let compressed_len =
+        lz4_flex::block::compress_into(&scratch.rgba, &mut scratch.lz4_out[4..needed]).ok()?;
+    let total_lz4_len = 4 + compressed_len;
+    if total_lz4_len < scratch.rgba.len() {
         Some(DirtyTile {
             x,
             y,
             w: cw,
             h: ch,
             encoding: TileEncoding::Lz4Rgba,
-            payload: compressed,
+            payload: scratch.lz4_out[..total_lz4_len].to_vec(),
         })
     } else {
         Some(DirtyTile {
@@ -3826,11 +3943,16 @@ pub fn apply_frame_update_to_rgba_with_scratch(
                     let dst_off = (tile.y as usize) * stride;
                     let dst_end = dst_off + expected_tile_bytes;
                     if dst_end <= buf.len() {
-                        lz4_flex::block::decompress_into(
+                        let written = lz4_flex::block::decompress_into(
                             &tile.payload[4..],
                             &mut buf[dst_off..dst_end],
                         )
                         .map_err(|e| format!("LZ4 tile decode failed: {e}"))?;
+                        if written != expected_tile_bytes {
+                            return Err(format!(
+                                "LZ4 direct tile decoded {written} bytes != expected {expected_tile_bytes}"
+                            ));
+                        }
                         continue;
                     }
                 }
@@ -3843,7 +3965,9 @@ pub fn apply_frame_update_to_rgba_with_scratch(
                 )
                 .map_err(|e| format!("LZ4 tile decode failed: {e}"))?;
                 if written < expected_tile_bytes {
-                    continue;
+                    return Err(format!(
+                        "LZ4 tile decoded {written} bytes < expected {expected_tile_bytes}"
+                    ));
                 }
                 blit_tile_rgba(
                     buf,

@@ -71,7 +71,7 @@ pub fn render_help_drawer(
                 }),
             )
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("help-drawer-card")
@@ -247,7 +247,7 @@ pub fn render_help_drawer(
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .id("help-drawer-scroll")
+                                    .id(("help-drawer-scroll", active_tab as usize))
                                     .size_full()
                                     .overflow_y_scrollbar()
                                     .child(
@@ -924,17 +924,24 @@ fn render_mcp_setup_tab(
                     div()
                         .w_full()
                         .min_w_0()
-                        .overflow_hidden()
-                        .p(px(12.))
                         .rounded(px(theme::RADIUS_SM))
                         .bg(theme::bg_app())
                         .border_1()
                         .border_color(theme::border_subtle())
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(theme::TEXT_XS))
-                        .line_height(px(18.))
-                        .text_color(theme::text_primary())
-                        .child(snippet),
+                        .overflow_hidden()
+                        .child(crate::markdown::scrollable_x_container(
+                            wb,
+                            usize::MAX - 1,
+                            true,
+                            div()
+                                .p(px(12.))
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(theme::TEXT_XS))
+                                .line_height(px(18.))
+                                .text_color(theme::text_primary())
+                                .whitespace_nowrap()
+                                .child(snippet),
+                        )),
                 )
                 .child(
                     div()
@@ -1218,21 +1225,31 @@ fn render_diagnostics_tab(
             div()
                 .w_full()
                 .min_w_0()
-                .overflow_hidden()
-                .p(px(10.))
                 .rounded(px(theme::RADIUS_SM))
                 .bg(theme::bg_app())
                 .border_1()
                 .border_color(theme::border_subtle())
-                .font_family(theme::MONO_FONT)
-                .text_size(px(10.5))
-                .line_height(px(16.))
-                .text_color(theme::text_secondary())
-                .child(if total_lines > 28 {
-                    format!("{preview_lines}\n… ({} more lines in full report)", total_lines - 28)
-                } else {
-                    preview_lines
-                }),
+                .overflow_hidden()
+                .child(crate::markdown::scrollable_x_container(
+                    wb,
+                    usize::MAX - 2,
+                    true,
+                    div()
+                        .p(px(10.))
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .text_color(theme::text_secondary())
+                        .whitespace_nowrap()
+                        .child(if total_lines > 28 {
+                            format!(
+                                "{preview_lines}\n… ({} more lines in full report)",
+                                total_lines - 28
+                            )
+                        } else {
+                            preview_lines
+                        }),
+                )),
         ))
         .into_any_element()
 }

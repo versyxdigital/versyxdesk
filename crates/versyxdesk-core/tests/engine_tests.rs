@@ -2278,6 +2278,7 @@ async fn direct_native_tls_end_to_end_live_session() {
             | DirectNativeEvent::MonitorFrame { .. }
             | DirectNativeEvent::ApprovalPending { .. }
             | DirectNativeEvent::PrivacyCurtainStatus(_)
+            | DirectNativeEvent::PowerActionsPolicy(_)
             | DirectNativeEvent::VideoCodecStatus(_) => {}
             DirectNativeEvent::Error(e) => panic!("Unexpected native error: {e}"),
             DirectNativeEvent::DecoderDiag(_) => {}
@@ -14913,6 +14914,7 @@ async fn test_m8_p2_power_action_wire_legacy_defaults_and_zero_preauth_mac_leak(
         message: "Sleeping\u{202E} now".into(),
         error: None,
         code: None,
+        power_actions_allowed: None,
     });
     let mut raw_req = Vec::new();
     write_native_message(&mut raw_req, &req).await.unwrap();
@@ -15375,6 +15377,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                                 message: String::new(),
                                 error: Some("Remote power actions are disabled on this host.".into()),
                                 code: Some(PowerActionErrorCode::PolicyDisabled),
+                                power_actions_allowed: None,
                             }
                         } else {
                             match req.action {
@@ -15385,6 +15388,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                                     message: "Workstation locked.".into(),
                                     error: None,
                                     code: None,
+                                    power_actions_allowed: None,
                                 },
                                 // Simulate an OS error containing the word "disabled" (must NOT flip host policy!)
                                 PowerActionKind::Sleep => PowerActionResultPayload {
@@ -15394,6 +15398,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                                     message: String::new(),
                                     error: Some("Sleep may be disabled by Windows power policy.".into()),
                                     code: Some(PowerActionErrorCode::OsFailed),
+                                    power_actions_allowed: None,
                                 },
                                 // Simulate a concurrent busy rejection (must return 409 Conflict!)
                                 PowerActionKind::Restart => PowerActionResultPayload {
@@ -15403,6 +15408,7 @@ async fn test_m8_p2_remote_power_rest_e2e_and_mcp_exclusion() {
                                     message: String::new(),
                                     error: Some("Another remote power action is already in progress.".into()),
                                     code: Some(PowerActionErrorCode::Busy),
+                                    power_actions_allowed: None,
                                 },
                             }
                         };
@@ -15927,15 +15933,50 @@ fn m9_p1_rdpsnd_format_negotiation_decoding_resampling_and_guards() {
     handler.wave(&mulaw8, 131, Cow::Owned(oversized_mulaw));
     assert!(rx.try_recv().is_err(), "oversized 8 kHz mu-law block must be dropped pre-decode");
 
-    // 9. Silent blocks are suppressed (zero noise pushed)
+    // 9. Silent blocks are forwarded cleanly as zero-amplitude PCM so the client jitter ring stays
+    // continuously clocked during speech/media pauses instead of underrunning and re-priming.
     let silent_bytes = vec![0u8; 960 * 4];
     handler.wave(&pcm48, 140, Cow::Borrowed(&silent_bytes));
-    assert!(rx.try_recv().is_err(), "silent wave block should be suppressed");
+    let silent_pkt = rx
+        .try_recv()
+        .expect("silent RDPSND wave block should forward zero PCM to preserve jitter-ring continuity");
+    let (_, silent_samples) = silent_pkt
+        .as_pcm_stereo_48k()
+        .expect("expected PcmStereo48k");
+    assert_eq!(silent_samples.len(), 960 * 2);
+    assert!(silent_samples.iter().all(|&s| s == 0.0));
+    assert!(
+        handler.playback_latency() >= Duration::from_millis(20),
+        "valid 20ms block must report non-zero playback latency"
+    );
 
     // 10. Oversized (> MAX_RDP_AUDIO_WAVE_BYTES), GSM610 bomb, and unsupported formats are rejected
+    // AND reset `last_block_latency` so stale wave durations are never reported on dropped blocks!
     let huge = vec![0x10u8; MAX_RDP_AUDIO_WAVE_BYTES + 4];
     handler.wave(&pcm48, 150, Cow::Owned(huge));
     assert!(rx.try_recv().is_err(), "oversized wave PDU must be rejected");
+    assert_eq!(
+        handler.playback_latency(),
+        Duration::ZERO,
+        "dropped wave block must reset last_block_latency to zero"
+    );
+
+    // 10b. Live player queued depth attached to AudioSinkSlot flows into playback_latency()
+    let depth_ms = Arc::new(std::sync::atomic::AtomicU32::new(65));
+    let (depth_tx, mut depth_rx) = tokio::sync::mpsc::channel(32);
+    sink.attach_with_depth(depth_tx, Some(depth_ms.clone()));
+    handler.wave(&pcm48, 152, Cow::Borrowed(&wave_bytes));
+    assert!(depth_rx.try_recv().is_ok());
+    assert_eq!(
+        handler.playback_latency(),
+        Duration::from_millis(40 + 65),
+        "playback_latency must combine decoded wave duration (40ms floor) + live queued player depth"
+    );
+    // Restore simple sink without extra queued depth for subsequent assertions
+    let (tx2, rx2) = tokio::sync::mpsc::channel(32);
+    sink.attach(tx2);
+    let mut rx = rx2;
+    let _ = &mut rx;
     let gsm_bomb = vec![0xD0u8; 65 * 100]; // 100 blocks = 4 seconds > 1s cap
     handler.wave(&gsm610_8k, 155, Cow::Owned(gsm_bomb));
     assert!(rx.try_recv().is_err(), "oversized GSM610 block must be rejected pre-decode");
@@ -17613,6 +17654,551 @@ async fn desktop_session_video_codec_config_status_and_legacy_gating_e2e() {
                 .as_ref()
                 .map(|v| (v.active_codec, v.target_bitrate_kbps)),
             Some((ActiveVideoCodec::H264, 10_000))
+        );
+    }
+
+    sess.dispose();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+#[tokio::test]
+async fn codeql_rest_typed_json_rejects_malformed_and_power_policy_broadcast_roundtrips() {
+    use reqwest::StatusCode;
+    use versyxdesk_core::desktop::native_proto::{
+        NativeMessage, PowerActionKind, PowerActionResultPayload, read_native_message,
+        write_native_message,
+    };
+    use versyxdesk_core::server::build_router;
+
+    // 1. CodeQL Alert #4, #5, #6: typed REST JSON extractors accept empty/valid bodies and return
+    //    400 Bad Request on malformed JSON (never panicking or parsing via raw Bytes/serde_json).
+    let app = build_router(None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(800), Some(600))
+        .expect("sandbox session");
+    let sid = sess.id.clone();
+
+    // Execute action: wrapped `{ "action": ... }` succeeds
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/action"))
+        .header("content-type", "application/json")
+        .body(r#"{"action":{"type":"wait","ms":1}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Execute action: direct `DesktopAction` succeeds
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/action"))
+        .header("content-type", "application/json")
+        .body(r#"{"type":"wait","ms":1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Execute action: malformed JSON returns 400 Bad Request
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/action"))
+        .header("content-type", "application/json")
+        .body(r#"{"not_an_action": 123}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Playbook run (Alert #4): malformed JSON returns 400 Bad Request
+    let resp = client
+        .post(format!("{base}/api/playbooks/builtin-sys-diag/run"))
+        .header("content-type", "application/json")
+        .body("{invalid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Update-host (Alert #5): malformed JSON returns 400 Bad Request; empty body proceeds to handler
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/update-host"))
+        .header("content-type", "application/json")
+        .body("{invalid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = client
+        .post(format!("{base}/api/sessions/{sid}/update-host"))
+        .send()
+        .await
+        .unwrap();
+    // Sandbox session is non-Native -> handler rejects with 400 (NOT a JSON parse error!)
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body_txt = resp.text().await.unwrap();
+    assert!(
+        body_txt.contains("Versyx Native"),
+        "empty body should reach update-host handler cleanly, got: {body_txt}"
+    );
+
+    SESSION_MANAGER.delete_session(&sid);
+    srv.abort();
+
+    // 2. Live host power-action policy broadcast (`request_id: 0`, `power_actions_allowed: Some(false)`)
+    //    round-trips over wire framing AND remains backwards-compatible with legacy JSON.
+    let policy_notice = NativeMessage::PowerActionResult(PowerActionResultPayload {
+        request_id: 0,
+        action: PowerActionKind::Lock,
+        ok: true,
+        message: String::new(),
+        error: None,
+        code: None,
+        power_actions_allowed: Some(false),
+    });
+    let mut wire = Vec::new();
+    write_native_message(&mut wire, &policy_notice).await.unwrap();
+    let decoded = read_native_message(&mut &wire[..]).await.unwrap();
+    match decoded {
+        NativeMessage::PowerActionResult(res) => {
+            assert_eq!(res.request_id, 0);
+            assert_eq!(res.power_actions_allowed, Some(false));
+        }
+        other => panic!("unexpected wire message: {other:?}"),
+    }
+    let legacy_res: PowerActionResultPayload = serde_json::from_str(
+        r#"{"requestId":7,"action":"lock","ok":true}"#,
+    )
+    .expect("legacy payload without powerActionsAllowed");
+    assert_eq!(legacy_res.power_actions_allowed, None);
+}
+
+#[tokio::test]
+async fn video_frame_vectored_wire_rejects_empty_and_rest_chunked_and_413_guards() {
+    use reqwest::StatusCode;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, NativeMessage, NativeVideoFrame, read_native_message,
+        write_native_message,
+    };
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{ConfigStore, atomic_write_bytes};
+
+    // 1. `write_native_message` fast-path MUST reject empty VideoFrame payloads (preventing
+    //    header-only packets that break receiver framing) and round-trip valid bitstreams cleanly.
+    let empty_vf = NativeMessage::VideoFrame(NativeVideoFrame {
+        seq: 1,
+        monitor_index: 0,
+        width: 1280,
+        height: 720,
+        codec: ActiveVideoCodec::H264,
+        is_keyframe: true,
+        bitrate_kbps: 6000,
+        data: Vec::new(),
+    });
+    let mut wire = Vec::new();
+    assert!(
+        write_native_message(&mut wire, &empty_vf).await.is_err(),
+        "empty VideoFrame payload must be rejected pre-write"
+    );
+    assert!(wire.is_empty(), "rejected VideoFrame must write zero bytes");
+
+    let valid_vf = NativeMessage::VideoFrame(NativeVideoFrame {
+        seq: 42,
+        monitor_index: 1,
+        width: 1920,
+        height: 1080,
+        codec: ActiveVideoCodec::Hevc,
+        is_keyframe: true,
+        bitrate_kbps: 12_000,
+        data: vec![0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAB, 0xCD],
+    });
+    write_native_message(&mut wire, &valid_vf).await.unwrap();
+    match read_native_message(&mut &wire[..]).await.unwrap() {
+        NativeMessage::VideoFrame(got) => {
+            assert_eq!(got.seq, 42);
+            assert_eq!(got.monitor_index, 1);
+            assert_eq!(got.width, 1920);
+            assert_eq!(got.height, 1080);
+            assert_eq!(got.codec, ActiveVideoCodec::Hevc);
+            assert!(got.is_keyframe);
+            assert_eq!(got.bitrate_kbps, 12_000);
+            assert_eq!(got.data, vec![0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAB, 0xCD]);
+        }
+        other => panic!("unexpected decoded message: {other:?}"),
+    }
+
+    // 2. `parse_optional_json_body`: chunked empty JSON body reaches handler; chunked malformed
+    //    JSON body (no Content-Length) returns 400 Bad Request (never swallowed as Default);
+    //    `upload_file` JSON over 36 MiB returns 413 Payload Too Large (never masked as 400).
+    let app = build_router(None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let sess = SESSION_MANAGER
+        .create_session("sandbox-win11", Some(800), Some(600))
+        .expect("sandbox session");
+    let sid = sess.id.clone();
+
+    let send_raw_http = |req_str: String| async move {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req_str.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp)).await;
+        String::from_utf8_lossy(&resp).into_owned()
+    };
+
+    // Chunked empty body with `Content-Type: application/json` -> accepted as empty default
+    // (reaches update-host handler, which rejects non-Native sandbox with "Versyx Native")
+    let raw_empty_chunked = format!(
+        "POST /api/sessions/{sid}/update-host HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Content-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         0\r\n\r\n",
+        addr.port()
+    );
+    let resp_empty = send_raw_http(raw_empty_chunked).await;
+    assert!(
+        resp_empty.contains("Versyx Native"),
+        "empty chunked JSON body must reach update-host handler, got: {resp_empty}"
+    );
+
+    // Chunked malformed JSON body (no Content-Length) -> MUST return 400 Invalid update-host body
+    let raw_bad_chunked = format!(
+        "POST /api/sessions/{sid}/update-host HTTP/1.1\r\n\
+         Host: 127.0.0.1:{}\r\n\
+         Content-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         9\r\n{{bad json\r\n0\r\n\r\n",
+        addr.port()
+    );
+    let resp_bad = send_raw_http(raw_bad_chunked).await;
+    assert!(
+        resp_bad.starts_with("HTTP/1.1 400") && resp_bad.contains("Invalid update-host"),
+        "malformed chunked JSON must return 400 Invalid body, got: {resp_bad}"
+    );
+
+    // Oversized JSON upload (> 36 MiB DefaultBodyLimit) MUST return 413 Payload Too Large
+    let client = reqwest::Client::new();
+    let oversized = vec![b'a'; 36 * 1024 * 1024 + 1024];
+    let resp_413 = client
+        .post(format!("{base}/api/sessions/{sid}/files/upload"))
+        .header("content-type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    SESSION_MANAGER.delete_session(&sid);
+    srv.abort();
+
+    // 3. Fresh `ConfigStore::new_at` hardens `data_dir` itself AND `atomic_write_bytes` rejects
+    //    non-directory parent paths cleanly.
+    let fresh_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-fresh-acl-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _store = ConfigStore::new_at(fresh_dir.clone());
+    assert!(fresh_dir.join("config.json").is_file());
+    let file_as_parent = fresh_dir.join("not-a-dir");
+    std::fs::write(&file_as_parent, b"file").unwrap();
+    assert!(
+        atomic_write_bytes(&file_as_parent.join("child.json"), b"{}").is_err(),
+        "atomic_write_bytes must reject non-directory parent path"
+    );
+    let _ = std::fs::remove_dir_all(&fresh_dir);
+}
+
+#[tokio::test]
+async fn live_power_policy_broadcast_updates_session_info_and_hevc_stepdown_reaches_tiles() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::desktop::native_proto::{
+        ActiveVideoCodec, AuthResultPayload, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        NativeVideoFrame, PowerActionKind, PowerActionResultPayload, ServerHelloPayload,
+        VideoCodecMode, VideoCodecStatusPayload, build_server_tls_config, cert_sha256_bytes,
+        compute_server_auth_hmac, load_or_generate_host_cert, read_native_message,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::types::{HostConfig, HostProtocol, MonitorInfo};
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-policy-hevc-e2e-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&cert_dir);
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&cert_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "VXD-DEMO-POLICY-HEVC-TEST";
+
+    let (modes_tx, mut modes_rx) = tokio::sync::mpsc::unbounded_channel::<VideoCodecMode>();
+    let acc_srv = acceptor.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acc_srv.accept(tcp).await.unwrap();
+        let nonce = [0x42u8; 32];
+        write_native_message(
+            &mut tls,
+            &NativeMessage::ServerHello(ServerHelloPayload {
+                version: NATIVE_PROTOCOL_VERSION,
+                host_name: String::new(),
+                nonce,
+                monitors: Vec::new(),
+                active_monitor: 0,
+                width: 0,
+                height: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let auth = match read_native_message(&mut tls).await.unwrap() {
+            NativeMessage::ClientAuth(c) => c,
+            other => panic!("expected ClientAuth, got {other:?}"),
+        };
+        assert!(verify_client_auth_hmac(
+            token,
+            &cert_sha256,
+            &nonce,
+            &auth.client_nonce,
+            &auth.hmac_sha256
+        ));
+        let server_hmac = compute_server_auth_hmac(token, &cert_sha256, &nonce, &auth.client_nonce);
+        write_native_message(
+            &mut tls,
+            &NativeMessage::AuthResult(AuthResultPayload {
+                ok: true,
+                message: "OK".into(),
+                server_hmac,
+                host_name: "Policy-Host".into(),
+                host_version: "0.1.20".into(),
+                monitors: vec![MonitorInfo {
+                    index: 0,
+                    name: "Display 1 (Primary)".into(),
+                    width: 640,
+                    height: 360,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+                active_monitor: 0,
+                width: 640,
+                height: 360,
+                audio_supported: false,
+                audio_allowed: false,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                clipboard_image_supported: false,
+                telemetry_supported: false,
+                ui_automation_supported: false,
+                ui_automation_allowed: false,
+                remote_update_supported: false,
+                remote_update_allowed: false,
+                host_install_mode: None,
+                cursor_shape_supported: false,
+                multi_monitor_supported: false,
+                file_transfer_v2_supported: false,
+                max_chunked_file_bytes: 0,
+                power_actions_supported: true,
+                power_actions_allowed: true,
+                host_mac_address: None,
+                display_resize_supported: false,
+                display_resize_allowed: false,
+                headless_display: None,
+                privacy_curtain_supported: false,
+                privacy_curtain_allowed: false,
+                privacy_curtain_active: false,
+                privacy_curtain_local_input_locked: false,
+                video_h264_supported: true,
+                video_hevc_supported: true,
+                video_encoder_name: Some("Mock HEVC".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Push live mid-session power policy broadcast (`request_id: 0`, `power_actions_allowed: Some(false)`).
+        let _ = write_native_message(
+            &mut tls,
+            &NativeMessage::PowerActionResult(PowerActionResultPayload {
+                request_id: 0,
+                action: PowerActionKind::Lock,
+                ok: true,
+                message: String::new(),
+                error: None,
+                code: None,
+                power_actions_allowed: Some(false),
+            }),
+        )
+        .await;
+
+        // Advertise HEVC active, then send invalid HEVC packets; ignore H.264 stepdown request
+        // (simulating a stubborn host) to verify client escalates cleanly to Tiles instead of looping!
+        let _ = write_native_message(
+            &mut tls,
+            &NativeMessage::VideoCodecStatus(VideoCodecStatusPayload {
+                active_codec: ActiveVideoCodec::Hevc,
+                hardware_accelerated: true,
+                encoder_name: Some("Mock HEVC".into()),
+                target_bitrate_kbps: 8000,
+                lossless_text_refinement: true,
+                h264_supported: true,
+                hevc_supported: true,
+                message: None,
+            }),
+        )
+        .await;
+
+        let (mut rd, mut wr) = tokio::io::split(tls);
+        let reader_handle = tokio::spawn(async move {
+            loop {
+                match read_native_message(&mut rd).await {
+                    Ok(NativeMessage::VideoCodecConfig(cfg)) => {
+                        let _ = modes_tx.send(cfg.mode);
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Feed corrupt HEVC keyframes (marked keyframe so recovery wait never masks them) across
+        // two bursts separated by the 1.6s step-down ignore window.
+        for seq in 1..=12u64 {
+            let _ = write_native_message(
+                &mut wr,
+                &NativeMessage::VideoFrame(NativeVideoFrame {
+                    seq,
+                    monitor_index: 0,
+                    width: 640,
+                    height: 360,
+                    codec: ActiveVideoCodec::Hevc,
+                    is_keyframe: true,
+                    bitrate_kbps: 8000,
+                    data: vec![0xFF; 32],
+                }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1650)).await;
+        for seq in 13..=24u64 {
+            let _ = write_native_message(
+                &mut wr,
+                &NativeMessage::VideoFrame(NativeVideoFrame {
+                    seq,
+                    monitor_index: 0,
+                    width: 640,
+                    height: 360,
+                    codec: ActiveVideoCodec::Hevc,
+                    is_keyframe: true,
+                    bitrate_kbps: 8000,
+                    data: vec![0xFF; 32],
+                }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), reader_handle).await;
+    });
+
+    let host_cfg = HostConfig {
+        id: "host-policy-hevc-e2e".into(),
+        name: "Policy-Host".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: Some(token.into()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        mac_address: None,
+        wol_broadcast: None,
+        width: None,
+        height: None,
+        dpi: None,
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: Some(Vec::new()),
+        guardrails: Default::default(),
+        tags: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let sess = DesktopSession::new(host_cfg, None, None);
+    let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < dl {
+        let info = sess.get_info();
+        if info.connected && !info.power_actions_allowed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let info = sess.get_info();
+    assert!(info.connected, "session should connect");
+    assert!(info.power_actions_supported);
+    assert!(
+        !info.power_actions_allowed,
+        "live PowerActionsPolicy(false) broadcast must update SessionInfo::power_actions_allowed"
+    );
+
+    // If HEVC decoding fails persistently on this machine (e.g. corrupt bitstream or missing HEVC MFT),
+    // verify the client steps down HEVC -> H264 ONCE and then escalates cleanly to Tiles!
+    let mut seen_modes = Vec::new();
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < dl2 {
+        match tokio::time::timeout(Duration::from_millis(200), modes_rx.recv()).await {
+            Ok(Some(m)) => {
+                seen_modes.push(m);
+                if m == VideoCodecMode::Tiles {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    if !seen_modes.is_empty() {
+        let h264_count = seen_modes
+            .iter()
+            .filter(|&&m| m == VideoCodecMode::H264)
+            .count();
+        assert!(
+            h264_count <= 1,
+            "client must NOT loop HEVC->H264 step-down repeatedly (saw {seen_modes:?})"
+        );
+        assert!(
+            seen_modes.contains(&VideoCodecMode::Tiles),
+            "persistent HEVC failure must escalate to Tiles (saw {seen_modes:?})"
         );
     }
 

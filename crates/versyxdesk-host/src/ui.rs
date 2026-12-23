@@ -11,7 +11,7 @@ use crate::update_ui::{
 };
 use crate::{HostLaunchContext, SharedHostState};
 use gpui::{
-    AnyElement, App, AppContext as _, Application, Bounds, ClipboardItem, Context, Corners,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Corners,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathBuilder, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill,
@@ -496,6 +496,8 @@ pub(crate) struct HostCardView {
     ipc_poller_started: bool,
     fast_ipc_poll: Arc<AtomicBool>,
     seen_knock_ids: std::collections::HashSet<u64>,
+    last_knock_attention_at: Option<Instant>,
+    tick_wake: Arc<tokio::sync::Notify>,
 
     tray: TrayHandle,
     hwnd: Arc<AtomicIsize>,
@@ -588,10 +590,31 @@ impl HostCardView {
             .detach();
         }
 
-        // Task 3: Lightweight 1Hz tick ONLY when connected+visible (elapsed clock) or toast/copied active
+        // Task 3: Event-parked 1Hz tick — sleeps indefinitely (0 wakeups/sec) when idle, waking
+        // immediately via `tick_wake` whenever a toast, copied badge, active client, pending
+        // knock, or live activity row needs a 1Hz clock/expiry update.
+        let tick_wake = Arc::new(tokio::sync::Notify::new());
+        let tick_wake_loop = tick_wake.clone();
         let weak_tick = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             loop {
+                let Ok(needs_tick) = weak_tick.update(cx, |this, _cx| this.needs_1hz_tick()) else {
+                    break;
+                };
+                if !needs_tick {
+                    let notified = tick_wake_loop.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let Ok(still_idle) =
+                        weak_tick.update(cx, |this, _cx| !this.needs_1hz_tick())
+                    else {
+                        break;
+                    };
+                    if still_idle {
+                        notified.await;
+                    }
+                    continue;
+                }
                 cx.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
@@ -653,6 +676,8 @@ impl HostCardView {
             ipc_poller_started: false,
             fast_ipc_poll: Arc::new(AtomicBool::new(initial_fast_poll)),
             seen_knock_ids: std::collections::HashSet::new(),
+            last_knock_attention_at: None,
+            tick_wake,
             tray,
             hwnd,
             quitting,
@@ -765,12 +790,37 @@ impl HostCardView {
         .detach();
     }
 
+    fn needs_1hz_tick(&self) -> bool {
+        if let HostBackend::Local(ref shared) = self.backend
+            && shared.restart_exit_requested.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        if self.copied.is_some() || self.toast.is_some() || self.clear_audit_armed_until.is_some() {
+            return true;
+        }
+        if self.hidden_in_tray.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !self.snapshot.clients.is_empty() || !self.snapshot.pending_knocks.is_empty() {
+            return true;
+        }
+        self.active_tab == HostCardTab::Activity
+            && !self.backend.is_unreachable()
+            && self
+                .snapshot
+                .recent_sessions
+                .iter()
+                .any(|e| e.outcome == SessionAuditOutcome::Active)
+    }
+
     fn show_toast(&mut self, text: impl Into<String>, is_warn: bool, cx: &mut Context<Self>) {
         self.toast = Some(ToastMsg {
             text: text.into(),
             is_warn,
             expires_at: Instant::now() + Duration::from_millis(2600),
         });
+        self.tick_wake.notify_one();
         cx.notify();
     }
 
@@ -807,6 +857,7 @@ impl HostCardView {
             self.active_tab = tab;
             self.clear_audit_armed_until = None;
             self.open_menu = None;
+            self.tick_wake.notify_one();
             cx.notify();
         }
     }
@@ -918,6 +969,7 @@ impl HostCardView {
             }
         } else {
             self.clear_audit_armed_until = Some(now + Duration::from_secs(4));
+            self.tick_wake.notify_one();
             cx.notify();
         }
     }
@@ -933,6 +985,7 @@ impl HostCardView {
     fn on_restored_from_tray(&mut self, cx: &mut Context<Self>) {
         self.open_menu = None;
         self.hidden_in_tray.store(false, Ordering::SeqCst);
+        self.tick_wake.notify_one();
         match &self.backend {
             HostBackend::Local(_) => self.sync_local_state(cx),
             HostBackend::RemoteIpc { .. } => self.refresh_remote_now(cx),
@@ -1038,6 +1091,7 @@ impl HostCardView {
             .pending_knocks
             .iter()
             .any(|k| !self.seen_knock_ids.contains(&k.knock_id));
+        let unchanged = !has_new_knock && snapshot == self.snapshot;
         self.seen_knock_ids = snapshot
             .pending_knocks
             .iter()
@@ -1066,21 +1120,47 @@ impl HostCardView {
             }
             _ => None,
         };
-        if let Some(latest) = satisfied_version {
+        let cleared_update_banner = if let Some(latest) = satisfied_version {
             self.update_cached_release = None;
             self.update_state = HostUpdateState::UpToDate {
                 latest_version: Some(latest),
             };
             self.sync_tray_update_status();
+            true
+        } else {
+            false
+        };
+        if !self.snapshot.clients.is_empty() || !self.snapshot.pending_knocks.is_empty() {
+            self.tick_wake.notify_one();
         }
-        self.update_tray_tooltip();
+        if !unchanged {
+            self.update_tray_tooltip();
+        }
         if has_new_knock {
-            self.active_tab = HostCardTab::Overview;
-            self.open_menu = None;
-            self.hidden_in_tray.store(false, Ordering::SeqCst);
-            tray::restore_and_flash_window_async(self.hwnd.load(Ordering::Acquire));
+            let now = Instant::now();
+            let should_draw_attention = self
+                .last_knock_attention_at
+                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5));
+            if should_draw_attention {
+                self.last_knock_attention_at = Some(now);
+                self.active_tab = HostCardTab::Overview;
+                if self.hidden_in_tray.load(Ordering::Relaxed) {
+                    self.open_menu = None;
+                }
+                self.hidden_in_tray.store(false, Ordering::SeqCst);
+                let hwnd = self.hwnd.load(Ordering::Acquire);
+                // Dispatch Win32 ShowWindowAsync + FlashWindowEx off the GPUI UI borrow so
+                // `AppCell`/`RefCell` can never be re-entered synchronously.
+                cx.background_executor()
+                    .spawn(async move {
+                        tray::restore_and_flash_window_async(hwnd);
+                    })
+                    .detach();
+            }
             cx.notify();
-        } else if !self.hidden_in_tray.load(Ordering::Relaxed) {
+        } else if (!unchanged || cleared_update_banner)
+            && !self.hidden_in_tray.load(Ordering::Relaxed)
+        {
             cx.notify();
         }
     }
@@ -1365,6 +1445,7 @@ impl HostCardView {
                     }
                     PermissionKind::PowerActions => {
                         shared.allow_power_actions.store(next, Ordering::SeqCst);
+                        shared.broadcast_power_action_policy(next);
                         let shared_bg = shared.clone();
                         let weak = cx.entity().downgrade();
                         cx.spawn(async move |_, cx| {
@@ -1410,7 +1491,9 @@ impl HostCardView {
                         cx.spawn(async move |_, cx| {
                             let res = cx
                                 .background_executor()
-                                .spawn(async move { shared_bg.apply_privacy_curtain_policy(next) })
+                                .spawn(async move {
+                                    shared_bg.sync_privacy_curtain_policy_from_atomic()
+                                })
                                 .await;
                             let _ = weak.update(cx, |this, cx| {
                                 this.sync_local_state(cx);
@@ -1523,16 +1606,27 @@ impl HostCardView {
 
     fn rotate_token(&mut self, cx: &mut Context<Self>) {
         match &self.backend {
-            HostBackend::Local(shared) => match shared.regenerate_token() {
-                Ok(_) => {
-                    self.show_token = true;
-                    self.sync_local_state(cx);
-                    self.show_toast("Generated new access token", false, cx);
-                }
-                Err(err) => {
-                    self.show_toast(err, true, cx);
-                }
-            },
+            HostBackend::Local(shared) => {
+                let shared_bg = shared.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { shared_bg.regenerate_token() })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(_) => {
+                            this.show_token = true;
+                            this.sync_local_state(cx);
+                            this.show_toast("Generated new access token", false, cx);
+                        }
+                        Err(err) => {
+                            this.show_toast(err, true, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
             HostBackend::RemoteIpc { .. } => {
                 self.dispatch_remote_mutation(
                     IpcRequest::RotateToken,
@@ -1572,6 +1666,8 @@ impl HostCardView {
     }
 
     fn respond_knock(&mut self, knock_id: u64, approve: bool, cx: &mut Context<Self>) {
+        // Owner just interacted with a knock, so a genuine follow-up knock can draw attention again.
+        self.last_knock_attention_at = None;
         let label = if approve {
             "Approved incoming connection"
         } else {
@@ -5523,6 +5619,10 @@ impl HostCardView {
                                     })
                                     .child(if m8_power_ipc_unsupported {
                                         "Update SYSTEM service"
+                                    } else if !is_service
+                                        && !self.snapshot.shutdown_privilege_available
+                                    {
+                                        "Lock only · install service for Sleep/Restart"
                                     } else {
                                         "Lock, Sleep & Restart (opt-in)"
                                     }),
@@ -6946,7 +7046,7 @@ fn run_host_gui_inner(
         HostBackend::RemoteIpc { .. } => Arc::new(AtomicBool::new(start_minimized)),
     };
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(HostAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
@@ -6958,7 +7058,7 @@ fn run_host_gui_inner(
             let quit_c = quitting.clone();
             let hidden_c = hidden_in_tray.clone();
 
-            cx.open_window(
+            let open_task = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -7003,12 +7103,16 @@ fn run_host_gui_inner(
                     });
                     cx.new(|cx| Root::new(view, window, cx))
                 },
-            )
-            .expect("open VersyxDesk Host window");
-
-            if !start_minimized {
-                cx.activate(true);
-            }
+            );
+            cx.spawn(async move |cx| {
+                if let Err(err) = open_task.await {
+                    tracing::error!("Failed to open VersyxDesk Host window: {err}");
+                    cx.update(|app| app.quit());
+                } else if !start_minimized {
+                    cx.update(|app| app.activate(true));
+                }
+            })
+            .detach();
         });
 
     tray_for_cleanup.shutdown();

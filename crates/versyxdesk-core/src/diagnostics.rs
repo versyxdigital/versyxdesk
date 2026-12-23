@@ -130,26 +130,40 @@ pub fn render_mcp_setup_snippet(
             }
         }
         McpClientKind::Cursor => {
-            if api_token_configured {
-                format!(
-                    "{{\n  \"mcpServers\": {{\n    \"versyxdesk\": {{\n      \"url\": \"{url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <YOUR_VERSYXDESK_API_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
-                )
+            let server = if api_token_configured {
+                serde_json::json!({
+                    "url": url,
+                    "headers": {
+                        "Authorization": "Bearer <YOUR_VERSYXDESK_API_TOKEN>"
+                    }
+                })
             } else {
-                format!(
-                    "{{\n  \"mcpServers\": {{\n    \"versyxdesk\": {{\n      \"url\": \"{url}\"\n    }}\n  }}\n}}"
-                )
-            }
+                serde_json::json!({ "url": url })
+            };
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "versyxdesk": server
+                }
+            }))
+            .unwrap_or_default()
         }
         McpClientKind::Antigravity => {
-            if api_token_configured {
-                format!(
-                    "{{\n  \"mcpServers\": {{\n    \"versyxdesk\": {{\n      \"serverUrl\": \"{url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <YOUR_VERSYXDESK_API_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
-                )
+            let server = if api_token_configured {
+                serde_json::json!({
+                    "serverUrl": url,
+                    "headers": {
+                        "Authorization": "Bearer <YOUR_VERSYXDESK_API_TOKEN>"
+                    }
+                })
             } else {
-                format!(
-                    "{{\n  \"mcpServers\": {{\n    \"versyxdesk\": {{\n      \"serverUrl\": \"{url}\"\n    }}\n  }}\n}}"
-                )
-            }
+                serde_json::json!({ "serverUrl": url })
+            };
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "versyxdesk": server
+                }
+            }))
+            .unwrap_or_default()
         }
     }
 }
@@ -636,6 +650,29 @@ pub fn build_diagnostics_bundle(
                 } else {
                     "pwr:off"
                 });
+            }
+            if s.display_resize_supported {
+                caps.push(if s.display_resize_allowed {
+                    "resize"
+                } else {
+                    "resize:off"
+                });
+            }
+            if s.privacy_curtain_supported {
+                caps.push(if s.privacy_curtain_active {
+                    "curtain:on"
+                } else if s.privacy_curtain_allowed {
+                    "curtain"
+                } else {
+                    "curtain:off"
+                });
+            }
+            if s.video_codec_supported {
+                if let Some(ref vc) = s.video_codec {
+                    caps.push(vc.active_codec.badge_label(vc.hardware_accelerated));
+                } else {
+                    caps.push("video");
+                }
             }
             let caps_str = if caps.is_empty() {
                 "—".to_string()

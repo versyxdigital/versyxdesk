@@ -315,6 +315,89 @@ pub fn is_elevated_admin() -> bool {
     }
 }
 
+/// Returns the active interactive Windows console session ID, or `None` when headless / no
+/// active console session is attached.
+pub fn active_console_session_id() -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        let sid = unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+        if sid == 0xFFFF_FFFF { None } else { Some(sid) }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when the current process token holds `SeShutdownPrivilege` (required for
+/// remote Sleep and Restart; always present under `SYSTEM` service mode, often absent for
+/// unelevated standalone sessions).
+pub fn has_shutdown_privilege() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::Security::{
+            GetTokenInformation, LookupPrivilegeValueW, SE_SHUTDOWN_NAME, TOKEN_QUERY,
+            TokenPrivileges,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::PCWSTR;
+
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut target_luid = LUID::default();
+            if LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut target_luid).is_err() {
+                let _ = CloseHandle(token);
+                return false;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenPrivileges, None, 0, &mut needed);
+            if (needed as usize) < core::mem::size_of::<u32>() {
+                let _ = CloseHandle(token);
+                return false;
+            }
+            // Allocate `Vec<u32>` so the buffer satisfies `TOKEN_PRIVILEGES` / `LUID_AND_ATTRIBUTES`
+            // 4-byte alignment, and validate byte bounds before slicing `Privileges`.
+            let word_len = (needed as usize).div_ceil(core::mem::size_of::<u32>());
+            let mut buf = vec![0u32; word_len];
+            let buf_bytes = (word_len * core::mem::size_of::<u32>()) as u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenPrivileges,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                buf_bytes,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok || (needed as usize) < core::mem::size_of::<u32>() {
+                return false;
+            }
+            let count = buf[0] as usize;
+            let req_bytes = match count
+                .checked_mul(core::mem::size_of::<windows::Win32::Security::LUID_AND_ATTRIBUTES>())
+                .and_then(|n| n.checked_add(core::mem::size_of::<u32>()))
+            {
+                Some(n) if n <= (needed as usize).min(buf_bytes as usize) => n,
+                _ => return false,
+            };
+            let _ = req_bytes;
+            let privs_ptr = buf.as_ptr().add(1) as *const windows::Win32::Security::LUID_AND_ATTRIBUTES;
+            let privs = core::slice::from_raw_parts(privs_ptr, count);
+            privs
+                .iter()
+                .any(|p| p.Luid.LowPart == target_luid.LowPart && p.Luid.HighPart == target_luid.HighPart)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Resolves `Desktop\VersyxDesk Transfers` for the active interactive console user when running
 /// inside a `SYSTEM` session worker. Falls back to `Public\Desktop\VersyxDesk Transfers` when
 /// no interactive user is signed in yet (e.g. Windows login screen).
@@ -390,9 +473,10 @@ impl ActiveUserImpersonationGuard {
     /// Impersonates the active interactive console user when running as `SYSTEM`.
     /// - In standalone non-SYSTEM mode: returns a no-op guard (`Ok`).
     /// - In `SYSTEM` mode when an interactive user is signed in: impersonates their token (`Ok`).
-    /// - In `SYSTEM` mode when no interactive user is signed in: returns `Ok` no-op ONLY if the
-    ///   target path is under `Public\Desktop`; otherwise fails closed if `WTSQueryUserToken` fails
-    ///   while targeting a user profile directory.
+    /// - In `SYSTEM` mode when no interactive user is signed in: fails closed unless `transfers_dir`
+    ///   is strictly inside the hardened `SYSTEM`/`Administrators`-only service data directory
+    ///   (`%ProgramData%\VersyxDesk-Host`), never writing as `SYSTEM` into `Public\Desktop` or
+    ///   any user profile folder.
     pub fn enter_for_transfers_dir(transfers_dir: &Path) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
@@ -424,24 +508,29 @@ impl ActiveUserImpersonationGuard {
             }
 
             // No active interactive console user signed in (e.g. Lock Screen before sign-in):
-            // permit only if the configured folder is NOT inside another user's profile, or fail
-            // closed if under `%SystemDrive%\Users\...` outside `Public\Desktop`.
+            // NEVER write as `NT AUTHORITY\SYSTEM` into user-writable locations like
+            // `Public\Desktop` or another user's profile (junction/hardlink escalation risk).
+            // Fail closed unless `transfers_dir` is strictly inside the hardened
+            // `SYSTEM`/`Administrators`-only service data directory (`%ProgramData%\VersyxDesk-Host`).
+            let service_dir = std::path::absolute(crate::service::service_data_dir())
+                .unwrap_or_else(|_| crate::service::service_data_dir());
             let normalized = std::path::absolute(transfers_dir)
                 .unwrap_or_else(|_| transfers_dir.to_path_buf());
-            let mut lower = normalized.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-            if let Some(stripped) = lower.strip_prefix(r"\\?\") {
-                lower = stripped.to_string();
-            }
-            let public_desktop = std::env::var("PUBLIC").ok().map(|p| {
-                let norm = p.trim().replace('/', "\\").to_ascii_lowercase();
-                format!("{}\\desktop", norm.trim_end_matches('\\'))
-            });
-            let is_public = public_desktop.as_deref().is_some_and(|pub_d| {
-                lower == pub_d || lower.starts_with(&format!("{pub_d}\\"))
-            });
-            if lower.contains("\\users\\") && !is_public {
+            let clean_lower = |p: &Path| {
+                let mut s = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                    s = stripped.to_string();
+                }
+                s.trim_end_matches('\\').to_string()
+            };
+            let target_lower = clean_lower(&normalized);
+            let svc_lower = clean_lower(&service_dir);
+            let is_hardened_service_dir = !svc_lower.is_empty()
+                && (target_lower == svc_lower
+                    || target_lower.starts_with(&format!("{svc_lower}\\")));
+            if !is_hardened_service_dir {
                 return Err(
-                    "No interactive console user session is available to access user transfers folder."
+                    "No interactive Windows user is signed in on the host. Sign in before transferring files."
                         .into(),
                 );
             }
@@ -520,6 +609,15 @@ fn enable_shutdown_privilege() -> Result<(), String> {
         windows::Win32::Security::SE_SHUTDOWN_NAME,
         "SeShutdownPrivilege",
     )
+    .map_err(|err| {
+        if !is_running_as_system() {
+            format!(
+                "{err} Install the VersyxDeskHost SYSTEM service (or run elevated) to allow remote Sleep & Restart."
+            )
+        } else {
+            err
+        }
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -554,19 +652,22 @@ pub fn lock_active_console_workstation() -> Result<(), String> {
         }
 
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::Security::{SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME};
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::Security::{
+            SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME, SE_TCB_NAME,
+        };
         use windows::Win32::System::RemoteDesktop::{
             WTSGetActiveConsoleSessionId, WTSQueryUserToken,
         };
         use windows::Win32::System::Threading::{
-            CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
-            WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+            GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
         };
         use windows::core::{PCWSTR, PWSTR};
 
-        // Best-effort enable token-assignment privileges on the SYSTEM process token in case
+        // Best-effort enable token-assignment & TCB privileges on the SYSTEM process token in case
         // the host was launched under SYSTEM outside the SCM service wrapper.
+        let _ = enable_process_privilege(SE_TCB_NAME, "SeTcbPrivilege");
         let _ = enable_process_privilege(
             SE_ASSIGNPRIMARYTOKEN_NAME,
             "SeAssignPrimaryTokenPrivilege",
@@ -606,6 +707,19 @@ pub fn lock_active_console_workstation() -> Result<(), String> {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        // Minimal Unicode environment block (SystemRoot only) so `NT AUTHORITY\SYSTEM` environment
+        // variables are never inherited by the user-session `rundll32.exe` child.
+        let mut env_wide: Vec<u16> = Vec::new();
+        if let Some(sys_root) = system32.parent() {
+            env_wide.extend(
+                format!("SystemRoot={}", sys_root.to_string_lossy()).encode_utf16(),
+            );
+            env_wide.push(0);
+        }
+        env_wide.push(0);
+        if env_wide.len() == 1 {
+            env_wide.push(0);
+        }
 
         let si = STARTUPINFOW {
             cb: core::mem::size_of::<STARTUPINFOW>() as u32,
@@ -621,8 +735,8 @@ pub fn lock_active_console_workstation() -> Result<(), String> {
                 None,
                 None,
                 false,
-                CREATE_NO_WINDOW,
-                None,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                Some(env_wide.as_ptr() as *const core::ffi::c_void),
                 PCWSTR(cwd_wide.as_ptr()),
                 &si,
                 &mut pi,
@@ -630,10 +744,21 @@ pub fn lock_active_console_workstation() -> Result<(), String> {
         };
         let _ = unsafe { CloseHandle(user_token) };
         spawn_res.map_err(|e| format!("CreateProcessAsUserW(LockWorkStation) failed: {e}"))?;
+        let wait_res = unsafe { WaitForSingleObject(pi.hProcess, 3000) };
+        let mut exit_code: u32 = 0;
+        let exit_ok = if wait_res == WAIT_OBJECT_0 {
+            unsafe { GetExitCodeProcess(pi.hProcess, &mut exit_code) }.is_ok()
+        } else {
+            false
+        };
         unsafe {
-            let _ = WaitForSingleObject(pi.hProcess, 3000);
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
+        }
+        if exit_ok && exit_code != 0 {
+            return Err(format!(
+                "LockWorkStation helper exited with code {exit_code}."
+            ));
         }
         Ok(())
     }

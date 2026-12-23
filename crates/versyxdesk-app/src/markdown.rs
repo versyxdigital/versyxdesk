@@ -6,7 +6,7 @@ use gpui::{
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, TextRun,
     UnderlineStyle, div, prelude::FluentBuilder as _, px, rgba,
 };
-use gpui_component::scroll::{Scrollbar, ScrollbarShow};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName};
 use markdown::ParseOptions;
@@ -733,7 +733,7 @@ pub(crate) fn scrollable_x_container(
                 .child(
                     Scrollbar::horizontal(&handle)
                         .id(("md-xsb", scroll_key))
-                        .scrollbar_show(ScrollbarShow::Always),
+                        .mode(ScrollbarMode::Always),
                 ),
         )
         .into_any_element()
@@ -928,11 +928,7 @@ fn render_table(table: &mdast::Table, rctx: &mut RenderCtx<'_>) -> AnyElement {
                 div()
                     .w(px(col_w))
                     .min_w(px(col_w))
-                    .flex_grow()
-                    .map(|mut d| {
-                        d.style().flex_grow = Some(col_w);
-                        d
-                    })
+                    .flex_grow(col_w)
                     .flex_shrink_0()
                     .px(px(9.))
                     .py(px(if is_header { 7. } else { 6.5 }))

@@ -97,15 +97,24 @@ impl DirectVncHandle {
     }
 }
 
-/// Encrypts a 16-byte RFB VNCAuth challenge using standard DES-ECB with RFB bit-reversed key bytes.
+/// Encrypts a 16-byte RFB VNCAuth challenge per RFC 6143 Section 7.2.2 (security type 2).
+///
+/// Legacy VNC servers mandate 56-bit DES-ECB with bit-reversed password bytes truncated or
+/// zero-padded to 8 bytes. VersyxDesk's primary Versyx Native v2 protocol uses strict TLS 1.3
+/// with mutual channel-bound HMAC-SHA256 instead; this helper exists solely for Direct VNC
+/// backwards compatibility.
 pub fn vnc_auth_encrypt_challenge(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
-    let mut key = [0u8; 8];
     let pw_bytes = password.as_bytes();
-    for (i, slot) in key.iter_mut().enumerate() {
-        let b = pw_bytes.get(i).copied().unwrap_or(0);
-        *slot = b.reverse_bits();
-    }
+    let mut key: [u8; 8] = std::array::from_fn(|i| {
+        pw_bytes.get(i).copied().unwrap_or_default().reverse_bits()
+    });
     let cipher = Des::new_from_slice(&key).expect("8-byte DES key is always valid");
+    // Scrub temporary key bytes from stack frame immediately after key schedule expansion.
+    for slot in &mut key {
+        // SAFETY: `slot` is a valid, aligned, exclusively borrowed mutable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(slot, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 
     let mut out = [0u8; 16];
     let mut b1 = GenericArray::clone_from_slice(&challenge[0..8]);

@@ -680,7 +680,10 @@ pub async fn execute_mcp_tool(
             let Some(steps_val) = args.get("steps").and_then(|v| v.as_array()) else {
                 return mcp_err("desktop_action_sequence requires a \"steps\" array.");
             };
-            let mut steps = Vec::with_capacity(steps_val.len());
+            if steps_val.len() > 8 {
+                return mcp_err("Action sequence supports at most 8 steps per call.");
+            }
+            let mut steps = Vec::new();
             for sv in steps_val {
                 let Ok(step) = serde_json::from_value::<ActionSequenceStepInput>(sv.clone()) else {
                     // Fallback: support `{ action: "click", x: 1, y: 2 }` or `{ tool: "click", args: ... }`

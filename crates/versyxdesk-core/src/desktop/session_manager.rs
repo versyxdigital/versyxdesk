@@ -10,8 +10,8 @@ use crate::desktop::native_proto::{
     FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
     NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
-    cleanup_stale_part_files, move_file_no_replace, sanitize_native_filename,
-    validate_dir_chain_no_disallowed_reparse,
+    cleanup_stale_part_files, is_disallowed_reparse_path, move_file_no_replace,
+    sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
@@ -988,6 +988,7 @@ impl DesktopSession {
                 st.reconnect_attempt = 0;
                 st.connecting = false;
                 st.remote_update = None;
+                st.approval_pending = None;
                 Some((cancel_conn_id, self.build_session_info_locked(&st)))
             }
         };
@@ -1278,12 +1279,21 @@ impl DesktopSession {
         tx: mpsc::Sender<SessionAudioPacket>,
         stream_enabled: bool,
     ) {
+        self.attach_audio_sink_with_depth(tx, None, stream_enabled);
+    }
+
+    pub fn attach_audio_sink_with_depth(
+        &self,
+        tx: mpsc::Sender<SessionAudioPacket>,
+        queued_ms: Option<Arc<AtomicU32>>,
+        stream_enabled: bool,
+    ) {
         if self.disposed.load(Ordering::Acquire) {
             self.audio_sink.detach();
             self.audio_streaming.store(false, Ordering::SeqCst);
             return;
         }
-        self.audio_sink.attach(tx);
+        self.audio_sink.attach_with_depth(tx, queued_ms);
         self.set_audio_streaming(stream_enabled);
     }
 
@@ -2206,7 +2216,16 @@ impl DesktopSession {
                             } else {
                                 if seq > st.display_mode_state_seq {
                                     st.display_mode_state_seq = seq;
-                                    st.display_mode_modified = resp.modified;
+                                    // Never let fast errors (`!resp.ok`) or policy-only notices
+                                    // clobber `display_mode_modified = true`.
+                                    let is_policy_only = resp.request_id == 0
+                                        && resp.current_mode.is_none()
+                                        && resp.supported_modes.is_empty();
+                                    if resp.ok && !is_policy_only {
+                                        st.display_mode_modified = resp.modified;
+                                    } else if is_policy_only && resp.modified {
+                                        st.display_mode_modified = true;
+                                    }
                                     if let Some(allowed) = resp.resize_allowed {
                                         st.display_resize_allowed = allowed;
                                     } else if resp.code == Some(DisplayModeErrorCode::PolicyDisabled)
@@ -2258,6 +2277,25 @@ impl DesktopSession {
                             sess.broadcast_event(SessionStreamEvent::PrivacyCurtainStatus {
                                 status,
                             });
+                            sess.broadcast_event(SessionStreamEvent::SessionUpdate {
+                                session: Box::new(info),
+                            });
+                        }
+                    }
+                    DirectNativeEvent::PowerActionsPolicy(allowed) => {
+                        let info_opt = {
+                            let mut st = sess.state.lock().unwrap();
+                            if sess.disposed.load(Ordering::Acquire)
+                                || sess.active_conn_id.load(Ordering::SeqCst) != conn_id
+                                || !st.power_actions_supported
+                            {
+                                None
+                            } else {
+                                st.power_actions_allowed = allowed;
+                                Some(sess.build_session_info_locked(&st))
+                            }
+                        };
+                        if let Some(info) = info_opt {
                             sess.broadcast_event(SessionStreamEvent::SessionUpdate {
                                 session: Box::new(info),
                             });
@@ -3848,7 +3886,7 @@ impl DesktopSession {
             None => None,
         };
 
-        let mut results = Vec::with_capacity(steps.len());
+        let mut results = Vec::new();
         let mut completed_steps = 0usize;
         let mut paused_before_submit = false;
         let mut failed = false;
@@ -4950,6 +4988,9 @@ impl DesktopSession {
 
     pub fn list_transferred_files(&self) -> Vec<TransferredFileInfo> {
         let dir = self.get_transfers_dir();
+        if validate_dir_chain_no_disallowed_reparse(&dir).is_err() {
+            return vec![];
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             return vec![];
         };
@@ -4957,6 +4998,9 @@ impl DesktopSession {
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
+            if is_disallowed_reparse_path(&path).unwrap_or(true) {
+                continue;
+            }
             if let Ok(meta) = fs::symlink_metadata(&path)
                 && !meta.file_type().is_symlink()
                 && meta.is_file()
@@ -5002,7 +5046,11 @@ impl DesktopSession {
             return None;
         }
         let dir = self.get_transfers_dir();
+        validate_dir_chain_no_disallowed_reparse(&dir).ok()?;
         let full = dir.join(base);
+        if is_disallowed_reparse_path(&full).unwrap_or(true) {
+            return None;
+        }
         let meta = fs::symlink_metadata(&full).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
@@ -5065,6 +5113,22 @@ impl DesktopSession {
                     TriggerPowerActionError::Transport(e)
                 }
             })?;
+        if let Some(allowed) = res.power_actions_allowed
+            && self.active_conn_id.load(Ordering::SeqCst) == handle_conn_id
+        {
+            let changed = if let Ok(mut st) = self.state.lock() {
+                let prev = st.power_actions_allowed;
+                st.power_actions_allowed = allowed;
+                prev != allowed
+            } else {
+                false
+            };
+            if changed {
+                self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                    session: Box::new(self.get_info()),
+                });
+            }
+        }
         if res.ok {
             let msg = if res.message.is_empty() {
                 format!("Remote {} triggered on {}", action.label(), self.host.name)
@@ -5157,7 +5221,13 @@ impl DesktopSession {
             {
                 if wire_seq > st.display_mode_state_seq {
                     st.display_mode_state_seq = wire_seq;
-                    st.display_mode_modified = resp.modified;
+                    // Only update `display_mode_modified` from authoritative successful replies
+                    // (or replies that returned actual monitor state); fast errors (`Busy`,
+                    // `PolicyDisabled`, `MonitorNotFound`) carry `modified: false` and must not
+                    // erase an active modified-display banner.
+                    if resp.ok || resp.current_mode.is_some() {
+                        st.display_mode_modified = resp.modified;
+                    }
                     if let Some(allowed) = resp.resize_allowed {
                         st.display_resize_allowed = allowed;
                     } else if resp.code == Some(DisplayModeErrorCode::PolicyDisabled) {
@@ -5521,14 +5591,6 @@ impl DesktopSession {
 
         let (mut wire_rx, sink_guard) = handle.register_transfer_sink(transfer_id)?;
 
-        handle.send_file_transfer_begin(FileTransferBeginPayload {
-            transfer_id,
-            direction: FileTransferDirection::Upload,
-            filename: clean_name.clone(),
-            total_bytes,
-            sha256: None,
-        })?;
-
         let initial = FileTransferProgressInfo {
             transfer_id,
             direction: FileTransferDirection::Upload,
@@ -5569,6 +5631,153 @@ impl DesktopSession {
                 }
             };
 
+            // 0. Open the local source file ONCE and pre-compute SHA-256 before `FileTransferBegin`
+            //    so the host verifies exact content integrity BEFORE committing `replace_file_atomically`
+            //    and BEFORE writing the audit log (eliminating both post-commit corruption windows
+            //    and double-open path/symlink TOCTOU).
+            let mut file = match tokio::fs::File::open(&source_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    finish(
+                        &sess,
+                        &mut progress,
+                        FileTransferState::Failed,
+                        Some(format!("Failed opening local file: {e}")),
+                        Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
+                    );
+                    return;
+                }
+            };
+            let expected_sha = {
+                let mut pre_hasher = Sha256::new();
+                let mut pre_buf = vec![0u8; FILE_CHUNK_SIZE];
+                let mut pre_total: u64 = 0;
+                loop {
+                    if *cancel_rx.borrow() {
+                        finish(
+                            &sess,
+                            &mut progress,
+                            FileTransferState::Cancelled,
+                            Some("Cancelled by user.".into()),
+                            Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                        );
+                        return;
+                    }
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            finish(
+                                &sess,
+                                &mut progress,
+                                FileTransferState::Cancelled,
+                                Some("Cancelled by user.".into()),
+                                Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                            );
+                            return;
+                        }
+                        r = file.read(&mut pre_buf) => r,
+                    };
+                    let n = match read_res {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            finish(
+                                &sess,
+                                &mut progress,
+                                FileTransferState::Failed,
+                                Some(format!("Local read error while hashing: {e}")),
+                                Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
+                            );
+                            return;
+                        }
+                    };
+                    pre_hasher.update(&pre_buf[..n]);
+                    pre_total = pre_total.saturating_add(n as u64);
+                    if pre_total > total_bytes {
+                        finish(
+                            &sess,
+                            &mut progress,
+                            FileTransferState::Failed,
+                            Some("Local file grew while preparing upload.".into()),
+                            Some((
+                                format!("Upload failed ({clean_name}): local file changed"),
+                                "warning",
+                            )),
+                        );
+                        return;
+                    }
+                }
+                if pre_total != total_bytes {
+                    finish(
+                        &sess,
+                        &mut progress,
+                        FileTransferState::Failed,
+                        Some("Local file size changed while preparing upload.".into()),
+                        Some((
+                            format!("Upload failed ({clean_name}): local file changed"),
+                            "warning",
+                        )),
+                    );
+                    return;
+                }
+                if let Err(e) = tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0)).await {
+                    finish(
+                        &sess,
+                        &mut progress,
+                        FileTransferState::Failed,
+                        Some(format!("Local seek error before upload: {e}")),
+                        Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
+                    );
+                    return;
+                }
+                hex_encode(&pre_hasher.finalize())
+            };
+
+            if *cancel_rx.borrow() {
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Cancelled,
+                    Some("Cancelled by user.".into()),
+                    Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                );
+                return;
+            }
+
+            if let Err(err) = handle.send_file_transfer_begin(FileTransferBeginPayload {
+                transfer_id,
+                direction: FileTransferDirection::Upload,
+                filename: clean_name.clone(),
+                total_bytes,
+                sha256: Some(expected_sha),
+            }) {
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Failed,
+                    Some(err.clone()),
+                    Some((format!("Upload failed ({clean_name}): {err}"), "warning")),
+                );
+                return;
+            }
+
+            // Re-check cancellation immediately after `FileTransferBegin` in case `cancel_transfer`
+            // raced right before `FileTransferBegin` hit the wire (prevents orphaned host `.part`).
+            if *cancel_rx.borrow() {
+                let _ = handle.send_file_transfer_cancel(
+                    transfer_id,
+                    Some("Cancelled by user.".into()),
+                );
+                finish(
+                    &sess,
+                    &mut progress,
+                    FileTransferState::Cancelled,
+                    Some("Cancelled by user.".into()),
+                    Some((format!("Upload cancelled: {clean_name}"), "warning")),
+                );
+                return;
+            }
+
             // 1. Wait for host acceptance before streaming bulk chunks.
             let accepted = tokio::select! {
                 _ = cancel_rx.changed() => Err((FileTransferState::Cancelled, Some("Cancelled by user.".into()))),
@@ -5597,9 +5806,11 @@ impl DesktopSession {
             };
 
             if let Err((st, err)) = accepted {
-                // Only notify host on local timeout/error; `cancel_transfer()` already emitted 0x30.
-                if st != FileTransferState::Cancelled
-                    && err.as_deref().is_some_and(|e| e.contains("Timed out"))
+                // Emit idempotent 0x30 on local cancel (in case an earlier `cancel_transfer()`
+                // arrived before `FileTransferBegin`) as well as on local timeout.
+                if (st == FileTransferState::Cancelled && *cancel_rx.borrow())
+                    || (st != FileTransferState::Cancelled
+                        && err.as_deref().is_some_and(|e| e.contains("Timed out")))
                 {
                     let _ = handle.send_file_transfer_cancel(transfer_id, err.clone());
                 }
@@ -5610,21 +5821,8 @@ impl DesktopSession {
                 return;
             }
 
-            // 2. Stream source file in 256 KiB chunks onto the bounded lowest-priority bulk queue.
-            let mut file = match tokio::fs::File::open(&source_path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = handle.send_file_transfer_cancel(transfer_id, Some("Local file read error.".into()));
-                    finish(
-                        &sess,
-                        &mut progress,
-                        FileTransferState::Failed,
-                        Some(format!("Failed opening local file: {e}")),
-                        Some((format!("Upload failed ({clean_name}): {e}"), "warning")),
-                    );
-                    return;
-                }
-            };
+            // 2. Stream the already-opened source file handle in 256 KiB chunks onto the bounded
+            //    lowest-priority bulk queue.
 
             progress.status = FileTransferState::InProgress;
             progress.updated_at_ms = Utc::now().timestamp_millis();
@@ -5646,8 +5844,57 @@ impl DesktopSession {
                     eof: true,
                     data: Vec::new(),
                 };
-                if let Err(e) = handle.send_file_chunk_upload(chunk).await {
-                    stream_err = Some((FileTransferState::Failed, e, false));
+                let send_fut = handle.send_file_chunk_upload(chunk);
+                tokio::pin!(send_fut);
+                let send_res: Result<(), (FileTransferState, String, bool)> = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            break Err((FileTransferState::Cancelled, "Cancelled by user.".to_string(), false));
+                        }
+                        wire_opt = wire_rx.recv() => {
+                            match wire_opt {
+                                Some(FileTransferWireMessage::Event(ev)) => match ev.phase {
+                                    FileTransferPhase::Cancelled => {
+                                        break Err((
+                                            FileTransferState::Cancelled,
+                                            ev.error.unwrap_or_else(|| "Cancelled by host.".into()),
+                                            false,
+                                        ));
+                                    }
+                                    FileTransferPhase::Failed => {
+                                        break Err((
+                                            FileTransferState::Failed,
+                                            ev.error.unwrap_or_else(|| "Host aborted upload.".into()),
+                                            false,
+                                        ));
+                                    }
+                                    _ => continue,
+                                },
+                                Some(_) => continue,
+                                None => {
+                                    break Err((
+                                        FileTransferState::Failed,
+                                        "Connection closed during upload.".to_string(),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                        res = &mut send_fut => {
+                            break res.map_err(|e| {
+                                let st = if *cancel_rx.borrow() {
+                                    FileTransferState::Cancelled
+                                } else {
+                                    FileTransferState::Failed
+                                };
+                                (st, e, false)
+                            });
+                        }
+                    }
+                };
+                if let Err(err_tuple) = send_res {
+                    stream_err = Some(err_tuple);
                 }
             } else {
                 while offset < total_bytes {
@@ -5705,6 +5952,29 @@ impl DesktopSession {
                     };
                     let next_offset = offset + n as u64;
                     let eof = next_offset >= total_bytes;
+                    if eof {
+                        // Probe 1 extra byte to catch files that grew mid-upload before sending EOF.
+                        let mut extra = [0u8; 1];
+                        match file.read(&mut extra).await {
+                            Ok(0) => {}
+                            Ok(_) => {
+                                stream_err = Some((
+                                    FileTransferState::Failed,
+                                    "Local file grew during upload.".into(),
+                                    true,
+                                ));
+                                break;
+                            }
+                            Err(e) => {
+                                stream_err = Some((
+                                    FileTransferState::Failed,
+                                    format!("Local read error at EOF: {e}"),
+                                    true,
+                                ));
+                                break;
+                            }
+                        }
+                    }
                     hasher.update(&buf[..n]);
                     let chunk = FileChunkPayload {
                         transfer_id,
@@ -6227,7 +6497,10 @@ impl DesktopSession {
                 }
             };
 
-            let flush_res = file.flush().await;
+            let flush_res = match file.flush().await {
+                Ok(()) => file.sync_data().await,
+                Err(e) => Err(e),
+            };
             drop(file);
 
             match completed_ev {
@@ -6928,6 +7201,10 @@ impl SessionManager {
         self.sessions_revision.subscribe()
     }
 
+    pub fn sessions_revision(&self) -> u64 {
+        *self.sessions_revision.borrow()
+    }
+
     fn bump_sessions_revision(&self) {
         self.sessions_revision
             .send_modify(|rev| *rev = rev.wrapping_add(1));
@@ -7215,31 +7492,65 @@ pub fn commit_part_file_collision_safe(
 
     for idx in 0..=9999u32 {
         let candidate_name = format_collision_filename(&clean_name, idx);
-        let candidate = dir.join(&candidate_name);
-        let parent = candidate
-            .parent()
-            .ok_or_else(|| "Resolved download path has no parent directory.".to_string())?;
-        let canon_parent = fs::canonicalize(parent)
-            .map_err(|e| format!("Failed verifying destination parent directory: {e}"))?;
-        if canon_parent != canon_dir {
+        let candidate = canon_dir.join(&candidate_name);
+        if candidate.parent() != Some(canon_dir.as_path()) {
             return Err("Resolved download path escaped destination directory.".into());
         }
         if fs::symlink_metadata(&candidate).is_ok() {
             continue;
         }
-        // Prefer hard_link + unlink so collision avoidance is atomic on NTFS/POSIX; fall back to
-        // non-replacing MoveFileExW / rename only if hard links are unsupported (e.g. FAT32/exFAT).
-        match fs::hard_link(part_path, &candidate) {
-            Ok(()) => {
-                let _ = fs::remove_file(part_path);
-                return Ok(candidate);
+        let display_candidate = dir.join(&candidate_name);
+        #[cfg(target_os = "windows")]
+        {
+            // On Windows, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` is natively atomic
+            // and collision-safe (unlike `hard_link` + `remove_file`, which can leak `.tmp` if an
+            // AV scanner briefly holds a handle on `remove_file`). Retry transient sharing
+            // violations (`ERROR_SHARING_VIOLATION = 32`) briefly.
+            let mut last_err = None;
+            let mut already_exists = false;
+            for attempt in 0..4 {
+                match move_file_no_replace(part_path, &candidate) {
+                    Ok(()) => return Ok(display_candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        already_exists = true;
+                        break;
+                    }
+                    Err(err) if err.raw_os_error() == Some(32) && attempt < 3 => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        last_err = Some(err);
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => match move_file_no_replace(part_path, &candidate) {
-                Ok(()) => return Ok(candidate),
+            if already_exists {
+                continue;
+            }
+            return Err(format!(
+                "Failed committing downloaded file: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".into())
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Prefer hard_link + unlink so collision avoidance is atomic on POSIX; fall back to
+            // non-replacing rename only if hard links are unsupported.
+            match fs::hard_link(part_path, &candidate) {
+                Ok(()) => {
+                    let _ = fs::remove_file(part_path);
+                    return Ok(display_candidate);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("Failed committing downloaded file: {e}")),
-            },
+                Err(_) => match move_file_no_replace(part_path, &candidate) {
+                    Ok(()) => return Ok(display_candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("Failed committing downloaded file: {e}")),
+                },
+            }
         }
     }
     Err("Too many files with the same name in downloads folder.".into())

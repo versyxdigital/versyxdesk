@@ -10,14 +10,15 @@ use crate::types::{
     DvrExportOptions, McpApprovalMode, MonitorPreset, OcrFallbackMode, ScreenRegion,
     UiInspectOptions, UiInspectScope, VisualWaitOptions,
 };
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
@@ -154,32 +155,30 @@ struct TriggerHostUpdateBody {
 
 async fn trigger_host_update(
     Path(id): Path<String>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+    body: Result<Json<TriggerHostUpdateBody>, JsonRejection>,
+) -> Response {
     let Some(sess) = SESSION_MANAGER.get_session(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Session not found: {id}") })),
-        );
+        )
+            .into_response();
     };
-    let parsed = if body.is_empty() {
-        TriggerHostUpdateBody::default()
-    } else {
-        match serde_json::from_slice::<TriggerHostUpdateBody>(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("Invalid update-host request body: {e}") })),
-                );
-            }
-        }
+    let parsed = match super::parse_optional_json_body(
+        &headers,
+        body,
+        "Invalid update-host request body",
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match sess.trigger_remote_host_update(parsed.target_version) {
         Ok(session) => (
             StatusCode::ACCEPTED,
             Json(json!({ "ok": true, "session": session })),
-        ),
+        )
+            .into_response(),
         Err(err) => {
             let status = match err {
                 TriggerHostUpdateError::DisabledOnHost => StatusCode::FORBIDDEN,
@@ -191,7 +190,7 @@ async fn trigger_host_update(
                 | TriggerHostUpdateError::InvalidRequest(_)
                 | TriggerHostUpdateError::TransportFailed(_) => StatusCode::BAD_REQUEST,
             };
-            (status, Json(json!({ "error": err.to_string() })))
+            (status, Json(json!({ "error": err.to_string() }))).into_response()
         }
     }
 }
@@ -441,44 +440,64 @@ async fn wait_for_change(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ExecuteActionBody {
+    Wrapped {
+        action: DesktopAction,
+        #[serde(default)]
+        source: Option<ActionSource>,
+    },
+    Direct {
+        #[serde(flatten)]
+        action: DesktopAction,
+        #[serde(default)]
+        source: Option<ActionSource>,
+    },
+}
+
 async fn execute_action(
     Path(id): Path<String>,
-    Json(val): Json<Value>,
-) -> impl IntoResponse {
+    body: Result<Json<ExecuteActionBody>, JsonRejection>,
+) -> Response {
     let Some(sess) = SESSION_MANAGER.get_session(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Session not found: {id}") })),
-        );
+        )
+            .into_response();
     };
 
-    // Never allow untrusted REST callers to claim ActionSource::Human and bypass host guardrails
-    let requested_source = val
-        .get("source")
-        .and_then(|v| serde_json::from_value::<ActionSource>(v.clone()).ok())
-        .unwrap_or(ActionSource::Api);
-    let source = match requested_source {
-        ActionSource::Human => ActionSource::Api,
-        other => other,
-    };
-
-    let action_val = val.get("action").cloned().unwrap_or(val);
-    let action: DesktopAction = match serde_json::from_value(action_val) {
-        Ok(a) => a,
+    let parsed = match body {
+        Ok(Json(b)) => b,
+        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("Invalid action payload: {e}") })),
-            );
+            )
+                .into_response();
         }
+    };
+
+    let (action, requested_source) = match parsed {
+        ExecuteActionBody::Wrapped { action, source }
+        | ExecuteActionBody::Direct { action, source } => (action, source.unwrap_or(ActionSource::Api)),
+    };
+
+    // Never allow untrusted REST callers to claim ActionSource::Human and bypass host guardrails
+    let source = match requested_source {
+        ActionSource::Human => ActionSource::Api,
+        other => other,
     };
 
     match sess.execute_action(action, source).await {
         Ok(label) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "action": label })),
-        ),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -897,11 +916,18 @@ async fn list_files(Path(id): Path<String>) -> impl IntoResponse {
             Json(json!({ "error": format!("Session not found: {id}") })),
         );
     };
+    let (dir, files) = tokio::task::spawn_blocking(move || {
+        let dir = sess.get_transfers_dir().to_string_lossy().to_string();
+        let files = sess.list_transferred_files();
+        (dir, files)
+    })
+    .await
+    .unwrap_or_default();
     (
         StatusCode::OK,
         Json(json!({
-            "directory": sess.get_transfers_dir().to_string_lossy().to_string(),
-            "files": sess.list_transferred_files(),
+            "directory": dir,
+            "files": files,
         })),
     )
 }
@@ -909,12 +935,13 @@ async fn list_files(Path(id): Path<String>) -> impl IntoResponse {
 async fn upload_file(
     Path(id): Path<String>,
     req: axum::extract::Request,
-) -> impl IntoResponse {
+) -> Response {
     let Some(sess) = SESSION_MANAGER.get_session(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Session not found: {id}") })),
-        );
+        )
+            .into_response();
     };
 
     let content_type = req
@@ -932,7 +959,8 @@ async fn upload_file(
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": format!("Invalid multipart body: {e}") })),
-                );
+                )
+                    .into_response();
             }
         };
         while let Ok(Some(field)) = mp.next_field().await {
@@ -948,17 +976,19 @@ async fn upload_file(
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "Failed reading multipart file bytes" })),
-                );
+                )
+                    .into_response();
             };
             return match sess.save_transferred_file_async(&fname, bytes.to_vec()).await {
-                Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))),
-                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+                Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))).into_response(),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
             };
         }
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "No file field provided in multipart payload" })),
-        );
+        )
+            .into_response();
     }
 
     if !content_type.starts_with("application/json") {
@@ -967,50 +997,59 @@ async fn upload_file(
             Json(json!({
                 "error": "Expected Content-Type: application/json or multipart/form-data"
             })),
-        );
+        )
+            .into_response();
     }
 
-    let bytes = match axum::body::to_bytes(req.into_body(), 36 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(e) => {
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UploadFileJsonBody {
+        filename: Option<String>,
+        content_base64: Option<String>,
+        content: Option<String>,
+    }
+
+    let Json(val) = match <Json<UploadFileJsonBody> as axum::extract::FromRequest<()>>::from_request(
+        req,
+        &(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
+        Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Failed reading request body: {e}") })),
-            );
+                Json(json!({ "error": "Expected JSON body { filename, contentBase64 } or multipart form-data" })),
+            )
+                .into_response();
         }
     };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Expected JSON body { filename, contentBase64 } or multipart form-data" })),
-        );
-    };
-    let filename = val
-        .get("filename")
-        .and_then(|v| v.as_str())
-        .unwrap_or("upload.bin");
-    let data = if let Some(b64) = val.get("contentBase64").and_then(|v| v.as_str()) {
+    let filename = val.filename.as_deref().unwrap_or("upload.bin");
+    let data = if let Some(b64) = val.content_base64.as_deref() {
         match STANDARD.decode(b64) {
             Ok(d) => d,
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": format!("Invalid contentBase64: {e}") })),
-                );
+                )
+                    .into_response();
             }
         }
-    } else if let Some(txt) = val.get("content").and_then(|v| v.as_str()) {
+    } else if let Some(txt) = val.content.as_deref() {
         txt.as_bytes().to_vec()
     } else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Missing contentBase64 or content field" })),
-        );
+        )
+            .into_response();
     };
 
     match sess.save_transferred_file_async(filename, data).await {
-        Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Ok(info) => (StatusCode::CREATED, Json(json!({ "file": info }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -1024,7 +1063,12 @@ async fn download_file(
         )
             .into_response();
     };
-    let Some(path) = sess.get_transferred_file_path(&filename) else {
+    let fname_lookup = filename.clone();
+    let path_opt = tokio::task::spawn_blocking(move || sess.get_transferred_file_path(&fname_lookup))
+        .await
+        .ok()
+        .flatten();
+    let Some(path) = path_opt else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "File not found" })),

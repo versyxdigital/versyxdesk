@@ -27,7 +27,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
 ];
 
 /// Composite GPUI asset source serving VersyxDesk's bundled Lucide SVG icons
-/// and delegating all other paths to `gpui_component_assets::Assets`.
+/// and delegating all other paths to `gpui_kit_assets::Assets`.
 pub struct VersyxAssets;
 
 impl AssetSource for VersyxAssets {
@@ -38,11 +38,11 @@ impl AssetSource for VersyxAssets {
         if let Some((_, bytes)) = CUSTOM_ASSETS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_component_assets::Assets.list(path)?;
+        let mut items = gpui_kit_assets::Assets.list(path)?;
         for (asset_path, _) in CUSTOM_ASSETS {
             if asset_path.starts_with(path)
                 && !items.iter().any(|existing| existing.as_ref() == *asset_path)
@@ -134,7 +134,7 @@ mod tests {
         let info_bytes = VersyxAssets
             .load("icons/info.svg")
             .expect("fallback asset load should succeed")
-            .expect("gpui-component info.svg should exist");
+            .expect("gpui-kit-assets info.svg should exist");
         let info_svg = std::str::from_utf8(&info_bytes).expect("fallback SVG must be UTF-8");
         assert!(info_svg.contains("<svg"));
 

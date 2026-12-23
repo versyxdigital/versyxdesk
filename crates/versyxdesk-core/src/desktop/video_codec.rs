@@ -33,28 +33,26 @@ pub fn nv12_buffer_len(enc_w: u32, enc_h: u32) -> Option<usize> {
     y_bytes.checked_add(uv_bytes)
 }
 
-/// Converts a DXGI/GDI BGRA8888 surface (arbitrary `row_pitch`) into tightly-packed studio-range
-/// BT.709 NV12 (`enc_w = align_even_dim(width)`, `enc_h = align_even_dim(height)`), reusing
-/// `nv12_out` with zero per-frame allocations after initial sizing.
-///
-/// Odd input widths/heights cleanly replicate the last visible column/row into the padded even
-/// edge so Media Foundation MFTs never fail on non-even dimensions.
-pub fn bgra_to_nv12_bt709(
+/// Converts an arbitrary-stride BGRA8888 surface directly into a caller-supplied BT.709
+/// limited-range NV12 slice (`enc_w = align_even_dim(width)`, `enc_h = align_even_dim(height)`),
+/// clamping odd edges and using exact zero-sum Q10 BT.709 chroma coefficients so neutral grays and
+/// white (`R=G=B`) always map to exact `U=128, V=128` without tint drift against lossless polish.
+pub fn bgra_to_nv12_bt709_into_slice(
     bgra: &[u8],
     row_pitch: usize,
     width: u32,
     height: u32,
-    nv12_out: &mut Vec<u8>,
+    nv12_out: &mut [u8],
 ) -> Result<(u32, u32), String> {
     if width == 0 || height == 0 || width > MAX_NATIVE_FB_WIDTH || height > MAX_NATIVE_FB_HEIGHT {
-        return Err(format!("Invalid BGRA frame dimensions {width}×{height}"));
+        return Err(format!("Invalid BGRA frame dimensions: {width}×{height}"));
     }
     let min_pitch = (width as usize)
         .checked_mul(4)
         .ok_or_else(|| "BGRA stride overflow".to_string())?;
     if row_pitch < min_pitch {
         return Err(format!(
-            "BGRA row_pitch ({row_pitch}) smaller than width*4 ({min_pitch})"
+            "BGRA row_pitch ({row_pitch}) < width*4 ({min_pitch})"
         ));
     }
     let required_bgra = (height as usize - 1)
@@ -72,14 +70,22 @@ pub fn bgra_to_nv12_bt709(
     let enc_h = align_even_dim(height, MAX_NATIVE_FB_HEIGHT) as usize;
     let total_nv12 = nv12_buffer_len(enc_w as u32, enc_h as u32)
         .ok_or_else(|| "NV12 size overflow".to_string())?;
-    nv12_out.resize(total_nv12, 0);
+    if nv12_out.len() < total_nv12 {
+        return Err(format!(
+            "NV12 output slice too small ({} < {total_nv12})",
+            nv12_out.len()
+        ));
+    }
 
     let y_plane_len = enc_w * enc_h;
-    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_plane_len);
+    let (y_plane, uv_plane) = nv12_out[..total_nv12].split_at_mut(y_plane_len);
     let src_w = width as usize;
     let src_h = height as usize;
+    let even_w = src_w & !1;
+    let even_bytes = even_w * 4;
 
     // Process 2 rows × 2 columns at a time so Y and 2×2-averaged UV read each BGRA pixel once.
+    // Exact zero-sum Q10 BT.709 chroma: -103 - 347 + 450 = 0 and +450 - 409 - 41 = 0.
     for by in (0..enc_h).step_by(2) {
         let sy0 = by.min(src_h - 1);
         let sy1 = (by + 1).min(src_h - 1);
@@ -88,50 +94,81 @@ pub fn bgra_to_nv12_bt709(
         let (y_row0, y_row1) = y_plane[by * enc_w..(by + 2) * enc_w].split_at_mut(enc_w);
         let uv_row = &mut uv_plane[(by / 2) * enc_w..(by / 2 + 1) * enc_w];
 
-        let mut bx = 0usize;
-        while bx < enc_w {
-            let sx0 = bx.min(src_w - 1) * 4;
-            let sx1 = (bx + 1).min(src_w - 1) * 4;
+        let r0_pairs = row0[..even_bytes].as_chunks::<8>().0;
+        let r1_pairs = row1[..even_bytes].as_chunks::<8>().0;
+        let y0_pairs = y_row0[..even_w].as_chunks_mut::<2>().0;
+        let y1_pairs = y_row1[..even_w].as_chunks_mut::<2>().0;
+        let uv_pairs = uv_row[..even_w].as_chunks_mut::<2>().0;
 
-            // BGRA memory order: [0]=B, [1]=G, [2]=R, [3]=A
-            let b00 = row0[sx0] as i32;
-            let g00 = row0[sx0 + 1] as i32;
-            let r00 = row0[sx0 + 2] as i32;
+        for ((((p0, p1), y0), y1), uv) in r0_pairs
+            .iter()
+            .zip(r1_pairs.iter())
+            .zip(y0_pairs.iter_mut())
+            .zip(y1_pairs.iter_mut())
+            .zip(uv_pairs.iter_mut())
+        {
+            let (b00, g00, r00) = (p0[0] as i32, p0[1] as i32, p0[2] as i32);
+            let (b01, g01, r01) = (p0[4] as i32, p0[5] as i32, p0[6] as i32);
+            let (b10, g10, r10) = (p1[0] as i32, p1[1] as i32, p1[2] as i32);
+            let (b11, g11, r11) = (p1[4] as i32, p1[5] as i32, p1[6] as i32);
 
-            let b01 = row0[sx1] as i32;
-            let g01 = row0[sx1 + 1] as i32;
-            let r01 = row0[sx1 + 2] as i32;
+            y0[0] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y0[1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y1[0] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y1[1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
 
-            let b10 = row1[sx0] as i32;
-            let g10 = row1[sx0 + 1] as i32;
-            let r10 = row1[sx0 + 2] as i32;
-
-            let b11 = row1[sx1] as i32;
-            let g11 = row1[sx1 + 1] as i32;
-            let r11 = row1[sx1 + 2] as i32;
-
-            y_row0[bx] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row0[bx + 1] =
-                (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[bx] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[bx + 1] =
-                (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
-
-            // 2×2 box-averaged RGB for smooth 4:2:0 chroma
             let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            let u = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240);
-            let v = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240);
+            uv[0] = (((-103 * r_avg - 347 * g_avg + 450 * b_avg + 512) >> 10) + 128)
+                .clamp(16, 240) as u8;
+            uv[1] = (((450 * r_avg - 409 * g_avg - 41 * b_avg + 512) >> 10) + 128)
+                .clamp(16, 240) as u8;
+        }
 
-            uv_row[bx] = u as u8;
-            uv_row[bx + 1] = v as u8;
-            bx += 2;
+        // Odd-width rightmost column: clamp duplicated column to last source pixel.
+        if even_w < enc_w {
+            let sx = (src_w - 1) * 4;
+            let (b0, g0, r0) = (row0[sx] as i32, row0[sx + 1] as i32, row0[sx + 2] as i32);
+            let (b1, g1, r1) = (row1[sx] as i32, row1[sx + 1] as i32, row1[sx + 2] as i32);
+            let y0v = (((47 * r0 + 157 * g0 + 16 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            let y1v = (((47 * r1 + 157 * g1 + 16 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row0[even_w] = y0v;
+            y_row0[even_w + 1] = y0v;
+            y_row1[even_w] = y1v;
+            y_row1[even_w + 1] = y1v;
+            let r_avg = (r0 + r1 + 1) >> 1;
+            let g_avg = (g0 + g1 + 1) >> 1;
+            let b_avg = (b0 + b1 + 1) >> 1;
+            uv_row[even_w] = (((-103 * r_avg - 347 * g_avg + 450 * b_avg + 512) >> 10) + 128)
+                .clamp(16, 240) as u8;
+            uv_row[even_w + 1] = (((450 * r_avg - 409 * g_avg - 41 * b_avg + 512) >> 10) + 128)
+                .clamp(16, 240) as u8;
         }
     }
 
     Ok((enc_w as u32, enc_h as u32))
+}
+
+/// Converts an arbitrary-stride BGRA8888 surface into a tightly-packed BT.709 limited-range NV12
+/// `Vec<u8>` (resizing `nv12_out` to the aligned even dimensions).
+pub fn bgra_to_nv12_bt709(
+    bgra: &[u8],
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+    nv12_out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    if width == 0 || height == 0 || width > MAX_NATIVE_FB_WIDTH || height > MAX_NATIVE_FB_HEIGHT {
+        return Err(format!("Invalid BGRA frame dimensions: {width}×{height}"));
+    }
+    let enc_w = align_even_dim(width, MAX_NATIVE_FB_WIDTH);
+    let enc_h = align_even_dim(height, MAX_NATIVE_FB_HEIGHT);
+    let total_nv12 =
+        nv12_buffer_len(enc_w, enc_h).ok_or_else(|| "NV12 size overflow".to_string())?;
+    nv12_out.resize(total_nv12, 0);
+    bgra_to_nv12_bt709_into_slice(bgra, row_pitch, width, height, nv12_out)
 }
 
 /// YUV transfer matrix advertised by a Media Foundation decoder's output media type.
@@ -242,37 +279,168 @@ pub fn nv12_to_rgba_with_color(
         .ok_or_else(|| "RGBA output size overflow".to_string())?;
     rgba_out.resize(out_bytes, 255);
 
-    // Fixed-point (Q8) matrix coefficients matching encoder and decoder nominal range.
-    let (y_bias, y_scale, cr_r, cb_g, cr_g, cb_b) = match (color.matrix, color.full_range) {
-        (YuvMatrix::Bt709, false) => (16, 298, 459, 55, 136, 541),
-        (YuvMatrix::Bt709, true) => (0, 256, 403, 48, 120, 475),
-        (YuvMatrix::Bt601, false) => (16, 298, 409, 100, 208, 516),
-        (YuvMatrix::Bt601, true) => (0, 256, 359, 88, 183, 454),
-    };
+    // Specialized 2×2 const-generic kernel: computes chroma terms ONCE per 2×2 pixel block
+    // (75% fewer chroma multiply-adds) with zero inner-loop bounds checks for auto-vectorization.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_nv12_2x2<
+        const Y_BIAS: i32,
+        const Y_SCALE: i32,
+        const CR_R: i32,
+        const CB_G: i32,
+        const CR_G: i32,
+        const CB_B: i32,
+    >(
+        nv12: &[u8],
+        y_stride: usize,
+        uv_offset: usize,
+        uv_stride: usize,
+        dw: usize,
+        dh: usize,
+        uv_row_bytes: usize,
+        rgba_out: &mut [u8],
+    ) {
+        let even_w = dw & !1;
+        let even_h = dh & !1;
+        let row_rgba_bytes = dw * 4;
+        let even_rgba_bytes = even_w * 4;
 
-    for y in 0..dh {
-        let y_row = &nv12[y * y_stride..y * y_stride + dw];
-        let uv_base = uv_offset + (y / 2) * uv_stride;
-        let uv_row = &nv12[uv_base..uv_base + uv_row_bytes];
-        let dst_row = &mut rgba_out[y * dw * 4..(y + 1) * dw * 4];
+        for y in (0..even_h).step_by(2) {
+            let y_row0 = &nv12[y * y_stride..y * y_stride + dw];
+            let y_row1 = &nv12[(y + 1) * y_stride..(y + 1) * y_stride + dw];
+            let uv_base = uv_offset + (y / 2) * uv_stride;
+            let uv_row = &nv12[uv_base..uv_base + uv_row_bytes];
+            let (dst0, dst1) =
+                rgba_out[y * row_rgba_bytes..(y + 2) * row_rgba_bytes].split_at_mut(row_rgba_bytes);
 
-        for (x, &y_val) in y_row.iter().enumerate() {
-            let c = (y_val as i32 - y_bias).max(0);
-            let uv_idx = x & !1;
-            let d = uv_row[uv_idx] as i32 - 128;
-            let e = uv_row[uv_idx + 1] as i32 - 128;
+            let y0_pairs = y_row0[..even_w].as_chunks::<2>().0;
+            let y1_pairs = y_row1[..even_w].as_chunks::<2>().0;
+            let uv_pairs = uv_row[..even_w].as_chunks::<2>().0;
+            let d0_pairs = dst0[..even_rgba_bytes].as_chunks_mut::<8>().0;
+            let d1_pairs = dst1[..even_rgba_bytes].as_chunks_mut::<8>().0;
 
-            let y_scaled = y_scale * c;
-            let r = ((y_scaled + cr_r * e + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((y_scaled - cb_g * d - cr_g * e + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((y_scaled + cb_b * d + 128) >> 8).clamp(0, 255) as u8;
+            for ((((yp0, yp1), uvp), dp0), dp1) in y0_pairs
+                .iter()
+                .zip(y1_pairs.iter())
+                .zip(uv_pairs.iter())
+                .zip(d0_pairs.iter_mut())
+                .zip(d1_pairs.iter_mut())
+            {
+                let d = uvp[0] as i32 - 128;
+                let e = uvp[1] as i32 - 128;
+                let r_c = CR_R * e + 128;
+                let g_c = -CB_G * d - CR_G * e + 128;
+                let b_c = CB_B * d + 128;
 
-            let o = x * 4;
-            dst_row[o] = r;
-            dst_row[o + 1] = g;
-            dst_row[o + 2] = b;
-            dst_row[o + 3] = 255;
+                let y00 = Y_SCALE * (yp0[0] as i32 - Y_BIAS).max(0);
+                dp0[0] = ((y00 + r_c) >> 8).clamp(0, 255) as u8;
+                dp0[1] = ((y00 + g_c) >> 8).clamp(0, 255) as u8;
+                dp0[2] = ((y00 + b_c) >> 8).clamp(0, 255) as u8;
+                dp0[3] = 255;
+
+                let y01 = Y_SCALE * (yp0[1] as i32 - Y_BIAS).max(0);
+                dp0[4] = ((y01 + r_c) >> 8).clamp(0, 255) as u8;
+                dp0[5] = ((y01 + g_c) >> 8).clamp(0, 255) as u8;
+                dp0[6] = ((y01 + b_c) >> 8).clamp(0, 255) as u8;
+                dp0[7] = 255;
+
+                let y10 = Y_SCALE * (yp1[0] as i32 - Y_BIAS).max(0);
+                dp1[0] = ((y10 + r_c) >> 8).clamp(0, 255) as u8;
+                dp1[1] = ((y10 + g_c) >> 8).clamp(0, 255) as u8;
+                dp1[2] = ((y10 + b_c) >> 8).clamp(0, 255) as u8;
+                dp1[3] = 255;
+
+                let y11 = Y_SCALE * (yp1[1] as i32 - Y_BIAS).max(0);
+                dp1[4] = ((y11 + r_c) >> 8).clamp(0, 255) as u8;
+                dp1[5] = ((y11 + g_c) >> 8).clamp(0, 255) as u8;
+                dp1[6] = ((y11 + b_c) >> 8).clamp(0, 255) as u8;
+                dp1[7] = 255;
+            }
+
+            if even_w < dw {
+                let d = uv_row[even_w] as i32 - 128;
+                let e = uv_row[even_w + 1] as i32 - 128;
+                let r_c = CR_R * e + 128;
+                let g_c = -CB_G * d - CR_G * e + 128;
+                let b_c = CB_B * d + 128;
+                let o = even_w * 4;
+
+                let y00 = Y_SCALE * (y_row0[even_w] as i32 - Y_BIAS).max(0);
+                dst0[o] = ((y00 + r_c) >> 8).clamp(0, 255) as u8;
+                dst0[o + 1] = ((y00 + g_c) >> 8).clamp(0, 255) as u8;
+                dst0[o + 2] = ((y00 + b_c) >> 8).clamp(0, 255) as u8;
+                dst0[o + 3] = 255;
+
+                let y10 = Y_SCALE * (y_row1[even_w] as i32 - Y_BIAS).max(0);
+                dst1[o] = ((y10 + r_c) >> 8).clamp(0, 255) as u8;
+                dst1[o + 1] = ((y10 + g_c) >> 8).clamp(0, 255) as u8;
+                dst1[o + 2] = ((y10 + b_c) >> 8).clamp(0, 255) as u8;
+                dst1[o + 3] = 255;
+            }
         }
+
+        // Optional odd last row
+        if even_h < dh {
+            let y = even_h;
+            let y_row = &nv12[y * y_stride..y * y_stride + dw];
+            let uv_base = uv_offset + (y / 2) * uv_stride;
+            let uv_row = &nv12[uv_base..uv_base + uv_row_bytes];
+            let dst_row = &mut rgba_out[y * row_rgba_bytes..(y + 1) * row_rgba_bytes];
+            for (x, &y_val) in y_row.iter().enumerate() {
+                let c = (y_val as i32 - Y_BIAS).max(0);
+                let uv_idx = x & !1;
+                let d = uv_row[uv_idx] as i32 - 128;
+                let e = uv_row[uv_idx + 1] as i32 - 128;
+                let y_scaled = Y_SCALE * c;
+                let o = x * 4;
+                dst_row[o] = ((y_scaled + CR_R * e + 128) >> 8).clamp(0, 255) as u8;
+                dst_row[o + 1] = ((y_scaled - CB_G * d - CR_G * e + 128) >> 8).clamp(0, 255) as u8;
+                dst_row[o + 2] = ((y_scaled + CB_B * d + 128) >> 8).clamp(0, 255) as u8;
+                dst_row[o + 3] = 255;
+            }
+        }
+    }
+
+    match (color.matrix, color.full_range) {
+        (YuvMatrix::Bt709, false) => convert_nv12_2x2::<16, 298, 459, 55, 136, 541>(
+            nv12,
+            y_stride,
+            uv_offset,
+            uv_stride,
+            dw,
+            dh,
+            uv_row_bytes,
+            rgba_out,
+        ),
+        (YuvMatrix::Bt709, true) => convert_nv12_2x2::<0, 256, 403, 48, 120, 475>(
+            nv12,
+            y_stride,
+            uv_offset,
+            uv_stride,
+            dw,
+            dh,
+            uv_row_bytes,
+            rgba_out,
+        ),
+        (YuvMatrix::Bt601, false) => convert_nv12_2x2::<16, 298, 409, 100, 208, 516>(
+            nv12,
+            y_stride,
+            uv_offset,
+            uv_stride,
+            dw,
+            dh,
+            uv_row_bytes,
+            rgba_out,
+        ),
+        (YuvMatrix::Bt601, true) => convert_nv12_2x2::<0, 256, 359, 88, 183, 454>(
+            nv12,
+            y_stride,
+            uv_offset,
+            uv_stride,
+            dw,
+            dh,
+            uv_row_bytes,
+            rgba_out,
+        ),
     }
 
     Ok(())
@@ -632,8 +800,9 @@ impl MfVideoDecoder {
 mod win_mf {
     use super::{
         ClientVideoCapabilities, DecodedVideoFrameMeta, HostVideoCapabilities, MfRuntimeGuard,
-        Nv12ColorFormat, apply_bt709_studio_color_attrs, nv12_color_format_from_mf_values,
-        nv12_to_rgba_with_color, pack_u64_u32_pair, unpack_u64_u32_pair,
+        Nv12ColorFormat, align_even_dim, apply_bt709_studio_color_attrs,
+        nv12_color_format_from_mf_values, nv12_to_rgba_with_color, pack_u64_u32_pair,
+        unpack_u64_u32_pair,
     };
     use crate::desktop::native_proto::{
         ActiveVideoCodec, MAX_NATIVE_FB_HEIGHT, MAX_NATIVE_FB_WIDTH,
@@ -801,6 +970,14 @@ mod win_mf {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct DecodedSampleMeta {
+        coded_w: u32,
+        coded_h: u32,
+        default_stride: usize,
+        color_format: Nv12ColorFormat,
+    }
+
     pub struct WinMfVideoDecoder {
         pub codec: ActiveVideoCodec,
         decoder_name: String,
@@ -816,9 +993,13 @@ mod win_mf {
         diag_dirty: bool,
         provides_samples: bool,
         output_buf_size: u32,
+        // Two-slot ping-pong cache so probing for a second queued output frame NEVER zeroes
+        // `CurrentLength` on the `IMFSample` currently held in `latest_sample`!
+        cached_out_samples: [Option<(IMFSample, IMFMediaBuffer, u32)>; 2],
+        next_out_slot: usize,
         frame_index: i64,
-        // CRITICAL: MUST remain the LAST field so COM/MF interfaces (`transform`, `event_gen`)
-        // call `IUnknown::Release()` BEFORE `MFShutdown()` / `CoUninitialize()` runs!
+        // CRITICAL: MUST remain the LAST field so COM/MF interfaces (`transform`, `event_gen`,
+        // `cached_out_samples`) call `IUnknown::Release()` BEFORE `MFShutdown()` / `CoUninitialize()`!
         _mf: MfRuntimeGuard,
     }
 
@@ -920,6 +1101,8 @@ mod win_mf {
                                 diag_dirty: true,
                                 provides_samples,
                                 output_buf_size,
+                                cached_out_samples: [None, None],
+                                next_out_slot: 0,
                                 frame_index: 0,
                                 _mf: mf,
                             });
@@ -990,7 +1173,10 @@ mod win_mf {
                         .map_err(|e| format!("SetGUID(subtype) failed: {e}"))?;
                     t.SetUINT64(
                         &MF_MT_FRAME_SIZE,
-                        pack_u64_u32_pair(width.max(2), height.max(2)),
+                        pack_u64_u32_pair(
+                            align_even_dim(width, MAX_NATIVE_FB_WIDTH),
+                            align_even_dim(height, MAX_NATIVE_FB_HEIGHT),
+                        ),
                     )
                     .map_err(|e| format!("SetUINT64(frame_size) failed: {e}"))?;
                     t.SetUINT64(&MF_MT_FRAME_RATE, pack_u64_u32_pair(60, 1))
@@ -1129,17 +1315,24 @@ mod win_mf {
             let coded_w = coded_w.clamp(2, MAX_NATIVE_FB_WIDTH + 64);
             let coded_h = coded_h.clamp(2, MAX_NATIVE_FB_HEIGHT + 64);
 
+            let max_sane_stride = (MAX_NATIVE_FB_WIDTH as usize + 1024) * 4;
             let raw_stride = unsafe { cur_out.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
                 .map(|v| (v as i32).unsigned_abs() as usize)
                 .unwrap_or(coded_w as usize);
-            let default_stride = raw_stride.max(coded_w as usize);
+            let default_stride = raw_stride.clamp(coded_w as usize, max_sane_stride);
 
             let (color_format, raw_yuv_matrix, raw_nominal_range) =
                 Self::read_nv12_color_format(&cur_out);
             let info = unsafe { transform.GetOutputStreamInfo(0) }
                 .map_err(|e| format!("Decoder GetOutputStreamInfo failed: {e}"))?;
             let provides_samples = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
-            let fallback_buf = (default_stride * (coded_h as usize) * 3 / 2) as u32;
+            let total_rows = (coded_h as usize)
+                .checked_add((coded_h as usize).div_ceil(2))
+                .ok_or_else(|| "Decoder NV12 row count overflow".to_string())?;
+            let fallback_buf = default_stride
+                .checked_mul(total_rows)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "Decoder output buffer size overflow".to_string())?;
             let output_buf_size = info.cbSize.max(fallback_buf).max(4096);
 
             Ok((
@@ -1166,7 +1359,7 @@ mod win_mf {
             }
 
             let sample = self.build_input_sample(annex_b)?;
-            let mut decoded_any: Option<DecodedVideoFrameMeta> = None;
+            let mut latest_sample: Option<(IMFSample, DecodedSampleMeta)> = None;
 
             // Async MFT contract: wait for a matched METransformNeedInput token (draining any
             // pending METransformHaveOutput immediately so the output queue never stalls), and
@@ -1194,10 +1387,8 @@ mod win_mf {
                             progressed = true;
                             break;
                         } else if ev_type == METransformHaveOutput.0 as u32 {
-                            if let Some(meta) =
-                                self.pull_one_output(display_w, display_h, rgba_out)?
-                            {
-                                decoded_any = Some(meta);
+                            if let Some(s) = self.pull_one_sample(display_w, display_h)? {
+                                latest_sample = Some(s);
                             }
                             progressed = true;
                         }
@@ -1223,6 +1414,9 @@ mod win_mf {
             }
 
             if self.event_gen.is_some() {
+                // Only break early once a frame finishes AFTER this `ProcessInput`; breaking on a
+                // stale pre-input drained sample would lock async MFTs into permanent +1-frame lag.
+                let mut decoded_after_input = false;
                 let output_deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(12);
                 loop {
@@ -1247,34 +1441,46 @@ mod win_mf {
                         if ev_type == METransformNeedInput.0 as u32 {
                             self.pending_need_input = self.pending_need_input.saturating_add(1);
                         } else if ev_type == METransformHaveOutput.0 as u32
-                            && let Some(meta) =
-                                self.pull_one_output(display_w, display_h, rgba_out)?
+                            && let Some(s) = self.pull_one_sample(display_w, display_h)?
                         {
-                            decoded_any = Some(meta);
+                            latest_sample = Some(s);
+                            decoded_after_input = true;
                         }
                     }
-                    if decoded_any.is_some() || std::time::Instant::now() >= output_deadline {
+                    if decoded_after_input || std::time::Instant::now() >= output_deadline {
                         break;
                     }
                     if !drained_any {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                 }
-                return Ok(decoded_any);
-            }
-
-            // Sync MFT drain loop (handles MF_E_TRANSFORM_STREAM_CHANGE automatically).
-            for _ in 0..8 {
-                match self.pull_one_output(display_w, display_h, rgba_out) {
-                    Ok(Some(meta)) => {
-                        decoded_any = Some(meta);
+            } else {
+                // Sync MFT drain loop (handles MF_E_TRANSFORM_STREAM_CHANGE automatically).
+                for _ in 0..8 {
+                    match self.pull_one_sample(display_w, display_h)? {
+                        Some(s) => {
+                            latest_sample = Some(s);
+                        }
+                        None => break,
                     }
-                    Ok(None) => break,
-                    Err(err) => return Err(err),
                 }
             }
 
-            Ok(decoded_any)
+            if let Some((sample, sample_meta)) = latest_sample {
+                let (actual_w, actual_h) = self.extract_nv12_sample_to_rgba(
+                    &sample,
+                    sample_meta,
+                    display_w,
+                    display_h,
+                    rgba_out,
+                )?;
+                Ok(Some(DecodedVideoFrameMeta {
+                    width: actual_w,
+                    height: actual_h,
+                }))
+            } else {
+                Ok(None)
+            }
         }
 
         fn build_input_sample(&self, data: &[u8]) -> Result<IMFSample, String> {
@@ -1300,31 +1506,47 @@ mod win_mf {
             Ok(sample)
         }
 
-        fn pull_one_output(
+        fn pull_one_sample(
             &mut self,
             display_w: u32,
             display_h: u32,
-            rgba_out: &mut Vec<u8>,
-        ) -> Result<Option<DecodedVideoFrameMeta>, String> {
+        ) -> Result<Option<(IMFSample, DecodedSampleMeta)>, String> {
             // Bounded stream-change retry loop (never unbounded recursion on malformed bitstreams).
             for _ in 0..3 {
-                let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
+                let slot_idx = self.next_out_slot & 1;
+                let out_sample_opt: Option<IMFSample> = if self.provides_samples {
                     None
                 } else {
-                    let s: IMFSample = unsafe { MFCreateSample() }
-                        .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
-                    let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
-                        .map_err(|e| format!("MFCreateMemoryBuffer(out) failed: {e}"))?;
+                    let need_alloc = match self.cached_out_samples[slot_idx].as_ref() {
+                        Some((_, _, cap)) => *cap < self.output_buf_size,
+                        None => true,
+                    };
+                    let (s, b, _) = if need_alloc {
+                        let s: IMFSample = unsafe { MFCreateSample() }
+                            .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
+                        let b: IMFMediaBuffer =
+                            unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
+                                .map_err(|e| format!("MFCreateMemoryBuffer(out) failed: {e}"))?;
+                        unsafe {
+                            s.AddBuffer(&b)
+                                .map_err(|e| format!("Output AddBuffer failed: {e}"))?;
+                        }
+                        &*self.cached_out_samples[slot_idx].insert((s, b, self.output_buf_size))
+                    } else if let Some(entry) = self.cached_out_samples[slot_idx].as_ref() {
+                        entry
+                    } else {
+                        return Err("Cached decoder output sample missing".into());
+                    };
                     unsafe {
-                        s.AddBuffer(&b)
-                            .map_err(|e| format!("Output AddBuffer failed: {e}"))?;
+                        let _ = s.DeleteAllItems();
+                        let _ = b.SetCurrentLength(0);
                     }
-                    Some(s)
+                    Some(s.clone())
                 };
 
                 let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
+                    pSample: std::mem::ManuallyDrop::new(out_sample_opt),
                     dwStatus: 0,
                     pEvents: std::mem::ManuallyDrop::new(None),
                 }];
@@ -1336,22 +1558,23 @@ mod win_mf {
 
                 match res {
                     Ok(()) => {
-                        let Some(sample) = out_sample else {
-                            return Ok(None);
+                        if !self.provides_samples && out_sample.is_some() {
+                            // Flip slot ONLY when ProcessOutput returned a filled sample so a
+                            // subsequent probe or empty `Ok(())` never clears `latest_sample`!
+                            self.next_out_slot ^= 1;
+                        }
+                        let meta = DecodedSampleMeta {
+                            coded_w: self.coded_w,
+                            coded_h: self.coded_h,
+                            default_stride: self.default_stride,
+                            color_format: self.color_format,
                         };
-                        let (actual_w, actual_h) = self.extract_nv12_sample_to_rgba(
-                            &sample,
-                            display_w,
-                            display_h,
-                            rgba_out,
-                        )?;
-                        return Ok(Some(DecodedVideoFrameMeta {
-                            width: actual_w,
-                            height: actual_h,
-                        }));
+                        return Ok(out_sample.map(|s| (s, meta)));
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.cached_out_samples = [None, None];
+                        self.next_out_slot = 0;
                         let (
                             cw,
                             ch,
@@ -1401,14 +1624,15 @@ mod win_mf {
         fn extract_nv12_sample_to_rgba(
             &self,
             sample: &IMFSample,
+            meta: DecodedSampleMeta,
             display_w: u32,
             display_h: u32,
             rgba_out: &mut Vec<u8>,
         ) -> Result<(u32, u32), String> {
             let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }
                 .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?;
-            let dw = display_w.min(self.coded_w);
-            let dh = display_h.min(self.coded_h);
+            let dw = display_w.min(meta.coded_w);
+            let dh = display_h.min(meta.coded_h);
             let max_sane_stride = (MAX_NATIVE_FB_WIDTH as usize + 1024) * 4;
 
             // Prefer `IMF2DBuffer::Lock2D` when supported so exact GPU/MFT row pitch is honored.
@@ -1419,10 +1643,10 @@ mod win_mf {
                     Ok(()) => {
                         let maybe_slice_bounds = if !scan0.is_null() && pitch > 0 {
                             let stride = pitch as usize;
-                            let uv_rows = (self.coded_h as usize).div_ceil(2);
-                            if stride >= self.coded_w as usize && stride <= max_sane_stride {
+                            let uv_rows = (meta.coded_h as usize).div_ceil(2);
+                            if stride >= meta.coded_w as usize && stride <= max_sane_stride {
                                 stride
-                                    .checked_mul(self.coded_h as usize)
+                                    .checked_mul(meta.coded_h as usize)
                                     .and_then(|uv_off| {
                                         stride
                                             .checked_mul(uv_rows)
@@ -1444,7 +1668,7 @@ mod win_mf {
                                 stride,
                                 dw,
                                 dh,
-                                self.color_format,
+                                meta.color_format,
                                 rgba_out,
                             );
                             unsafe {
@@ -1474,9 +1698,9 @@ mod win_mf {
                 return Err("Decoder returned empty NV12 buffer".into());
             }
             let slice = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-            let stride = self.default_stride.max(self.coded_w as usize);
+            let stride = meta.default_stride.max(meta.coded_w as usize);
             let uv_offset = stride
-                .checked_mul(self.coded_h as usize)
+                .checked_mul(meta.coded_h as usize)
                 .ok_or_else(|| {
                     unsafe {
                         let _ = buf.Unlock();
@@ -1490,7 +1714,7 @@ mod win_mf {
                 stride,
                 dw,
                 dh,
-                self.color_format,
+                meta.color_format,
                 rgba_out,
             );
             unsafe {
@@ -1764,5 +1988,41 @@ mod tests {
         assert!((luma - 30.0).abs() < 0.01, "expected ~30.0, got {luma}");
         assert!(sample_mean_luma_rgba(&rgba[..16], w, h).is_none());
         assert!(sample_mean_luma_rgba(&rgba, 0, h).is_none());
+    }
+
+    #[test]
+    fn bt709_zero_sum_chroma_keeps_neutral_white_and_gray_exact_128() {
+        let w = 19u32;
+        let h = 17u32;
+        let stride = (w as usize) * 4 + 12;
+        let enc_w = align_even_dim(w, MAX_NATIVE_FB_WIDTH);
+        let enc_h = align_even_dim(h, MAX_NATIVE_FB_HEIGHT);
+        let nv12_len = nv12_buffer_len(enc_w, enc_h).unwrap();
+        let mut nv12 = vec![0u8; nv12_len];
+
+        for level in [0u8, 128u8, 255u8] {
+            let mut bgra = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let off = y * stride + x * 4;
+                    bgra[off] = level;
+                    bgra[off + 1] = level;
+                    bgra[off + 2] = level;
+                    bgra[off + 3] = 255;
+                }
+            }
+            let (ew, eh) =
+                bgra_to_nv12_bt709_into_slice(&bgra, stride, w, h, &mut nv12).expect("into_slice");
+            assert_eq!((ew, eh), (20, 18));
+            let y_len = (ew as usize) * (eh as usize);
+            let uv_plane = &nv12[y_len..nv12_len];
+            // Exact zero-sum Q10 BT.709 chroma guarantees neutral R=G=B maps to exact U=128, V=128
+            // (eliminating the -2 yellow tint drift against lossless RGB444 text polish frames).
+            assert!(
+                uv_plane.iter().all(|&v| v == 128),
+                "neutral level {level} drifted from exact U=128/V=128: {:?}",
+                &uv_plane[..8]
+            );
+        }
     }
 }

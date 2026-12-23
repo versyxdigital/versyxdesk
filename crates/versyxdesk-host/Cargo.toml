@@ -16,9 +16,10 @@ anyhow.workspace = true
 arboard.workspace = true
 chrono.workspace = true
 dirs.workspace = true
-gpui = "=0.2.2"
-gpui-component = "=0.5.1"
-gpui-component-assets = "=0.5.1"
+gpui = "=0.3.0"
+gpui-component = "=1.1.0"
+gpui-kit-assets = "=1.1.0"
+gpui_platform = "=0.3.0"
 rand.workspace = true
 raw-window-handle = "0.6"
 rustls.workspace = true
@@ -50,6 +51,7 @@ windows = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",

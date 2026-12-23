@@ -13,6 +13,9 @@
   <img src="https://img.shields.io/badge/Encryption-TLS%201.3%20Mutual%20Auth-16a34a?style=flat-square" alt="TLS 1.3 Mutual Auth" />
   <img src="https://img.shields.io/badge/Setup-Zero%20Dependencies-111111?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/By-Versyx%20Digital-111111?style=flat-square" alt="Versyx Digital" />
+  <br />
+  <a href="https://github.com/versyxdigital/versyxdesk/actions/workflows/ci.yml"><img src="https://github.com/versyxdigital/versyxdesk/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/versyxdigital/versyxdesk/actions/workflows/github-code-scanning/codeql"><img src="https://github.com/versyxdigital/versyxdesk/actions/workflows/github-code-scanning/codeql/badge.svg" alt="CodeQL" /></a>
 </p>
 
 <br />

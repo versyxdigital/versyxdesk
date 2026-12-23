@@ -6,9 +6,10 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ## Status Legend
 
-- `[ ]` **Planned** — Accepted into the roadmap; not yet started.
+- `[ ]` **Planned** — Accepted into the prioritized roadmap; not yet started.
 - `[~]` **In Progress** — Actively being designed, implemented, or verified on `develop`.
 - `[x]` **Shipped** — Merged to `main` and released (annotate with `vX.Y.Z`).
+- `[ ]` **Backlog** — Deferred behind prioritized feature milestones (see Backlog sections at the end of this document).
 
 ---
 
@@ -109,7 +110,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 9. Advanced Display, Privacy & Media Codec *(Shipped in v0.1.17)*
+## 9. Advanced Display, Privacy & Media Codec *(Shipped in v0.1.17 · Refined in v0.1.18–v0.1.21)*
 
 - `[x]` **Dynamic Display Resolution Matching & Headless Virtual Display Support** *(v0.1.17)*
   - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
@@ -126,7 +127,97 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 10. Windows Installer, Code Signing & Distribution *(Planned)*
+## 10. Security Vault & Scoped Access *(Next Up)*
+
+- `[ ]` **Windows DPAPI Encryption at Rest & Optional Windows Hello Unlock**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Encrypt stored secrets (`api_key`, RDP/VNC passwords, OAuth tokens, and host access tokens) inside `config.json` and `host.json` at rest using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, scoped to the owning user or machine/`SYSTEM` service context) on top of existing owner-only NTFS ACLs, with optional Windows Hello or passphrase unlock on client launch.
+- `[ ]` **Multi-Token Scoped Access & Expiring Guest Links**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Extend `versyxdesk-host` beyond a single shared `VXD-...` token to support multiple named, individually revocable access tokens with per-token capability scopes (Owner Full, View-Only Observer, AI/MCP-Scoped, and time-limited Expiring Support Links) managed live from the Host Card without disconnecting unrelated sessions.
+- `[ ]` **Encrypted Config Backup / Migration (`.vxdbackup`) & SSH Jump-Host Tunnels**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Export and import passphrase-encrypted `.vxdbackup` bundles containing saved hosts, named regions, guardrails, and Playbooks for painless workstation migration, plus per-host optional SSH jump-host / bastion port forwarding for reaching Windows PCs behind corporate networks where Tailscale is not permitted.
+
+---
+
+## 11. Semantic AI, Record-to-Playbook & Multi-Host Orchestration *(Planned)*
+
+- `[ ]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Record manual clicks, typing, and hotkeys on a live session directly into reusable deterministic `ActionSequence` Playbooks — automatically snapping clicks to semantic Windows UI Automation controls when available (with coordinate fallback) and allowing operators to mark fields as `{{param}}` or `secret: true`.
+- `[ ]` **Semantic UI-Targeted Actions (`desktop_click_element` & `desktop_type_element`)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Add atomic semantic action tools for both the built-in AI Co-Pilot and external MCP clients that resolve target controls by UIA `nodeId` or `{ role, name }` right before clicking or typing — cutting vision-token usage, round-trips, and layout-shift misclicks while continuing to enforce Protected Zones and Ghost Action Previews.
+- `[ ]` **Concurrent Per-Session Agent Runs & Fleet Playbook Dispatch**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Upgrade `AgentRunner` from a single global active run to independent per-session runs across all open remote sessions, paired with a batch **"Run Playbook Across Selected Hosts"** dispatcher and unified Co-Pilot approval queue.
+- `[ ]` **Additional Native AI Providers (Google Gemini & OpenAI-Compatible Endpoints)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Add first-class **Google Gemini** multimodal vision support and a generic **OpenAI-Compatible** provider profile (OpenRouter, LM Studio, vLLM, Azure OpenAI, LiteLLM) alongside Anthropic, OpenAI/Codex, Ollama, and CLI harnesses.
+- `[ ]` **Visual Region Watchers & Smart Alerts ("Watch This Region")**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Reuse `desktop_wait_for_change` and local offline Windows OCR to watch a screen region on any live session (e.g., builds, renders, installers, dashboards) and fire a local Windows toast notification — or trigger a Playbook — when visuals settle or OCR text matches a configured pattern.
+
+---
+
+## 12. HDR Capture, Zero-Copy GPU Video & Precision Input *(Planned)*
+
+- `[ ]` **HDR-to-SDR Tone Mapping in DXGI Capture**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`
+  - **Scope:** Upgrade DXGI capture to `IDXGIOutput5::DuplicateOutput1` supporting `DXGI_FORMAT_R16G16B16A16_FLOAT` scRGB surfaces with fast ACES/Reinhard HDR-to-SDR tone mapping so Windows 11 HDR monitors stream naturally without clipped highlights or forcing users to disable HDR on the host.
+- `[ ]` **Zero-Copy D3D11 Video Pipeline & Multi-Monitor Hardware Video Codec**
+  - **Target crates:** `versyxdesk-host`, `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Pass DXGI frames directly into hardware Windows Media Foundation MFTs via `IMFDXGIDeviceManager` + D3D11 Video Processor (`BGRA → NV12` on GPU) to eliminate CPU staging readbacks at 4K60/120Hz, and extend hardware H.264/HEVC video streaming to subscribed secondary simultaneous monitors.
+- `[ ]` **Relative Mouse Lock Mode (3D / CAD / Creative Apps)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Add a toggleable raw relative-mouse lock (`WM_INPUT` raw deltas → Win32 `SendInput` relative `MOUSEEVENTF_MOVE`) paired with `Grab All Keys` and the `Ctrl+Alt+G` escape chord so camera orbiting and viewport navigation work seamlessly in Blender, CAD suites, game engines, and 3D apps.
+- `[ ]` **Pen / Stylus Pressure & High-Precision Trackpad Gestures**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Forward Windows stylus pressure and tilt (`InjectSyntheticPointerInput`) alongside smooth high-precision trackpad scrolling and pinch-to-zoom gestures for Surface, Wacom, and precision touchpad workflows.
+
+---
+
+## 13. Mission Control Scale, Command Palette & Live Recording *(Planned)*
+
+- `[ ]` **Mission Control Organization (Search, Tag Groups, Reachability) & `Ctrl+K` Command Palette**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Surface `HostConfig.tags` as filterable groups and instant search in Mission Control with optional lightweight online/sleeping reachability dots (paired with 1-click Wake-on-LAN), plus a global `Ctrl+K` Command Palette to jump between hosts, switch session tabs, launch Playbooks, or toggle Curtain/Grid/Grab/Key Deck actions.
+- `[ ]` **Zero-Re-Encode Session Video Recording (MP4 / MKV)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Add a 1-click **Record Session** toggle that directly muxes incoming H.264/HEVC Annex-B frames and Opus audio into local MP4/MKV files at near-zero CPU overhead, complementing the 120-frame action DVR with smooth full-session 60 FPS video capture.
+- `[ ]` **Attended Support Tools (On-Screen Laser Pointer, Annotations & Host ↔ Client Chat)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Build on Attended Knock-to-Connect with click-through fading on-screen laser pointer and drawing annotations (highlight items on the remote monitor without clicking) plus a compact Host Card ↔ Client text chat channel.
+- `[ ]` **Customizable Windows Key Deck**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Allow operators to add, edit, reorder, and persist custom shortcut buttons (`Win+V`, `Ctrl+Shift+P`, app chords) globally or per host inside the Controls sidebar Key Deck.
+
+---
+
+## 14. Integrated Remote Shell & Advanced File Management *(Planned)*
+
+- `[ ]` **Opt-In Integrated Remote Shell (ConPTY over Native v2 TLS 1.3)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Multiplex an opt-in (`allow_remote_shell`, default `false`) interactive Windows ConPTY PowerShell/CMD terminal drawer directly over the existing Versyx Native TLS 1.3 tunnel — letting operators run quick commands, check services, or tail logs without disturbing the active GUI session or configuring OpenSSH.
+- `[ ]` **Recursive Folder Transfers, Resumable Chunked Sync & Opt-In Remote File Browser**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Extend chunked Native v2 file transfers (`<= 2 GiB`) with recursive folder streaming, automatic resume across network blips (offset + chunk SHA-256 verification), and an opt-in Remote File Browser for navigating host directories while preserving strict reparse-point/junction safety and `SYSTEM` user impersonation.
+
+---
+
+## 15. Low-Latency QUIC Transport & Direct RDP Parity *(Planned)*
+
+- `[ ]` **Optional QUIC (UDP + TLS 1.3) Transport**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-host`, `versyxdesk-app`
+  - **Scope:** Add an optional QUIC transport preserving Versyx Native v2's exact TLS 1.3 cert-bound mutual HMAC authentication, giving independent streams and datagrams for input, Opus audio, video frames, and bulk file transfers to eliminate TCP head-of-line blocking on lossy Wi-Fi, cellular hotspots, and WAN Tailscale routes.
+- `[ ]` **Direct RDP Parity (`CLIPRDR` Image Clipboard, `RDPDR` Files & Multi-Monitor RDP)**
+  - **Target crates:** `versyxdesk-core`, `versyxdesk-app`
+  - **Scope:** Extend `direct_rdp` (`ironrdp`) with rich PNG/DIB image clipboard sync over `CLIPRDR`, drive/file transfer redirection via `RDPDR`, and multi-monitor RDP viewing for locked-down Windows machines where `VersyxDesk-Host.exe` cannot be installed.
+
+---
+
+## 16. Windows Installer, Code Signing & Distribution *(Backlog)*
 
 - `[ ]` **Unified Windows Installer (`VersyxDesk-Setup.exe`) & OS Integration**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `versyxdesk-host`, `.github/workflows/`
@@ -140,7 +231,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 11. Cross-Platform Reach *(Planned)*
+## 17. Cross-Platform Reach *(Backlog)*
 
 - `[ ]` **macOS & Linux Desktop Client (`versyxdesk`)**
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`, `.github/workflows/`

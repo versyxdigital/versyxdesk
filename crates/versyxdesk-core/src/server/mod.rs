@@ -8,7 +8,8 @@ use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use crate::mcp::handle_mcp_json_rpc_with_context;
 use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
 use crate::store::backup::{
-    BackupExportOptions, BackupImportMode, decrypt_and_preview_backup, export_backup_bytes,
+    BackupExportOptions, BackupImportMode, EncryptedBackupEnvelope, decrypt_and_preview_envelope,
+    export_backup_bytes,
 };
 use crate::store::config::CONFIG_STORE;
 use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
@@ -351,46 +352,16 @@ struct BackupExportRequest {
 #[serde(rename_all = "camelCase")]
 struct BackupPreviewRequest {
     passphrase: String,
-    #[serde(default)]
-    backup_json: Option<String>,
-    #[serde(default)]
-    backup_base64: Option<String>,
+    backup: EncryptedBackupEnvelope,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupImportRequest {
     passphrase: String,
-    #[serde(default)]
-    backup_json: Option<String>,
-    #[serde(default)]
-    backup_base64: Option<String>,
+    backup: EncryptedBackupEnvelope,
     #[serde(default)]
     mode: BackupImportMode,
-}
-
-fn decode_backup_request_bytes(
-    backup_json: Option<String>,
-    backup_base64: Option<String>,
-) -> Result<Vec<u8>, String> {
-    use base64::Engine as _;
-    if let Some(json_text) = backup_json
-        && !json_text.trim().is_empty()
-    {
-        return Ok(json_text.into_bytes());
-    }
-    if let Some(b64) = backup_base64
-        && !b64.trim().is_empty()
-    {
-        let trimmed = b64.trim();
-        if trimmed.len() > 22 * 1024 * 1024 {
-            return Err("Backup archive exceeds maximum supported size of 16 MiB.".into());
-        }
-        return base64::engine::general_purpose::STANDARD
-            .decode(trimmed)
-            .map_err(|e| format!("Invalid backupBase64 encoding: {e}"));
-    }
-    Err("Provide either backupJson or backupBase64.".into())
 }
 
 async fn backup_export_handler(Json(req): Json<BackupExportRequest>) -> Response {
@@ -422,15 +393,10 @@ async fn backup_export_handler(Json(req): Json<BackupExportRequest>) -> Response
 }
 
 async fn backup_preview_handler(Json(req): Json<BackupPreviewRequest>) -> Response {
-    let raw_bytes = match decode_backup_request_bytes(req.backup_json, req.backup_base64) {
-        Ok(b) => b,
-        Err(err) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
-        }
-    };
     let passphrase = zeroize::Zeroizing::new(req.passphrase);
+    let envelope = req.backup;
     let res = tokio::task::spawn_blocking(move || {
-        decrypt_and_preview_backup(&CONFIG_STORE, &raw_bytes, passphrase.as_str())
+        decrypt_and_preview_envelope(&CONFIG_STORE, &envelope, passphrase.as_str())
             .map(|dec| dec.summary)
     })
     .await
@@ -444,16 +410,11 @@ async fn backup_preview_handler(Json(req): Json<BackupPreviewRequest>) -> Respon
 }
 
 async fn backup_import_handler(Json(req): Json<BackupImportRequest>) -> Response {
-    let raw_bytes = match decode_backup_request_bytes(req.backup_json, req.backup_base64) {
-        Ok(b) => b,
-        Err(err) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
-        }
-    };
     let passphrase = zeroize::Zeroizing::new(req.passphrase);
+    let envelope = req.backup;
     let mode = req.mode;
     let res = tokio::task::spawn_blocking(move || {
-        let dec = decrypt_and_preview_backup(&CONFIG_STORE, &raw_bytes, passphrase.as_str())?;
+        let dec = decrypt_and_preview_envelope(&CONFIG_STORE, &envelope, passphrase.as_str())?;
         CONFIG_STORE.apply_backup(dec.payload, mode)
     })
     .await

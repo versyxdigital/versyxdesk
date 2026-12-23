@@ -18748,14 +18748,14 @@ async fn m10_p3_backup_rest_routes_enforce_origin_guard_and_mcp_excludes_backup_
         .await
         .unwrap();
     assert_eq!(exp_resp.status(), StatusCode::OK);
-    let exp_str = exp_resp.text().await.unwrap();
-    assert!(exp_str.contains("\"format\": \"versyxdesk-backup\""));
+    let exp_val: Value = exp_resp.json().await.unwrap();
+    assert_eq!(exp_val["format"], "versyxdesk-backup");
 
     let prev_resp = client
         .post(format!("{base}/api/backup/preview"))
         .json(&json!({
             "passphrase": "rest-backup-roundtrip-2026",
-            "backupJson": exp_str
+            "backup": exp_val
         }))
         .send()
         .await
@@ -18770,7 +18770,7 @@ async fn m10_p3_backup_rest_routes_enforce_origin_guard_and_mcp_excludes_backup_
         .post(format!("{base}/api/backup/preview"))
         .json(&json!({
             "passphrase": "wrong-passphrase-123",
-            "backupJson": exp_str
+            "backup": exp_val
         }))
         .send()
         .await

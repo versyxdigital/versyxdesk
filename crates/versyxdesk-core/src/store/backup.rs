@@ -22,7 +22,7 @@ use crate::types::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
@@ -329,8 +329,7 @@ pub fn export_backup_bytes(
     let app_version = crate::core_version().to_string();
     let aad = build_backup_aad(BACKUP_VERSION, &kdf, &salt, &created_at, &app_version);
 
-    let mut nonce_bytes = [0u8; 24];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes: [u8; 24] = rand::rng().random();
     let cipher = XChaCha20Poly1305::new((&*kek).into());
     let ct = cipher
         .encrypt(
@@ -421,8 +420,8 @@ pub fn write_backup_file_safe(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_write_bytes(path, bytes).map_err(|e| format!("Failed writing backup file: {e}"))
 }
 
-/// Decrypts and validates a `.vxdbackup` archive without mutating `ConfigStore`, returning a
-/// structured dry-run preview alongside the validated payload ready for `apply_backup`.
+/// Decrypts and validates a `.vxdbackup` archive byte slice (from local file disk read) without
+/// mutating `ConfigStore`, returning a structured dry-run preview alongside the validated payload.
 pub fn decrypt_and_preview_backup(
     store: &ConfigStore,
     raw_bytes: &[u8],
@@ -446,6 +445,23 @@ pub fn decrypt_and_preview_backup(
 
     let envelope: EncryptedBackupEnvelope = serde_json::from_slice(raw_bytes)
         .map_err(|e| format!("Not a valid .vxdbackup file: {e}"))?;
+    decrypt_and_preview_envelope(store, &envelope, passphrase)
+}
+
+/// Decrypts and validates an already-parsed [`EncryptedBackupEnvelope`] without mutating
+/// `ConfigStore`, returning a structured dry-run preview alongside the validated payload ready for
+/// `apply_backup`.
+pub fn decrypt_and_preview_envelope(
+    store: &ConfigStore,
+    envelope: &EncryptedBackupEnvelope,
+    passphrase: &str,
+) -> Result<DecryptedBackup, String> {
+    if store.is_vault_locked() {
+        return Err("Unlock the Security Vault before restoring a backup.".into());
+    }
+    if passphrase.is_empty() {
+        return Err("Enter the backup passphrase to decrypt this archive.".into());
+    }
     if envelope.format != BACKUP_FORMAT {
         return Err(format!(
             "Unsupported backup format \"{}\" (expected \"{BACKUP_FORMAT}\").",
@@ -464,6 +480,19 @@ pub fn decrypt_and_preview_backup(
             envelope.cipher
         ));
     }
+    if envelope.created_at.len() > 64 || envelope.app_version.len() > 32 {
+        return Err("Backup envelope metadata exceeds maximum allowed length.".into());
+    }
+    if envelope.nonce_b64.trim().len() > 64 {
+        return Err("Malformed backup nonce length.".into());
+    }
+    // 16 MiB raw cap -> ~21.3 MiB base64 upper bound
+    if envelope.ciphertext_b64.trim().len() > 22 * 1024 * 1024 {
+        return Err(format!(
+            "Backup archive exceeds maximum supported size of {} MiB.",
+            MAX_BACKUP_FILE_BYTES / (1024 * 1024)
+        ));
+    }
 
     let salt = envelope.kdf.validate_and_decode_salt()?;
     let nonce_raw = STANDARD
@@ -480,6 +509,12 @@ pub fn decrypt_and_preview_backup(
         .map_err(|e| format!("Malformed backup ciphertext: {e}"))?;
     if ciphertext.len() < 16 {
         return Err("Backup ciphertext is truncated or malformed.".into());
+    }
+    if ciphertext.len() as u64 > MAX_BACKUP_FILE_BYTES {
+        return Err(format!(
+            "Backup archive exceeds maximum supported size of {} MiB.",
+            MAX_BACKUP_FILE_BYTES / (1024 * 1024)
+        ));
     }
 
     let kek = derive_kek_argon2id(passphrase, &envelope.kdf)?;
@@ -633,8 +668,8 @@ pub fn decrypt_and_preview_backup(
         .collect();
 
     let summary = BackupPreviewSummary {
-        created_at: envelope.created_at,
-        app_version: envelope.app_version,
+        created_at: envelope.created_at.clone(),
+        app_version: envelope.app_version.clone(),
         hosts_count: payload.hosts.len(),
         hosts_with_secrets,
         saved_regions_count,

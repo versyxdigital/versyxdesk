@@ -10,7 +10,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -61,8 +61,7 @@ pub struct VaultKdfParams {
 
 impl VaultKdfParams {
     pub fn generate_default() -> Self {
-        let mut salt = [0u8; 16];
-        rand::rng().fill_bytes(&mut salt);
+        let salt: [u8; 16] = rand::rng().random();
         Self {
             m_cost_kib: DEFAULT_ARGON2_M_COST_KIB,
             t_cost: DEFAULT_ARGON2_T_COST,
@@ -202,9 +201,7 @@ pub fn validate_new_passphrase(passphrase: &str) -> Result<(), String> {
 }
 
 pub fn generate_random_dek() -> Zeroizing<[u8; 32]> {
-    let mut dek = Zeroizing::new([0u8; 32]);
-    rand::rng().fill_bytes(&mut *dek);
-    dek
+    Zeroizing::new(rand::rng().random::<[u8; 32]>())
 }
 
 /// Derives a 256-bit Key-Encryption Key (KEK) using Argon2id with validated parameters.
@@ -229,8 +226,7 @@ pub fn derive_kek_argon2id(
 /// Encrypts `plaintext` with XChaCha20-Poly1305 (24-byte random nonce + ciphertext + 16-byte tag).
 pub fn aead_seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = XChaCha20Poly1305::new(key.into());
-    let mut nonce_bytes = [0u8; 24];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes: [u8; 24] = rand::rng().random();
     let nonce = XNonce::from_slice(&nonce_bytes);
     let ct = cipher
         .encrypt(

@@ -5,10 +5,10 @@ use crate::playbooks::{
 };
 use crate::store::config::{CONFIG_STORE, PlaybookStoreError};
 use crate::types::{ActionSource, AutonomyMode, PlaybookKind, PlaybookParam};
-use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -135,26 +135,26 @@ struct RunPlaybookBody {
     allow_cross_host: bool,
 }
 
-async fn run_playbook(Path(id): Path<String>, raw_body: Bytes) -> impl IntoResponse {
-    let body: RunPlaybookBody = if raw_body.is_empty() {
-        RunPlaybookBody::default()
-    } else {
-        match serde_json::from_slice(&raw_body) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("Invalid JSON body: {err}") })),
-                );
-            }
-        }
+async fn run_playbook(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    raw_body: Result<Json<RunPlaybookBody>, JsonRejection>,
+) -> Response {
+    let body: RunPlaybookBody = match super::parse_optional_json_body(
+        &headers,
+        raw_body,
+        "Invalid JSON body",
+    ) {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
     };
 
     let Some(playbook) = CONFIG_STORE.get_playbook(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Playbook not found: {id}") })),
-        );
+        )
+            .into_response();
     };
 
     let explicit_sid = body
@@ -169,7 +169,8 @@ async fn run_playbook(Path(id): Path<String>, raw_body: Bytes) -> impl IntoRespo
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": format!("Session not found: {sid}") })),
-                );
+                )
+                    .into_response();
             }
         },
         None => match SESSION_MANAGER.get_active_session() {
@@ -178,7 +179,8 @@ async fn run_playbook(Path(id): Path<String>, raw_body: Bytes) -> impl IntoRespo
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": "No active VersyxDesk session found." })),
-                );
+                )
+                    .into_response();
             }
         },
     };
@@ -195,12 +197,13 @@ async fn run_playbook(Path(id): Path<String>, raw_body: Bytes) -> impl IntoRespo
                     playbook.name, scoped_host_id, session.id, session.host.id
                 )
             })),
-        );
+        )
+            .into_response();
     }
 
     let rendered = match render_playbook_for_execution(&playbook, &body.params) {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     };
 
     match rendered {
@@ -223,8 +226,9 @@ async fn run_playbook(Path(id): Path<String>, raw_body: Bytes) -> impl IntoRespo
                 Ok(run) => (
                     StatusCode::ACCEPTED,
                     Json(json!({ "ok": true, "kind": "prompt", "run": run })),
-                ),
-                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+                )
+                    .into_response(),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
             }
         }
         RenderedPlaybook::ActionSequence {
@@ -262,8 +266,9 @@ async fn run_playbook(Path(id): Path<String>, raw_body: Bytes) -> impl IntoRespo
                         "totalSteps": res.total_steps,
                         "steps": res.steps,
                     })),
-                ),
-                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+                )
+                    .into_response(),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
             }
         }
     }

@@ -19,8 +19,9 @@ pub const MAX_AUDIT_POWER_ACTIONS: usize = 16;
 const MAX_AUDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_AUTH_REJECTED_ENTRIES: usize = 10;
 const MAX_KNOCK_REJECTED_ENTRIES: usize = 10;
-const AUTH_REJECT_COALESCE_WINDOW_SECS: i64 = 60;
+const AUTH_REJECT_COALESCE_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_REJECT_NOTIFY_INTERVAL: Duration = Duration::from_secs(5);
+const AUTH_REJECT_GLOBAL_NOTIFY_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_AUTH_REJECT_TRACKED_IPS: usize = 64;
 const MAX_CLIENT_NAME_CHARS: usize = 64;
 const MAX_PEER_IP_CHARS: usize = 64;
@@ -139,7 +140,9 @@ pub struct AuditLog {
     revision: u64,
     entries: Vec<SessionAuditEntry>,
     active_started_at: HashMap<u64, Instant>,
+    auth_reject_last_mono: HashMap<u64, Instant>,
     last_auth_reject_emit: HashMap<String, Instant>,
+    last_global_auth_reject_emit: Option<Instant>,
     throttled_dirty: bool,
 }
 
@@ -150,7 +153,9 @@ impl Default for AuditLog {
             revision: 0,
             entries: Vec::new(),
             active_started_at: HashMap::new(),
+            auth_reject_last_mono: HashMap::new(),
             last_auth_reject_emit: HashMap::new(),
+            last_global_auth_reject_emit: None,
             throttled_dirty: false,
         }
     }
@@ -347,7 +352,9 @@ impl AuditLog {
             revision: u64::from(recovered_any_orphan),
             entries,
             active_started_at: HashMap::new(),
+            auth_reject_last_mono: HashMap::new(),
             last_auth_reject_emit: HashMap::new(),
+            last_global_auth_reject_emit: None,
             throttled_dirty: false,
         }
     }
@@ -460,12 +467,16 @@ impl AuditLog {
             .collect();
         self.active_started_at
             .retain(|id, _| active_ids.contains(id));
+        let remaining_ids: HashSet<u64> = self.entries.iter().map(|e| e.id).collect();
+        self.auth_reject_last_mono
+            .retain(|id, _| remaining_ids.contains(id));
         let has_remaining_rejected = self
             .entries
             .iter()
             .any(|e| e.outcome == SessionAuditOutcome::AuthRejected);
         if !has_remaining_rejected {
             self.last_auth_reject_emit.clear();
+            self.last_global_auth_reject_emit = None;
             self.throttled_dirty = false;
         }
         let removed_any = self.entries.len() != before_len;
@@ -491,8 +502,10 @@ impl AuditLog {
             {
                 let removed = self.entries.remove(idx);
                 self.active_started_at.remove(&removed.id);
+                self.auth_reject_last_mono.remove(&removed.id);
             } else if let Some(removed) = self.entries.pop() {
                 self.active_started_at.remove(&removed.id);
+                self.auth_reject_last_mono.remove(&removed.id);
             }
         }
     }
@@ -596,7 +609,7 @@ impl AuditLog {
     /// Records a failed or rate-limited authentication attempt without ever logging any
     /// caller-supplied access token or secret material.
     ///
-    /// Repeated rejections from the same IP within `AUTH_REJECT_COALESCE_WINDOW_SECS` are
+    /// Repeated rejections from the same IP within `AUTH_REJECT_COALESCE_WINDOW` are
     /// coalesced into the existing entry, and total `AuthRejected` entries are capped at
     /// `MAX_AUTH_REJECTED_ENTRIES` so brute-force floods can never evict legitimate sessions.
     ///
@@ -620,21 +633,20 @@ impl AuditLog {
             "Unauthenticated client",
         );
 
-        // Coalesce repeated failures from the same IP within 60 seconds.
+        // Coalesce repeated failures from the same IP within `AUTH_REJECT_COALESCE_WINDOW` using
+        // monotonic `Instant` (immune to NTP/wall-clock jumps). Never coalesce a fresh unlocked
+        // failure into an older `locked_out` row (which would mislabel a post-lockout failure as
+        // "Locked out").
         if let Some(pos) = self.entries.iter().position(|e| {
             if e.outcome != SessionAuditOutcome::AuthRejected || e.peer_ip != peer_str {
                 return false;
             }
-            let reference_iso = e
-                .disconnected_at_iso
-                .as_deref()
-                .unwrap_or(e.connected_at_iso.as_str());
-            DateTime::parse_from_rfc3339(reference_iso)
-                .map(|ts| {
-                    let delta = now.signed_duration_since(ts.with_timezone(&Utc)).num_seconds();
-                    (0..=AUTH_REJECT_COALESCE_WINDOW_SECS).contains(&delta)
-                })
-                .unwrap_or(false)
+            if e.locked_out && !locked_out {
+                return false;
+            }
+            self.auth_reject_last_mono
+                .get(&e.id)
+                .is_some_and(|last| now_mono.duration_since(*last) <= AUTH_REJECT_COALESCE_WINDOW)
         }) {
             let mut existing = self.entries.remove(pos);
             let newly_locked = !existing.locked_out && locked_out;
@@ -646,13 +658,19 @@ impl AuditLog {
             {
                 existing.client_name = clean_name;
             }
+            let entry_id = existing.id;
+            self.auth_reject_last_mono.insert(entry_id, now_mono);
             self.entries.insert(0, existing);
-            let interval_elapsed = self
+            let per_ip_elapsed = self
                 .last_auth_reject_emit
                 .get(&peer_str)
                 .is_none_or(|last| now_mono.duration_since(*last) >= AUTH_REJECT_NOTIFY_INTERVAL);
-            if newly_locked || interval_elapsed {
+            let global_elapsed = self.last_global_auth_reject_emit.is_none_or(|last| {
+                now_mono.duration_since(last) >= AUTH_REJECT_GLOBAL_NOTIFY_INTERVAL
+            });
+            if newly_locked || (per_ip_elapsed && global_elapsed) {
                 self.record_auth_reject_emit_time(peer_str, now_mono);
+                self.last_global_auth_reject_emit = Some(now_mono);
                 self.throttled_dirty = false;
                 self.revision = self.revision.saturating_add(1);
                 return true;
@@ -673,10 +691,12 @@ impl AuditLog {
                 .iter()
                 .rposition(|e| e.outcome == SessionAuditOutcome::AuthRejected)
         {
-            self.entries.remove(oldest_rejected_idx);
+            let removed = self.entries.remove(oldest_rejected_idx);
+            self.auth_reject_last_mono.remove(&removed.id);
         }
 
         let id = self.alloc_id();
+        self.auth_reject_last_mono.insert(id, now_mono);
         self.entries.insert(
             0,
             SessionAuditEntry {
@@ -700,10 +720,22 @@ impl AuditLog {
             },
         );
         self.trim_ring();
-        self.record_auth_reject_emit_time(peer_str, now_mono);
-        self.throttled_dirty = false;
-        self.revision = self.revision.saturating_add(1);
-        true
+        // Global debounce across distinct IPs too so a distributed multi-IP flood cannot trigger
+        // unbounded fsyncs or UI repaints.
+        let global_elapsed = self.last_global_auth_reject_emit.is_none_or(|last| {
+            now_mono.duration_since(last) >= AUTH_REJECT_GLOBAL_NOTIFY_INTERVAL
+        });
+        if locked_out || global_elapsed {
+            self.record_auth_reject_emit_time(peer_str, now_mono);
+            self.last_global_auth_reject_emit = Some(now_mono);
+            self.throttled_dirty = false;
+            self.revision = self.revision.saturating_add(1);
+            true
+        } else {
+            self.record_auth_reject_emit_time(peer_str, now_mono);
+            self.throttled_dirty = true;
+            false
+        }
     }
 
     fn record_auth_reject_emit_time(&mut self, peer_ip: String, now: Instant) {
@@ -809,7 +841,9 @@ impl AuditLog {
         self.active_started_at
             .retain(|id, _| active_ids.contains(id));
         if self.entries.len() != before_len {
+            self.auth_reject_last_mono.clear();
             self.last_auth_reject_emit.clear();
+            self.last_global_auth_reject_emit = None;
             self.throttled_dirty = false;
             self.revision = self.revision.saturating_add(1);
             true
@@ -1386,5 +1420,39 @@ mod tests {
         let loaded = AuditLog::load_from_dir(&dir);
         assert_eq!(loaded.snapshot_recent(50).len(), MAX_KNOCK_REJECTED_ENTRIES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_rejected_breaks_coalesce_after_lockout_and_globally_throttles_distributed_flood() {
+        let mut log = AuditLog::default();
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 51));
+
+        // 1. First failure from IP A persists immediately; second distinct IP B within the 2s
+        // global debounce window updates in memory but returns `false` (throttled disk persist).
+        assert!(log.record_auth_rejected(ip_a, "ScannerA", true));
+        assert!(
+            !log.record_auth_rejected(ip_b, "ScannerB", false),
+            "distributed multi-IP flood must be globally persist-throttled"
+        );
+        assert_eq!(log.snapshot_recent(10).len(), 2);
+
+        // 2. Post-lockout unlocked failure (`locked_out = false`) from IP A must NOT coalesce
+        // into the previous `locked_out = true` row (otherwise a fresh single failure gets
+        // mislabeled "Locked out"!).
+        let _ = log.record_auth_rejected(ip_a, "ScannerA-Fresh", false);
+        let rows_a: Vec<_> = log
+            .snapshot_recent(10)
+            .into_iter()
+            .filter(|e| e.peer_ip == "192.0.2.50")
+            .collect();
+        assert_eq!(rows_a.len(), 2, "unlocked failure must start a fresh audit row");
+        assert!(!rows_a[0].locked_out);
+        assert!(rows_a[1].locked_out);
+
+        // 3. Promoting throttled dirty updates revision so shutdown/trailing flush persists them.
+        let rev_before = log.revision();
+        log.promote_throttled_dirty();
+        assert!(log.revision() > rev_before);
     }
 }

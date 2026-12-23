@@ -1031,14 +1031,27 @@ pub fn render_controls_tab(
                                             }),
                                     )
                                 })
-                                // Active & Recent Chunked Bidirectional Transfers
+                                // Active & Recent Chunked Bidirectional Transfers (always prioritize
+                                // in-flight transfers ahead of completed/failed rows so concurrent
+                                // progress never gets pushed off the top-6 list).
                                 .when(!wb.active_transfers.is_empty(), |col| {
+                                    let prioritized_transfers: Vec<_> = wb
+                                        .active_transfers
+                                        .iter()
+                                        .filter(|t| t.status.is_active())
+                                        .chain(
+                                            wb.active_transfers
+                                                .iter()
+                                                .filter(|t| !t.status.is_active()),
+                                        )
+                                        .take(6)
+                                        .collect();
                                     col.child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap(px(5.))
-                                            .children(wb.active_transfers.iter().take(6).map(|t| {
+                                            .children(prioritized_transfers.into_iter().map(|t| {
                                                 let tid = t.transfer_id;
                                                 let is_active = t.status.is_active();
                                                 let is_upload = t.direction == FileTransferDirection::Upload;
@@ -2333,10 +2346,7 @@ pub fn render_controls_tab(
                                                 },
                                             )),
                                     )
-                                    .when(
-                                        cur_mode != VideoCodecMode::Tiles
-                                            && active_codec != ActiveVideoCodec::Tiles,
-                                        |inner2| {
+                                    .when(cur_mode != VideoCodecMode::Tiles, |inner2| {
                                         inner2
                                             .child(
                                                 div()

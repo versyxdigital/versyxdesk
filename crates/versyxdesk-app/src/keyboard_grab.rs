@@ -31,6 +31,142 @@ pub fn extract_win32_hwnd(window: &gpui::Window) -> isize {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "windows")]
+mod os_cursor_hide {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, HTCLIENT, PostMessageW, SetCursor, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR,
+        WindowFromPoint,
+    };
+
+    const CURSOR_SUBCLASS_ID: usize = 0x5658_4355; // "VXCU"
+
+    fn map() -> &'static Mutex<HashMap<isize, Arc<AtomicBool>>> {
+        static MAP: OnceLock<Mutex<HashMap<isize, Arc<AtomicBool>>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn is_cursor_over_window(hwnd: HWND) -> bool {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        unsafe { WindowFromPoint(pt) == hwnd }
+    }
+
+    /// Lock-free ComCtl32 window subclass procedure: reads the per-HWND `AtomicBool` directly from
+    /// `dw_ref_data` with zero mutex acquisition per Win32 message and composes cleanly with any
+    /// IME/accessibility/overlay subclasses.
+    unsafe extern "system" fn cursor_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_SETCURSOR
+            && ((lparam.0 & 0xFFFF) as u32) == HTCLIENT
+            && dw_ref_data != 0
+        {
+            // SAFETY: `dw_ref_data` is an `Arc<AtomicBool>` raw pointer owned by this subclass
+            // until `RemoveWindowSubclass` runs in `WM_NCDESTROY` below.
+            let flag = unsafe { &*(dw_ref_data as *const AtomicBool) };
+            if flag.load(Ordering::Acquire) {
+                unsafe { SetCursor(None) };
+                return LRESULT(1);
+            }
+        }
+        if msg == WM_NCDESTROY {
+            let key = hwnd.0 as isize;
+            if let Ok(mut m) = map().lock() {
+                m.remove(&key);
+            }
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(cursor_subclass_proc), CURSOR_SUBCLASS_ID);
+            }
+            if dw_ref_data != 0 {
+                // SAFETY: Reclaims the single `Arc` clone created in `set_window_os_cursor_hidden`
+                // after `RemoveWindowSubclass` guarantees this proc will never execute again.
+                unsafe {
+                    drop(Arc::from_raw(dw_ref_data as *const AtomicBool));
+                }
+            }
+            return res;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Suppresses or restores the local Windows OS hardware cursor inside the client area of
+    /// `hwnd_raw` while rendering a custom remote cursor bitmap or hidden remote pointer in GPUI 0.3+.
+    pub fn set_window_os_cursor_hidden(hwnd_raw: isize, hidden: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let Ok(mut guard) = map().lock() else {
+            return;
+        };
+        if let Some(flag) = guard.get(&hwnd_raw) {
+            let prev = flag.swap(hidden, Ordering::AcqRel);
+            drop(guard);
+            if prev != hidden && is_cursor_over_window(hwnd) {
+                if hidden {
+                    unsafe { SetCursor(None) };
+                } else {
+                    // Asynchronously nudge Windows/GPUI's `WM_SETCURSOR` handler so a stationary
+                    // pointer immediately reappears without synchronous `RefCell` re-entrancy.
+                    let lp = LPARAM(
+                        ((HTCLIENT as isize) & 0xFFFF)
+                            | (((WM_MOUSEMOVE as isize) & 0xFFFF) << 16),
+                    );
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_SETCURSOR, WPARAM(hwnd.0 as usize), lp);
+                    }
+                }
+            }
+            return;
+        }
+        if !hidden {
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(true));
+        let ref_data = Arc::into_raw(Arc::clone(&flag)) as usize;
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(cursor_subclass_proc),
+                CURSOR_SUBCLASS_ID,
+                ref_data,
+            )
+            .as_bool()
+        };
+        if !installed {
+            // SAFETY: Subclass was never installed; reclaim the leaked `Arc` clone immediately.
+            unsafe {
+                drop(Arc::from_raw(ref_data as *const AtomicBool));
+            }
+            return;
+        }
+        guard.insert(hwnd_raw, flag);
+        drop(guard);
+        if is_cursor_over_window(hwnd) {
+            unsafe { SetCursor(None) };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use os_cursor_hide::set_window_os_cursor_hidden;
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_window_os_cursor_hidden(_hwnd_raw: isize, _hidden: bool) {}
+
 /// Maximum concurrent VersyxDesk windows that can arm keyboard grab (main window + pop-outs).
 pub const MAX_GRAB_WINDOWS: usize = 8;
 

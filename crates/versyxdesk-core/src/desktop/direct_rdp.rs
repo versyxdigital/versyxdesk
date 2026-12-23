@@ -1,6 +1,6 @@
 use crate::desktop::audio::{
     AUDIO_SAMPLE_RATE, LinearStereoResampler, SessionAudioPacket, decode_pcm_bytes_to_f32,
-    is_block_silent, mix_to_stereo_f32,
+    mix_to_stereo_f32,
 };
 use crate::desktop::direct_native::AudioSinkSlot;
 use crate::types::{HostConfig, RdpSecurity, RgbaFrame};
@@ -14,15 +14,15 @@ use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
-    ClientConnector, Config, ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials,
-    DesktopSize, Sequence, ServerName,
+    AudioPlaybackMode, ClientConnector, Config, ConnectorError, ConnectorErrorExt as _,
+    ConnectorResult, Credentials, DesktopSize, Sequence, ServerName,
 };
 use ironrdp_pdu::ironrdp_core::{AsAny, WriteBuf, impl_as_any};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition, Operation, Scancode, WheelRotations};
-use ironrdp_pdu::gcc::{ChannelName, ConnectionType, KeyboardType};
+use ironrdp_pdu::gcc::{ChannelName, ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::PduResult;
@@ -938,6 +938,9 @@ impl RdpsndClientHandler for VersyxRdpsndHandler {
     }
 
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
+        // Reset reported block latency up front so any early return (dropped/oversized/malformed
+        // block or muted session) never leaks a stale latency value into `playback_latency()`.
+        self.last_block_latency = Duration::ZERO;
         if data.is_empty() || !rdp_audio_format_supported(format) {
             return;
         }
@@ -1001,6 +1004,8 @@ impl RdpsndClientHandler for VersyxRdpsndHandler {
         match self.active_decoder.as_mut().map(|(_, d)| d) {
             Some(ActiveRdpAudioDecoder::IeeeFloat32) => {
                 if decode_pcm_bytes_to_f32(&data, 32, true, &mut self.pcm_f32).is_err() {
+                    self.active_decoder = None;
+                    self.resampler = None;
                     return;
                 }
                 if self.pcm_f32.len() > max_src_samples {
@@ -1012,6 +1017,8 @@ impl RdpsndClientHandler for VersyxRdpsndHandler {
                 self.pcm_i16.clear();
                 if let Err(err) = decoder.decode(&data, &mut self.pcm_i16) {
                     tracing::debug!("Dropping malformed RDPSND wave block: {err}");
+                    self.active_decoder = None;
+                    self.resampler = None;
                     self.shrink_scratch_if_bloated();
                     return;
                 }
@@ -1077,19 +1084,18 @@ impl RdpsndClientHandler for VersyxRdpsndHandler {
         self.last_block_latency = Duration::from_millis(block_ms)
             .clamp(RDP_AUDIO_PLAYBACK_LATENCY, RDP_AUDIO_MAX_REPORTED_LATENCY);
 
-        if !is_block_silent(&output_stereo[..usable]) {
-            // Split large wave blocks into <= 40 ms chunks so the shared AudioJitterRing stays smooth.
-            for chunk in output_stereo[..usable].chunks(RDP_AUDIO_CHUNK_INTERLEAVED_SAMPLES) {
-                let chunk_usable = chunk.len() & !1;
-                if chunk_usable == 0 {
-                    continue;
-                }
-                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                self.sink.try_push(SessionAudioPacket::PcmStereo48k {
-                    seq,
-                    samples: Arc::from(&chunk[..chunk_usable]),
-                });
+        // Forward silent RDPSND wave blocks too (when streaming_enabled is true) so quiet pauses
+        // inside continuous media never starve `AudioJitterRing` into repeated re-priming clicks!
+        for chunk in output_stereo[..usable].chunks(RDP_AUDIO_CHUNK_INTERLEAVED_SAMPLES) {
+            let chunk_usable = chunk.len() & !1;
+            if chunk_usable == 0 {
+                continue;
             }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            self.sink.try_push(SessionAudioPacket::PcmStereo48k {
+                seq,
+                samples: Arc::from(&chunk[..chunk_usable]),
+            });
         }
 
         self.shrink_scratch_if_bloated();
@@ -1097,7 +1103,10 @@ impl RdpsndClientHandler for VersyxRdpsndHandler {
 
     fn playback_latency(&self) -> Duration {
         if self.streaming_enabled.load(Ordering::Relaxed) {
+            let queued = Duration::from_millis(u64::from(self.sink.queued_latency_ms()));
             self.last_block_latency
+                .saturating_add(queued)
+                .min(RDP_AUDIO_MAX_REPORTED_LATENCY)
         } else {
             Duration::ZERO
         }
@@ -1290,6 +1299,8 @@ fn build_rdp_config(host: &HostConfig) -> Result<Config, String> {
         perf.insert(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION);
     }
 
+    let enable_audio = host.enable_audio.unwrap_or(true);
+    #[allow(deprecated)]
     Ok(Config {
         desktop_size: DesktopSize { width, height },
         monitor_layout: None,
@@ -1326,8 +1337,13 @@ fn build_rdp_config(host: &HostConfig) -> Result<Config, String> {
         hardware_id: None,
         request_data: None,
         autologon: !username.is_empty(),
-        enable_audio_playback: host.enable_audio.unwrap_or(true),
+        enable_audio_playback: enable_audio,
         enable_audio_capture: false,
+        audio_playback_mode: Some(if enable_audio {
+            AudioPlaybackMode::Client
+        } else {
+            AudioPlaybackMode::Disabled
+        }),
         performance_flags: perf,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
@@ -1336,6 +1352,7 @@ fn build_rdp_config(host: &HostConfig) -> Result<Config, String> {
         pointer_software_rendering: true,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
+        rdp_version: RdpVersion::V5_PLUS,
     })
 }
 

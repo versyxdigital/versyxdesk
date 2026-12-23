@@ -1,7 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -11,18 +11,18 @@ use versyxdesk_core::desktop::audio::{
 use versyxdesk_core::desktop::native_proto::NativeAudioFrame;
 
 /// Bounded incoming packet queue between transport readers (Native Opus / Direct RDP PCM) and
-/// the client audio decode/resample thread (16 packets, bounded memory & low latency).
-const AUDIO_PACKET_QUEUE_CAPACITY: usize = 16;
+/// the client audio decode/resample thread (64 packets accommodates bursty Windows RDPSND waves).
+const AUDIO_PACKET_QUEUE_CAPACITY: usize = 64;
 
 /// Pre-buffer target before resuming audio output after silence/underrun (40 ms = 2 Opus frames).
 const JITTER_PREBUFFER_MS: usize = 40;
-/// Steady-state backlog target when trimming after a network burst (80 ms).
-const JITTER_TARGET_MS: usize = 80;
-/// Maximum buffered audio before trimming oldest samples to preserve tight A/V sync (320 ms —
-/// accommodates both 20 ms Native Opus frames and larger 80–200 ms Windows RDP RDPSND wave blocks).
-const JITTER_MAX_MS: usize = 320;
-/// Linear fade duration on underrun / start to eliminate clicks & pops (~3 ms).
-const FADE_DURATION_MS: usize = 3;
+/// Steady-state backlog target when trimming after a network burst (120 ms).
+const JITTER_TARGET_MS: usize = 120;
+/// Maximum buffered audio before trimming oldest samples to preserve tight A/V sync (500 ms —
+/// accommodates both 20 ms Native Opus frames and bursty Windows RDP RDPSND wave blocks).
+const JITTER_MAX_MS: usize = 500;
+/// Linear fade duration on underrun / start / burst-trim splice to eliminate clicks & pops (~4 ms).
+const FADE_DURATION_MS: usize = 4;
 /// Periodic check interval to detect when the local Windows default playback device changes.
 const OUTPUT_DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(1500);
 
@@ -37,12 +37,15 @@ pub fn volume_percent_to_gain(percent: u8) -> f32 {
 /// and per-frame smooth gain ramping.
 pub struct AudioJitterRing {
     samples: VecDeque<f32>, // interleaved stereo f32 at `output_rate`
+    output_rate: usize,
     prebuffer_samples: usize,
     target_samples: usize,
     max_samples: usize,
     fade_step: f32,
     priming: bool,
     last_frame: [f32; 2],
+    crossfade_from: [f32; 2],
+    crossfade_pos: f32,
     underrun_fade: f32,
     current_gain: f32,
     gain_ramp_step: f32,
@@ -61,16 +64,25 @@ impl AudioJitterRing {
 
         Self {
             samples: VecDeque::with_capacity(max_samples * 2),
+            output_rate: rate,
             prebuffer_samples,
             target_samples,
             max_samples,
             fade_step: 1.0 / fade_frames,
             priming: true,
             last_frame: [0.0, 0.0],
+            crossfade_from: [0.0, 0.0],
+            crossfade_pos: 1.0,
             underrun_fade: 0.0,
             current_gain: 0.0,
             gain_ramp_step: 1.0 / ramp_frames,
         }
+    }
+
+    #[inline]
+    pub fn buffered_ms(&self) -> u32 {
+        let frames = self.samples.len() / 2;
+        ((frames.saturating_mul(1000)) / self.output_rate.max(1)).min(u32::MAX as usize) as u32
     }
 
     pub fn clear(&mut self) {
@@ -78,31 +90,83 @@ impl AudioJitterRing {
         self.priming = true;
         self.underrun_fade = 0.0;
         self.last_frame = [0.0, 0.0];
+        self.crossfade_from = [0.0, 0.0];
+        self.crossfade_pos = 1.0;
+    }
+
+    /// Appends decoded interleaved stereo `f32` samples across a packet-drop discontinuity,
+    /// smoothly fading out the tail of already-buffered audio and fading in the head of the new
+    /// packet at the exact splice boundary (never interrupting clean audio at the playhead).
+    pub fn push_stereo_discontinuous(&mut self, stereo_samples: &[f32]) {
+        let usable = stereo_samples.len() - (stereo_samples.len() % 2);
+        if usable == 0 {
+            return;
+        }
+        let fade_frames = ((1.0 / self.fade_step).round() as usize).max(1);
+        let existing_frames = self.samples.len() / 2;
+        if existing_frames > 0 {
+            let tail_frames = existing_frames.min(fade_frames);
+            let start_frame = existing_frames - tail_frames;
+            for i in 0..tail_frames {
+                let scale = 1.0 - ((i + 1) as f32 / (tail_frames + 1) as f32);
+                let idx = (start_frame + i) * 2;
+                self.samples[idx] *= scale;
+                self.samples[idx + 1] *= scale;
+            }
+        }
+        let prev_len = self.samples.len();
+        self.push_stereo(&stereo_samples[..usable]);
+        let new_len = self.samples.len();
+        let appended = usable.min(new_len);
+        let splice_start = new_len.saturating_sub(appended);
+        if splice_start > 0 || prev_len == 0 {
+            let head_frames = (appended / 2).min(fade_frames);
+            for i in 0..head_frames {
+                let scale = (i + 1) as f32 / (head_frames + 1) as f32;
+                let idx = splice_start + i * 2;
+                if idx + 1 < new_len {
+                    self.samples[idx] *= scale;
+                    self.samples[idx + 1] *= scale;
+                }
+            }
+        }
     }
 
     /// Appends decoded interleaved stereo `f32` samples at the local device sample rate.
-    /// Trims oldest samples back to `target_samples` if a network burst pushes backlog above `max_samples`.
+    /// Trims oldest samples back to `target_samples` with a short click-free crossfade from
+    /// `last_frame` if a network burst pushes backlog above `max_samples`.
     pub fn push_stereo(&mut self, stereo_samples: &[f32]) {
         let usable = stereo_samples.len() - (stereo_samples.len() % 2);
         if usable == 0 {
             return;
         }
         // Only grow inside pre-reserved capacity; drop oldest frames if overflowing max latency budget.
+        let mut trimmed = false;
         let projected = self.samples.len().saturating_add(usable);
         if projected > self.max_samples {
             let excess = projected.saturating_sub(self.target_samples);
             let drop_count = (excess - (excess % 2)).min(self.samples.len());
-            self.samples.drain(..drop_count);
+            if drop_count > 0 {
+                self.samples.drain(..drop_count);
+                trimmed = true;
+            }
         }
         if usable > self.max_samples {
             let start = (usable - self.max_samples) & !1;
             self.samples.extend(&stereo_samples[start..usable]);
+            trimmed = true;
         } else {
             self.samples.extend(&stereo_samples[..usable]);
         }
         if self.samples.len() > self.max_samples {
             let excess = (self.samples.len() - self.max_samples) & !1;
             self.samples.drain(..excess);
+            trimmed = true;
+        }
+        if trimmed && !self.priming {
+            // Crossfade smoothly from `last_frame` into the new playhead over ~4 ms (no zero-step pop).
+            self.crossfade_from = self.last_frame;
+            self.crossfade_pos = 0.0;
         }
         if self.priming && self.samples.len() >= self.prebuffer_samples {
             self.priming = false;
@@ -119,7 +183,7 @@ impl AudioJitterRing {
         self.priming
     }
 
-    /// Pulls the next stereo sample pair with smooth gain ramping & click-free underrun fade.
+    /// Pulls the next stereo sample pair with smooth gain ramping & click-free underrun/trim fade.
     #[inline]
     pub fn next_stereo_frame(&mut self, target_gain: f32) -> [f32; 2] {
         // De-zipper gain ramp
@@ -139,16 +203,28 @@ impl AudioJitterRing {
                 if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 },
                 if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 },
             ];
-            self.last_frame = raw;
+            let blended = if self.crossfade_pos < 1.0 {
+                self.crossfade_pos = (self.crossfade_pos + self.fade_step).min(1.0);
+                let a = self.crossfade_pos;
+                let b = 1.0 - a;
+                [
+                    self.crossfade_from[0] * b + raw[0] * a,
+                    self.crossfade_from[1] * b + raw[1] * a,
+                ]
+            } else {
+                raw
+            };
+            self.last_frame = blended;
             // Smooth fade-in from 0.0 when recovering from silence/underrun
             if self.underrun_fade < 1.0 {
                 self.underrun_fade = (self.underrun_fade + self.fade_step).min(1.0);
             }
             let g = self.current_gain * self.underrun_fade;
-            [raw[0] * g, raw[1] * g]
+            [blended[0] * g, blended[1] * g]
         } else {
             // Re-enter priming once completely drained; smoothly decay last sample to 0.0.
             self.priming = true;
+            self.crossfade_pos = 1.0;
             if self.underrun_fade > 0.0 {
                 self.underrun_fade = (self.underrun_fade - self.fade_step).max(0.0);
                 let g = self.current_gain * self.underrun_fade;
@@ -168,6 +244,7 @@ struct SharedAudioPlayback {
     flush_gen: AtomicU64,
     pending_barrier_gen: AtomicU64,
     output_rate: AtomicU64,
+    queued_ms: Arc<AtomicU32>,
     device_broken: AtomicBool,
     wake: (Mutex<()>, Condvar),
     ring: Mutex<AudioJitterRing>,
@@ -212,6 +289,7 @@ impl ClientAudioPlayer {
             flush_gen: AtomicU64::new(1),
             pending_barrier_gen: AtomicU64::new(1),
             output_rate: AtomicU64::new(u64::from(AUDIO_SAMPLE_RATE)),
+            queued_ms: Arc::new(AtomicU32::new(0)),
             device_broken: AtomicBool::new(false),
             wake: (Mutex::new(()), Condvar::new()),
             ring: Mutex::new(AudioJitterRing::new(AUDIO_SAMPLE_RATE)),
@@ -244,11 +322,22 @@ impl ClientAudioPlayer {
         self.packet_tx.clone()
     }
 
+    pub fn queued_ms_handle(&self) -> Arc<AtomicU32> {
+        self.shared.queued_ms.clone()
+    }
+
     pub fn set_muted(&self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::SeqCst);
-        if muted {
+        let prev = self.shared.muted.swap(muted, Ordering::SeqCst);
+        if prev == muted {
+            return;
+        }
+        if !muted && self.shared.active.load(Ordering::Acquire) {
+            // Clear stale buffered samples cleanly when already active; if `set_active(true)` is
+            // called right after, it clears once instead of double-clearing.
             self.clear_buffer();
         }
+        // When muting, let `fill_output_buffer` ramp `current_gain` down smoothly to 0.0 before
+        // `run_audio_output_supervisor` drops the `cpal::Stream` (click-free mute).
         self.shared.notify_wake();
     }
 
@@ -263,7 +352,9 @@ impl ClientAudioPlayer {
         if prev == active {
             return;
         }
-        self.clear_buffer();
+        if active {
+            self.clear_buffer();
+        }
         self.shared.notify_wake();
     }
 
@@ -279,6 +370,7 @@ impl ClientAudioPlayer {
         if let Ok(mut ring) = self.shared.ring.lock() {
             ring.clear();
         }
+        self.shared.queued_ms.store(0, Ordering::Relaxed);
         // Queue a barrier marker so the decode thread discards any pre-switch packets already
         // sitting in `packet_rx` before accepting packets from the newly attached session.
         if self
@@ -342,6 +434,7 @@ impl AudioPacketDecoderState {
         flush_gen: u64,
         target_rate: u32,
         ring: &Mutex<AudioJitterRing>,
+        queued_ms: &AtomicU32,
     ) {
         match packet {
             SessionAudioPacket::FlushBarrier(barrier_gen) => {
@@ -358,6 +451,7 @@ impl AudioPacketDecoderState {
                 if let Ok(mut guard) = ring.lock() {
                     guard.clear();
                 }
+                queued_ms.store(0, Ordering::Relaxed);
             }
             SessionAudioPacket::Opus(frame) => {
                 let needs_reset = self.last_was_pcm || flush_gen != self.seen_flush_gen;
@@ -368,9 +462,9 @@ impl AudioPacketDecoderState {
                     self.last_seq = None;
                     self.last_was_pcm = false;
                 }
-                self.ingest_frame(frame, flush_gen, target_rate, ring);
+                self.ingest_frame(frame, flush_gen, target_rate, ring, Some(queued_ms));
             }
-            SessionAudioPacket::PcmStereo48k { samples, .. } => {
+            SessionAudioPacket::PcmStereo48k { seq, samples } => {
                 if flush_gen != self.seen_flush_gen || !self.last_was_pcm {
                     self.seen_flush_gen = flush_gen;
                     self.resampler.reset();
@@ -381,12 +475,24 @@ impl AudioPacketDecoderState {
                     self.cur_out_rate = target_rate;
                     self.resampler = LinearStereoResampler::new(AUDIO_SAMPLE_RATE, self.cur_out_rate);
                 }
+                let discontinuity = self
+                    .last_seq
+                    .is_some_and(|prev| seq.wrapping_sub(prev) != 1);
+                if discontinuity {
+                    self.resampler.reset();
+                }
+                self.last_seq = Some(*seq);
                 if samples.len() < 2 {
                     return;
                 }
                 if self.cur_out_rate == AUDIO_SAMPLE_RATE {
                     if let Ok(mut guard) = ring.lock() {
-                        guard.push_stereo(samples);
+                        if discontinuity {
+                            guard.push_stereo_discontinuous(samples);
+                        } else {
+                            guard.push_stereo(samples);
+                        }
+                        queued_ms.store(guard.buffered_ms(), Ordering::Relaxed);
                     }
                 } else {
                     self.resampled_pcm.clear();
@@ -395,7 +501,12 @@ impl AudioPacketDecoderState {
                     if !self.resampled_pcm.is_empty()
                         && let Ok(mut guard) = ring.lock()
                     {
-                        guard.push_stereo(&self.resampled_pcm);
+                        if discontinuity {
+                            guard.push_stereo_discontinuous(&self.resampled_pcm);
+                        } else {
+                            guard.push_stereo(&self.resampled_pcm);
+                        }
+                        queued_ms.store(guard.buffered_ms(), Ordering::Relaxed);
                     }
                 }
             }
@@ -410,6 +521,7 @@ impl AudioPacketDecoderState {
         flush_gen: u64,
         target_rate: u32,
         ring: &Mutex<AudioJitterRing>,
+        queued_ms: Option<&AtomicU32>,
     ) {
         if flush_gen != self.seen_flush_gen {
             self.seen_flush_gen = flush_gen;
@@ -468,6 +580,9 @@ impl AudioPacketDecoderState {
             && let Ok(mut guard) = ring.lock()
         {
             guard.push_stereo(&self.resampled_pcm);
+            if let Some(q) = queued_ms {
+                q.store(guard.buffered_ms(), Ordering::Relaxed);
+            }
         }
     }
 }
@@ -484,18 +599,16 @@ fn process_audio_queue_packet(
             barrier_gen,
             shared.output_rate.load(Ordering::Acquire) as u32,
             &shared.ring,
+            &shared.queued_ms,
         );
         return;
     }
     let flush_gen = shared.flush_gen.load(Ordering::Acquire);
     let barrier_gen = shared.pending_barrier_gen.load(Ordering::Acquire);
-    if state.seen_flush_gen < barrier_gen {
-        // Discard stale packets queued before the most recent session-switch / clear barrier.
-        return;
-    }
-    if state.seen_flush_gen < flush_gen {
-        // Barrier couldn't fit because the channel was completely full of old packets:
-        // drain queued backlog cleanly, reset codec/resampler/ring, and await fresh packets.
+    if state.seen_flush_gen < flush_gen && barrier_gen < flush_gen {
+        // The latest `FlushBarrier(flush_gen)` could not fit because `packet_rx` was full of old
+        // packets: drain the queued backlog cleanly (ignoring older barriers), reset codec/ring,
+        // and advance `seen_flush_gen = flush_gen` immediately so playback never stalls!
         while let Ok(queued) = packet_rx.try_recv() {
             if let SessionAudioPacket::FlushBarrier(g) = queued
                 && g >= flush_gen
@@ -512,6 +625,11 @@ fn process_audio_queue_packet(
         if let Ok(mut guard) = shared.ring.lock() {
             guard.clear();
         }
+        shared.queued_ms.store(0, Ordering::Relaxed);
+        return;
+    }
+    if state.seen_flush_gen < barrier_gen {
+        // Discard stale packets queued before the most recent session-switch / clear barrier.
         return;
     }
     if !should_run_output(shared) {
@@ -520,7 +638,7 @@ fn process_audio_queue_packet(
     }
 
     let target_rate = shared.output_rate.load(Ordering::Acquire) as u32;
-    state.ingest_packet(&packet, flush_gen, target_rate, &shared.ring);
+    state.ingest_packet(&packet, flush_gen, target_rate, &shared.ring, &shared.queued_ms);
 }
 
 fn run_audio_decode_loop(
@@ -552,7 +670,16 @@ fn fill_output_buffer<T: SizedSample + FromSample<f32>>(
     shared: &SharedAudioPlayback,
 ) {
     let target_gain = shared.target_gain();
-    let Ok(mut ring) = shared.ring.try_lock() else {
+    // Briefly retry `try_lock` (microsecond decode-thread hold) to avoid hard-zero audio clicks.
+    let mut ring_opt = None;
+    for _ in 0..12 {
+        if let Ok(guard) = shared.ring.try_lock() {
+            ring_opt = Some(guard);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    let Some(mut ring) = ring_opt else {
         for s in out.iter_mut() {
             *s = T::EQUILIBRIUM;
         }
@@ -587,6 +714,9 @@ fn fill_output_buffer<T: SizedSample + FromSample<f32>>(
             }
         }
     }
+    shared
+        .queued_ms
+        .store(ring.buffered_ms(), Ordering::Relaxed);
 }
 
 fn open_default_cpal_output(
@@ -618,6 +748,7 @@ fn open_default_cpal_output(
             ring.clear();
         }
     }
+    shared.queued_ms.store(0, Ordering::Relaxed);
 
     shared.device_broken.store(false, Ordering::SeqCst);
     let err_shared = shared.clone();
@@ -734,17 +865,21 @@ fn run_audio_output_supervisor(shared: Arc<SharedAudioPlayback>) {
 
                 let mut last_device_check = Instant::now();
                 let (lock, cvar) = &shared.wake;
-                let Ok(mut guard) = lock.lock() else {
+                let Ok(initial_guard) = lock.lock() else {
                     drop(stream);
                     break;
                 };
+                let mut guard = Some(initial_guard);
 
                 while should_run_output(&shared) && !shared.device_broken.load(Ordering::Acquire) {
                     let wait_for = OUTPUT_DEVICE_CHECK_INTERVAL
                         .saturating_sub(last_device_check.elapsed())
                         .max(Duration::from_millis(50));
-                    match cvar.wait_timeout(guard, wait_for) {
-                        Ok((next, _)) => guard = next,
+                    let Some(cur_guard) = guard.take() else {
+                        break;
+                    };
+                    match cvar.wait_timeout(cur_guard, wait_for) {
+                        Ok((next, _)) => guard = Some(next),
                         Err(_) => {
                             drop(stream);
                             return;
@@ -756,7 +891,7 @@ fn run_audio_output_supervisor(shared: Arc<SharedAudioPlayback>) {
                     }
                     if last_device_check.elapsed() >= OUTPUT_DEVICE_CHECK_INTERVAL {
                         last_device_check = Instant::now();
-                        drop(guard);
+                        drop(guard.take());
                         let changed = cpal::default_host()
                             .default_output_device()
                             .and_then(|d| d.id().ok())
@@ -768,7 +903,7 @@ fn run_audio_output_supervisor(shared: Arc<SharedAudioPlayback>) {
                             break;
                         }
                         match lock.lock() {
-                            Ok(next) => guard = next,
+                            Ok(next) => guard = Some(next),
                             Err(_) => {
                                 drop(stream);
                                 return;
@@ -776,7 +911,21 @@ fn run_audio_output_supervisor(shared: Arc<SharedAudioPlayback>) {
                         }
                     }
                 }
+                // Release the wake lock and let `fill_output_buffer` ramp gain smoothly to 0.0
+                // (~12 ms) before closing the `cpal::Stream` on normal mute/deactivate (skip on
+                // default-device hot-swap, shutdown, or broken device where gain isn't ramping to 0).
+                drop(guard);
+                if !should_run_output(&shared)
+                    && !shared.shutdown.load(Ordering::Acquire)
+                    && !shared.device_broken.load(Ordering::Acquire)
+                {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
                 drop(stream);
+                if let Ok(mut ring) = shared.ring.lock() {
+                    ring.clear();
+                }
+                shared.queued_ms.store(0, Ordering::Relaxed);
                 tracing::debug!("Client audio output stream closed");
             }
             Err(err) => {
@@ -835,12 +984,23 @@ mod tests {
         }
         assert!(last_sample > 0.45, "expected ramped playback near 0.5, got {last_sample}");
 
-        // Pushing a huge 400 ms burst trims backlog back to <= max_samples (~320 ms) to cap latency.
-        ring.push_stereo(&vec![0.4f32; 19_200 * 2]);
+        // Pushing a huge 667 ms burst (> 500 ms JITTER_MAX_MS) trims backlog back to
+        // <= max_samples (500 ms) AND crossfades smoothly from `last_frame` (+0.5 -> -0.5, no zero-step click).
+        ring.push_stereo(&vec![-0.5f32; 32_000 * 2]);
         assert!(
             ring.len_samples() <= (48_000 * JITTER_MAX_MS / 1000) * 2,
             "ring exceeded max latency cap: {} samples",
             ring.len_samples()
+        );
+        assert!(
+            ring.len_samples() < (32_000 * 2),
+            "667 ms burst must actually trigger burst trimming (got {} samples)",
+            ring.len_samples()
+        );
+        let [after_trim_l, _] = ring.next_stereo_frame(1.0);
+        assert!(
+            (after_trim_l - last_sample).abs() < 0.05,
+            "first sample after mid-playback burst trim must crossfade smoothly from previous amplitude {last_sample} (got {after_trim_l})"
         );
 
         // Draining completely enters smooth underrun fade to 0.0 instead of hard-stepping to zero.
@@ -849,7 +1009,10 @@ mod tests {
             let _ = ring.next_stereo_frame(1.0);
         }
         let fade_start = ring.next_stereo_frame(1.0)[0];
-        assert!(fade_start > 0.0, "underrun should fade smoothly, not hard-zero");
+        assert!(
+            fade_start.abs() > 0.4,
+            "underrun should fade smoothly, not hard-zero (got {fade_start})"
+        );
         let mut fade_end = fade_start;
         for _ in 0..300 {
             fade_end = ring.next_stereo_frame(1.0)[0];
@@ -868,6 +1031,7 @@ mod tests {
             flush_gen: AtomicU64::new(1),
             pending_barrier_gen: AtomicU64::new(1),
             output_rate: AtomicU64::new(48_000),
+            queued_ms: Arc::new(AtomicU32::new(0)),
             device_broken: AtomicBool::new(false),
             wake: (Mutex::new(()), Condvar::new()),
             ring: Mutex::new(AudioJitterRing::new(48_000)),
@@ -962,44 +1126,85 @@ mod tests {
         let mut dec_state = AudioPacketDecoderState::new(AUDIO_SAMPLE_RATE, 1).expect("dec state");
 
         // seq 1 -> 1 frame (1920 samples)
-        dec_state.ingest_frame(&make_pkt(&mut enc, 1), 1, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_frame(&make_pkt(&mut enc, 1), 1, AUDIO_SAMPLE_RATE, &shared_ring, None);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
 
         // seq 2 (delta == 1) -> +1 frame (3840 samples)
-        dec_state.ingest_frame(&make_pkt(&mut enc, 2), 1, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_frame(&make_pkt(&mut enc, 2), 1, AUDIO_SAMPLE_RATE, &shared_ring, None);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 3840);
 
         // seq 4 (delta == 2) -> 1 PLC frame + 1 decoded frame (+3840 samples = 7680)
-        dec_state.ingest_frame(&make_pkt(&mut enc, 4), 1, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_frame(&make_pkt(&mut enc, 4), 1, AUDIO_SAMPLE_RATE, &shared_ring, None);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 7680);
 
         // Clear ring, test seq 7 (delta == 3) -> 2 PLC frames + 1 decoded frame (5760 samples)
         shared_ring.lock().unwrap().clear();
-        dec_state.ingest_frame(&make_pkt(&mut enc, 7), 1, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_frame(&make_pkt(&mut enc, 7), 1, AUDIO_SAMPLE_RATE, &shared_ring, None);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 5760);
 
         // Clear ring, test seq 20 (delta > 3 -> reset, no PLC) -> 1 decoded frame (1920 samples)
         shared_ring.lock().unwrap().clear();
-        dec_state.ingest_frame(&make_pkt(&mut enc, 20), 1, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_frame(&make_pkt(&mut enc, 20), 1, AUDIO_SAMPLE_RATE, &shared_ring, None);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
 
         // Clear ring, test flush_gen bump (2) -> resets sequence cleanly without PLC
         shared_ring.lock().unwrap().clear();
-        dec_state.ingest_frame(&make_pkt(&mut enc, 22), 2, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_frame(&make_pkt(&mut enc, 22), 2, AUDIO_SAMPLE_RATE, &shared_ring, None);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
 
         // Test Direct RDP 48 kHz PCM packet ingestion + 44.1 kHz resampling + seamless Opus switch
+        let queued_ms = AtomicU32::new(0);
         shared_ring.lock().unwrap().clear();
         let pcm_pkt = SessionAudioPacket::PcmStereo48k {
             seq: 1,
             samples: Arc::from(vec![0.35f32; 960 * 2]),
         };
-        dec_state.ingest_packet(&pcm_pkt, 2, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_packet(&pcm_pkt, 2, AUDIO_SAMPLE_RATE, &shared_ring, &queued_ms);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
+        assert_eq!(queued_ms.load(Ordering::Relaxed), 20);
+
+        // Sequence gap on PcmStereo48k (seq 1 -> seq 4) keeps already-buffered playhead audio
+        // uninterrupted while smoothly fading out the old tail & fading in the new head at the
+        // exact splice boundary!
+        {
+            let mut ring = shared_ring.lock().unwrap();
+            ring.clear();
+            // Prime with 2 packets of +0.6 (40 ms -> priming becomes false) and advance past fade-in
+            ring.push_stereo(&vec![0.6f32; 1920 * 2]);
+            for _ in 0..400 {
+                let _ = ring.next_stereo_frame(1.0);
+            }
+            let [before_gap, _] = ring.next_stereo_frame(1.0);
+            assert!(before_gap > 0.55, "steady playhead should be ~0.6, got {before_gap}");
+        }
+        let gapped_pcm = SessionAudioPacket::PcmStereo48k {
+            seq: 4,
+            samples: Arc::from(vec![0.8f32; 960 * 2]),
+        };
+        dec_state.ingest_packet(&gapped_pcm, 2, AUDIO_SAMPLE_RATE, &shared_ring, &queued_ms);
+        {
+            let mut ring = shared_ring.lock().unwrap();
+            // Current playhead (well before the splice) MUST remain uninterrupted (~0.6, not 0!)
+            let [still_clean, _] = ring.next_stereo_frame(1.0);
+            assert!(
+                still_clean > 0.55,
+                "existing buffered audio ahead of PCM seq gap must not dip to 0 (got {still_clean})"
+            );
+            // Advance to the exact splice boundary (1920 - 402 = 1518 frames remaining from old buffer)
+            let mut last_old = still_clean;
+            for _ in 0..1518 {
+                last_old = ring.next_stereo_frame(1.0)[0];
+            }
+            let [first_new, _] = ring.next_stereo_frame(1.0);
+            assert!(
+                last_old.abs() < 0.05 && first_new.abs() < 0.05,
+                "tail of old buffer ({last_old}) and head of gapped packet ({first_new}) must both taper near 0 at splice"
+            );
+        }
 
         // Resample 48 kHz PCM -> 44.1 kHz output cleanly
         shared_ring.lock().unwrap().clear();
-        dec_state.ingest_packet(&pcm_pkt, 2, 44_100, &shared_ring);
+        dec_state.ingest_packet(&pcm_pkt, 2, 44_100, &shared_ring, &queued_ms);
         let resampled_len = shared_ring.lock().unwrap().len_samples();
         assert!(
             (1700..=1820).contains(&resampled_len),
@@ -1009,7 +1214,7 @@ mod tests {
         // Switching back to Opus resets sequence cleanly without spurious PLC
         shared_ring.lock().unwrap().clear();
         let opus_pkt = SessionAudioPacket::Opus(make_pkt(&mut enc, 50));
-        dec_state.ingest_packet(&opus_pkt, 2, AUDIO_SAMPLE_RATE, &shared_ring);
+        dec_state.ingest_packet(&opus_pkt, 2, AUDIO_SAMPLE_RATE, &shared_ring, &queued_ms);
         assert_eq!(shared_ring.lock().unwrap().len_samples(), 1920);
 
         // FlushBarrier & full-queue fallback drain (via real `process_audio_queue_packet`)
@@ -1021,6 +1226,7 @@ mod tests {
             flush_gen: AtomicU64::new(2),
             pending_barrier_gen: AtomicU64::new(2),
             output_rate: AtomicU64::new(u64::from(AUDIO_SAMPLE_RATE)),
+            queued_ms: Arc::new(AtomicU32::new(0)),
             device_broken: AtomicBool::new(false),
             wake: (Mutex::new(()), Condvar::new()),
             ring: Mutex::new(AudioJitterRing::new(AUDIO_SAMPLE_RATE)),

@@ -297,7 +297,7 @@ pub fn render_grid_popover(
                                     this.grid_popover_open = false;
                                     this.grid_mode_dropdown_open = false;
                                     this.grid_dragging = GridColorDrag::None;
-                                    this.restore_viewport_focus_if_unblocked(window);
+                                    this.restore_viewport_focus_if_unblocked(window, cx);
                                     cx.notify();
                                 }))
                                 .child(
@@ -352,6 +352,7 @@ pub fn render_grid_popover(
                                 },
                                 move |bounds, _, window, _cx| {
                                     let _ = window.paint_image(
+                                        bounds,
                                         bounds,
                                         Corners::all(px(3.)),
                                         spec_img.clone(),

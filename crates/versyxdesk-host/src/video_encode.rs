@@ -20,6 +20,10 @@ pub const LOSSLESS_REFINEMENT_DEBOUNCE: Duration = Duration::from_millis(750);
 /// Interval between Adaptive Bitrate (ABR) target evaluations.
 pub const ABR_EVAL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Minimum spacing between consecutive congestion-drop multiplicative backoffs so a brief
+/// 300–500 ms Wi-Fi hiccup cannot collapse 15 Mbps straight down to the 1.5 Mbps floor.
+pub const ABR_DROP_BACKOFF_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Pure-Rust Adaptive Bitrate controller responding smoothly to flush/network RTT EWMA and
 /// outbound queue drops without recreating the active Media Foundation encoder.
 #[derive(Debug, Clone)]
@@ -27,6 +31,7 @@ pub struct AbrController {
     current_kbps: u32,
     ewma_latency_ms: f32,
     last_eval_at: Option<Instant>,
+    last_drop_backoff_at: Option<Instant>,
 }
 
 impl AbrController {
@@ -39,11 +44,25 @@ impl AbrController {
             current_kbps: initial,
             ewma_latency_ms: 15.0,
             last_eval_at: None,
+            last_drop_backoff_at: None,
         }
     }
 
     pub fn current_kbps(&self) -> u32 {
         self.current_kbps
+    }
+
+    /// Updates the configured ceiling without injecting a synthetic latency sample into the live
+    /// EWMA. Clamps immediately if lowered; resets the evaluation timer if raised so ramp-up can
+    /// begin on the next real network observation.
+    pub fn apply_ceiling(&mut self, ceiling_kbps: u32) -> Option<u32> {
+        let ceiling = clamp_ceiling(ceiling_kbps);
+        if self.current_kbps > ceiling {
+            self.current_kbps = ceiling;
+            return Some(ceiling);
+        }
+        self.last_eval_at = None;
+        None
     }
 
     /// Evaluates congestion signals. Returns `Some(new_kbps)` when the encoder bitrate should be
@@ -63,9 +82,15 @@ impl AbrController {
             return Some(ceiling);
         }
 
-        if let Some(prev) = self.last_eval_at
+        if dropped_frames > 0 {
+            if let Some(prev_drop) = self.last_drop_backoff_at
+                && now.saturating_duration_since(prev_drop) < ABR_DROP_BACKOFF_MIN_INTERVAL
+            {
+                return None;
+            }
+            self.last_drop_backoff_at = Some(now);
+        } else if let Some(prev) = self.last_eval_at
             && now.saturating_duration_since(prev) < ABR_EVAL_INTERVAL
-            && dropped_frames == 0
         {
             return None;
         }
@@ -238,6 +263,19 @@ impl MfVideoEncoder {
             Err("Media Foundation encoder unavailable".into())
         }
     }
+
+    /// Non-blocking drain of any pending async MFT outputs that completed after the previous
+    /// `encode_bgra` call returned (e.g., cold-start GPU IDR or final resting frame on idle).
+    pub fn drain_pending_outputs(&mut self) -> Result<Vec<EncodedVideoUnit>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.drain_pending_outputs()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// Manages one per-client adaptive video streaming session on the capture thread, including
@@ -327,12 +365,8 @@ impl HostVideoSession {
         // Always update ABR ceiling BEFORE checking `mode_changed` so simultaneous mode + ceiling
         // changes immediately initialize the new encoder & status within the requested bitrate cap.
         let updated_kbps = if bitrate_changed {
-            self.abr.evaluate(
-                Instant::now(),
-                15,
-                0,
-                self.config.effective_max_bitrate_kbps(),
-            )
+            self.abr
+                .apply_ceiling(self.config.effective_max_bitrate_kbps())
         } else {
             None
         };
@@ -379,6 +413,29 @@ impl HostVideoSession {
     pub fn reset_encoder(&mut self) {
         self.encoder = None;
         self.lossless_tracker.reset();
+    }
+
+    /// Non-blocking poll for any delayed async GPU MFT frames that became ready while the desktop
+    /// was idle (prevents cold-start GPU IDRs or final resting frames from stranding in the MFT).
+    pub fn drain_pending_outputs(&mut self) -> Option<(ActiveVideoCodec, u32, u32, Vec<EncodedVideoUnit>)> {
+        let candidate = self.current_candidate();
+        if candidate == VideoEncoderCandidate::Tiles {
+            return None;
+        }
+        let codec = candidate.active_codec();
+        let (w, h) = self.encoder.as_ref()?.dimensions();
+        match self.encoder.as_mut()?.drain_pending_outputs() {
+            Ok(units) if !units.is_empty() => {
+                self.lossless_tracker.on_video_frame_sent(Instant::now());
+                Some((codec, w, h, units))
+            }
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!("Async encoder drain failed ({err}); resetting encoder");
+                self.encoder = None;
+                None
+            }
+        }
     }
 
     /// Attempts to encode one captured BGRA frame using the active video candidate. Automatically
@@ -522,7 +579,7 @@ mod win_mf_enc {
     };
     use versyxdesk_core::desktop::video_codec::{
         MfRuntimeGuard, VideoEncoderCandidate, align_even_dim, apply_bt709_studio_color_attrs,
-        bgra_to_nv12_bt709, pack_u64_u32_pair,
+        pack_u64_u32_pair,
     };
     use windows::Win32::Media::MediaFoundation::{
         ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
@@ -599,10 +656,11 @@ mod win_mf_enc {
         pending_need_input: u32,
         provides_samples: bool,
         output_buf_size: u32,
-        nv12_scratch: Vec<u8>,
+        cached_out_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
         frame_index: i64,
         // CRITICAL: MUST remain the LAST field so COM/MF interfaces (`transform`, `codec_api`,
-        // `event_gen`) call `IUnknown::Release()` BEFORE `MFShutdown()` / `CoUninitialize()` runs!
+        // `event_gen`, `cached_out_sample`) call `IUnknown::Release()` BEFORE `MFShutdown()` /
+        // `CoUninitialize()` runs!
         _mf: MfRuntimeGuard,
     }
 
@@ -696,7 +754,7 @@ mod win_mf_enc {
                             pending_need_input: 0,
                             provides_samples,
                             output_buf_size,
-                            nv12_scratch: Vec::new(),
+                            cached_out_sample: None,
                             frame_index: 0,
                         });
                     }
@@ -834,9 +892,10 @@ mod win_mf_enc {
                     .map_err(|e| format!("Encoder SetInputType(NV12) failed: {e}"))?;
             }
 
-            // Re-assert target bitrate & zero B-frames AFTER SetOutputType/SetInputType so MFTs
-            // that reset CodecAPI defaults upon type negotiation honor our low-latency config.
+            // Re-assert low-latency settings AFTER SetOutputType/SetInputType so MFTs (QSV/AMF)
+            // that reset CodecAPI defaults upon type negotiation honor our zero-lookahead config.
             if let Some(ref api) = codec_api {
+                let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true)) };
                 let _ = unsafe {
                     api.SetValue(
                         &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
@@ -847,6 +906,12 @@ mod win_mf_enc {
                     api.SetValue(
                         &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
                         &VARIANT::from(0u32),
+                    )
+                };
+                let _ = unsafe {
+                    api.SetValue(
+                        &CODECAPI_AV_ENC_MPV_GOP_SIZE,
+                        &VARIANT::from(fps.saturating_mul(2)),
                     )
                 };
             }
@@ -906,13 +971,16 @@ mod win_mf_enc {
             height: u32,
             force_keyframe: bool,
         ) -> Result<Vec<EncodedVideoUnit>, String> {
-            let (ew, eh) = bgra_to_nv12_bt709(bgra, row_pitch, width, height, &mut self.nv12_scratch)?;
+            let ew = align_even_dim(width, MAX_NATIVE_FB_WIDTH);
+            let eh = align_even_dim(height, MAX_NATIVE_FB_HEIGHT);
             if ew != self.enc_w || eh != self.enc_h {
                 return Err(format!(
                     "Encoder dimension mismatch ({ew}×{eh} != {}×{})",
                     self.enc_w, self.enc_h
                 ));
             }
+            let nv12_len = versyxdesk_core::desktop::video_codec::nv12_buffer_len(ew, eh)
+                .ok_or_else(|| "NV12 size overflow".to_string())?;
 
             if force_keyframe && let Some(ref api) = self.codec_api {
                 let _ = unsafe {
@@ -923,24 +991,36 @@ mod win_mf_enc {
                 };
             }
 
-            // Prepare the NV12 input sample BEFORE consuming an Async MFT NeedInput token so
-            // token accounting stays exact even if buffer allocation fails.
+            // Write BGRA -> BT.709 NV12 directly into the locked `IMFMediaBuffer` BEFORE consuming
+            // an Async MFT NeedInput token — saves 12.4 MB RAM + 746 MB/s memcpy at 4K60 and keeps
+            // token accounting exact if allocation fails.
             let frame_dur_100ns = (10_000_000i64 / i64::from(self.fps.max(1))).max(1);
             let sample: IMFSample = unsafe { MFCreateSample() }
                 .map_err(|e| format!("MFCreateSample(enc in) failed: {e}"))?;
-            let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.nv12_scratch.len() as u32) }
+            let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(nv12_len as u32) }
                 .map_err(|e| format!("MFCreateMemoryBuffer(enc in) failed: {e}"))?;
             let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut max_len: u32 = 0;
             unsafe {
-                buf.Lock(&mut ptr, None, None)
+                buf.Lock(&mut ptr, Some(&mut max_len), None)
                     .map_err(|e| format!("Enc input Lock failed: {e}"))?;
-                std::ptr::copy_nonoverlapping(
-                    self.nv12_scratch.as_ptr(),
-                    ptr,
-                    self.nv12_scratch.len(),
-                );
+            }
+            let conv_res = if !ptr.is_null() && (max_len as usize) >= nv12_len {
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr, nv12_len) };
+                versyxdesk_core::desktop::video_codec::bgra_to_nv12_bt709_into_slice(
+                    bgra, row_pitch, width, height, dst,
+                )
+            } else {
+                Err(format!(
+                    "Enc input buffer too small ({max_len} < {nv12_len})"
+                ))
+            };
+            unsafe {
                 let _ = buf.Unlock();
-                buf.SetCurrentLength(self.nv12_scratch.len() as u32)
+            }
+            conv_res?;
+            unsafe {
+                buf.SetCurrentLength(nv12_len as u32)
                     .map_err(|e| format!("Enc input SetCurrentLength failed: {e}"))?;
                 sample
                     .AddBuffer(&buf)
@@ -993,6 +1073,7 @@ mod win_mf_enc {
                 self.pending_need_input = self.pending_need_input.saturating_sub(1);
             }
 
+            let pre_input_len = produced.len();
             self.frame_index = self.frame_index.saturating_add(1);
 
             unsafe {
@@ -1002,9 +1083,9 @@ mod win_mf_enc {
             }
 
             if self.event_gen.is_some() {
-                // Poll briefly (up to 12 ms when no output has arrived yet) so hardware encoders
-                // (NVENC/QSV/AMF) emit on the same tick with ~1-3 ms latency, while preserving
-                // every METransformNeedInput event in `self.pending_need_input`.
+                // Poll briefly (up to 12 ms) until an output finishes AFTER this `ProcessInput`
+                // (`produced.len() > pre_input_len`), preventing permanent +1-frame pipeline lag
+                // whenever a prior frame drained before `ProcessInput`.
                 let output_deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(12);
                 loop {
@@ -1034,7 +1115,8 @@ mod win_mf_enc {
                             produced.push(u);
                         }
                     }
-                    if !produced.is_empty() || std::time::Instant::now() >= output_deadline {
+                    if produced.len() > pre_input_len || std::time::Instant::now() >= output_deadline
+                    {
                         break;
                     }
                     if !drained_any {
@@ -1054,27 +1136,72 @@ mod win_mf_enc {
             Ok(produced)
         }
 
+        pub fn drain_pending_outputs(&mut self) -> Result<Vec<EncodedVideoUnit>, String> {
+            let mut produced = Vec::new();
+            if self.event_gen.is_some() {
+                for _ in 0..32 {
+                    let ev = {
+                        let Some(ref eg) = self.event_gen else {
+                            break;
+                        };
+                        match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                            Ok(ev) => ev,
+                            Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                            Err(e) => return Err(format!("Async encoder drain GetEvent failed: {e}")),
+                        }
+                    };
+                    let ty = unsafe { ev.GetType() }.unwrap_or(0);
+                    if ty == METransformNeedInput.0 as u32 {
+                        self.pending_need_input = self.pending_need_input.saturating_add(1);
+                    } else if ty == METransformHaveOutput.0 as u32
+                        && let Some(u) = self.pull_one_output()?
+                    {
+                        produced.push(u);
+                    }
+                }
+            }
+            Ok(produced)
+        }
+
         fn pull_one_output(&mut self) -> Result<Option<EncodedVideoUnit>, String> {
             // Bounded retry loop on MF_E_TRANSFORM_STREAM_CHANGE (re-negotiates output type and
             // never recurses unboundedly).
             for _ in 0..3 {
-                let mut out_sample_holder: Option<IMFSample> = if self.provides_samples {
+                let out_sample_opt: Option<IMFSample> = if self.provides_samples {
                     None
                 } else {
-                    let s: IMFSample = unsafe { MFCreateSample() }
-                        .map_err(|e| format!("MFCreateSample(enc out) failed: {e}"))?;
-                    let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
-                        .map_err(|e| format!("MFCreateMemoryBuffer(enc out) failed: {e}"))?;
+                    let need_alloc = match self.cached_out_sample.as_ref() {
+                        Some((_, _, cap)) => *cap < self.output_buf_size,
+                        None => true,
+                    };
+                    let (s, b, _) = if need_alloc {
+                        let s: IMFSample = unsafe { MFCreateSample() }
+                            .map_err(|e| format!("MFCreateSample(enc out) failed: {e}"))?;
+                        let b: IMFMediaBuffer =
+                            unsafe { MFCreateMemoryBuffer(self.output_buf_size) }
+                                .map_err(|e| format!("MFCreateMemoryBuffer(enc out) failed: {e}"))?;
+                        unsafe {
+                            s.AddBuffer(&b)
+                                .map_err(|e| format!("Enc output AddBuffer failed: {e}"))?;
+                        }
+                        &*self.cached_out_sample.insert((s, b, self.output_buf_size))
+                    } else if let Some(entry) = self.cached_out_sample.as_ref() {
+                        entry
+                    } else {
+                        return Err("Cached encoder output sample missing".into());
+                    };
+                    // CRITICAL: clear all `IMFSample` attributes (including `MFSampleExtension_CleanPoint`)
+                    // before reusing a cached sample so IDR keyframe flags never leak onto P-frames!
                     unsafe {
-                        s.AddBuffer(&b)
-                            .map_err(|e| format!("Enc output AddBuffer failed: {e}"))?;
+                        let _ = s.DeleteAllItems();
+                        let _ = b.SetCurrentLength(0);
                     }
-                    Some(s)
+                    Some(s.clone())
                 };
 
                 let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(out_sample_holder.take()),
+                    pSample: std::mem::ManuallyDrop::new(out_sample_opt),
                     dwStatus: 0,
                     pEvents: std::mem::ManuallyDrop::new(None),
                 }];
@@ -1123,6 +1250,7 @@ mod win_mf_enc {
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.cached_out_sample = None;
                         let new_out = unsafe { self.transform.GetOutputAvailableType(0, 0) }
                             .map_err(|e2| {
                                 format!("Encoder stream-change GetOutputAvailableType failed: {e2}")
@@ -1195,6 +1323,28 @@ mod tests {
             let _ = abr.evaluate(t, 500, 3, 3_000);
         }
         assert_eq!(abr.current_kbps(), VIDEO_MIN_BITRATE_KBPS);
+    }
+
+    #[test]
+    fn abr_controller_paces_drop_backoff_and_apply_ceiling_never_decays_without_pressure() {
+        let mut abr = AbrController::new(12_000);
+        let t0 = Instant::now();
+        // First queue drop backs off immediately
+        let after_drop1 = abr
+            .evaluate(t0, 20, 1, 15_000)
+            .expect("initial drop should trigger backoff");
+        assert!(after_drop1 < 12_000);
+        // Second drop 50 ms later (< 250 ms cooldown) must NOT compound-collapse bitrate
+        assert_eq!(
+            abr.evaluate(t0 + Duration::from_millis(50), 20, 1, 15_000),
+            None,
+            "consecutive drops within 250ms backoff window must be paced"
+        );
+        // Raising ceiling via apply_ceiling does NOT decay bitrate; lowering ceiling clamps cleanly
+        assert_eq!(abr.apply_ceiling(20_000), None);
+        assert_eq!(abr.current_kbps(), after_drop1);
+        assert_eq!(abr.apply_ceiling(4_000), Some(4_000));
+        assert_eq!(abr.current_kbps(), 4_000);
     }
 
     #[test]

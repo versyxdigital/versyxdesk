@@ -580,11 +580,13 @@ pub fn render_launcher(
                                                                                     let dh = (ih * scale).max(1.0);
                                                                                     let dx = ox + (bw - dw) * 0.5;
                                                                                     let dy = oy + (bh - dh) * 0.5;
+                                                                                    let dst = Bounds::new(
+                                                                                        point(px(dx), px(dy)),
+                                                                                        size(px(dw), px(dh)),
+                                                                                    );
                                                                                     let _ = window.paint_image(
-                                                                                        Bounds::new(
-                                                                                            point(px(dx), px(dy)),
-                                                                                            size(px(dw), px(dh)),
-                                                                                        ),
+                                                                                        dst,
+                                                                                        dst,
                                                                                         Corners::default(),
                                                                                         img.clone(),
                                                                                         0,

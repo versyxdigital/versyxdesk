@@ -802,6 +802,8 @@ struct AuthAttemptState {
     locked_until: Option<Instant>,
 }
 
+const MAX_AUTH_LIMITER_ENTRIES: usize = 1024;
+
 #[derive(Default)]
 struct AuthRateLimiter {
     entries: HashMap<IpAddr, AuthAttemptState>,
@@ -830,6 +832,17 @@ impl AuthRateLimiter {
                 st.locked_until.is_some_and(|u| now < u)
                     || now.duration_since(st.window_start) < AUTH_FAILURE_WINDOW
             });
+        }
+        // Hard cap so distributed/spoofed IP floods can never cause unbounded memory growth.
+        if !self.entries.contains_key(&ip) && self.entries.len() >= MAX_AUTH_LIMITER_ENTRIES {
+            let evict_ip = self
+                .entries
+                .iter()
+                .min_by_key(|(_, st)| (st.locked_until.is_some(), st.window_start))
+                .map(|(&k, _)| k);
+            if let Some(k) = evict_ip {
+                self.entries.remove(&k);
+            }
         }
         let st = self.entries.entry(ip).or_insert(AuthAttemptState {
             failures: 0,
@@ -864,11 +877,17 @@ pub enum HostDisconnectKind {
 }
 
 const MAX_PENDING_KNOCKS: usize = 3;
+const KNOCK_DENY_COOLDOWN: Duration = Duration::from_secs(20);
+const KNOCK_CANCEL_WINDOW: Duration = Duration::from_secs(60);
+const KNOCK_CANCEL_THRESHOLD: u32 = 3;
+const MAX_KNOCK_COOLDOWN_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingKnockEnqueueError {
     QueueFull,
     AlreadyPendingForIp,
+    Cooldown(Duration),
+    TokenRotated,
 }
 
 struct PendingKnockEntry {
@@ -883,6 +902,8 @@ struct PendingKnockEntry {
 struct PendingKnockManager {
     next_id: u64,
     entries: Vec<PendingKnockEntry>,
+    cooldowns: HashMap<IpAddr, Instant>,
+    rapid_cancels: HashMap<IpAddr, (u32, Instant)>,
 }
 
 impl Default for PendingKnockManager {
@@ -890,6 +911,8 @@ impl Default for PendingKnockManager {
         Self {
             next_id: 1,
             entries: Vec::new(),
+            cooldowns: HashMap::new(),
+            rapid_cancels: HashMap::new(),
         }
     }
 }
@@ -897,6 +920,45 @@ impl Default for PendingKnockManager {
 impl PendingKnockManager {
     fn prune_expired(&mut self, now: Instant) {
         self.entries.retain(|e| e.expires_at > now);
+        self.cooldowns.retain(|_, &mut until| until > now);
+        self.rapid_cancels
+            .retain(|_, (_, started)| now.duration_since(*started) < KNOCK_CANCEL_WINDOW);
+    }
+
+    fn set_cooldown(&mut self, ip: IpAddr, until: Instant, now: Instant) {
+        if self.cooldowns.len() >= MAX_KNOCK_COOLDOWN_ENTRIES && !self.cooldowns.contains_key(&ip) {
+            self.cooldowns.retain(|_, &mut u| u > now);
+            if self.cooldowns.len() >= MAX_KNOCK_COOLDOWN_ENTRIES
+                && let Some(&oldest) = self.cooldowns.iter().min_by_key(|(_, u)| **u).map(|(k, _)| k)
+            {
+                self.cooldowns.remove(&oldest);
+            }
+        }
+        self.cooldowns.insert(ip, until);
+    }
+
+    fn record_cancel_or_timeout(&mut self, ip: IpAddr) {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if self.rapid_cancels.len() >= MAX_KNOCK_COOLDOWN_ENTRIES
+            && !self.rapid_cancels.contains_key(&ip)
+            && let Some(&oldest) = self
+                .rapid_cancels
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k)
+        {
+            self.rapid_cancels.remove(&oldest);
+        }
+        let entry = self.rapid_cancels.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= KNOCK_CANCEL_WINDOW {
+            *entry = (0, now);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= KNOCK_CANCEL_THRESHOLD {
+            self.rapid_cancels.remove(&ip);
+            self.set_cooldown(ip, now + KNOCK_DENY_COOLDOWN, now);
+        }
     }
 
     fn enqueue(
@@ -907,6 +969,13 @@ impl PendingKnockManager {
     ) -> Result<(u64, oneshot::Receiver<bool>), PendingKnockEnqueueError> {
         let now = Instant::now();
         self.prune_expired(now);
+        if let Some(&until) = self.cooldowns.get(&peer.ip())
+            && until > now
+        {
+            return Err(PendingKnockEnqueueError::Cooldown(
+                until.saturating_duration_since(now),
+            ));
+        }
         if self.entries.iter().any(|e| e.peer_ip == peer.ip()) {
             return Err(PendingKnockEnqueueError::AlreadyPendingForIp);
         }
@@ -932,6 +1001,11 @@ impl PendingKnockManager {
         self.prune_expired(now);
         if let Some(pos) = self.entries.iter().position(|e| e.knock_id == knock_id) {
             let entry = self.entries.remove(pos);
+            if !approve {
+                self.set_cooldown(entry.peer_ip, now + KNOCK_DENY_COOLDOWN, now);
+            } else {
+                self.rapid_cancels.remove(&entry.peer_ip);
+            }
             let _ = entry.decision_tx.send(approve);
             true
         } else {
@@ -1008,9 +1082,11 @@ pub struct SharedHostState {
     pub log_path: PathBuf,
     pub transfers_dir: PathBuf,
     transfers_dir_explicit: bool,
+    cached_user_transfers_dir: Mutex<Option<(Option<u32>, PathBuf, Instant)>>,
     pub fps: u32,
-    pub monitors: Vec<MonitorInfo>,
+    pub monitors: RwLock<Vec<MonitorInfo>>,
     pub running_as_service: bool,
+    pub shutdown_privilege_available: bool,
     pub remote_update_eligible: bool,
     pub relaunch_args: Vec<OsString>,
     pub hidden_in_tray: Arc<AtomicBool>,
@@ -1021,9 +1097,12 @@ pub struct SharedHostState {
     pub display_reinit_gen: Arc<AtomicU64>,
     pub curtain_manager: Arc<curtain::HostCurtainManager>,
     pub privacy_curtain_status_tx: broadcast::Sender<PrivacyCurtainStatusPayload>,
+    privacy_curtain_policy_lock: Mutex<()>,
+    pub power_action_policy_tx: broadcast::Sender<PowerActionResultPayload>,
     pending_knocks: Mutex<PendingKnockManager>,
 
     access_token: RwLock<String>,
+    token_epoch: AtomicU64,
     config_snapshot: Mutex<HostAgentConfig>,
     persist_config: bool,
     cert_sha256: [u8; 32],
@@ -1055,11 +1134,13 @@ pub struct SharedHostState {
     audit_log: Mutex<AuditLog>,
     audit_save_lock: Mutex<u64>,
     audit_persist_in_flight: AtomicBool,
+    audit_trailing_flush_armed: AtomicBool,
 
     // Live host-side permissions (toggled instantaneously from the Host Card GUI)
     pub allow_input: AtomicBool,
     pub allow_clipboard: Arc<AtomicBool>,
     pub allow_files: AtomicBool,
+    pub allow_files_tx: watch::Sender<bool>,
     pub allow_audio: Arc<AtomicBool>,
     pub allow_telemetry: Arc<AtomicBool>,
     pub allow_ui_automation: Arc<AtomicBool>,
@@ -1079,15 +1160,61 @@ pub struct SharedHostState {
 
 impl SharedHostState {
     pub fn current_token(&self) -> String {
-        self.access_token.read().unwrap().clone()
+        self.access_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn current_token_with_epoch(&self) -> (String, u64) {
+        // Hold the `access_token` read lock while reading `token_epoch` (paired with holding
+        // `access_token.write()` during `token_epoch.fetch_add`) so handshakes can never observe a
+        // torn `(old_token, new_epoch)` pair across token rotation.
+        let guard = self.access_token.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.token_epoch.load(Ordering::Acquire);
+        (guard.clone(), epoch)
+    }
+
+    pub fn monitors_snapshot(&self) -> Vec<MonitorInfo> {
+        self.monitors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn update_monitors(&self, monitors: Vec<MonitorInfo>) {
+        if monitors.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut slot) = self.monitors.write()
+            && *slot != monitors
+        {
+            *slot = monitors;
+            changed = true;
+        }
+        if changed {
+            self.ui_notify.notify_waiters();
+        }
     }
 
     pub fn current_transfers_dir(&self) -> PathBuf {
-        if self.running_as_service
-            && !self.transfers_dir_explicit
-            && let Some(user_dir) = resolve_active_user_transfers_dir()
-        {
-            return user_dir;
+        if self.running_as_service && !self.transfers_dir_explicit {
+            let sid = desktop_switch::active_console_session_id();
+            let now = Instant::now();
+            if let Ok(cache) = self.cached_user_transfers_dir.lock()
+                && let Some((cached_sid, ref cached_path, cached_at)) = *cache
+                && cached_sid == sid
+                && now.duration_since(cached_at) < Duration::from_secs(5)
+            {
+                return cached_path.clone();
+            }
+            if let Some(user_dir) = resolve_active_user_transfers_dir() {
+                if let Ok(mut cache) = self.cached_user_transfers_dir.lock() {
+                    *cache = Some((sid, user_dir.clone(), now));
+                }
+                return user_dir;
+            }
         }
         self.transfers_dir.clone()
     }
@@ -1446,6 +1573,28 @@ impl SharedHostState {
         if should_notify {
             self.ui_notify.notify_waiters();
             self.schedule_audit_persist();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && self
+                .audit_trailing_flush_armed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let shared_bg = self.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                shared_bg
+                    .audit_trailing_flush_armed
+                    .store(false, Ordering::Release);
+                {
+                    let mut log = shared_bg
+                        .audit_log
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    log.promote_throttled_dirty();
+                }
+                shared_bg.ui_notify.notify_waiters();
+                shared_bg.schedule_audit_persist();
+            });
         }
     }
 
@@ -1555,6 +1704,7 @@ impl SharedHostState {
 
     pub fn set_allow_files(&self, allow: bool) {
         self.allow_files.store(allow, Ordering::SeqCst);
+        let _ = self.allow_files_tx.send(allow);
     }
 
     pub fn wake_clipboard_watcher(&self) {
@@ -1694,11 +1844,26 @@ impl SharedHostState {
         tracing::info!("LAN mDNS discovery policy set to {allow}");
     }
 
+    pub fn broadcast_power_action_policy(&self, allow: bool) {
+        let _ = self
+            .power_action_policy_tx
+            .send(PowerActionResultPayload {
+                request_id: 0,
+                action: PowerActionKind::Lock,
+                ok: true,
+                message: String::new(),
+                error: None,
+                code: None,
+                power_actions_allowed: Some(allow),
+            });
+    }
+
     pub fn set_allow_power_actions(&self, allow: bool) {
         self.allow_power_actions.store(allow, Ordering::SeqCst);
         if let Err(err) = self.persist_policy_from_atomics() {
             tracing::warn!("Failed persisting allowPowerActions={allow}: {err}");
         }
+        self.broadcast_power_action_policy(allow);
         tracing::info!("Remote power actions policy set to {allow}");
     }
 
@@ -1712,8 +1877,15 @@ impl SharedHostState {
         tracing::info!("Remote display resize policy set to {allow}");
     }
 
-    pub fn apply_privacy_curtain_policy(&self, allow: bool) -> Result<(), String> {
-        self.allow_privacy_curtain.store(allow, Ordering::SeqCst);
+    /// Synchronizes Privacy Curtain persistence, teardown, and client status broadcast from the
+    /// latest `allow_privacy_curtain` atomic under `privacy_curtain_policy_lock` so rapid Host
+    /// Card toggles can never apply out-of-order.
+    pub fn sync_privacy_curtain_policy_from_atomic(&self) -> Result<(), String> {
+        let _guard = self
+            .privacy_curtain_policy_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let allow = self.allow_privacy_curtain.load(Ordering::Acquire);
         let persist_res = self.persist_policy_from_atomics();
         let disabled = if !allow {
             self.curtain_manager.disable()
@@ -1733,6 +1905,11 @@ impl SharedHostState {
         self.ui_notify.notify_waiters();
         tracing::info!("Privacy Curtain policy set to {allow}");
         persist_res
+    }
+
+    pub fn apply_privacy_curtain_policy(&self, allow: bool) -> Result<(), String> {
+        self.allow_privacy_curtain.store(allow, Ordering::SeqCst);
+        self.sync_privacy_curtain_policy_from_atomic()
     }
 
     pub fn set_allow_privacy_curtain(&self, allow: bool) {
@@ -1798,8 +1975,10 @@ impl SharedHostState {
         let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
         let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
         let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
+        let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
         let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(4);
         let (shutdown_tx, _) = watch::channel(false);
+        let (allow_files_tx, _) = watch::channel(true);
         Self {
             host_name: "TEST-HOST".into(),
             connect_ip: RwLock::new("192.0.2.10".into()),
@@ -1810,9 +1989,11 @@ impl SharedHostState {
             log_path: std::env::temp_dir().join("versyxdesk-test-host.log"),
             transfers_dir: std::env::temp_dir(),
             transfers_dir_explicit: true,
+            cached_user_transfers_dir: Mutex::new(None),
             fps: 60,
-            monitors: Vec::new(),
+            monitors: RwLock::new(Vec::new()),
             running_as_service: false,
+            shutdown_privilege_available: true,
             remote_update_eligible: false,
             relaunch_args: Vec::new(),
             hidden_in_tray: Arc::new(AtomicBool::new(false)),
@@ -1823,8 +2004,11 @@ impl SharedHostState {
             display_reinit_gen: Arc::new(AtomicU64::new(0)),
             curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
             privacy_curtain_status_tx,
+            privacy_curtain_policy_lock: Mutex::new(()),
+            power_action_policy_tx,
             pending_knocks: Mutex::new(PendingKnockManager::default()),
             access_token: RwLock::new("VXD-DEMO-1111-2222-3333".into()),
+            token_epoch: AtomicU64::new(1),
             config_snapshot: Mutex::new(HostAgentConfig {
                 bind: "127.0.0.1".into(),
                 port: 14685,
@@ -1871,9 +2055,11 @@ impl SharedHostState {
             audit_log: Mutex::new(AuditLog::default()),
             audit_save_lock: Mutex::new(0),
             audit_persist_in_flight: AtomicBool::new(false),
+            audit_trailing_flush_armed: AtomicBool::new(false),
             allow_input: AtomicBool::new(true),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
             allow_files: AtomicBool::new(true),
+            allow_files_tx,
             allow_audio: Arc::new(AtomicBool::new(true)),
             allow_telemetry: Arc::new(AtomicBool::new(true)),
             allow_ui_automation: Arc::new(AtomicBool::new(true)),
@@ -1915,8 +2101,17 @@ impl SharedHostState {
                 return Err(err);
             }
         }
-        *self.access_token.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
-        // Immediately deny any pending Knock-to-Connect requests authenticated with the revoked token.
+        {
+            let mut tok_guard = self
+                .access_token
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *tok_guard = next.clone();
+            // Bump `token_epoch` WHILE HOLDING `access_token.write()` and BEFORE denying pending
+            // knocks so no in-flight handshake can observe `(old_token, new_epoch)` or approve a
+            // Knock after rotation (anti-TOCTOU).
+            self.token_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.pending_knocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1942,7 +2137,9 @@ impl SharedHostState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .deny_all();
-        let _ = self.curtain_manager.disable();
+        // Non-blocking stop signal here so GPUI UI / Tokio threads never block on Win32 thread join;
+        // final shutdown in `main()` awaits blocking `curtain_manager.disable()` inside `spawn_blocking`.
+        self.curtain_manager.signal_stop();
         let _ = self.disconnect_tx.send(HostDisconnectKind::HostShutdown);
         let _ = self.shutdown_tx.send(true);
         self.discovery_notify.notify_waiters();
@@ -2687,8 +2884,11 @@ fn main() -> anyhow::Result<()> {
     let (remote_update_status_tx, _) = broadcast::channel::<HostUpdateStatusPayload>(16);
     let (display_mode_event_tx, _) = broadcast::channel::<DisplayModeResponsePayload>(16);
     let (privacy_curtain_status_tx, _) = broadcast::channel::<PrivacyCurtainStatusPayload>(16);
+    let (power_action_policy_tx, _) = broadcast::channel::<PowerActionResultPayload>(16);
     let (disconnect_tx, _) = broadcast::channel::<HostDisconnectKind>(8);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (allow_files_tx, _) = watch::channel(true);
+    let shutdown_privilege_available = desktop_switch::has_shutdown_privilege();
 
     let initial_audit_log = AuditLog::load_from_dir(&data_dir);
     let audit_needs_initial_flush = initial_audit_log.revision() > 0;
@@ -2703,9 +2903,11 @@ fn main() -> anyhow::Result<()> {
         log_path,
         transfers_dir,
         transfers_dir_explicit,
+        cached_user_transfers_dir: Mutex::new(None),
         fps: cfg.fps,
-        monitors: monitors.iter().map(|m| m.info.clone()).collect(),
+        monitors: RwLock::new(monitors.iter().map(|m| m.info.clone()).collect()),
         running_as_service,
+        shutdown_privilege_available,
         remote_update_eligible,
         relaunch_args: launch_ctx.relaunch_args.clone(),
         hidden_in_tray: Arc::new(AtomicBool::new(cli.minimized)),
@@ -2716,8 +2918,11 @@ fn main() -> anyhow::Result<()> {
         display_reinit_gen: Arc::new(AtomicU64::new(0)),
         curtain_manager: Arc::new(curtain::HostCurtainManager::new()),
         privacy_curtain_status_tx,
+        privacy_curtain_policy_lock: Mutex::new(()),
+        power_action_policy_tx,
         pending_knocks: Mutex::new(PendingKnockManager::default()),
         access_token: RwLock::new(cfg.token.clone()),
+        token_epoch: AtomicU64::new(1),
         config_snapshot: Mutex::new(cfg),
         persist_config: true,
         cert_sha256,
@@ -2749,9 +2954,11 @@ fn main() -> anyhow::Result<()> {
         audit_log: Mutex::new(initial_audit_log),
         audit_save_lock: Mutex::new(0),
         audit_persist_in_flight: AtomicBool::new(false),
+        audit_trailing_flush_armed: AtomicBool::new(false),
         allow_input: AtomicBool::new(true),
         allow_clipboard: Arc::new(AtomicBool::new(true)),
         allow_files: AtomicBool::new(true),
+        allow_files_tx,
         allow_audio: Arc::new(AtomicBool::new(initial_allow_audio)),
         allow_telemetry: Arc::new(AtomicBool::new(initial_allow_telemetry)),
         allow_ui_automation: Arc::new(AtomicBool::new(initial_allow_ui_automation)),
@@ -2794,10 +3001,15 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Expose the local Named Pipe IPC server when running as the SYSTEM session worker so
-    // interactive tray cards attach cleanly without colliding on port 4685.
+    // Expose the local Named Pipe IPC server & graceful SCM worker-stop event listener when
+    // running as the SYSTEM session worker so service stops/updates/session-switches restore
+    // displays, disable Privacy Curtain, flush audit logs, and clean up `.vxd-part-*.tmp` cleanly!
     if cli.session_worker {
         ipc::spawn_ipc_server(shared.clone(), shutdown_rx.clone());
+        let stop_shared = shared.clone();
+        service::spawn_worker_stop_event_listener(move || {
+            stop_shared.request_shutdown();
+        });
     }
 
     // Zero-idle-CPU LAN mDNS responder (_versyxdesk._tcp.local., skipped on loopback binds)
@@ -4237,7 +4449,7 @@ async fn handle_client(
         return Err("Missing or invalid client nonce".into());
     }
 
-    let current_token = shared.current_token();
+    let (current_token, auth_token_epoch) = shared.current_token_with_epoch();
     if !verify_client_auth_hmac(
         &current_token,
         &shared.cert_sha256,
@@ -4293,13 +4505,40 @@ async fn handle_client(
         }
 
         let knock_timeout = Duration::from_secs(u64::from(KNOCK_APPROVAL_TIMEOUT_SECS));
-        let enqueue_res = shared
-            .pending_knocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .enqueue(peer, safe_client_name.clone(), knock_timeout);
+        let enqueue_res = {
+            let mut knocks = shared
+                .pending_knocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.token_epoch.load(Ordering::Acquire) != auth_token_epoch {
+                Err(PendingKnockEnqueueError::TokenRotated)
+            } else {
+                knocks.enqueue(peer, safe_client_name.clone(), knock_timeout)
+            }
+        };
         let (knock_id, mut decision_rx) = match enqueue_res {
             Ok(pair) => pair,
+            Err(PendingKnockEnqueueError::TokenRotated) => {
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(
+                        "Host access token was rotated. Update the token and reconnect.".into(),
+                    )),
+                )
+                .await;
+                return Err("Access token rotated before approval".into());
+            }
+            Err(PendingKnockEnqueueError::Cooldown(rem)) => {
+                let secs = rem.as_secs().max(1);
+                let _ = write_native_message(
+                    &mut writer,
+                    &NativeMessage::AuthResult(rejected_auth_result(format!(
+                        "Connection approval temporarily cooled down ({secs}s remaining)."
+                    ))),
+                )
+                .await;
+                return Err(format!("Knock cooldown active ({secs}s remaining)"));
+            }
             Err(PendingKnockEnqueueError::QueueFull) => {
                 let _ = write_native_message(
                     &mut writer,
@@ -4374,6 +4613,17 @@ async fn handle_client(
         drop(_knock_guard);
         match outcome {
             KnockOutcome::Approved => {
+                if shared.token_epoch.load(Ordering::Acquire) != auth_token_epoch {
+                    let _ = write_native_message(
+                        &mut writer,
+                        &NativeMessage::AuthResult(rejected_auth_result(
+                            "Host access token was rotated. Update the token and reconnect."
+                                .into(),
+                        )),
+                    )
+                    .await;
+                    return Err("Access token rotated during approval".into());
+                }
                 tracing::info!("Approved Knock-to-Connect #{knock_id} for {peer} ({safe_client_name})");
             }
             KnockOutcome::Denied => {
@@ -4389,6 +4639,11 @@ async fn handle_client(
                 return Err("Connection denied by host owner".into());
             }
             KnockOutcome::TimedOut => {
+                shared
+                    .pending_knocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_cancel_or_timeout(peer.ip());
                 shared.record_audit_knock_rejected(peer.ip(), &safe_client_name, true);
                 tracing::info!(
                     "Knock-to-Connect #{knock_id} timed out for {peer} ({safe_client_name})"
@@ -4403,6 +4658,11 @@ async fn handle_client(
                 return Err("Connection approval timed out".into());
             }
             KnockOutcome::ClientCancelled => {
+                shared
+                    .pending_knocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_cancel_or_timeout(peer.ip());
                 tracing::info!(
                     "Client {peer} ({safe_client_name}) cancelled while waiting for Knock #{knock_id}"
                 );
@@ -4421,6 +4681,18 @@ async fn handle_client(
         }
     }
 
+    // Final anti-TOCTOU check: never complete authentication if the host access token rotated.
+    if shared.token_epoch.load(Ordering::Acquire) != auth_token_epoch {
+        let _ = write_native_message(
+            &mut writer,
+            &NativeMessage::AuthResult(rejected_auth_result(
+                "Host access token was rotated. Update the token and reconnect.".into(),
+            )),
+        )
+        .await;
+        return Err("Access token rotated before AuthResult".into());
+    }
+
     // Acquire authenticated client slot before completing handshake
     let _client_permit = match shared.client_sem.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -4437,8 +4709,34 @@ async fn handle_client(
     };
     drop(preauth_permit);
 
-    // Post-auth only: enumerate monitors and return host metadata alongside mutual-auth proof
-    let initial_monitors = enumerate_monitors();
+    // Post-auth only: enumerate monitors, primary LAN MAC, headless/VDD status, and Media
+    // Foundation encoder MFTs off the async runtime so pre-auth handshakes never leak host
+    // topology or stall Tokio (MFTEnumEx result is cached lazily per process — 0% idle overhead).
+    let (initial_monitors, live_host_mac, live_headless_display, host_video_caps) =
+        tokio::task::spawn_blocking(|| {
+            (
+                enumerate_monitors(),
+                versyxdesk_core::desktop::power::detect_primary_lan_mac(),
+                display::detect_headless_display_status(),
+                versyxdesk_core::desktop::video_codec::probe_host_video_capabilities().clone(),
+            )
+        })
+        .await
+        .ok()
+        .unwrap_or_else(|| {
+            (
+                Vec::new(),
+                None,
+                HeadlessDisplayStatus::default(),
+                Default::default(),
+            )
+        });
+    let initial_monitors = if initial_monitors.is_empty() {
+        vec![pick_monitor(&[], shared.default_monitor)]
+    } else {
+        shared.update_monitors(initial_monitors.iter().map(|m| m.info.clone()).collect());
+        initial_monitors
+    };
     let initial_idx = (shared.default_monitor as usize).min(initial_monitors.len().saturating_sub(1));
     let initial_mon = initial_monitors[initial_idx].clone();
 
@@ -4460,19 +4758,6 @@ async fn handle_client(
     let host_display_resize_supported = cfg!(target_os = "windows");
     let host_privacy_curtain_supported = cfg!(target_os = "windows");
     let curtain_snap = shared.curtain_manager.snapshot();
-    // Detect live primary LAN MAC, headless/VDD status, and Media Foundation encoder MFTs
-    // strictly post-auth off the async runtime so pre-auth handshakes never leak host topology
-    // or stall Tokio (MFTEnumEx result is cached lazily per process — 0% idle overhead).
-    let (live_host_mac, live_headless_display, host_video_caps) = tokio::task::spawn_blocking(|| {
-        (
-            versyxdesk_core::desktop::power::detect_primary_lan_mac(),
-            display::detect_headless_display_status(),
-            versyxdesk_core::desktop::video_codec::probe_host_video_capabilities().clone(),
-        )
-    })
-    .await
-    .ok()
-    .unwrap_or_else(|| (None, HeadlessDisplayStatus::default(), Default::default()));
     let host_video_h264_supported = host_video_caps.h264_supported();
     let host_video_hevc_supported = host_video_caps.hevc_supported();
     let host_video_encoder_name = host_video_caps.preferred_encoder_name();
@@ -4559,6 +4844,8 @@ async fn handle_client(
         .then(|| shared.display_mode_event_tx.subscribe());
     let client_privacy_curtain_rx = client_privacy_curtain_capable
         .then(|| shared.privacy_curtain_status_tx.subscribe());
+    let client_power_policy_rx = client_power_actions_capable
+        .then(|| shared.power_action_policy_tx.subscribe());
 
     let audio_listener_guard = Arc::new(AudioListenerGuard::new(
         shared.audio_listeners.clone(),
@@ -4812,6 +5099,15 @@ async fn handle_client(
     // (local Ctrl+Alt+Esc exit, Secure Desktop teardown, policy toggle). Legacy-gated.
     let privacy_curtain_event_task = client_privacy_curtain_rx.map(|p_rx| {
         tokio::spawn(run_client_privacy_curtain_event_task(
+            ctrl_tx.clone(),
+            shutdown_rx.clone(),
+            p_rx,
+        ))
+    });
+
+    // Task C4d: Per-client subscriber to live `allow_power_actions` policy updates (`request_id: 0`).
+    let power_policy_event_task = client_power_policy_rx.map(|p_rx| {
+        tokio::spawn(run_client_power_policy_event_task(
             ctrl_tx.clone(),
             shutdown_rx.clone(),
             p_rx,
@@ -5251,8 +5547,10 @@ async fn handle_client(
                 }
                 Ok(Some(NativeMessage::VideoCodecConfig(cfg))) => {
                     if client_video_capable {
+                        // Do not unconditionally force a keyframe here — `video_session.reconfigure`
+                        // returns `true` whenever codec mode actually changes, so bitrate-only or
+                        // polish-only tweaks never blast an unnecessary full-screen 4:2:0 IDR!
                         let _ = video_config_tx.send(Some(cfg.sanitized()));
-                        reader_keyframe.store(true, Ordering::SeqCst);
                     }
                 }
                 Ok(Some(_)) => {}
@@ -5317,8 +5615,14 @@ async fn handle_client(
             })
             .collect()
     };
-    for t in remaining_transfers {
-        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    for mut t in remaining_transfers {
+        if tokio::time::timeout(Duration::from_secs(2), &mut t)
+            .await
+            .is_err()
+        {
+            t.abort();
+            let _ = t.await;
+        }
     }
     shared.input.release_all();
     if let Some(t) = topology_reconcile_task {
@@ -5354,6 +5658,9 @@ async fn handle_client(
     if let Some(t) = privacy_curtain_event_task {
         t.abort();
     }
+    if let Some(t) = power_policy_event_task {
+        t.abort();
+    }
     shared.connected_clients.lock().unwrap().retain(|c| c.id != client_id);
     // Record & durably flush session termination BEFORE decrementing `active_clients` and
     // signaling `ui_notify` so graceful host shutdown (`wait_for_clients_drain`) never exits
@@ -5376,13 +5683,22 @@ async fn handle_client(
     if remaining == 0 {
         shared.wake_clipboard_watcher();
         // Auto-disable Privacy Curtain & auto-restore any dynamically resized displays when the
-        // last authenticated client disconnects.
+        // last authenticated client disconnects (re-checking `active_clients == 0` inside the
+        // blocking worker so a fast reconnect never gets its active curtain/display yanked).
         let dc_shared = shared.clone();
         let dm = shared.display_manager.clone();
         let reinit_gen = shared.display_reinit_gen.clone();
         let restored = tokio::task::spawn_blocking(move || {
+            if dc_shared.active_clients.load(Ordering::Acquire) > 0 {
+                return 0;
+            }
             let _ = dc_shared.disable_privacy_curtain_now("Privacy Curtain disabled on disconnect.");
-            dm.restore_on_disconnect_or_shutdown(false)
+            let count = dm.restore_on_disconnect_or_shutdown(false);
+            if count > 0 {
+                let updated_mons = enumerate_monitors();
+                dc_shared.update_monitors(updated_mons.into_iter().map(|m| m.info).collect());
+            }
+            count
         })
         .await
         .unwrap_or(0);
@@ -5608,10 +5924,12 @@ enum ActiveHostTransfer {
     Upload {
         chunk_tx: mpsc::Sender<FileChunkPayload>,
         cancel_tx: watch::Sender<bool>,
+        cancelling: AtomicBool,
         task: tokio::task::JoinHandle<()>,
     },
     Download {
         cancel_tx: watch::Sender<bool>,
+        cancelling: AtomicBool,
         task: tokio::task::JoinHandle<()>,
     },
 }
@@ -5623,9 +5941,27 @@ impl ActiveHostTransfer {
         }
     }
 
+    fn is_cancelling(&self) -> bool {
+        match self {
+            Self::Upload { cancelling, .. } | Self::Download { cancelling, .. } => {
+                cancelling.load(Ordering::Acquire)
+            }
+        }
+    }
+
     fn cancel(&self) {
         match self {
-            Self::Upload { cancel_tx, .. } | Self::Download { cancel_tx, .. } => {
+            Self::Upload {
+                cancel_tx,
+                cancelling,
+                ..
+            }
+            | Self::Download {
+                cancel_tx,
+                cancelling,
+                ..
+            } => {
+                cancelling.store(true, Ordering::Release);
                 let _ = cancel_tx.send(true);
             }
         }
@@ -5721,6 +6057,41 @@ fn list_host_transfer_files(dir: &Path) -> Result<Vec<RemoteFileEntry>, String> 
     Ok(out)
 }
 
+/// Opens `candidate` on Windows with `FILE_FLAG_OPEN_REPARSE_POINT` first so a symlink/junction
+/// swapped in right before open is NEVER traversed by the kernel; if the file is an allowed
+/// OneDrive/Cloud Files placeholder reparse point, reopens normally for hydration.
+#[cfg(target_os = "windows")]
+fn open_regular_file_reparse_safe(candidate: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
+
+    let probed = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(candidate)
+        .map_err(|e| format!("Failed opening file for download: {e}"))?;
+    let meta = probed
+        .metadata()
+        .map_err(|e| format!("Failed reading file metadata: {e}"))?;
+    use std::os::windows::fs::MetadataExt;
+    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    if !is_reparse {
+        return Ok(probed);
+    }
+    drop(probed);
+    // Reparse point detected: allow ONLY benign Cloud Files placeholders (e.g. OneDrive),
+    // rejecting symlinks/junctions before re-opening without `FILE_FLAG_OPEN_REPARSE_POINT`.
+    if is_disallowed_reparse_path(candidate).unwrap_or(true) {
+        return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
+    }
+    fs::File::open(candidate).map_err(|e| format!("Failed opening file for download: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_regular_file_reparse_safe(candidate: &Path) -> Result<fs::File, String> {
+    fs::File::open(candidate).map_err(|e| format!("Failed opening file for download: {e}"))
+}
+
 /// Opens a regular non-symlink file strictly inside `dir` for Host -> Client download, enforcing:
 /// 1. Active console user impersonation when running as `SYSTEM`.
 /// 2. Zero symlinks or NTFS junctions anywhere along `dir` (permitting OneDrive Cloud Files).
@@ -5743,8 +6114,7 @@ fn open_host_transfer_file_for_download(
     {
         return Err("Refusing to read symlink, junction, or disallowed reparse point.".into());
     }
-    let file = fs::File::open(&candidate)
-        .map_err(|e| format!("Failed opening file for download: {e}"))?;
+    let file = open_regular_file_reparse_safe(&candidate)?;
     let _final_path = validate_opened_regular_file_in_dir(&file, &canon_dir)?;
     let file_meta = file
         .metadata()
@@ -5970,7 +6340,8 @@ fn dispatch_client_file_transfer_begin(
             );
             return;
         }
-        if map.len() >= MAX_CONCURRENT_FILE_TRANSFERS {
+        let active_count = map.values().filter(|slot| !slot.is_cancelling()).count();
+        if active_count >= MAX_CONCURRENT_FILE_TRANSFERS {
             spawn_transfer_event_reply(
                 ctrl_tx,
                 shutdown_rx,
@@ -6135,6 +6506,7 @@ fn start_host_chunked_upload(
         let mut bytes_written: u64 = 0;
         let mut expected_seq: u32 = 0;
         let mut last_progress = Instant::now();
+        let mut allow_files_rx = shared_ref.allow_files_tx.subscribe();
 
         let outcome: Result<String, (FileTransferPhase, String)> = loop {
             if *sh.borrow() {
@@ -6157,6 +6529,15 @@ fn start_host_chunked_upload(
                 }
                 _ = cancel_rx.changed() => {
                     break Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into()));
+                }
+                _ = allow_files_rx.changed() => {
+                    if !*allow_files_rx.borrow() {
+                        break Err((
+                            FileTransferPhase::Failed,
+                            "File transfers were disabled by the host.".into(),
+                        ));
+                    }
+                    continue;
                 }
                 res = tokio::time::timeout(HOST_CHUNK_IDLE_TIMEOUT, chunk_rx.recv()) => {
                     match res {
@@ -6218,6 +6599,9 @@ fn start_host_chunked_upload(
                 }
                 if let Err(e) = file.flush().await {
                     break Err((FileTransferPhase::Failed, format!("Disk flush failed: {e}")));
+                }
+                if let Err(e) = file.sync_data().await {
+                    break Err((FileTransferPhase::Failed, format!("Disk sync failed: {e}")));
                 }
                 break Ok(hasher.finalize_hex());
             }
@@ -6382,6 +6766,7 @@ fn start_host_chunked_upload(
         ActiveHostTransfer::Upload {
             chunk_tx,
             cancel_tx,
+            cancelling: AtomicBool::new(false),
             task,
         },
     );
@@ -6500,6 +6885,7 @@ fn start_host_chunked_download(
         let mut hasher = IncrementalSha256::new();
         let mut offset: u64 = 0;
         let mut seq: u32 = 0;
+        let mut allow_files_rx = shared_ref.allow_files_tx.subscribe();
 
         let stream_err: Option<(FileTransferPhase, String)> = if total_bytes == 0 {
             let chunk = FileChunkPayload {
@@ -6513,6 +6899,16 @@ fn start_host_chunked_download(
                 biased;
                 _ = sh.changed() => Some((FileTransferPhase::Cancelled, "Session closed.".into())),
                 _ = cancel_rx.changed() => Some((FileTransferPhase::Cancelled, "Transfer cancelled.".into())),
+                _ = async {
+                    loop {
+                        if !*allow_files_rx.borrow() {
+                            break;
+                        }
+                        if allow_files_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => Some((FileTransferPhase::Failed, "File transfers were disabled by the host.".into())),
                 res = b_tx.send(NativeMessage::FileChunkData(chunk)) => {
                     if res.is_err() {
                         Some((FileTransferPhase::Cancelled, "Outbound connection closed.".into()))
@@ -6565,6 +6961,16 @@ fn start_host_chunked_download(
                     biased;
                     _ = sh.changed() => Err((FileTransferPhase::Cancelled, "Session closed.".into())),
                     _ = cancel_rx.changed() => Err((FileTransferPhase::Cancelled, "Transfer cancelled.".into())),
+                    _ = async {
+                        loop {
+                            if !*allow_files_rx.borrow() {
+                                break;
+                            }
+                            if allow_files_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => Err((FileTransferPhase::Failed, "File transfers were disabled by the host.".into())),
                     res = b_tx.send(NativeMessage::FileChunkData(chunk)) => {
                         if res.is_ok() {
                             Ok(())
@@ -6607,6 +7013,27 @@ fn start_host_chunked_download(
             return;
         }
 
+        // Re-check `allow_files` immediately before queuing `Completed` (anti-TOCTOU).
+        if !shared_ref.allow_files.load(Ordering::Acquire) {
+            let _ = send_ctrl_or_shutdown(
+                &c_tx,
+                &mut sh,
+                NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                    transfer_id,
+                    direction: FileTransferDirection::Download,
+                    phase: FileTransferPhase::Failed,
+                    filename,
+                    bytes_transferred: offset,
+                    total_bytes,
+                    sha256: None,
+                    saved_path: None,
+                    error: Some("File transfers were disabled by the host.".into()),
+                }),
+            )
+            .await;
+            return;
+        }
+
         // CRITICAL FIFO ORDERING: Queue `Completed` onto `bulk_tx` right behind the `eof`
         // `FileChunkData` frame so `Completed` can NEVER overtake the final data chunk on the wire!
         let sha256_hex = hasher.finalize_hex();
@@ -6627,20 +7054,68 @@ fn start_host_chunked_download(
             saved_path: Some(source_path.to_string_lossy().to_string()),
             error: None,
         });
-        let sent_completed = tokio::select! {
+        enum CompletedSendOutcome {
+            Sent,
+            Disabled,
+            CancelledOrClosed,
+        }
+        let completed_outcome = tokio::select! {
             biased;
-            _ = sh.changed() => false,
-            _ = cancel_rx.changed() => false,
-            res = b_tx.send(completed_msg) => res.is_ok(),
+            _ = sh.changed() => CompletedSendOutcome::CancelledOrClosed,
+            _ = cancel_rx.changed() => CompletedSendOutcome::CancelledOrClosed,
+            _ = async {
+                loop {
+                    if !*allow_files_rx.borrow() {
+                        break;
+                    }
+                    if allow_files_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => CompletedSendOutcome::Disabled,
+            res = b_tx.send(completed_msg) => {
+                if res.is_ok() {
+                    CompletedSendOutcome::Sent
+                } else {
+                    CompletedSendOutcome::CancelledOrClosed
+                }
+            }
         };
-        if sent_completed && let Some(sid) = audit_session_id {
-            shared_ref.record_audit_file_sent(sid, &audit_filename, total_bytes);
+        match completed_outcome {
+            CompletedSendOutcome::Sent => {
+                if let Some(sid) = audit_session_id {
+                    shared_ref.record_audit_file_sent(sid, &audit_filename, total_bytes);
+                }
+            }
+            CompletedSendOutcome::Disabled => {
+                let _ = send_ctrl_or_shutdown(
+                    &c_tx,
+                    &mut sh,
+                    NativeMessage::FileTransferEvent(FileTransferEventPayload {
+                        transfer_id,
+                        direction: FileTransferDirection::Download,
+                        phase: FileTransferPhase::Failed,
+                        filename: audit_filename,
+                        bytes_transferred: total_bytes,
+                        total_bytes,
+                        sha256: None,
+                        saved_path: None,
+                        error: Some("File transfers were disabled by the host.".into()),
+                    }),
+                )
+                .await;
+            }
+            CompletedSendOutcome::CancelledOrClosed => {}
         }
     });
 
     active_transfers.lock().unwrap().insert(
         transfer_id,
-        ActiveHostTransfer::Download { cancel_tx, task },
+        ActiveHostTransfer::Download {
+            cancel_tx,
+            cancelling: AtomicBool::new(false),
+            task,
+        },
     );
     let _ = ready_tx.send(());
 }
@@ -6763,6 +7238,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                                 .into(),
                         ),
                         code: Some(PowerActionErrorCode::PolicyDisabled),
+                        power_actions_allowed: Some(false),
                     }),
                 )
                 .await;
@@ -6786,6 +7262,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                         message: String::new(),
                         error: Some("Another remote power action is already in progress.".into()),
                         code: Some(PowerActionErrorCode::Busy),
+                        power_actions_allowed: None,
                     }),
                 )
                 .await;
@@ -6809,6 +7286,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                     message: String::new(),
                     error: Some("Remote power actions are disabled on this host.".into()),
                     code: Some(PowerActionErrorCode::PolicyDisabled),
+                    power_actions_allowed: Some(false),
                 }),
             )
             .await;
@@ -6833,6 +7311,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                             message: "Remote workstation locked.".into(),
                             error: None,
                             code: None,
+                            power_actions_allowed: None,
                         }
                     }
                     Err(err) => {
@@ -6844,6 +7323,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                             message: String::new(),
                             error: Some(err),
                             code: Some(PowerActionErrorCode::OsFailed),
+                            power_actions_allowed: None,
                         }
                     }
                 };
@@ -6880,6 +7360,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                                 message: "Restarting remote PC in 3 seconds…".into(),
                                 error: None,
                                 code: None,
+                                power_actions_allowed: None,
                             }),
                         )
                         .await;
@@ -6898,6 +7379,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                                 message: String::new(),
                                 error: Some(err),
                                 code: Some(PowerActionErrorCode::OsFailed),
+                                power_actions_allowed: None,
                             }),
                         )
                         .await;
@@ -6924,6 +7406,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                             message: String::new(),
                             error: Some(err),
                             code: Some(PowerActionErrorCode::OsFailed),
+                            power_actions_allowed: None,
                         }),
                     )
                     .await;
@@ -6939,6 +7422,7 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                         message: "Putting remote PC to sleep…".into(),
                         error: None,
                         code: None,
+                        power_actions_allowed: None,
                     }),
                 )
                 .await;
@@ -6958,7 +7442,8 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
                 let _ = shared_ref
                     .disconnect_tx
                     .send(HostDisconnectKind::HostPowerSleep);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                wait_for_clients_drain(&shared_ref, Duration::from_millis(1500)).await;
+                shared_ref.flush_audit_persist().await;
                 match tokio::task::spawn_blocking(move || executor(PowerActionKind::Sleep)).await {
                     Ok(Ok(())) => tracing::info!("Executed remote power action: Sleep"),
                     Ok(Err(err)) => tracing::warn!("Remote Sleep failed: {err}"),
@@ -6967,6 +7452,37 @@ fn dispatch_client_power_action_request_with_executor<P, F>(
             }
         }
     });
+}
+
+async fn run_client_power_policy_event_task(
+    ctrl_tx: mpsc::Sender<NativeMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut event_rx: broadcast::Receiver<PowerActionResultPayload>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = event_rx.recv() => {
+                match res {
+                    Ok(payload) => {
+                        if ctrl_tx
+                            .send(NativeMessage::PowerActionResult(payload.sanitized()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
 }
 
 async fn run_client_display_mode_event_task(
@@ -7125,50 +7641,68 @@ fn dispatch_client_display_mode_request(
     tokio::spawn(async move {
         let _permit = permit;
         let dm = shared_ref.display_manager.clone();
-        let allow_now = shared_ref.allow_display_resize.load(Ordering::Acquire);
+        let allow_flag = shared_ref.allow_display_resize.clone();
+        let allow_now = allow_flag.load(Ordering::Acquire);
         let op = validated.op;
-        let result = tokio::task::spawn_blocking(move || match op {
-            DisplayModeOp::QueryModes { monitor_index } => {
-                (dm.query_modes(req_id, monitor_index, allow_now), false, None)
-            }
-            DisplayModeOp::ApplyMode {
-                monitor_index,
-                width,
-                height,
-                refresh_hz,
-                dpi_scale_pct,
-                auto_restore_on_disconnect,
-            } => {
-                let outcome = dm.apply_mode(
-                    req_id,
+        let is_state_mutation = matches!(
+            op,
+            DisplayModeOp::ApplyMode { .. }
+                | DisplayModeOp::ConfirmMode { .. }
+                | DisplayModeOp::RevertPending { .. }
+                | DisplayModeOp::RestoreOriginal { .. }
+        );
+        let result = tokio::task::spawn_blocking(move || {
+            let (resp, changed, pending) = match op {
+                DisplayModeOp::QueryModes { monitor_index } => {
+                    (dm.query_modes(req_id, monitor_index, allow_now), false, None)
+                }
+                DisplayModeOp::ApplyMode {
                     monitor_index,
                     width,
                     height,
                     refresh_hz,
                     dpi_scale_pct,
                     auto_restore_on_disconnect,
-                );
-                (
-                    outcome.response,
-                    outcome.changed_os_mode,
-                    outcome.pending_rollback,
-                )
-            }
-            DisplayModeOp::ConfirmMode { monitor_index } => {
-                (dm.confirm_mode(req_id, monitor_index, allow_now), false, None)
-            }
-            DisplayModeOp::RevertPending { monitor_index } => {
-                let (resp, changed) = dm.revert_pending(req_id, monitor_index, allow_now);
-                (resp, changed, None)
-            }
-            DisplayModeOp::RestoreOriginal { monitor_index } => {
-                let (resp, changed) = dm.restore_original(req_id, monitor_index, allow_now);
-                (resp, changed, None)
-            }
+                } => {
+                    let outcome = dm.apply_mode(
+                        req_id,
+                        monitor_index,
+                        width,
+                        height,
+                        refresh_hz,
+                        dpi_scale_pct,
+                        auto_restore_on_disconnect,
+                        &allow_flag,
+                    );
+                    (
+                        outcome.response,
+                        outcome.changed_os_mode,
+                        outcome.pending_rollback,
+                    )
+                }
+                DisplayModeOp::ConfirmMode { monitor_index } => {
+                    (dm.confirm_mode(req_id, monitor_index, allow_now), false, None)
+                }
+                DisplayModeOp::RevertPending { monitor_index } => {
+                    let (resp, changed) = dm.revert_pending(req_id, monitor_index, allow_now);
+                    (resp, changed, None)
+                }
+                DisplayModeOp::RestoreOriginal { monitor_index } => {
+                    let (resp, changed) = dm.restore_original(req_id, monitor_index, allow_now);
+                    (resp, changed, None)
+                }
+            };
+            let refreshed_mons = changed.then(|| {
+                enumerate_monitors()
+                    .into_iter()
+                    .map(|m| m.info)
+                    .collect::<Vec<_>>()
+            });
+            (resp, changed, pending, refreshed_mons)
         })
         .await;
 
-        let (resp, changed_os, pending_rollback) = match result {
+        let (resp, changed_os, pending_rollback, refreshed_mons) = match result {
             Ok(tuple) => tuple,
             Err(err) => (
                 DisplayModeResponsePayload {
@@ -7189,9 +7723,13 @@ fn dispatch_client_display_mode_request(
                 },
                 false,
                 None,
+                None,
             ),
         };
 
+        if let Some(mons) = refreshed_mons {
+            shared_ref.update_monitors(mons);
+        }
         if let Some(ref headless) = resp.headless_status {
             shared_ref.update_headless_display_status(headless.clone());
         }
@@ -7199,7 +7737,19 @@ fn dispatch_client_display_mode_request(
             shared_ref.display_reinit_gen.fetch_add(1, Ordering::SeqCst);
             shared_ref.curtain_manager.sync_geometry();
         }
+        // Broadcast successful display mode mutations to other connected clients (`request_id: 0`)
+        // so multi-operator sessions stay in sync with the host's live resolution/DPI state.
+        let broadcast_copy = if is_state_mutation && resp.ok && shared_ref.active_clients.load(Ordering::Acquire) > 1 {
+            let mut copy = resp.clone();
+            copy.request_id = 0;
+            Some(copy)
+        } else {
+            None
+        };
         let _ = send_ctrl_or_shutdown(&tx, &mut sh, NativeMessage::DisplayModeResponse(resp)).await;
+        if let Some(copy) = broadcast_copy {
+            let _ = shared_ref.display_mode_event_tx.send(copy);
+        }
 
         if let Some((device_name, mon_idx, generation)) = pending_rollback {
             let rollback_shared = shared_ref.clone();
@@ -7221,16 +7771,28 @@ fn dispatch_client_display_mode_request(
                 let dm = rollback_shared.display_manager.clone();
                 let allow = rollback_shared.allow_display_resize.load(Ordering::Acquire);
                 let maybe_reverted = tokio::task::spawn_blocking(move || {
-                    dm.handle_confirm_timeout(&device_name, mon_idx, generation, allow)
+                    let resp = dm.handle_confirm_timeout(&device_name, mon_idx, generation, allow)?;
+                    let mons = resp.ok.then(|| {
+                        enumerate_monitors()
+                            .into_iter()
+                            .map(|m| m.info)
+                            .collect::<Vec<_>>()
+                    });
+                    Some((resp, mons))
                 })
                 .await
                 .ok()
                 .flatten();
-                if let Some(reverted_resp) = maybe_reverted {
-                    rollback_shared
-                        .display_reinit_gen
-                        .fetch_add(1, Ordering::SeqCst);
-                    rollback_shared.curtain_manager.sync_geometry();
+                if let Some((reverted_resp, refreshed_mons)) = maybe_reverted {
+                    if let Some(mons) = refreshed_mons {
+                        rollback_shared.update_monitors(mons);
+                    }
+                    if reverted_resp.ok {
+                        rollback_shared
+                            .display_reinit_gen
+                            .fetch_add(1, Ordering::SeqCst);
+                        rollback_shared.curtain_manager.sync_geometry();
+                    }
                     if let Some(ref headless) = reverted_resp.headless_status {
                         rollback_shared.update_headless_display_status(headless.clone());
                     }
@@ -7375,7 +7937,9 @@ fn dispatch_client_privacy_curtain_request(
                         .await;
                         return;
                     }
-                    let msg = if snap.local_input_locked {
+                    let msg = if !snap.active {
+                        "Privacy Curtain is off."
+                    } else if snap.local_input_locked {
                         "Privacy Curtain active · local keyboard & mouse locked (Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks)."
                     } else {
                         "Privacy Curtain active (Ctrl+Alt+Del or Ctrl+Alt+Esc unlocks)."
@@ -7895,15 +8459,28 @@ fn run_capture_thread(
     let mut consecutive_secure_reinits: u32 = 0;
     let mut seen_display_gen = shared.display_reinit_gen.load(Ordering::Acquire);
     let mut next_frame_deadline = Instant::now();
+    let mut last_video_mode_switch: Option<Instant> = None;
+    let mut deferred_video_cfg: Option<versyxdesk_core::desktop::native_proto::VideoCodecConfigPayload> = None;
 
     while !*shutdown_rx.borrow() {
-        // Apply any live client `0x34 VideoCodecConfig` changes (mode, bitrate ceiling, lossless polish)
+        // Apply any live client `0x34 VideoCodecConfig` changes with 250 ms debounce on encoder
+        // mode switches so alternating spam cannot thrash GPU Media Foundation teardown/recreate.
         if video_config_rx.has_changed().unwrap_or(false)
             && let Some(new_cfg) = *video_config_rx.borrow_and_update()
-            && video_session.reconfigure(new_cfg)
         {
-            has_emitted_full_frame = false;
-            keyframe_flag.store(true, Ordering::SeqCst);
+            deferred_video_cfg = Some(new_cfg);
+        }
+        if let Some(pending_cfg) = deferred_video_cfg {
+            let can_apply_now = last_video_mode_switch
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+            if can_apply_now {
+                deferred_video_cfg = None;
+                if video_session.reconfigure(pending_cfg) {
+                    last_video_mode_switch = Some(Instant::now());
+                    has_emitted_full_frame = false;
+                    keyframe_flag.store(true, Ordering::SeqCst);
+                }
+            }
         }
         if video_session.client_supports_video()
             && let Some(status) = video_session.take_status_if_dirty()
@@ -8090,7 +8667,8 @@ fn run_capture_thread(
             let mut degraded_tile_frame: Option<NativeFrameUpdate> = None;
             let mon_index = current_mon.info.index;
 
-            let lossless_dirty_seq = (video_session.lossless_text_refinement_enabled()
+            let track_hybrid_baseline = video_session.lossless_text_refinement_enabled();
+            let lossless_dirty_seq = (track_hybrid_baseline
                 && has_emitted_full_frame
                 && !force_kf)
                 .then_some(next_seq);
@@ -8099,6 +8677,7 @@ fn run_capture_thread(
                 force_kf,
                 cursor_shape_capable,
                 lossless_dirty_seq,
+                track_hybrid_baseline,
                 |bgra, row_pitch, w, h, is_kf| {
                     if let Some((codec, units)) =
                         video_session.encode_frame_with_fallback(bgra, row_pitch, w, h, is_kf)
@@ -8148,6 +8727,15 @@ fn run_capture_thread(
                     {
                         break;
                     }
+                    // If no new input frame was encoded this tick (e.g. idle WAIT_TIMEOUT after
+                    // a cold-start GPU IDR or final resting frame took >12 ms), poll async MFT
+                    // outputs non-blockingly so completed video frames never strand in the MFT.
+                    if produced_video.is_none()
+                        && let Some(drained) = video_session.drain_pending_outputs()
+                    {
+                        produced_video = Some(drained);
+                    }
+                    let mut emitted_primary_video = false;
                     if let Some((codec, w, h, units)) = produced_video {
                         consecutive_secure_reinits = 0;
                         if paused_notice_sent {
@@ -8180,7 +8768,7 @@ fn run_capture_thread(
                             }
                             sent_video_unit = true;
                             let wait_ms = send_t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                            let flush_ms = writer_flush_ms.load(Ordering::Relaxed);
+                            let flush_ms = writer_flush_ms.swap(0, Ordering::Relaxed);
                             let latency_ms = wait_ms.max(flush_ms);
                             let congested_drop_signal = u32::from(wait_ms >= 80);
                             video_session.tick_abr(Instant::now(), latency_ms, congested_drop_signal);
@@ -8190,10 +8778,17 @@ fn run_capture_thread(
                         }
                         if sent_video_unit {
                             has_emitted_full_frame = true;
+                            emitted_primary_video = true;
                         }
-                    } else if let Some(tile_payload) = small_lossless_dirty {
+                    }
+                    // Emit any freshly captured hybrid lossless small-dirty tile update sequentially
+                    // AFTER drained older async video units so chronologically newer UI edits are
+                    // never silently discarded behind an older drained 4:2:0 frame.
+                    if let Some(mut tile_payload) = small_lossless_dirty {
                         consecutive_secure_reinits = 0;
                         paused_notice_sent = false;
+                        let tile_seq = frame_seq.wrapping_add(1);
+                        tile_payload.seq = tile_seq;
                         // Emit pending post-motion full-screen polish immediately once the 750ms
                         // debounce expires even while tiny UI ticks (spinners / telemetry bars)
                         // keep arriving on the lossless fast path — prevents indefinite 4:2:0 lag.
@@ -8202,7 +8797,7 @@ fn run_capture_thread(
                             video_session.lossless_text_refinement_enabled(),
                         ) {
                             video_session.lossless_tracker.on_polish_sent();
-                            match capturer.encode_last_frame_lossless_lz4(next_seq) {
+                            match capturer.encode_last_frame_lossless_lz4(tile_seq) {
                                 Some(polish) => {
                                     has_emitted_full_frame = true;
                                     polish
@@ -8212,14 +8807,16 @@ fn run_capture_thread(
                         } else {
                             tile_payload
                         };
-                        frame_seq = next_seq;
+                        frame_seq = tile_seq;
                         if frame_tx
                             .blocking_send(NativeMessage::FrameUpdate(payload))
                             .is_err()
                         {
                             break;
                         }
-                    } else if let Some(tile_payload) = degraded_tile_frame {
+                    } else if !emitted_primary_video
+                        && let Some(tile_payload) = degraded_tile_frame
+                    {
                         consecutive_secure_reinits = 0;
                         paused_notice_sent = false;
                         frame_seq = next_seq;
@@ -8230,10 +8827,12 @@ fn run_capture_thread(
                             break;
                         }
                         has_emitted_full_frame = true;
-                    } else if video_session.lossless_tracker.should_emit_polish(
-                        Instant::now(),
-                        video_session.lossless_text_refinement_enabled(),
-                    ) {
+                    } else if !emitted_primary_video
+                        && video_session.lossless_tracker.should_emit_polish(
+                            Instant::now(),
+                            video_session.lossless_text_refinement_enabled(),
+                        )
+                    {
                         video_session.lossless_tracker.on_polish_sent();
                         if let Some(polish) = capturer.encode_last_frame_lossless_lz4(next_seq) {
                             frame_seq = next_seq;
@@ -11266,5 +11865,65 @@ mod tests {
             }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn knock_cooldown_and_auth_rate_limiter_hard_cap_bound_dos_floods() {
+        use super::{
+            AuthRateLimiter, MAX_AUTH_LIMITER_ENTRIES, PendingKnockEnqueueError,
+            PendingKnockManager,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        // 1. Knock deny triggers a 20s per-IP cooldown
+        let mut knocks = PendingKnockManager::default();
+        let ip_denied = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 70)), 41001);
+        let (kid, mut rx) = knocks
+            .enqueue(ip_denied, "DeniedClient".into(), Duration::from_secs(30))
+            .expect("enqueue");
+        assert!(knocks.respond(kid, false));
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert!(
+            matches!(
+                knocks.enqueue(ip_denied, "SpamRetry".into(), Duration::from_secs(30)),
+                Err(PendingKnockEnqueueError::Cooldown(rem)) if !rem.is_zero()
+            ),
+            "denied IP must enter knock cooldown immediately"
+        );
+
+        // 2. Three rapid knock cancels from one IP also trigger cooldown (prevents tray-flash spam)
+        let ip_canceler = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 71)), 41002);
+        for i in 0..3 {
+            let (id, _rx) = knocks
+                .enqueue(ip_canceler, format!("Cancel-{i}"), Duration::from_secs(30))
+                .expect("enqueue cancelable knock");
+            assert!(knocks.cancel(id));
+            knocks.record_cancel_or_timeout(ip_canceler.ip());
+        }
+        assert!(
+            matches!(
+                knocks.enqueue(ip_canceler, "Cancel-3".into(), Duration::from_secs(30)),
+                Err(PendingKnockEnqueueError::Cooldown(_))
+            ),
+            "3 rapid knock cancels must activate per-IP cooldown"
+        );
+
+        // 3. AuthRateLimiter stays hard-capped at MAX_AUTH_LIMITER_ENTRIES under spoofed-IP floods
+        let mut limiter = AuthRateLimiter::default();
+        for i in 0..(MAX_AUTH_LIMITER_ENTRIES + 200) {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                192,
+                0,
+                ((i >> 8) & 0xFF) as u8,
+                (i & 0xFF) as u8,
+            ));
+            let _ = limiter.record_failure(ip);
+        }
+        assert!(
+            limiter.entries.len() <= MAX_AUTH_LIMITER_ENTRIES,
+            "AuthRateLimiter must remain bounded to {MAX_AUTH_LIMITER_ENTRIES} (got {})",
+            limiter.entries.len()
+        );
     }
 }

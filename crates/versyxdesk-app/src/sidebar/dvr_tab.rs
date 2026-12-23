@@ -439,7 +439,7 @@ pub fn render_dvr_tab(
                                                             this.release_held_modifiers(cx);
                                                         } else {
                                                             this.restore_viewport_focus_if_unblocked(
-                                                                window,
+                                                                window, cx,
                                                             );
                                                         }
                                                         cx.notify();
@@ -456,6 +456,7 @@ pub fn render_dvr_tab(
                                                                         sz.height.0 as f32,
                                                                     );
                                                                     let _ = window.paint_image(
+                                                                        dst,
                                                                         dst,
                                                                         Corners::default(),
                                                                         preview.clone(),
@@ -892,7 +893,7 @@ pub fn render_dvr_zoom_modal(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.dvr_zoom_open = false;
-                    this.restore_viewport_focus_if_unblocked(window);
+                    this.restore_viewport_focus_if_unblocked(window, cx);
                     cx.notify();
                 }),
             )
@@ -900,7 +901,7 @@ pub fn render_dvr_zoom_modal(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     this.dvr_zoom_open = false;
-                    this.restore_viewport_focus_if_unblocked(window);
+                    this.restore_viewport_focus_if_unblocked(window, cx);
                     cx.notify();
                 }),
             )
@@ -927,6 +928,7 @@ pub fn render_dvr_zoom_modal(
                                         sz.height.0 as f32,
                                     );
                                     let _ = window.paint_image(
+                                        dst,
                                         dst,
                                         Corners::default(),
                                         preview.clone(),

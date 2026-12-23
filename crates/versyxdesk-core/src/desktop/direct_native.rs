@@ -60,9 +60,11 @@ fn normalize_audio_status_message(raw: Option<String>) -> Option<String> {
 /// Detached/headless sessions leave the slot empty so audio frames drop in O(1) without blocking video.
 /// Optionally gated by `(active_conn_id, expected_conn_id)` so a closing connection during `reconnect()`
 /// can never interleave stale audio packets with the replacement connection.
+type AudioSinkEntry = (mpsc::Sender<SessionAudioPacket>, Option<Arc<AtomicU32>>);
+
 #[derive(Clone, Default)]
 pub struct AudioSinkSlot {
-    inner: Arc<Mutex<Option<mpsc::Sender<SessionAudioPacket>>>>,
+    inner: Arc<Mutex<Option<AudioSinkEntry>>>,
     conn_gate: Option<(Arc<AtomicU64>, u64)>,
 }
 
@@ -81,8 +83,16 @@ impl AudioSinkSlot {
     }
 
     pub fn attach(&self, tx: mpsc::Sender<SessionAudioPacket>) {
+        self.attach_with_depth(tx, None);
+    }
+
+    pub fn attach_with_depth(
+        &self,
+        tx: mpsc::Sender<SessionAudioPacket>,
+        queued_ms: Option<Arc<AtomicU32>>,
+    ) {
         if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(tx);
+            *guard = Some((tx, queued_ms));
         }
     }
 
@@ -92,6 +102,23 @@ impl AudioSinkSlot {
         }
     }
 
+    /// Returns the attached audio player's current queued jitter-buffer depth in milliseconds
+    /// (or `0` if detached / unavailable / superseded by a newer connection), used by RDPSND
+    /// `playback_latency()` pacing.
+    pub fn queued_latency_ms(&self) -> u32 {
+        if let Some((ref active, expected)) = self.conn_gate
+            && active.load(Ordering::Acquire) != expected
+        {
+            return 0;
+        }
+        if let Ok(guard) = self.inner.lock()
+            && let Some((_, Some(ref depth))) = *guard
+        {
+            return depth.load(Ordering::Relaxed);
+        }
+        0
+    }
+
     pub fn try_push(&self, frame: impl Into<SessionAudioPacket>) {
         if let Some((ref active, expected)) = self.conn_gate
             && active.load(Ordering::Acquire) != expected
@@ -99,7 +126,7 @@ impl AudioSinkSlot {
             return;
         }
         if let Ok(guard) = self.inner.lock()
-            && let Some(ref tx) = *guard
+            && let Some((ref tx, _)) = *guard
         {
             let _ = tx.try_send(frame.into());
         }
@@ -237,6 +264,7 @@ pub enum DirectNativeEvent {
         response: DisplayModeResponsePayload,
     },
     PrivacyCurtainStatus(PrivacyCurtainStatusPayload),
+    PowerActionsPolicy(bool),
     VideoCodecStatus(VideoCodecStatusPayload),
     DecoderDiag(String),
     Error(String),
@@ -1250,7 +1278,8 @@ async fn run_direct_native_loop(
         .checked_mul(cur_h as usize)
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| "Native display dimensions overflow".to_string())?;
-    let mut rgba_buf = vec![0u8; fb_bytes];
+    let mut rgba_buf = Arc::new(vec![0u8; fb_bytes]);
+    let mut spare_video_buf: Option<Arc<Vec<u8>>> = None;
     let mut frame_seq: u64 = 0;
 
     let _ = ev_tx
@@ -1552,6 +1581,13 @@ async fn run_direct_native_loop(
         let mut video_decoder_worker: Option<VideoDecodeWorker> = None;
         let mut consecutive_video_decode_errs: u32 = 0;
         let mut video_fallback_requested = false;
+        let mut hevc_stepdown_requested = false;
+        let mut ignore_hevc_until: Option<Instant> = None;
+        let mut last_active_video_codec: Option<ActiveVideoCodec> = None;
+        let mut last_video_hw: Option<bool> = None;
+        let mut last_video_encoder_name: Option<String> = None;
+        let mut force_decoder_reinit = false;
+        let mut awaiting_video_keyframe_until: Option<Instant> = None;
         let mut last_decoder_base_diag: Option<String> = None;
         let mut last_decoder_emitted: Option<String> = None;
         let mut last_video_luma: Option<(f32, Instant)> = None;
@@ -1601,8 +1637,9 @@ async fn run_direct_native_loop(
                         secondary_bufs.retain(|m, _| *m != primary_mon && allowed.contains(m));
                     }
                     if !host_multi_monitor_supported || update.monitor_index == primary_mon {
+                        let dst_buf = Arc::make_mut(&mut rgba_buf);
                         apply_frame_update_to_rgba_with_scratch(
-                            &mut rgba_buf,
+                            dst_buf,
                             &mut cur_w,
                             &mut cur_h,
                             &update,
@@ -1632,12 +1669,13 @@ async fn run_direct_native_loop(
                         }
                         frame_seq += 1;
                         win_frames = win_frames.saturating_add(1);
-                        // Check channel capacity BEFORE cloning the 8-33 MB RGBA buffer!
+                        // Zero-copy publish via shared Arc; partial Tile updates CoW only when
+                        // the previous frame is still retained downstream.
                         if let Ok(permit) = reader_ev_tx.try_reserve() {
                             let frame = Arc::new(RgbaFrame {
                                 width: cur_w,
                                 height: cur_h,
-                                data: Arc::new(rgba_buf.clone()),
+                                data: Arc::clone(&rgba_buf),
                                 seq: frame_seq,
                             });
                             permit.send(DirectNativeEvent::Frame(frame));
@@ -1683,6 +1721,12 @@ async fn run_direct_native_loop(
                 NativeMessage::MonitorsChanged(mc) => {
                     reader_primary_mon.store(mc.active_monitor, Ordering::SeqCst);
                     secondary_bufs.remove(&mc.active_monitor);
+                    // Switching monitors (even between identical resolutions, e.g. dual 1080p)
+                    // starts a fresh Annex-B bitstream; flush/reinit the decoder and drop stale
+                    // polish luma from the previous monitor.
+                    force_decoder_reinit = true;
+                    awaiting_video_keyframe_until = None;
+                    last_video_luma = None;
                     let mw = mc.width.clamp(1, MAX_NATIVE_FB_WIDTH);
                     let mh = mc.height.clamp(1, MAX_NATIVE_FB_HEIGHT);
                     let _ = reader_ev_tx
@@ -1832,12 +1876,21 @@ async fn run_direct_native_loop(
                 }
                 NativeMessage::PowerActionResult(res) => {
                     if host_power_actions_supported {
-                        let tx = reader_pending_power
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&res.request_id);
-                        if let Some(tx) = tx {
-                            let _ = tx.send(res.sanitized());
+                        let clean = res.sanitized();
+                        if clean.request_id == 0 {
+                            if let Some(allowed) = clean.power_actions_allowed {
+                                let _ = reader_ev_tx
+                                    .send(DirectNativeEvent::PowerActionsPolicy(allowed))
+                                    .await;
+                            }
+                        } else {
+                            let tx = reader_pending_power
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&clean.request_id);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(clean);
+                            }
                         }
                     }
                 }
@@ -1878,14 +1931,42 @@ async fn run_direct_native_loop(
                         let mut clean = status.sanitized();
                         clean.h264_supported &= host_video_h264_supported;
                         clean.hevc_supported &= host_video_hevc_supported;
-                        if clean.active_codec != ActiveVideoCodec::Tiles {
-                            video_fallback_requested = false;
-                            consecutive_video_decode_errs = 0;
-                        } else {
+                        let codec_changed = last_active_video_codec != Some(clean.active_codec);
+                        let encoder_changed = codec_changed
+                            || last_video_hw != Some(clean.hardware_accelerated)
+                            || last_video_encoder_name != clean.encoder_name;
+                        last_active_video_codec = Some(clean.active_codec);
+                        last_video_hw = Some(clean.hardware_accelerated);
+                        last_video_encoder_name = clean.encoder_name.clone();
+
+                        if clean.active_codec == ActiveVideoCodec::Tiles {
+                            // Zero-thread-in-Tile-mode invariant: immediately release decoder
+                            // worker thread and DPB memory when switching back to Tiles.
+                            video_decoder_worker = None;
+                            spare_video_buf = None;
+                            force_decoder_reinit = false;
+                            awaiting_video_keyframe_until = None;
+                            hevc_stepdown_requested = false;
+                            ignore_hevc_until = None;
                             last_decoder_base_diag = None;
                             last_decoder_emitted = None;
                             last_video_luma = None;
                             last_polish_delta = None;
+                        } else {
+                            // Only reset error/fallback state when the active codec actually
+                            // transitions — never on periodic 500 ms ABR bitrate updates!
+                            if codec_changed {
+                                video_fallback_requested = false;
+                                consecutive_video_decode_errs = 0;
+                                awaiting_video_keyframe_until = None;
+                                if clean.active_codec != ActiveVideoCodec::Hevc {
+                                    hevc_stepdown_requested = false;
+                                    ignore_hevc_until = None;
+                                }
+                            }
+                            if encoder_changed {
+                                force_decoder_reinit = true;
+                            }
                         }
                         let _ = reader_ev_tx
                             .send(DirectNativeEvent::VideoCodecStatus(clean))
@@ -1894,10 +1975,39 @@ async fn run_direct_native_loop(
                 }
                 NativeMessage::VideoFrame(vf) => {
                     let primary_mon = reader_primary_mon.load(Ordering::SeqCst);
+                    let codec_allowed = match vf.codec {
+                        ActiveVideoCodec::H264 => host_video_h264_supported,
+                        ActiveVideoCodec::Hevc => host_video_hevc_supported,
+                        ActiveVideoCodec::Tiles => false,
+                    };
                     if !host_video_codec_supported
+                        || !codec_allowed
                         || (host_multi_monitor_supported && vf.monitor_index != primary_mon)
                     {
                         continue;
+                    }
+                    // After requesting an HEVC -> H.264 step-down, drop in-flight HEVC packets
+                    // briefly so WAN buffers don't respawn a doomed HEVC decoder thread before the
+                    // host switches to H.264. If HEVC still persists after the window, allow them
+                    // through so the 5-error cap cleanly escalates to Tiles!
+                    if let Some(until) = ignore_hevc_until {
+                        if vf.codec != ActiveVideoCodec::Hevc || Instant::now() >= until {
+                            ignore_hevc_until = None;
+                        } else {
+                            continue;
+                        }
+                    }
+                    // After requesting a recovery keyframe over WAN/Tailscale, skip in-flight
+                    // P-frames until the IDR arrives (or 1.5s elapses) so transient decode hiccups
+                    // don't trip the 5-error permanent fallback before the IDR crosses the link.
+                    if let Some(until) = awaiting_video_keyframe_until {
+                        if vf.is_keyframe {
+                            awaiting_video_keyframe_until = None;
+                        } else if Instant::now() < until {
+                            continue;
+                        } else {
+                            awaiting_video_keyframe_until = None;
+                        }
                     }
                     let worker = match video_decoder_worker.as_ref() {
                         Some(w) => w,
@@ -1919,11 +2029,28 @@ async fn run_direct_native_loop(
                             }
                         },
                     };
-                    let rgba_in = std::mem::take(&mut rgba_buf);
-                    let (decode_res, returned_buf, diag_opt) = worker
-                        .decode_frame(vf.codec, vf.width, vf.height, vf.data, rgba_in)
+                    // Zero-copy ping-pong buffer reuse: reclaim an unshared buffer from `spare_video_buf`
+                    // (or `rgba_buf` itself if unshared) so 4K60 video avoids a 33.2 MB clone/frame!
+                    let rgba_in: Vec<u8> = if let Some(spare) = spare_video_buf.take() {
+                        Arc::try_unwrap(spare).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let reinit_this_frame = std::mem::take(&mut force_decoder_reinit);
+                    let (decode_res, returned_buf, diag_opt, worker_died) = worker
+                        .decode_frame(
+                            vf.codec,
+                            vf.width,
+                            vf.height,
+                            vf.data,
+                            rgba_in,
+                            reinit_this_frame,
+                        )
                         .await;
-                    rgba_buf = returned_buf;
+                    if worker_died {
+                        video_decoder_worker = None;
+                        force_decoder_reinit = false;
+                    }
                     if let Some(base) = diag_opt {
                         let base_changed = last_decoder_base_diag.as_deref() != Some(base.as_str());
                         if base_changed {
@@ -1944,6 +2071,13 @@ async fn run_direct_native_loop(
                     }
                     match decode_res {
                         Ok(Some(meta)) => {
+                            let mut returned_buf = returned_buf;
+                            // Reclaim excess capacity after resolution downscales (e.g. 4K -> 1080p).
+                            if returned_buf.capacity() > returned_buf.len().saturating_mul(2) {
+                                returned_buf.shrink_to_fit();
+                            }
+                            let prev_buf = std::mem::replace(&mut rgba_buf, Arc::new(returned_buf));
+                            spare_video_buf = Some(prev_buf);
                             consecutive_video_decode_errs = 0;
                             cur_w = meta.width;
                             cur_h = meta.height;
@@ -1956,41 +2090,74 @@ async fn run_direct_native_loop(
                                 let frame = Arc::new(RgbaFrame {
                                     width: cur_w,
                                     height: cur_h,
-                                    data: Arc::new(rgba_buf.clone()),
+                                    data: Arc::clone(&rgba_buf),
                                     seq: frame_seq,
                                 });
                                 permit.send(DirectNativeEvent::Frame(frame));
                             }
                         }
                         Ok(None) => {
-                            // Decoder buffered SPS/PPS priming packet; wait for next access unit.
+                            if !returned_buf.is_empty() {
+                                spare_video_buf = Some(Arc::new(returned_buf));
+                            }
                         }
                         Err(err) => {
+                            if !returned_buf.is_empty() {
+                                spare_video_buf = Some(Arc::new(returned_buf));
+                            }
                             consecutive_video_decode_errs =
                                 consecutive_video_decode_errs.saturating_add(1);
                             tracing::warn!(
                                 "Media Foundation video decode error (#{consecutive_video_decode_errs}): {err}"
                             );
                             if consecutive_video_decode_errs == 1 {
+                                awaiting_video_keyframe_until =
+                                    Some(Instant::now() + Duration::from_millis(1500));
                                 let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
                             } else if consecutive_video_decode_errs >= 5 && !video_fallback_requested
                             {
-                                video_fallback_requested = true;
                                 video_decoder_worker = None;
+                                spare_video_buf = None;
+                                awaiting_video_keyframe_until = None;
                                 last_decoder_base_diag = None;
                                 last_decoder_emitted = None;
                                 last_video_luma = None;
                                 last_polish_delta = None;
-                                tracing::warn!(
-                                    "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
-                                );
-                                let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
-                                    VideoCodecConfigPayload {
-                                        mode: VideoCodecMode::Tiles,
-                                        max_bitrate_kbps: 0,
-                                        lossless_text_refinement: true,
-                                    },
-                                ));
+                                // Step down HEVC -> H.264 AT MOST ONCE before abandoning hardware
+                                // video for Tiles (prevents infinite HEVC thread-thrash loops if
+                                // the host keeps streaming HEVC).
+                                if vf.codec == ActiveVideoCodec::Hevc
+                                    && host_video_h264_supported
+                                    && !hevc_stepdown_requested
+                                {
+                                    hevc_stepdown_requested = true;
+                                    consecutive_video_decode_errs = 0;
+                                    ignore_hevc_until =
+                                        Some(Instant::now() + Duration::from_millis(1500));
+                                    tracing::warn!(
+                                        "Persistent HEVC decode errors; stepping down to H.264"
+                                    );
+                                    let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
+                                        VideoCodecConfigPayload {
+                                            mode: VideoCodecMode::H264,
+                                            max_bitrate_kbps: 0,
+                                            lossless_text_refinement: true,
+                                        },
+                                    ));
+                                } else {
+                                    video_fallback_requested = true;
+                                    ignore_hevc_until = None;
+                                    tracing::warn!(
+                                        "Persistent video decode errors; falling back to lossless LZ4/JPEG Tiles"
+                                    );
+                                    let _ = internal_out_tx.send(NativeOutbound::VideoCodecConfig(
+                                        VideoCodecConfigPayload {
+                                            mode: VideoCodecMode::Tiles,
+                                            max_bitrate_kbps: 0,
+                                            lossless_text_refinement: true,
+                                        },
+                                    ));
+                                }
                                 let _ = internal_out_tx.send(NativeOutbound::RequestKeyframe);
                             }
                         }
@@ -2107,6 +2274,7 @@ struct VideoDecodeJob {
     height: u32,
     annex_b: Vec<u8>,
     rgba_buf: Vec<u8>,
+    force_reinit: bool,
     reply: oneshot::Sender<VideoDecodeReply>,
 }
 
@@ -2126,10 +2294,13 @@ impl VideoDecodeWorker {
                 let mut decoder: Option<MfVideoDecoder> = None;
                 let mut active_dims: (u32, u32) = (0, 0);
                 while let Some(mut job) = rx.blocking_recv() {
-                    let need_reinit = match decoder.as_ref() {
-                        Some(d) => d.codec() != job.codec || active_dims != (job.width, job.height),
-                        None => true,
-                    };
+                    let need_reinit = job.force_reinit
+                        || match decoder.as_ref() {
+                            Some(d) => {
+                                d.codec() != job.codec || active_dims != (job.width, job.height)
+                            }
+                            None => true,
+                        };
                     if need_reinit {
                         decoder = None;
                         match MfVideoDecoder::new(job.codec, job.width, job.height) {
@@ -2173,10 +2344,12 @@ impl VideoDecodeWorker {
         height: u32,
         annex_b: Vec<u8>,
         rgba_buf: Vec<u8>,
+        force_reinit: bool,
     ) -> (
         Result<Option<DecodedVideoFrameMeta>, String>,
         Vec<u8>,
         Option<String>,
+        bool,
     ) {
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = VideoDecodeJob {
@@ -2185,6 +2358,7 @@ impl VideoDecodeWorker {
             height,
             annex_b,
             rgba_buf,
+            force_reinit,
             reply: reply_tx,
         };
         if let Err(err) = self.tx.send(job).await {
@@ -2192,29 +2366,36 @@ impl VideoDecodeWorker {
                 Err("Video decoder worker channel closed".into()),
                 err.0.rgba_buf,
                 None,
+                true,
             );
         }
         match reply_rx.await {
-            Ok(pair) => pair,
+            Ok((res, buf, diag)) => (res, buf, diag, false),
             Err(_) => (
                 Err("Video decoder worker exited unexpectedly".into()),
                 Vec::new(),
                 None,
+                true,
             ),
         }
     }
 }
 
-/// Returns `true` only when a `NativeFrameUpdate` covers the entire framebuffer via full-width
-/// strips (`x == 0`, `w == width`, and tile heights sum to `height`), ensuring partial full-width
-/// dirty updates (e.g. a taskbar tick or single terminal line) never trigger polish luma diffs.
+/// Returns `true` only when a `NativeFrameUpdate` covers the entire framebuffer via contiguous
+/// full-width lossless strips (`x == 0`, `y == covered_h`, `w == width`, non-JPEG), ensuring
+/// partial updates or JPEG paused-screen placeholders never trigger bogus polish luma diffs.
 fn is_full_screen_polish_update(update: &crate::desktop::native_proto::NativeFrameUpdate) -> bool {
     if update.width == 0 || update.height == 0 || update.tiles.is_empty() {
         return false;
     }
     let mut covered_h = 0u64;
     for t in &update.tiles {
-        if t.x != 0 || t.w != update.width || t.h == 0 {
+        if t.x != 0
+            || u64::from(t.y) != covered_h
+            || t.w != update.width
+            || t.h == 0
+            || matches!(t.encoding, crate::desktop::native_proto::TileEncoding::Jpeg)
+        {
             return false;
         }
         covered_h = covered_h.saturating_add(u64::from(t.h));
@@ -2281,7 +2462,8 @@ mod tests {
         let active_conn = Arc::new(AtomicU64::new(1));
         let root = AudioSinkSlot::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        root.attach(tx);
+        let depth = Arc::new(std::sync::atomic::AtomicU32::new(65));
+        root.attach_with_depth(tx, Some(depth));
 
         let conn1 = root.scoped(active_conn.clone(), 1);
         let conn2 = root.scoped(active_conn.clone(), 2);
@@ -2295,11 +2477,14 @@ mod tests {
             payload: vec![1, 2, 3],
         };
 
+        assert_eq!(conn1.queued_latency_ms(), 65);
         conn1.try_push(make_frame(1));
         assert_eq!(rx.try_recv().unwrap().seq(), 1);
 
-        // Advance active_conn to 2 (simulating reconnect): conn1 frames MUST be dropped immediately.
+        // Advance active_conn to 2 (simulating reconnect): conn1 frames AND latency reads MUST be gated.
         active_conn.store(2, Ordering::SeqCst);
+        assert_eq!(conn1.queued_latency_ms(), 0);
+        assert_eq!(conn2.queued_latency_ms(), 65);
         conn1.try_push(make_frame(2));
         assert!(rx.try_recv().is_err());
 
@@ -2354,6 +2539,15 @@ mod tests {
         assert!(!super::is_full_screen_polish_update(&mk(vec![(0, 1040, 1920, 40)])));
         // Non-zero x partial rect must NOT trigger polish diff
         assert!(!super::is_full_screen_polish_update(&mk(vec![(64, 0, 1856, 1080)])));
+        // Non-contiguous y gap or overlapping strips must NOT trigger polish diff
+        assert!(!super::is_full_screen_polish_update(&mk(vec![
+            (0, 0, 1920, 540),
+            (0, 544, 1920, 540),
+        ])));
+        // JPEG paused-screen full-width strips must NOT trigger lossless polish diff
+        let mut jpeg_full = mk(vec![(0, 0, 1920, 1080)]);
+        jpeg_full.tiles[0].encoding = TileEncoding::Jpeg;
+        assert!(!super::is_full_screen_polish_update(&jpeg_full));
         // Full-height strips covering all 1080 rows DO qualify
         assert!(super::is_full_screen_polish_update(&mk(vec![
             (0, 0, 1920, 256),

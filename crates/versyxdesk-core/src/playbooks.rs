@@ -284,7 +284,7 @@ fn interpolate_json_value(
             remaining_budget,
         )?)),
         Value::Array(arr) => {
-            let mut next = Vec::with_capacity(arr.len());
+            let mut next = Vec::new();
             for item in arr {
                 next.push(interpolate_json_value(
                     item,
@@ -296,7 +296,7 @@ fn interpolate_json_value(
             Ok(Value::Array(next))
         }
         Value::Object(map) => {
-            let mut next = serde_json::Map::with_capacity(map.len());
+            let mut next = serde_json::Map::new();
             for (k, v) in map {
                 next.insert(
                     k.clone(),
@@ -409,7 +409,7 @@ pub fn validate_and_normalize_playbook(
             "Playbook supports at most {MAX_PLAYBOOK_PARAMS} parameters."
         ));
     }
-    let mut params = Vec::with_capacity(input.params.len());
+    let mut params = Vec::new();
     let mut seen_params = HashSet::new();
     for p in input.params {
         let pname = p.name.trim().to_string();
@@ -557,8 +557,8 @@ pub fn resolve_playbook_params(
     playbook: &Playbook,
     supplied: &HashMap<String, String>,
 ) -> Result<ResolvedPlaybookParams, String> {
-    let mut resolved = HashMap::with_capacity(playbook.params.len());
-    let mut masked = HashMap::with_capacity(playbook.params.len());
+    let mut resolved = HashMap::new();
+    let mut masked = HashMap::new();
     let mut missing = Vec::new();
 
     for param in &playbook.params {
@@ -650,11 +650,11 @@ pub fn render_playbook_for_execution(
             settle_ms,
         } => {
             let mut seq_budget = MAX_RENDERED_SEQUENCE_BYTES;
-            let mut rendered_steps = Vec::with_capacity(steps.len());
+            let mut rendered_steps = Vec::new();
             for step in steps {
                 let args = match &step.args {
                     Some(map) => {
-                        let mut m = HashMap::with_capacity(map.len());
+                        let mut m = HashMap::new();
                         for (k, v) in map {
                             m.insert(
                                 k.clone(),
@@ -667,7 +667,7 @@ pub fn render_playbook_for_execution(
                 };
                 let arguments = match &step.arguments {
                     Some(map) => {
-                        let mut m = HashMap::with_capacity(map.len());
+                        let mut m = HashMap::new();
                         for (k, v) in map {
                             m.insert(
                                 k.clone(),
@@ -678,7 +678,7 @@ pub fn render_playbook_for_execution(
                     }
                     None => None,
                 };
-                let mut extra = HashMap::with_capacity(step.extra.len());
+                let mut extra = HashMap::new();
                 for (k, v) in &step.extra {
                     extra.insert(
                         k.clone(),

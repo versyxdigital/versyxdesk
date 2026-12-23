@@ -280,6 +280,7 @@ impl DesktopCapturer {
         force_keyframe: bool,
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
+        track_hybrid_baseline: bool,
         on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
@@ -292,6 +293,7 @@ impl DesktopCapturer {
                 force_keyframe,
                 want_cursor,
                 lossless_dirty_seq,
+                track_hybrid_baseline,
                 on_bgra,
             ),
             DesktopCapturer::Gdi(g) => g.capture_for_video(
@@ -299,6 +301,7 @@ impl DesktopCapturer {
                 force_keyframe,
                 want_cursor,
                 lossless_dirty_seq,
+                track_hybrid_baseline,
                 on_bgra,
             ),
         }
@@ -1024,6 +1027,7 @@ pub struct DxgiCapturer {
     has_full_staging: bool,
     last_gdi_bootstrap_bgra: Option<Vec<u8>>,
     hybrid_prev_bgra: Vec<u8>,
+    hybrid_baseline_stale: bool,
     hybrid_diff_cooldown_until: Option<Instant>,
     need_keyframe: bool,
     empty_present_skips: u32,
@@ -1106,6 +1110,7 @@ impl DxgiCapturer {
                 has_full_staging: false,
                 last_gdi_bootstrap_bgra: None,
                 hybrid_prev_bgra: Vec::new(),
+                hybrid_baseline_stale: false,
                 hybrid_diff_cooldown_until: None,
                 need_keyframe: true,
                 empty_present_skips: 0,
@@ -1121,6 +1126,12 @@ impl DxgiCapturer {
         force_keyframe: bool,
         want_cursor: bool,
     ) -> Result<CaptureOutput, CaptureError> {
+        // Reclaim 8–33 MB hybrid video baseline immediately when streaming in Tile mode.
+        if !self.hybrid_prev_bgra.is_empty() {
+            self.hybrid_prev_bgra = Vec::new();
+            self.hybrid_baseline_stale = false;
+            self.hybrid_diff_cooldown_until = None;
+        }
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
@@ -1357,6 +1368,7 @@ impl DxgiCapturer {
         // Fast-path: pure GPU move-rect frame (e.g. smooth scrolling) requires ZERO GPU->CPU readback!
         if !send_keyframe && dirty_rects.is_empty() && !move_rects.is_empty() {
             self.has_captured_once = true;
+            self.has_full_staging = false;
             self.need_keyframe = false;
             return Ok(CaptureOutput {
                 frame: Some((
@@ -1422,6 +1434,7 @@ impl DxgiCapturer {
 
         unsafe {
             if use_partial_copy {
+                self.has_full_staging = false;
                 for &(rx, ry, rw, rh) in &rects_to_encode {
                     let src_box = D3D11_BOX {
                         left: rx,
@@ -1558,11 +1571,13 @@ impl DxgiCapturer {
         force_keyframe: bool,
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
+        track_hybrid_baseline: bool,
         mut on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
         F: FnMut(&[u8], usize, u32, u32, bool),
     {
+        self.encode_scratch.shrink_for_video_mode();
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
@@ -1586,12 +1601,18 @@ impl DxgiCapturer {
                     let h = self.monitor.height;
                     if let Ok(bgra) = capture_gdi_bgra(&self.monitor) {
                         self.has_captured_once = true;
-                        self.hybrid_prev_bgra.clear();
+                        self.need_keyframe = false;
                         self.hybrid_diff_cooldown_until = None;
-                        on_bgra(&bgra, (w as usize) * 4, w, h, true);
-                        if !self.has_full_staging {
-                            self.last_gdi_bootstrap_bgra = Some(bgra);
+                        self.hybrid_baseline_stale = false;
+                        if track_hybrid_baseline {
+                            copy_bgra_compact(&mut self.hybrid_prev_bgra, &bgra, (w as usize) * 4, w, h);
+                        } else {
+                            self.hybrid_prev_bgra = Vec::new();
                         }
+                        on_bgra(&bgra, (w as usize) * 4, w, h, true);
+                        // Staging does not hold this GDI frame; save exact snapshot for 750ms polish.
+                        self.has_full_staging = false;
+                        self.last_gdi_bootstrap_bgra = Some(bgra);
                     }
                 }
                 return Ok((cursor, None));
@@ -1636,19 +1657,26 @@ impl DxgiCapturer {
             return Ok((cursor, None));
         }
 
-        if frame_info.LastPresentTime == 0 && !self.has_captured_once {
+        // Never CopyResource an unpresented DXGI texture (LastPresentTime == 0 before any DXGI
+        // present produces an all-black surface on mouse-only updates); bootstrap via GDI instead.
+        if frame_info.LastPresentTime == 0 && !self.has_full_staging {
             drop(_release_guard);
             self.empty_present_skips = self.empty_present_skips.saturating_add(1);
-            if self.empty_present_skips >= 3
+            if (force_keyframe || self.empty_present_skips >= 3)
                 && let Ok(bgra) = capture_gdi_bgra(&self.monitor)
             {
                 self.has_captured_once = true;
-                self.hybrid_prev_bgra.clear();
+                self.need_keyframe = false;
                 self.hybrid_diff_cooldown_until = None;
-                on_bgra(&bgra, (w as usize) * 4, w, h, true);
-                if !self.has_full_staging {
-                    self.last_gdi_bootstrap_bgra = Some(bgra);
+                self.hybrid_baseline_stale = false;
+                if track_hybrid_baseline {
+                    copy_bgra_compact(&mut self.hybrid_prev_bgra, &bgra, (w as usize) * 4, w, h);
+                } else {
+                    self.hybrid_prev_bgra = Vec::new();
                 }
+                on_bgra(&bgra, (w as usize) * 4, w, h, true);
+                self.has_full_staging = false;
+                self.last_gdi_bootstrap_bgra = Some(bgra);
             }
             return Ok((cursor, None));
         }
@@ -1716,20 +1744,36 @@ impl DxgiCapturer {
         self.has_captured_once = true;
         self.need_keyframe = false;
 
-        if let Some(seq) = lossless_dirty_seq {
-            if send_keyframe {
-                self.hybrid_diff_cooldown_until = None;
-                copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
-            } else if !self
+        if !track_hybrid_baseline {
+            self.hybrid_diff_cooldown_until = None;
+            self.hybrid_baseline_stale = false;
+            if !self.hybrid_prev_bgra.is_empty() {
+                // Reclaim the 8–33 MB baseline buffer immediately when lossless text polish is off.
+                self.hybrid_prev_bgra = Vec::new();
+            }
+        } else if send_keyframe {
+            self.hybrid_diff_cooldown_until = None;
+            self.hybrid_baseline_stale = false;
+            copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
+        } else if let Some(seq) = lossless_dirty_seq {
+            let in_cooldown = self
                 .hybrid_diff_cooldown_until
-                .is_some_and(|until| Instant::now() < until)
-            {
-                match diff_changed_blocks_rgb_64(
+                .is_some_and(|until| Instant::now() < until);
+            if in_cooldown {
+                // Mark baseline stale without copying 33 MB during sustained motion.
+                self.hybrid_baseline_stale = true;
+            } else if self.hybrid_baseline_stale {
+                // Never diff against a stale pre-cooldown baseline; re-seed from this frame first.
+                copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
+                self.hybrid_baseline_stale = false;
+            } else {
+                match diff_changed_blocks_rgb_64_impl(
                     &mut self.hybrid_prev_bgra,
                     bgra_slice,
                     row_pitch,
                     w,
                     h,
+                    false,
                 ) {
                     DiffBlocksOutcome::Identical => {
                         return Ok((cursor, None));
@@ -1747,9 +1791,16 @@ impl DxgiCapturer {
                         ) {
                             return Ok((cursor, Some(update)));
                         }
+                        // Small noisy area (e.g. windowed video playback <= 35% area) exceeded the
+                        // 512 KiB LZ4 cap; arm cooldown so we don't waste CPU compressing & throwing
+                        // away LZ4 tiles 60 times/sec.
+                        self.hybrid_baseline_stale = true;
+                        self.hybrid_diff_cooldown_until =
+                            Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
                     }
                     DiffBlocksOutcome::Large => {
-                        // Avoid scanning/copying 33 MB per frame at 4K60 during sustained motion.
+                        // Skip copying 33 MB on Large motion; mark baseline stale across cooldown.
+                        self.hybrid_baseline_stale = true;
                         self.hybrid_diff_cooldown_until =
                             Some(Instant::now() + HYBRID_LARGE_MOTION_COOLDOWN);
                     }
@@ -1757,14 +1808,11 @@ impl DxgiCapturer {
                 }
             }
         } else {
+            // Forced keyframe or initial frame before `has_emitted_full_frame`: seed baseline so
+            // the very first post-connect / post-polish caret blink hits the lossless fast path.
             self.hybrid_diff_cooldown_until = None;
-            if send_keyframe {
-                // Forced keyframe (`force_kf`) must never leave a stale pre-keyframe baseline.
-                self.hybrid_prev_bgra.clear();
-            } else if !self.hybrid_prev_bgra.is_empty() {
-                // Reclaim the 8–33 MB baseline buffer immediately when lossless text polish is off.
-                self.hybrid_prev_bgra = Vec::new();
-            }
+            self.hybrid_baseline_stale = false;
+            copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
         }
 
         on_bgra(bgra_slice, row_pitch, w, h, send_keyframe);
@@ -1779,6 +1827,11 @@ impl DxgiCapturer {
             let stride = (w as usize) * 4;
             if bgra.len() < stride.saturating_mul(h as usize) {
                 return None;
+            }
+            if self.hybrid_baseline_stale {
+                copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra, stride, w, h);
+                self.hybrid_baseline_stale = false;
+                self.hybrid_diff_cooldown_until = None;
             }
             return encode_lossless_lz4_strips(
                 seq,
@@ -1808,6 +1861,13 @@ impl DxgiCapturer {
         let total_mapped = row_pitch.checked_mul(h as usize)?;
         let bgra_slice =
             unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total_mapped) };
+        // Resync stale hybrid baseline from the exact staging frame being polished so the first
+        // post-polish caret blink never diffs against an outdated pre-cooldown frame.
+        if self.hybrid_baseline_stale {
+            copy_bgra_compact(&mut self.hybrid_prev_bgra, bgra_slice, row_pitch, w, h);
+            self.hybrid_baseline_stale = false;
+            self.hybrid_diff_cooldown_until = None;
+        }
         encode_lossless_lz4_strips(
             seq,
             self.monitor.index,
@@ -2170,11 +2230,13 @@ impl GdiCapturer {
         force_keyframe: bool,
         want_cursor: bool,
         lossless_dirty_seq: Option<u64>,
+        _track_hybrid_baseline: bool,
         mut on_bgra: F,
     ) -> Result<(Option<NativeCursorShapeUpdate>, Option<NativeFrameUpdate>), CaptureError>
     where
         F: FnMut(&[u8], usize, u32, u32, bool),
     {
+        self.encode_scratch.shrink_for_video_mode();
         let min_interval = std::time::Duration::from_millis(timeout_ms.clamp(16, 100) as u64);
         if let Some(prev) = self.last_capture {
             let elapsed = prev.elapsed();
@@ -2194,8 +2256,8 @@ impl GdiCapturer {
             None
         };
 
-        let w = self.monitor.width;
-        let h = self.monitor.height;
+        let w = self.monitor.width.clamp(1, 7680);
+        let h = self.monitor.height.clamp(1, 4320);
         let stride = (w as usize) * 4;
 
         #[cfg(target_os = "windows")]
@@ -2419,16 +2481,17 @@ fn copy_bgra_compact(dst: &mut Vec<u8>, src: &[u8], src_stride: usize, w: u32, h
 }
 
 /// Runs a fast `64×64` RGB-only content diff between a tightly-packed `prev` buffer and a
-/// (potentially row-padded) `curr` BGRA8888 surface, always keeping `prev` synchronized with `curr`.
-/// Coalesces adjacent changed blocks via `push_or_extend_vertical` + `coalesce_dirty_rects` so
-/// scattered tiny updates (e.g. blinking caret + floating CPU bar + Explorer hover) never collapse
-/// into a single full-screen bounding box.
-fn diff_changed_blocks_rgb_64(
+/// (potentially row-padded) `curr` BGRA8888 surface. Scans each 64-row strip in cache-friendly
+/// row-major order using masked `u32` XOR/AND (`0x00FF_FFFF` ignores DWM/Chromium alpha-byte
+/// noise without hitting a scalar fallback). When `update_on_large` is `false`, `Large` outcomes
+/// skip copying all 8–33 MB into `prev` so the caller can mark its baseline stale across cooldown.
+fn diff_changed_blocks_rgb_64_impl(
     prev: &mut Vec<u8>,
     curr: &[u8],
     curr_stride: usize,
     w: u32,
     h: u32,
+    update_on_large: bool,
 ) -> DiffBlocksOutcome {
     let Some(compact_stride) = (w as usize).checked_mul(4) else {
         return DiffBlocksOutcome::Large;
@@ -2456,6 +2519,8 @@ fn diff_changed_blocks_rgb_64(
     const BLOCK: u32 = 64;
     let screen_area = (w as u64).saturating_mul(h as u64).max(1);
     let max_area = (screen_area.saturating_mul(HYBRID_SMALL_DIRTY_MAX_AREA_PCT)) / 100;
+    let block_cols = w.div_ceil(BLOCK) as usize;
+    let mut row_changed_blocks = vec![false; block_cols];
     let mut changed_area = 0u64;
     let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut exceeded = false;
@@ -2463,40 +2528,46 @@ fn diff_changed_blocks_rgb_64(
     let mut by = 0u32;
     'outer: while by < h {
         let bh = BLOCK.min(h - by);
-        let mut run_start: Option<u32> = None;
-        let mut bx = 0u32;
-        while bx < w {
-            let bw = BLOCK.min(w - bx);
-            let row_len = (bw as usize) * 4;
-            let mut block_changed = false;
-            for row in by..(by + bh) {
-                let p_off = (row as usize) * compact_stride + (bx as usize) * 4;
-                let c_off = (row as usize) * curr_stride + (bx as usize) * 4;
-                let pr = &prev[p_off..p_off + row_len];
-                let cr = &curr[c_off..c_off + row_len];
-                // Fast SIMD byte compare first; only scan RGB channels on rows that differ.
+        row_changed_blocks.fill(false);
+
+        // Scan row-major across the 64-row strip so DXGI staging reads sequentially in cache.
+        for row in by..(by + bh) {
+            let p_row_base = (row as usize) * compact_stride;
+            let c_row_base = (row as usize) * curr_stride;
+            for (col_idx, changed_flag) in row_changed_blocks.iter_mut().enumerate() {
+                if *changed_flag {
+                    continue;
+                }
+                let bx = (col_idx as u32) * BLOCK;
+                let bw = BLOCK.min(w - bx);
+                let byte_off = (bx as usize) * 4;
+                let row_len = (bw as usize) * 4;
+                let pr = &prev[p_row_base + byte_off..p_row_base + byte_off + row_len];
+                let cr = &curr[c_row_base + byte_off..c_row_base + byte_off + row_len];
                 if pr != cr
                     && pr
                         .as_chunks::<4>()
                         .0
                         .iter()
                         .zip(cr.as_chunks::<4>().0.iter())
-                        .any(|(p, c)| p[0..3] != c[0..3])
+                        .any(|(p, c)| {
+                            ((u32::from_le_bytes(*p) ^ u32::from_le_bytes(*c)) & 0x00FF_FFFF) != 0
+                        })
                 {
-                    block_changed = true;
-                    break;
+                    *changed_flag = true;
                 }
             }
+        }
+
+        let mut run_start: Option<u32> = None;
+        for (col_idx, &block_changed) in row_changed_blocks.iter().enumerate() {
+            let bx = (col_idx as u32) * BLOCK;
+            let bw = BLOCK.min(w - bx);
             if block_changed {
                 changed_area = changed_area.saturating_add((bw as u64) * (bh as u64));
                 if changed_area > max_area {
                     exceeded = true;
                     break 'outer;
-                }
-                for row in by..(by + bh) {
-                    let p_off = (row as usize) * compact_stride + (bx as usize) * 4;
-                    let c_off = (row as usize) * curr_stride + (bx as usize) * 4;
-                    prev[p_off..p_off + row_len].copy_from_slice(&curr[c_off..c_off + row_len]);
                 }
                 if run_start.is_none() {
                     run_start = Some(bx);
@@ -2504,7 +2575,6 @@ fn diff_changed_blocks_rgb_64(
             } else if let Some(sx) = run_start.take() {
                 push_or_extend_vertical(&mut dirty_rects, sx, by, bx - sx, bh);
             }
-            bx += bw;
         }
         if let Some(sx) = run_start {
             push_or_extend_vertical(&mut dirty_rects, sx, by, w - sx, bh);
@@ -2513,12 +2583,25 @@ fn diff_changed_blocks_rgb_64(
     }
 
     if exceeded {
-        copy_bgra_compact(prev, curr, curr_stride, w, h);
+        if update_on_large {
+            copy_bgra_compact(prev, curr, curr_stride, w, h);
+        }
         return DiffBlocksOutcome::Large;
     }
     if dirty_rects.is_empty() {
         DiffBlocksOutcome::Identical
     } else {
+        // Update `prev` ONLY after confirming total changed area <= 35% so `Large` motion never
+        // wastes up to 11.5 MB of memory writes or leaves `prev` half-updated on early break.
+        for &(rx, ry, rw, rh) in &dirty_rects {
+            let byte_off = (rx as usize) * 4;
+            let row_len = (rw as usize) * 4;
+            for row in ry..(ry + rh) {
+                let p_off = (row as usize) * compact_stride + byte_off;
+                let c_off = (row as usize) * curr_stride + byte_off;
+                prev[p_off..p_off + row_len].copy_from_slice(&curr[c_off..c_off + row_len]);
+            }
+        }
         DiffBlocksOutcome::Small(coalesce_dirty_rects(
             dirty_rects,
             HYBRID_SMALL_DIRTY_MAX_RECTS,
@@ -2526,6 +2609,16 @@ fn diff_changed_blocks_rgb_64(
             h,
         ))
     }
+}
+
+fn diff_changed_blocks_rgb_64(
+    prev: &mut Vec<u8>,
+    curr: &[u8],
+    curr_stride: usize,
+    w: u32,
+    h: u32,
+) -> DiffBlocksOutcome {
+    diff_changed_blocks_rgb_64_impl(prev, curr, curr_stride, w, h, true)
 }
 
 /// Encodes a full BGRA surface as 100% lossless LZ4 RGBA strips (`quality = 100`) capped safely
@@ -2860,6 +2953,19 @@ mod tests {
             diff_changed_blocks_rgb_64(&mut small_prev, &padded_big, padded_stride, w, h),
             DiffBlocksOutcome::Identical,
             "prev must stay synced after Large update"
+        );
+
+        // `update_on_large = false` skips the expensive full-frame memcpy on Large motion so the
+        // caller can mark `hybrid_baseline_stale = true` and re-seed after cooldown expires.
+        let mut stale_prev = bgra.clone();
+        let before_large = stale_prev.clone();
+        assert_eq!(
+            diff_changed_blocks_rgb_64_impl(&mut stale_prev, &padded_big, padded_stride, w, h, false),
+            DiffBlocksOutcome::Large
+        );
+        assert_eq!(
+            stale_prev, before_large,
+            "update_on_large=false must skip copying 33 MB into prev on Large motion"
         );
 
         // Incompressible 512×320 patch on 1920×1080 (~7.9% area <= 35%, ~640 KiB > 512 KiB wire cap)

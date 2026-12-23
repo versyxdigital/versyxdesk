@@ -484,6 +484,27 @@ pub fn update_installed_service(
     }
 }
 
+/// Named manual-reset Win32 event name used by the Session-0 service supervisor to request
+/// graceful shutdown of a `--session-worker` (so display restore, curtain teardown, audit flush,
+/// and `.vxd-part-*.tmp` cleanup finish cleanly before any fallback `TerminateProcess`).
+pub fn worker_stop_event_name(pid: u32) -> String {
+    format!(r"Global\VersyxDeskHostWorkerStop-{pid}")
+}
+
+/// Spawns a lightweight background waiter thread inside a `--session-worker` that waits on the
+/// supervisor's `SYSTEM`/`Administrators`-only stop event (`Global\VersyxDeskHostWorkerStop-<pid>`)
+/// and invokes `on_stop()` as soon as the Session-0 service requests shutdown or session handoff.
+pub fn spawn_worker_stop_event_listener(on_stop: impl FnOnce() + Send + 'static) {
+    #[cfg(target_os = "windows")]
+    {
+        win_scm::spawn_worker_stop_event_listener(on_stop);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = on_stop;
+    }
+}
+
 /// Runs the Session-0 `NT AUTHORITY\SYSTEM` Windows Service dispatcher & active-console session
 /// worker supervisor (`versyxdesk-host.exe --service --data-dir ...`).
 pub fn run_windows_service(data_dir: PathBuf) -> anyhow::Result<()> {
@@ -771,12 +792,16 @@ mod win_scm {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
         AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-        SE_PRIVILEGE_ENABLED, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES,
-        TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TokenPrimary, TokenSessionId,
+        PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SecurityImpersonation,
+        SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES,
+        TokenPrimary, TokenSessionId,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -803,9 +828,10 @@ mod win_scm {
         SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateProcessAsUserW, CreateProcessW,
-        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION,
-        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW,
+        CreateProcessW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
+        PROCESS_INFORMATION, ResetEvent, STARTUPINFOW, SetEvent, TerminateProcess,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR, w};
 
@@ -814,8 +840,76 @@ mod win_scm {
     static SERVICE_DATA_DIR_SLOT: OnceLock<PathBuf> = OnceLock::new();
     static SERVICE_STOP_FLAG: AtomicBool = AtomicBool::new(false);
     static SERVICE_SESSION_CHANGED: AtomicBool = AtomicBool::new(false);
+    static SERVICE_WAKE_EVENT: Mutex<Option<usize>> = Mutex::new(None);
     static SERVICE_STATUS_HANDLE_SLOT: Mutex<Option<usize>> = Mutex::new(None);
     static SERVICE_CHECKPOINT: AtomicU32 = AtomicU32::new(1);
+
+    fn signal_service_wake_event() {
+        if let Ok(guard) = SERVICE_WAKE_EVENT.lock()
+            && let Some(raw) = *guard
+            && raw != 0
+        {
+            unsafe {
+                let _ = SetEvent(HANDLE(raw as *mut c_void));
+            }
+        }
+    }
+
+    fn create_system_admin_named_manual_event(name: &str) -> Option<HANDLE> {
+        let wide_name = to_wide_null(name);
+        let sddl = w!("O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sd_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl,
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .is_ok()
+        };
+        if !sd_ok || sd.0.is_null() {
+            return None;
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let ev = unsafe { CreateEventW(Some(&sa), true, false, PCWSTR(wide_name.as_ptr())) }.ok();
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        ev
+    }
+
+    pub fn spawn_worker_stop_event_listener(on_stop: impl FnOnce() + Send + 'static) {
+        let pid = std::process::id();
+        let ev_name = super::worker_stop_event_name(pid);
+        let Some(ev) = create_system_admin_named_manual_event(&ev_name) else {
+            tracing::warn!("Failed creating/opening worker stop event {ev_name}");
+            return;
+        };
+        let raw = ev.0 as usize;
+        if std::thread::Builder::new()
+            .name("versyxdesk-worker-stop".into())
+            .spawn(move || {
+                let h = HANDLE(raw as *mut c_void);
+                let res = unsafe { WaitForSingleObject(h, INFINITE) };
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                if res == WAIT_OBJECT_0 {
+                    on_stop();
+                }
+            })
+            .is_err()
+        {
+            unsafe {
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1824,10 +1918,12 @@ mod win_scm {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 report_status(SERVICE_STOP_PENDING, 0, 5000);
                 SERVICE_STOP_FLAG.store(true, Ordering::SeqCst);
+                signal_service_wake_event();
                 0
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
                 SERVICE_SESSION_CHANGED.store(true, Ordering::SeqCst);
+                signal_service_wake_event();
                 0
             }
             SERVICE_CONTROL_INTERROGATE => 0,
@@ -1882,6 +1978,7 @@ mod win_scm {
         session_id: u32,
         process: HANDLE,
         job: HANDLE,
+        stop_event: Option<HANDLE>,
     }
 
     impl WorkerChild {
@@ -1897,8 +1994,19 @@ mod win_scm {
 
         fn terminate_and_close(self) {
             unsafe {
-                let _ = TerminateProcess(self.process, 0);
-                let _ = WaitForSingleObject(self.process, 3000);
+                // Signal graceful shutdown first so the session worker can restore modified
+                // displays, tear down Privacy Curtain, flush `audit-history.json`, and remove
+                // `.vxd-part-*.tmp` files before any fallback hard termination.
+                let mut exited_cleanly = false;
+                if let Some(ev) = self.stop_event {
+                    let _ = SetEvent(ev);
+                    exited_cleanly = WaitForSingleObject(self.process, 2500) == WAIT_OBJECT_0;
+                    let _ = CloseHandle(ev);
+                }
+                if !exited_cleanly {
+                    let _ = TerminateProcess(self.process, 0);
+                    let _ = WaitForSingleObject(self.process, 1500);
+                }
                 let _ = CloseHandle(self.process);
                 if !self.job.is_invalid() {
                     let _ = CloseHandle(self.job);
@@ -2021,6 +2129,16 @@ mod win_scm {
             }
             let pid = pi.dwProcessId;
             let _ = CloseHandle(pi.hThread);
+            let stop_event =
+                create_system_admin_named_manual_event(&super::worker_stop_event_name(pid));
+            if stop_event.is_none() {
+                append_service_log(
+                    data_dir,
+                    &format!(
+                        "Warning: failed creating graceful stop event for worker pid={pid}; will fall back to TerminateProcess on stop"
+                    ),
+                );
+            }
             append_service_log(
                 data_dir,
                 &format!("Spawned SYSTEM session worker pid={pid} in console session {session_id}"),
@@ -2030,6 +2148,7 @@ mod win_scm {
                 session_id,
                 process: pi.hProcess,
                 job,
+                stop_event,
             })
         }
     }
@@ -2044,6 +2163,20 @@ mod win_scm {
         );
         let _ = write_installed_service_version(data_dir, env!("CARGO_PKG_VERSION"));
 
+        // Event-driven supervisor wake handle (signaled by `service_ctrl_handler` on
+        // STOP/SHUTDOWN/SESSIONCHANGE) so steady-state Session-0 supervision wakes 0×/sec.
+        let wake_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok();
+        if let Some(ev) = wake_event {
+            if let Ok(mut guard) = SERVICE_WAKE_EVENT.lock() {
+                *guard = Some(ev.0 as usize);
+            }
+            if SERVICE_STOP_FLAG.load(Ordering::SeqCst)
+                || SERVICE_SESSION_CHANGED.load(Ordering::SeqCst)
+            {
+                let _ = unsafe { SetEvent(ev) };
+            }
+        }
+
         // Best-effort cleanup of `<exe>.old*` backups left by move-while-running updates (once any
         // unelevated Host Card exits, `SYSTEM` has Full Control on `%ProgramFiles%\VersyxDesk\`).
         let self_exe = std::env::current_exe().ok();
@@ -2054,6 +2187,15 @@ mod win_scm {
         let mut child: Option<WorkerChild> = None;
 
         while !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
+            if let Some(ev) = wake_event {
+                unsafe {
+                    let _ = ResetEvent(ev);
+                }
+                if SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+
             if let Some(ref exe) = self_exe
                 && next_cleanup_idx < cleanup_schedule_secs.len()
                 && supervisor_started.elapsed().as_secs() >= cleanup_schedule_secs[next_cleanup_idx]
@@ -2079,7 +2221,13 @@ mod win_scm {
                 if let Some(c) = child.take() {
                     c.terminate_and_close();
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                if let Some(ev) = wake_event {
+                    unsafe {
+                        let _ = WaitForSingleObject(ev, 2000);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 continue;
             }
 
@@ -2102,17 +2250,66 @@ mod win_scm {
                 if !SERVICE_STOP_FLAG.load(Ordering::SeqCst) {
                     child = spawn_worker_in_session(active_sid, data_dir);
                     if child.is_none() {
-                        std::thread::sleep(Duration::from_millis(1000));
+                        if let Some(ev) = wake_event {
+                            unsafe {
+                                let _ = WaitForSingleObject(ev, 1000);
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1000));
+                        }
                         continue;
                     }
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(400));
+            // Compute next wait deadline (infinite once backup EXE cleanup finishes).
+            let wait_ms: u32 = if self_exe.is_some() && next_cleanup_idx < cleanup_schedule_secs.len()
+            {
+                let target = Duration::from_secs(cleanup_schedule_secs[next_cleanup_idx]);
+                target
+                    .saturating_sub(supervisor_started.elapsed())
+                    .as_millis()
+                    .clamp(50, 60_000) as u32
+            } else {
+                INFINITE
+            };
+
+            if let Some(ev) = wake_event {
+                if SERVICE_STOP_FLAG.load(Ordering::SeqCst)
+                    || SERVICE_SESSION_CHANGED.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+                if let Some(ref c) = child {
+                    let handles = [ev, c.process];
+                    unsafe {
+                        let _ = WaitForMultipleObjects(&handles, false, wait_ms);
+                    }
+                } else {
+                    unsafe {
+                        let _ = WaitForSingleObject(ev, wait_ms);
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(400));
+            }
         }
 
         if let Some(c) = child.take() {
             c.terminate_and_close();
+        }
+        // Synchronize handle removal with `signal_service_wake_event()` so the SCM control
+        // callback can never invoke `SetEvent` after `CloseHandle`.
+        let ev_to_close = SERVICE_WAKE_EVENT
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .map(|raw| HANDLE(raw as *mut c_void))
+            .or(wake_event);
+        if let Some(ev) = ev_to_close {
+            unsafe {
+                let _ = CloseHandle(ev);
+            }
         }
         append_service_log(data_dir, "VersyxDeskHost SYSTEM service supervisor stopped");
     }

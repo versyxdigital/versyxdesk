@@ -8,11 +8,12 @@ use crate::desktop::session_manager::{DesktopSession, SESSION_MANAGER};
 use crate::mcp::handle_mcp_json_rpc_with_context;
 use crate::mcp::sse::{MCP_SSE_REGISTRY, MAX_MCP_SSE_SESSIONS, SseAttachError};
 use crate::types::{AutonomyMode, ProviderId, SessionStreamEvent};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Query;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +28,45 @@ use tokio::sync::broadcast;
 use tokio::sync::oneshot;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
+
+/// Extracts an optional JSON body via Axum's typed `Json<T>` extractor, accepting
+/// truly empty request bodies (no body bytes) as `T::default()` while rejecting
+/// malformed JSON with `400 Bad Request` and oversized payloads with `413 Payload Too Large`.
+pub(crate) fn parse_optional_json_body<T: Default>(
+    headers: &HeaderMap,
+    body: Result<Json<T>, JsonRejection>,
+    invalid_prefix: &str,
+) -> Result<T, Response> {
+    let header_declares_empty = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| v.trim() == "0")
+        && headers.get(header::TRANSFER_ENCODING).is_none();
+    match body {
+        Ok(Json(b)) => Ok(b),
+        Err(JsonRejection::MissingJsonContentType(_))
+            if headers.get(header::CONTENT_TYPE).is_none() && header_declares_empty =>
+        {
+            Ok(T::default())
+        }
+        // Only treat `JsonSyntaxError` as an optional empty body when `serde_json` specifically
+        // hit EOF at byte 0 (`line 1 column 0`) — never swallow malformed JSON when `Content-Length`
+        // is omitted (HTTP/2, `oneshot`), while cleanly accepting empty chunked bodies.
+        Err(JsonRejection::JsonSyntaxError(ref syn_err))
+            if syn_err
+                .body_text()
+                .contains("EOF while parsing a value at line 1 column 0") =>
+        {
+            Ok(T::default())
+        }
+        Err(JsonRejection::BytesRejection(rej)) => Err(rej.into_response()),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{invalid_prefix}: {err}") })),
+        )
+            .into_response()),
+    }
+}
 
 pub fn build_router(web_dist: Option<&Path>) -> Router {
     let mut app = Router::new()

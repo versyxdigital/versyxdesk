@@ -38,7 +38,7 @@ const CUSTOM_ASSETS: &[(&str, &[u8])] = &[
 ];
 
 /// Composite GPUI asset source serving VersyxDesk Host's bundled Lucide SVG icons
-/// and delegating all other paths to `gpui_component_assets::Assets`.
+/// and delegating all other paths to `gpui_kit_assets::Assets`.
 pub struct HostAssets;
 
 impl AssetSource for HostAssets {
@@ -49,11 +49,11 @@ impl AssetSource for HostAssets {
         if let Some((_, bytes)) = CUSTOM_ASSETS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_component_assets::Assets.list(path)?;
+        let mut items = gpui_kit_assets::Assets.list(path)?;
         for (asset_path, _) in CUSTOM_ASSETS {
             if asset_path.starts_with(path)
                 && !items.iter().any(|existing| existing.as_ref() == *asset_path)

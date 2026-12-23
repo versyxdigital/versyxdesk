@@ -332,6 +332,37 @@ pub fn send_wol_magic_packet_to_addr(
     Ok(())
 }
 
+/// Selects active IPv4 adapters eligible for Wake-on-LAN broadcast:
+/// - All non-virtual physical adapters, PLUS
+/// - Always includes the adapter matching `primary_lan_ip` (handles Hyper-V External Switch
+///   `vEthernet` / VMware / VirtualBox bridged NICs carrying the host's real physical LAN!), PLUS
+/// - If zero adapters matched above, falls back to RFC-1918 private LAN adapters with a real
+///   directed subnet broadcast (excluding point-to-point `/32` VPN tunnels).
+pub fn select_wol_adapters(
+    adapters: &[LocalIpv4Adapter],
+    primary_lan_ip: Option<Ipv4Addr>,
+) -> Vec<LocalIpv4Adapter> {
+    let mut out: Vec<LocalIpv4Adapter> = Vec::new();
+    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
+    for a in adapters {
+        let is_primary = primary_lan_ip == Some(a.ipv4);
+        if (!a.is_virtual || is_primary) && seen.insert(a.ipv4) {
+            out.push(a.clone());
+        }
+    }
+    if out.is_empty() {
+        for a in adapters {
+            if a.ipv4.is_private()
+                && a.broadcast != a.ipv4
+                && seen.insert(a.ipv4)
+            {
+                out.push(a.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Broadcasts Wake-on-LAN Magic Packets for `raw_mac` across active local IPv4 adapters (plus
 /// `0.0.0.0` fallback) to ports 9 and 7. When `broadcast_override` is provided, sends directly to
 /// that IPv4 address; otherwise emits to each adapter's directed subnet broadcast + `255.255.255.255`.
@@ -346,6 +377,8 @@ pub fn send_wol_magic_packet(
     };
 
     let adapters = enumerate_local_ipv4_adapters();
+    let primary_lan_ip = detect_primary_lan_ipv4();
+    let selected_adapters = select_wol_adapters(&adapters, primary_lan_ip);
 
     let mut sent_count = 0usize;
     let mut targets_seen: HashSet<SocketAddrV4> = HashSet::new();
@@ -371,16 +404,16 @@ pub fn send_wol_magic_packet(
 
     if let Some(target_ip) = override_ip {
         let mut bound_ips: HashSet<Ipv4Addr> = HashSet::new();
-        for adapter in &adapters {
-            if !adapter.is_virtual && bound_ips.insert(adapter.ipv4) {
+        for adapter in &selected_adapters {
+            if bound_ips.insert(adapter.ipv4) {
                 try_send(adapter.ipv4, target_ip);
             }
         }
         try_send(Ipv4Addr::UNSPECIFIED, target_ip);
     } else {
         let mut bound_ips: HashSet<Ipv4Addr> = HashSet::new();
-        for adapter in &adapters {
-            if adapter.is_virtual || !bound_ips.insert(adapter.ipv4) {
+        for adapter in &selected_adapters {
+            if !bound_ips.insert(adapter.ipv4) {
                 continue;
             }
             if adapter.broadcast != Ipv4Addr::BROADCAST && adapter.broadcast != adapter.ipv4 {
@@ -488,5 +521,53 @@ mod tests {
             ipv4_subnet_broadcast(Ipv4Addr::new(198, 51, 100, 10), 16),
             Ipv4Addr::new(198, 51, 255, 255)
         );
+    }
+
+    #[test]
+    fn select_wol_adapters_keeps_primary_lan_vethernet_and_falls_back_to_private_lan() {
+        let bridged_veth = LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(192, 168, 1, 50),
+            broadcast: Ipv4Addr::new(192, 168, 1, 255),
+            mac: Some([0x00, 0x15, 0x5D, 0x01, 0x02, 0x03]),
+            is_virtual: true,
+        };
+        let wsl_virtual = LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(172, 24, 0, 1),
+            broadcast: Ipv4Addr::new(172, 24, 15, 255),
+            mac: None,
+            is_virtual: true,
+        };
+        let tailscale_cgnat = LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(100, 64, 0, 12),
+            broadcast: Ipv4Addr::new(100, 64, 0, 12),
+            mac: None,
+            is_virtual: true,
+        };
+        let physical_lan = LocalIpv4Adapter {
+            ipv4: Ipv4Addr::new(10, 0, 0, 20),
+            broadcast: Ipv4Addr::new(10, 0, 0, 255),
+            mac: Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]),
+            is_virtual: false,
+        };
+
+        // Primary LAN IP on a bridged Hyper-V vEthernet MUST be included alongside physical NICs,
+        // while unrelated WSL/Tailscale virtual interfaces stay excluded.
+        let selected = select_wol_adapters(
+            &[
+                bridged_veth.clone(),
+                wsl_virtual.clone(),
+                tailscale_cgnat.clone(),
+                physical_lan.clone(),
+            ],
+            Some(bridged_veth.ipv4),
+        );
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains(&bridged_veth));
+        assert!(selected.contains(&physical_lan));
+
+        // When all adapters appear virtual and primary_lan_ip is None, private LAN broadcast
+        // adapters are selected via fallback while /32 point-to-point Tailscale is still skipped.
+        let fallback = select_wol_adapters(&[bridged_veth.clone(), tailscale_cgnat], None);
+        assert_eq!(fallback, vec![bridged_veth]);
     }
 }

@@ -305,15 +305,25 @@ pub fn atomic_write_bytes_system_admins(path: &Path, bytes: &[u8]) -> std::io::R
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        if let Ok(meta) = fs::symlink_metadata(parent)
-            && is_path_symlink_or_reparse(&meta)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to write into reparse point: {}", parent.display()),
-            ));
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if is_path_symlink_or_reparse(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Refusing to write into reparse point: {}", parent.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("Parent path is not a directory: {}", parent.display()),
+                    ));
+                }
+            }
+            Err(_) => {
+                fs::create_dir_all(parent)?;
+            }
         }
-        fs::create_dir_all(parent)?;
         restrict_path_to_system_admins(parent).map_err(std::io::Error::other)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -356,8 +366,39 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
-        let _ = restrict_path_to_owner(parent);
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if is_path_symlink_or_reparse(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Refusing to write into reparse point: {}", parent.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        format!("Parent path is not a directory: {}", parent.display()),
+                    ));
+                }
+            }
+            Err(_) => {
+                fs::create_dir_all(parent)?;
+                if let Err(err) = restrict_path_to_owner(parent) {
+                    tracing::warn!(
+                        "Failed restricting parent directory ACL on {}: {err}",
+                        parent.display()
+                    );
+                }
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && is_path_symlink_or_reparse(&meta)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing to overwrite reparse point: {}", path.display()),
+        ));
     }
     let file_name = path
         .file_name()
@@ -365,8 +406,16 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or("config.json");
     let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}", uuid::Uuid::new_v4()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
-        let _ = restrict_path_to_owner(&tmp_path);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(err) = restrict_path_to_owner(&tmp_path) {
+            tracing::warn!(
+                "Failed restricting temp file ACL on {}: {err}",
+                tmp_path.display()
+            );
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -379,7 +428,12 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    let _ = restrict_path_to_owner(path);
+    if let Err(err) = restrict_path_to_owner(path) {
+        tracing::warn!(
+            "Failed restricting target file ACL on {}: {err}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
@@ -835,6 +889,7 @@ pub struct ConfigStore {
     config_file: PathBuf,
     inner: RwLock<AppConfig>,
     hosts_revision: tokio::sync::watch::Sender<u64>,
+    config_revision: std::sync::atomic::AtomicU64,
 }
 
 /// Validates that a host identifier is strictly safe for storage and filesystem transfer subdirs
@@ -854,6 +909,17 @@ pub fn is_valid_host_id(id: &str) -> bool {
 
 impl ConfigStore {
     pub fn new_at(data_dir: PathBuf) -> Self {
+        Self::ensure_dir(&data_dir);
+        if let Ok(meta) = fs::symlink_metadata(&data_dir)
+            && meta.is_dir()
+            && !is_path_symlink_or_reparse(&meta)
+            && let Err(err) = restrict_path_to_owner(&data_dir)
+        {
+            tracing::warn!(
+                "Failed restricting data directory ACL on {}: {err}",
+                data_dir.display()
+            );
+        }
         let config_file = data_dir.join("config.json");
         let cfg = Self::load_from(&data_dir, &config_file);
         let (hosts_revision, _) = tokio::sync::watch::channel(0u64);
@@ -862,6 +928,7 @@ impl ConfigStore {
             config_file,
             inner: RwLock::new(cfg),
             hosts_revision,
+            config_revision: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -871,13 +938,41 @@ impl ConfigStore {
         self.hosts_revision.subscribe()
     }
 
+    pub fn hosts_revision(&self) -> u64 {
+        *self.hosts_revision.borrow()
+    }
+
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn bump_hosts_revision(&self) {
         self.hosts_revision.send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.config_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     fn ensure_dir(dir: &Path) {
-        if !dir.exists() {
-            let _ = fs::create_dir_all(dir);
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if is_path_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    tracing::warn!(
+                        "Refusing to use non-directory or reparse data directory: {}",
+                        dir.display()
+                    );
+                }
+            }
+            Err(_) => {
+                if fs::create_dir_all(dir).is_ok()
+                    && let Err(err) = restrict_path_to_owner(dir)
+                {
+                    tracing::warn!(
+                        "Failed restricting data directory ACL on {}: {err}",
+                        dir.display()
+                    );
+                }
+            }
         }
     }
 
@@ -999,6 +1094,8 @@ impl ConfigStore {
     }
 
     fn save_locked(&self, cfg: &AppConfig) {
+        self.config_revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Self::ensure_dir(&self.data_dir);
         if let Ok(json) = serde_json::to_string_pretty(cfg)
             && let Err(err) = atomic_write_bytes(&self.config_file, json.as_bytes())

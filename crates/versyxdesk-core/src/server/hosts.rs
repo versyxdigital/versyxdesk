@@ -11,7 +11,7 @@ use crate::types::{
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -375,27 +375,13 @@ async fn wake_host(
     headers: HeaderMap,
     body: Result<Json<WakeHostBody>, JsonRejection>,
 ) -> Response {
-    let is_empty_body = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| v.trim() == "0")
-        && headers.get(header::TRANSFER_ENCODING).is_none();
-    let parsed_body: WakeHostBody = match body {
-        Ok(Json(b)) => b,
-        Err(JsonRejection::MissingJsonContentType(_))
-            if headers.get(header::CONTENT_TYPE).is_none() && is_empty_body =>
-        {
-            WakeHostBody::default()
-        }
-        Err(JsonRejection::JsonSyntaxError(_)) if is_empty_body => WakeHostBody::default(),
-        Err(JsonRejection::BytesRejection(rej)) => return rej.into_response(),
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("Invalid Wake-on-LAN request body: {err}") })),
-            )
-                .into_response();
-        }
+    let parsed_body: WakeHostBody = match super::parse_optional_json_body(
+        &headers,
+        body,
+        "Invalid Wake-on-LAN request body",
+    ) {
+        Ok(b) => b,
+        Err(resp) => return resp,
     };
     let Some(host) = CONFIG_STORE.get_host(&id) else {
         return (

@@ -4309,6 +4309,7 @@ impl VersyxDeskWorkbench {
                     need_run_refresh = true;
                 }
                 SessionStreamEvent::AgentLeaseUpdate { .. } => {}
+                SessionStreamEvent::CoopBoardUpdate { .. } => {}
                 SessionStreamEvent::McpActivity { .. } => {
                     need_mcp_refresh = true;
                 }

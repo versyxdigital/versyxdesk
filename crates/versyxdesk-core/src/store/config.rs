@@ -1392,6 +1392,7 @@ impl ConfigStore {
             crate::desktop::watchers::REGION_WATCHER_MANAGER.clear_all();
             crate::fleet::FLEET_DISPATCHER.cancel_all();
             crate::agent::runner::AGENT_RUNNER.stop_all_runs();
+            crate::desktop::session_manager::SESSION_MANAGER.clear_all_coop_boards();
         }
         self.vault_lock_tx.send_replace(true);
         Ok(self.get_vault_status())

@@ -15,8 +15,9 @@ use crate::desktop::native_proto::{
     FileTransferPhase, HeadlessDisplayStatus, HostInstallMode, HostUpdatePhase,
     HostUpdateRequestPayload, HostUpdateStatusPayload, MAX_CONCURRENT_FILE_TRANSFERS,
     NativeClipboardImage, PowerActionKind, PowerActionResultPayload, RemoteCursorShape,
-    cleanup_stale_part_files, is_disallowed_reparse_path, move_file_no_replace,
-    sanitize_native_filename, validate_dir_chain_no_disallowed_reparse,
+    WindowControlAction, WindowControlRequestPayload, cleanup_stale_part_files,
+    is_disallowed_reparse_path, move_file_no_replace, sanitize_native_filename,
+    validate_dir_chain_no_disallowed_reparse,
 };
 use crate::desktop::ocr::run_local_windows_ocr;
 use crate::desktop::direct_rdp::{
@@ -52,13 +53,12 @@ use crate::agent::tools::{classify_submit_action, parse_strict_sequence_action};
 use crate::types::{
     ActionSequenceResult, ActionSequenceStatus, ActionSequenceStepInput, ActionSequenceStepResult,
     ActionSource, ApprovalPendingStatus, CapturedScreenshot, ClipboardImageMeta, ControlMode,
-    DesktopAction,
-    FileTransferProgressInfo, FileTransferState, HostConfig, HostProtocol, McpActivityRecord,
-    McpActivityStatus, McpApprovalMode, MonitorInfo, MonitorPreset, MouseButton, NewlineMode,
-    ReconnectStatus, RecordedAction, RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo,
-    SessionStreamEvent, SessionTelemetry, TimelineActionHighlight, TimelineFrame,
-    TransferredFileInfo, TypeMethod, VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions,
-    VisualWaitResult,
+    CoopBoardKind, DesktopAction, FileTransferProgressInfo, FileTransferState, HostConfig,
+    HostProtocol, McpActivityRecord, McpActivityStatus, McpApprovalMode, MonitorInfo,
+    MonitorPreset, MouseButton, NewlineMode, ReconnectStatus, RecordedAction, RemoteWindowInfo,
+    RgbaFrame, ScreenRegion, SequenceStepStatus, SessionInfo, SessionStreamEvent,
+    SessionTelemetry, TimelineActionHighlight, TimelineFrame, TransferredFileInfo, TypeMethod,
+    VideoCodecStatusPayload, VisualWaitMode, VisualWaitOptions, VisualWaitResult,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -646,6 +646,7 @@ struct SessionMutableState {
     pub telemetry: Option<SessionTelemetry>,
     pub ui_automation_supported: bool,
     pub ui_automation_allowed: bool,
+    pub window_control_supported: bool,
     pub remote_update_supported: bool,
     pub remote_update_allowed: bool,
     pub host_install_mode: Option<HostInstallMode>,
@@ -761,6 +762,7 @@ impl DesktopSession {
                 telemetry: None,
                 ui_automation_supported: is_sandbox,
                 ui_automation_allowed: is_sandbox,
+                window_control_supported: is_sandbox,
                 remote_update_supported: false,
                 remote_update_allowed: false,
                 host_install_mode: None,
@@ -1139,6 +1141,7 @@ impl DesktopSession {
             telemetry: st.telemetry,
             ui_automation_supported: st.ui_automation_supported,
             ui_automation_allowed: st.ui_automation_allowed,
+            window_control_supported: st.window_control_supported,
             remote_update_supported: st.remote_update_supported,
             remote_update_allowed: st.remote_update_allowed,
             host_install_mode: st.host_install_mode,
@@ -1182,6 +1185,251 @@ impl DesktopSession {
     fn try_get_info(&self) -> Result<SessionInfo, ()> {
         let st = self.state.lock().map_err(|_| ())?;
         Ok(self.build_session_info_locked(&st))
+    }
+
+    pub fn broadcast_coop_board_update(&self) {
+        self.broadcast_event(SessionStreamEvent::CoopBoardUpdate {
+            session_id: self.id.clone(),
+            board: self.coop.board_snapshot(),
+        });
+    }
+
+    /// Lists visible top-level windows on this remote session (Windows Sandbox or Versyx Native
+    /// Host `v0.1.24+`). Returns an informative error on legacy hosts / RDP / VNC.
+    pub async fn list_remote_windows(&self) -> Result<Vec<RemoteWindowInfo>, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is disposed.".into());
+        }
+        if let Some(ref sb) = self.sandbox {
+            let guard = sb.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(guard.list_windows());
+        }
+        let native_handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref().map(|(_, h)| h) {
+                Some(TransportHandle::Native(h)) => Some(h.clone()),
+                _ => None,
+            }
+        };
+        let Some(handle) = native_handle else {
+            return Err(
+                "Remote window listing requires Windows Sandbox or a connected Versyx Native v0.1.24+ host."
+                    .into(),
+            );
+        };
+        let resp = handle
+            .request_window_control(
+                WindowControlRequestPayload {
+                    request_id: 0,
+                    action: WindowControlAction::List,
+                },
+                Duration::from_millis(3_500),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected window listing request.".into()));
+        }
+        Ok(resp.windows)
+    }
+
+    /// Restores and brings a remote top-level window (`hwnd`) to the foreground. Callers MUST
+    /// already hold this session's Cooperative Input Lease (or be human-initiated).
+    pub async fn focus_remote_window_under_lease(
+        &self,
+        hwnd: u64,
+    ) -> Result<RemoteWindowInfo, String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err("Session is disposed.".into());
+        }
+        if hwnd == 0 {
+            return Err("Window focus requires a non-zero hwnd.".into());
+        }
+        let input_allowed = self.state.lock().unwrap().input_allowed;
+        if !input_allowed {
+            return Err("Focusing windows is not permitted for this read-only access token.".into());
+        }
+        if let Some(ref sb) = self.sandbox {
+            let mut guard = sb.lock().unwrap_or_else(|e| e.into_inner());
+            return guard.focus_window_by_hwnd(hwnd);
+        }
+        let native_handle = {
+            let th = self.transport_handle.lock().unwrap();
+            match th.as_ref().map(|(_, h)| h) {
+                Some(TransportHandle::Native(h)) => Some(h.clone()),
+                _ => None,
+            }
+        };
+        let Some(handle) = native_handle else {
+            return Err(
+                "Remote window focus requires Windows Sandbox or a connected Versyx Native v0.1.24+ host."
+                    .into(),
+            );
+        };
+        let resp = handle
+            .request_window_control(
+                WindowControlRequestPayload {
+                    request_id: 0,
+                    action: WindowControlAction::Focus { hwnd },
+                },
+                Duration::from_millis(3_500),
+            )
+            .await?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Remote host rejected window focus request.".into()));
+        }
+        let (dw, dh) = self.dimensions();
+        let win = resp.windows.into_iter().next().unwrap_or(RemoteWindowInfo {
+            hwnd: resp.focused_hwnd.unwrap_or(hwnd),
+            title: format!("Window #{hwnd}"),
+            process_name: None,
+            rect: ScreenRegion {
+                x: 0,
+                y: 0,
+                width: dw.max(1),
+                height: dh.max(1),
+            },
+            focused: true,
+            minimized: false,
+        });
+        if !win.focused || win.minimized {
+            return Err(format!(
+                "Remote host did not bring target window \"{}\" (hwnd {}) to the foreground.",
+                win.title, win.hwnd
+            ));
+        }
+        Ok(win)
+    }
+
+    /// Cooperative freshness-checked wrapper for focusing a remote window (`desktop_focus_window`):
+    /// acquires FIFO `input_lease` (for non-human sources), atomically checks `expected_input_epoch`,
+    /// focuses `hwnd`, bumps `input_epoch`, records peer action on the coordination board, and
+    /// runs the bounded post-action frame-settle barrier inside the lease.
+    pub async fn focus_remote_window_with_coop(
+        &self,
+        hwnd: u64,
+        source: ActionSource,
+        expected_input_epoch: Option<u64>,
+        cursor_tag: Option<LeaseCursorTag>,
+    ) -> Result<(RemoteWindowInfo, u64), ActionExecError> {
+        if hwnd == 0 {
+            return Err(ActionExecError::Other(
+                "Window focus requires a non-zero hwnd.".into(),
+            ));
+        }
+        let lease_guard = if source != ActionSource::Human {
+            let summary = format!("Focus window #{hwnd}");
+            let req = if let Some(ref tag) = cursor_tag {
+                LeaseAcquireRequest::for_agent(
+                    &tag.run_id,
+                    &tag.agent_label,
+                    &tag.agent_color,
+                    summary,
+                )
+            } else {
+                let source_label = match source {
+                    ActionSource::Mcp => "MCP",
+                    ActionSource::Agent => "Agent",
+                    ActionSource::Api => "API",
+                    ActionSource::Human => "Human",
+                };
+                LeaseAcquireRequest::for_source(
+                    format!("src-{source_label}"),
+                    source_label,
+                    summary,
+                )
+            };
+            let g = self
+                .coop
+                .acquire_lease(req, None, Some(self.lease_broadcast_fn()))
+                .await
+                .map_err(ActionExecError::Other)?;
+            Some(g)
+        } else {
+            None
+        };
+
+        if let Some(expected) = expected_input_epoch {
+            let current_epoch = self.coop.input_epoch();
+            if current_epoch != expected {
+                drop(lease_guard);
+                return Err(ActionExecError::StaleFrame {
+                    expected_epoch: expected,
+                    current_epoch,
+                    current_frame_seq: self.latest_frame_seq(),
+                });
+            }
+        }
+
+        let mut settle_rx = self.subscribe_frames();
+        let pre_seq = settle_rx.borrow_and_update().seq;
+        let win = match self.focus_remote_window_under_lease(hwnd).await {
+            Ok(w) => w,
+            Err(e) => {
+                drop(lease_guard);
+                return Err(ActionExecError::Other(e));
+            }
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        self.last_activity_ms.store(now_ms, Ordering::Relaxed);
+        let new_epoch = if source == ActionSource::Human {
+            self.coop.record_human_input();
+            self.coop.input_epoch()
+        } else {
+            self.coop.bump_input_epoch()
+        };
+        let focus_label = if win.title.is_empty() {
+            format!("Focus window #{}", win.hwnd)
+        } else {
+            format!("Focus window \"{}\"", win.title)
+        };
+        self.broadcast_event(SessionStreamEvent::AgentHud {
+            text: focus_label.clone(),
+            kind: "info".into(),
+            timestamp: now_ms,
+        });
+        let record = RecordedAction {
+            id: format!("act-{}", random_hex(4)),
+            timestamp: Utc::now().to_rfc3339(),
+            source,
+            action: DesktopAction::FocusWindow {
+                hwnd: win.hwnd,
+                title: (!win.title.is_empty()).then(|| win.title.clone()),
+            },
+            label: focus_label.clone(),
+        };
+        {
+            let mut st = self.state.lock().unwrap();
+            st.last_activity_at = record.timestamp.clone();
+            st.recorded_actions.push(record.clone());
+            if st.recorded_actions.len() > 500 {
+                let drain = st.recorded_actions.len() - 500;
+                st.recorded_actions.drain(0..drain);
+            }
+        }
+        self.broadcast_event(SessionStreamEvent::RecordedAction { record });
+        if source != ActionSource::Human {
+            let author = cursor_tag
+                .as_ref()
+                .map(|t| t.agent_label.as_str())
+                .unwrap_or(match source {
+                    ActionSource::Mcp => "MCP",
+                    ActionSource::Agent => "Agent",
+                    ActionSource::Api => "API",
+                    ActionSource::Human => "Human",
+                });
+            self.coop.record_peer_action(author, &focus_label, false);
+            self.broadcast_coop_board_update();
+        }
+        if lease_guard.is_some() {
+            self.wait_for_post_action_frame_settle(pre_seq, &mut settle_rx, None)
+                .await;
+        }
+        drop(lease_guard);
+        Ok((win, new_epoch))
     }
 
     pub fn get_info(&self) -> SessionInfo {
@@ -1353,6 +1601,7 @@ impl DesktopSession {
             st.telemetry = None;
             st.ui_automation_supported = false;
             st.ui_automation_allowed = false;
+            st.window_control_supported = false;
             st.remote_update_supported = false;
             st.remote_update_allowed = false;
             st.host_install_mode = None;
@@ -1434,6 +1683,7 @@ impl DesktopSession {
                 st.telemetry = None;
                 st.ui_automation_supported = false;
                 st.ui_automation_allowed = false;
+                st.window_control_supported = false;
                 st.remote_update_supported = false;
                 st.remote_update_allowed = false;
                 st.host_install_mode = None;
@@ -2182,6 +2432,7 @@ impl DesktopSession {
                         input_allowed,
                         clipboard_allowed,
                         files_allowed,
+                        window_control_supported,
                         ..
                     } => {
                         let width = width.clamp(1, MAX_DESKTOP_WIDTH);
@@ -2215,6 +2466,7 @@ impl DesktopSession {
                                 st.ui_automation_supported = ui_automation_supported;
                                 st.ui_automation_allowed =
                                     ui_automation_supported && ui_automation_allowed;
+                                st.window_control_supported = window_control_supported;
                                 st.remote_update_supported = remote_update_supported;
                                 st.remote_update_allowed =
                                     remote_update_supported && remote_update_allowed;
@@ -5149,6 +5401,7 @@ impl DesktopSession {
                         approved_by_human,
                         cursor_tag.as_ref(),
                         workspace_region,
+                        None,
                         expects_visual.then_some(&mut seq_settle_rx),
                     )
                     .await
@@ -5461,6 +5714,7 @@ impl DesktopSession {
                 reverify_after_approval,
                 cursor_tag.as_ref(),
                 workspace_region,
+                None,
                 (lease_guard.is_some() && expects_visual).then_some(&mut settle_rx),
             )
             .await
@@ -5491,6 +5745,7 @@ impl DesktopSession {
         reverify_after_approval: bool,
         cursor_tag: Option<&LeaseCursorTag>,
         workspace_region: Option<ScreenRegion>,
+        focus_window_hwnd: Option<u64>,
         settle_rx: Option<&mut watch::Receiver<Arc<RgbaFrame>>>,
     ) -> Result<(String, Option<ResolvedUiTarget>, Option<u64>), String> {
         let (mut action, mut resolved_target) = match prepared.target {
@@ -5631,9 +5886,28 @@ impl DesktopSession {
             }
         }
 
+        // For window-scoped runs, restore & focus the target window AFTER guardrails and
+        // `workspace_region` pass (so blocked actions never alter remote focus) and immediately
+        // bump `input_epoch` on focus success so peers never see stale foreground state even if
+        // the subsequent action errors out.
+        if let Some(target_hwnd) = focus_window_hwnd
+            && is_mutating_desktop_action(&action)
+            && !matches!(
+                action,
+                DesktopAction::ClipboardSet { .. } | DesktopAction::FocusWindow { .. }
+            )
+        {
+            self.focus_remote_window_under_lease(target_hwnd).await?;
+            if source == ActionSource::Human {
+                self.coop.record_human_input();
+            } else {
+                self.coop.bump_input_epoch();
+            }
+        }
+
         // Snapshot frame seq atomically from `settle_rx` right before wire input starts (after
-        // `reverify_after_approval`, guardrails, and `workspace_region` checks) so post-action
-        // settle only waits for frames produced by this action.
+        // `reverify_after_approval`, guardrails, `workspace_region`, and window focus) so
+        // post-action settle only waits for frames produced by this action.
         let commit_pre_seq = settle_rx.map(|rx| rx.borrow_and_update().seq);
 
         match &action {
@@ -6056,12 +6330,21 @@ impl DesktopSession {
                     }
                 }
             }
+            DesktopAction::FocusWindow { hwnd, .. } => {
+                let win = self.focus_remote_window_under_lease(*hwnd).await?;
+                self.broadcast_event(SessionStreamEvent::AgentHud {
+                    text: format!("Focus window: {}", win.title),
+                    kind: "info".into(),
+                    timestamp: Utc::now().timestamp_millis(),
+                });
+            }
             DesktopAction::Wait { ms } => {
                 let dur = (*ms).clamp(100, 10_000);
                 tokio::time::sleep(Duration::from_millis(dur)).await;
             }
             DesktopAction::Screenshot
             | DesktopAction::InspectUi { .. }
+            | DesktopAction::PostNote { .. }
             | DesktopAction::SpawnAgents { .. }
             | DesktopAction::Finish { .. } => {}
         }
@@ -6071,6 +6354,17 @@ impl DesktopSession {
                 self.coop.record_human_input();
             } else {
                 self.coop.bump_input_epoch();
+                let author = cursor_tag
+                    .map(|t| t.agent_label.as_str())
+                    .unwrap_or(match source {
+                        ActionSource::Mcp => "MCP",
+                        ActionSource::Agent => "Agent",
+                        ActionSource::Api => "API",
+                        ActionSource::Human => "Human",
+                    });
+                self.coop
+                    .record_peer_action(author, &label, effective_redact);
+                self.broadcast_coop_board_update();
             }
         }
 
@@ -6078,6 +6372,7 @@ impl DesktopSession {
             action,
             DesktopAction::Screenshot
                 | DesktopAction::InspectUi { .. }
+                | DesktopAction::PostNote { .. }
                 | DesktopAction::SpawnAgents { .. }
                 | DesktopAction::Finish { .. }
         ) {
@@ -8567,6 +8862,7 @@ impl DesktopSession {
         if let Ok(mut slot) = self.timeline_slot.lock() {
             *slot = None;
         }
+        self.coop.clear_board();
         if let Ok(mut pending) = self.pending_screenshots.lock() {
             for (_, tx) in pending.drain() {
                 let _ = tx.send(Err("Session disposed".into()));
@@ -8620,6 +8916,7 @@ impl DesktopSession {
             st.clipboard_image_meta = None;
             st.telemetry_supported = false;
             st.telemetry = None;
+            st.window_control_supported = false;
             st.cursor_shape_supported = false;
             st.multi_monitor_supported = false;
             st.file_transfer_v2_supported = false;
@@ -8839,6 +9136,7 @@ pub fn is_mutating_desktop_action(action: &DesktopAction) -> bool {
         action,
         DesktopAction::Screenshot
             | DesktopAction::InspectUi { .. }
+            | DesktopAction::PostNote { .. }
             | DesktopAction::Finish { .. }
             | DesktopAction::Wait { .. }
             | DesktopAction::SpawnAgents { .. }
@@ -9048,6 +9346,30 @@ pub fn format_action_label(action: &DesktopAction) -> String {
                 let short: String = preview.chars().take(28).collect();
                 let ell = if preview.chars().count() > 28 { "…" } else { "" };
                 format!("{verb} \"{short}{ell}\" into {desc}{ent}")
+            }
+        }
+        DesktopAction::FocusWindow { hwnd, title } => {
+            if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("Focus window \"{t}\"")
+            } else {
+                format!("Focus window #{hwnd}")
+            }
+        }
+        DesktopAction::PostNote {
+            kind,
+            target,
+            message,
+        } => {
+            let verb = match kind {
+                CoopBoardKind::Claim => "Claim",
+                CoopBoardKind::Done => "Done",
+                CoopBoardKind::Operator => "Operator note",
+                CoopBoardKind::Note => "Board note",
+            };
+            if let Some(t) = target.as_deref().filter(|s| !s.trim().is_empty()) {
+                format!("{verb} ({t}): {}", message.chars().take(48).collect::<String>())
+            } else {
+                format!("{verb}: {}", message.chars().take(48).collect::<String>())
             }
         }
         DesktopAction::SpawnAgents { agents } => {
@@ -9319,6 +9641,19 @@ impl SessionManager {
         }
         if had_any {
             self.bump_sessions_revision();
+        }
+    }
+
+    /// Wipes every open session's ephemeral Shared Coordination Board (called on Vault Lock even
+    /// when `disconnect_sessions_on_lock` is `false`).
+    pub fn clear_all_coop_boards(&self) {
+        let sessions: Vec<Arc<DesktopSession>> = {
+            let reg = self.registry.read().unwrap();
+            reg.sessions.values().cloned().collect()
+        };
+        for sess in sessions {
+            sess.coop().clear_board();
+            sess.broadcast_coop_board_update();
         }
     }
 }

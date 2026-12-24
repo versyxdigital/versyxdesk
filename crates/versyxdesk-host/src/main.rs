@@ -63,8 +63,8 @@ use versyxdesk_core::desktop::native_proto::{
     NativeClipboardImage, NativeFrameUpdate, NativeMessage, NativeVideoFrame, PowerActionKind,
     PowerActionRequestPayload, PowerActionResultPayload, PrivacyCurtainRequestPayload,
     PrivacyCurtainStatusPayload, RemoteFileEntry, ServerHelloPayload, StandardCursorKind,
-    TileEncodeScratch, TokenPermissions, TokenRole, VideoCodecConfigPayload,
-    build_server_tls_config,
+    TileEncodeScratch, TokenPermissions, TokenRole, VideoCodecConfigPayload, WindowControlAction,
+    WindowControlRequestPayload, WindowControlResponsePayload, build_server_tls_config,
     build_standard_cursor_update, cert_sha256_bytes, cleanup_stale_part_files,
     compute_server_auth_hmac, constant_time_hex_eq, encode_dirty_tile_from_bgra_with_scratch,
     encode_dirty_tile_from_rgba, is_disallowed_reparse_path, load_or_generate_host_cert,
@@ -4173,6 +4173,119 @@ fn dispatch_client_ui_tree_request(
     });
 }
 
+/// Dispatches an inbound `0x35 WindowControlRequest` (List / Focus) off the client reader loop
+/// onto the dedicated `"versyxdesk-host-uia"` OS worker thread.
+///
+/// Enforces:
+/// - `pause_screen` privacy-shield checks before AND after worker execution (zero metadata leakage)
+/// - `Focus` requires BOTH live host `allow_input` AND scoped token `scope_allow_input`
+/// - Per-client concurrency cap of 1 in-flight request via `client_window_sem`
+/// - Clean exit on client disconnect or dropped `shutdown_tx`
+#[allow(clippy::too_many_arguments)]
+fn dispatch_client_window_control_request(
+    req: WindowControlRequestPayload,
+    host_window_control_supported: bool,
+    allow_input_check: Arc<dyn Fn() -> bool + Send + Sync>,
+    scope_allow_input: bool,
+    pause_screen: &Arc<AtomicBool>,
+    uia: &UiAutomationHandle,
+    client_window_sem: &Arc<Semaphore>,
+    client_window_fast_err_sem: &Arc<Semaphore>,
+    monitor: MonitorInfo,
+    ctrl_tx: &mpsc::Sender<NativeMessage>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if !host_window_control_supported {
+        return;
+    }
+    let req_id = req.request_id;
+    let is_focus = matches!(req.action, WindowControlAction::Focus { .. });
+    let blocked_msg =
+        move |input_check: &dyn Fn() -> bool, pause_flag: &AtomicBool| -> Option<&'static str> {
+            if pause_flag.load(Ordering::Acquire) {
+                Some("Window control is blocked while screen capture is paused by the remote host.")
+            } else if is_focus && !scope_allow_input {
+                Some("Focusing windows is not permitted for this access token.")
+            } else if is_focus && !input_check() {
+                Some("Focusing windows is disabled because remote input is disabled on the host.")
+            } else {
+                None
+            }
+        };
+    let make_err_resp = move |msg: &str| {
+        NativeMessage::WindowControlResponse(WindowControlResponsePayload {
+            request_id: req_id,
+            ok: false,
+            windows: Vec::new(),
+            focused_hwnd: None,
+            error: Some(msg.into()),
+        })
+    };
+
+    async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let send_fast_err = |msg: NativeMessage| {
+        if let Err(mpsc::error::TrySendError::Full(msg)) = ctrl_tx.try_send(msg)
+            && let Ok(fast_permit) = client_window_fast_err_sem.clone().try_acquire_owned()
+        {
+            let ctrl_tx = ctrl_tx.clone();
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let _fast_permit = fast_permit;
+                tokio::select! {
+                    _ = wait_shutdown(&mut shutdown_rx) => {}
+                    _ = tokio::time::timeout(Duration::from_millis(1_500), ctrl_tx.send(msg)) => {}
+                }
+            });
+        }
+    };
+
+    if let Some(msg) = blocked_msg(allow_input_check.as_ref(), pause_screen) {
+        send_fast_err(make_err_resp(msg));
+        return;
+    }
+    let Ok(permit) = client_window_sem.clone().try_acquire_owned() else {
+        send_fast_err(make_err_resp(
+            "Another window control request is already in progress.",
+        ));
+        return;
+    };
+
+    let pause = pause_screen.clone();
+    let uia = uia.clone();
+    let ctrl_tx = ctrl_tx.clone();
+    let mut shutdown_rx = shutdown_rx.clone();
+    let pre_exec_input = allow_input_check.clone();
+    let pre_exec_pause = pause.clone();
+    let pre_exec_check: Arc<dyn Fn() -> Option<&'static str> + Send + Sync> =
+        Arc::new(move || blocked_msg(pre_exec_input.as_ref(), &pre_exec_pause));
+    tokio::spawn(async move {
+        let _permit = permit;
+        let resp = tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => return,
+            res = uia.window_control(req, monitor, Some(pre_exec_check), Duration::from_millis(2_200)) => res,
+        };
+        let final_msg = if let Some(msg) = blocked_msg(allow_input_check.as_ref(), &pause) {
+            make_err_resp(msg)
+        } else {
+            NativeMessage::WindowControlResponse(resp)
+        };
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => {}
+            _ = ctrl_tx.send(final_msg) => {}
+        }
+    });
+}
+
 /// Per-client clipboard broadcaster forwarding UTF-8 text on `ctrl_tx` and coalescing rich PNG
 /// screenshots onto the dedicated lower-priority `clip_img_tx` tier so large images never stall
 /// `Pong` keepalives or 48 kHz Opus audio.
@@ -5131,6 +5244,7 @@ fn rejected_auth_result(message: String) -> AuthResultPayload {
         input_allowed: None,
         clipboard_allowed: None,
         files_allowed: None,
+        window_control_supported: false,
     }
 }
 
@@ -5601,6 +5715,7 @@ async fn handle_client(
     let host_power_actions_supported = cfg!(target_os = "windows");
     let host_display_resize_supported = cfg!(target_os = "windows");
     let host_privacy_curtain_supported = cfg!(target_os = "windows");
+    let host_window_control_supported = cfg!(target_os = "windows");
     let curtain_snap = shared.curtain_manager.snapshot();
     let host_video_h264_supported = host_video_caps.h264_supported();
     let host_video_hevc_supported = host_video_caps.hevc_supported();
@@ -5679,6 +5794,7 @@ async fn handle_client(
                 shared.allow_clipboard.load(Ordering::Acquire) && scope_perms.allow_clipboard,
             ),
             files_allowed: Some(shared.allow_files.load(Ordering::Acquire) && scope_perms.allow_files),
+            window_control_supported: host_window_control_supported,
         }),
     )
     .await?;
@@ -6082,6 +6198,8 @@ async fn handle_client(
     let reader_transfers = active_file_transfers.clone();
     let client_uia_sem = Arc::new(Semaphore::new(1));
     let client_uia_fast_err_sem = Arc::new(Semaphore::new(4));
+    let client_window_sem = Arc::new(Semaphore::new(1));
+    let client_window_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_update_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_power_fast_err_sem = Arc::new(Semaphore::new(4));
     let client_display_mode_sem = Arc::new(Semaphore::new(2));
@@ -6383,6 +6501,25 @@ async fn handle_client(
                             &reader_shutdown_rx,
                         );
                     }
+                }
+                Ok(Some(NativeMessage::WindowControlRequest(req))) => {
+                    let mon = reader_mon_info.lock().unwrap().clone();
+                    let shared_for_in = reader_shared.clone();
+                    let allow_input_check: Arc<dyn Fn() -> bool + Send + Sync> =
+                        Arc::new(move || shared_for_in.allow_input.load(Ordering::Acquire));
+                    dispatch_client_window_control_request(
+                        req,
+                        host_window_control_supported,
+                        allow_input_check,
+                        scope_perms.allow_input,
+                        &reader_shared.pause_screen,
+                        &reader_shared.uia,
+                        &client_window_sem,
+                        &client_window_fast_err_sem,
+                        mon,
+                        &reader_ctrl_tx,
+                        &reader_shutdown_rx,
+                    );
                 }
                 Ok(Some(NativeMessage::HostUpdateRequest(req))) => {
                     if !scope_perms.allow_remote_update {
@@ -11265,6 +11402,163 @@ mod tests {
             reacquired.is_ok(),
             "shutdown_rx cancellation must release client_uia_sem promptly"
         );
+    }
+
+    #[tokio::test]
+    async fn window_control_dispatch_enforces_pause_input_scope_and_concurrency_cap() {
+        use super::{UiAutomationHandle, dispatch_client_window_control_request};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{Semaphore, mpsc, watch};
+        use versyxdesk_core::desktop::native_proto::{
+            NativeMessage, WindowControlAction, WindowControlRequestPayload,
+        };
+        use versyxdesk_core::types::MonitorInfo;
+
+        let uia = UiAutomationHandle::spawn();
+        let allow_input = Arc::new(AtomicBool::new(true));
+        let pause_screen = Arc::new(AtomicBool::new(false));
+        let sem = Arc::new(Semaphore::new(1));
+        let fast_err_sem = Arc::new(Semaphore::new(4));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<NativeMessage>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mon = MonitorInfo {
+            index: 0,
+            name: "Primary".into(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            primary: true,
+        };
+        let make_check = |flag: &Arc<AtomicBool>| -> Arc<dyn Fn() -> bool + Send + Sync> {
+            let f = flag.clone();
+            Arc::new(move || f.load(Ordering::Acquire))
+        };
+
+        // 1. ViewOnly token (scope_allow_input=false) blocks Focus but still allows List!
+        dispatch_client_window_control_request(
+            WindowControlRequestPayload {
+                request_id: 1,
+                action: WindowControlAction::Focus { hwnd: 42 },
+            },
+            true,
+            make_check(&allow_input),
+            false,
+            &pause_screen,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match msg {
+            NativeMessage::WindowControlResponse(resp) => {
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("access token"));
+            }
+            other => panic!("expected WindowControlResponse, got {other:?}"),
+        }
+
+        // 2. Host live allow_input=false blocks Focus even for full-control token
+        allow_input.store(false, Ordering::SeqCst);
+        dispatch_client_window_control_request(
+            WindowControlRequestPayload {
+                request_id: 2,
+                action: WindowControlAction::Focus { hwnd: 42 },
+            },
+            true,
+            make_check(&allow_input),
+            true,
+            &pause_screen,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match msg {
+            NativeMessage::WindowControlResponse(resp) => {
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("remote input is disabled"));
+            }
+            other => panic!("expected WindowControlResponse, got {other:?}"),
+        }
+
+        // 3. pause_screen=true blocks List with zero window disclosure
+        allow_input.store(true, Ordering::SeqCst);
+        pause_screen.store(true, Ordering::SeqCst);
+        dispatch_client_window_control_request(
+            WindowControlRequestPayload {
+                request_id: 3,
+                action: WindowControlAction::List,
+            },
+            true,
+            make_check(&allow_input),
+            true,
+            &pause_screen,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon.clone(),
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match msg {
+            NativeMessage::WindowControlResponse(resp) => {
+                assert!(!resp.ok);
+                assert!(resp.windows.is_empty());
+                assert!(resp.error.as_deref().unwrap_or("").contains("paused"));
+            }
+            other => panic!("expected WindowControlResponse, got {other:?}"),
+        }
+
+        // 4. Concurrency cap rejects overlapping request when permit is held
+        pause_screen.store(false, Ordering::SeqCst);
+        let held = sem.clone().acquire_owned().await.unwrap();
+        dispatch_client_window_control_request(
+            WindowControlRequestPayload {
+                request_id: 4,
+                action: WindowControlAction::List,
+            },
+            true,
+            make_check(&allow_input),
+            true,
+            &pause_screen,
+            &uia,
+            &sem,
+            &fast_err_sem,
+            mon,
+            &ctrl_tx,
+            &shutdown_rx,
+        );
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match msg {
+            NativeMessage::WindowControlResponse(resp) => {
+                assert!(!resp.ok);
+                assert!(resp.error.as_deref().unwrap_or("").contains("already in progress"));
+            }
+            other => panic!("expected WindowControlResponse, got {other:?}"),
+        }
+        drop(held);
+        let _ = shutdown_tx.send(true);
     }
 
     #[test]

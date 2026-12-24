@@ -1136,6 +1136,7 @@ mod tests {
             telemetry: None,
             ui_automation_supported: true,
             ui_automation_allowed: true,
+            window_control_supported: false,
             remote_update_supported: true,
             remote_update_allowed: false,
             host_install_mode: None,

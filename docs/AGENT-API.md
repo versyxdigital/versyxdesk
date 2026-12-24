@@ -3,7 +3,7 @@
 This guide is for **AI agents** and **developers building agent integrations** that operate remote Windows desktops through a running **VersyxDesk** instance (`versyxdesk.exe` or headless `versyxdesk-server.exe`).
 
 By default, VersyxDesk serves its local control plane at **`http://127.0.0.1:4680`**:
-- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **22 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
+- **Streamable HTTP MCP server:** `http://127.0.0.1:4680/mcp` (JSON-RPC 2.0 over `POST`, discovery JSON / SSE resource notifications over `GET` with `Accept: text/event-stream`, session teardown over `DELETE`; server name `versyxdesk`, **25 tools**, **MCP Prompts** backed by Playbooks, and **MCP Resources** with live SSE subscriptions)
 - **REST API:** `http://127.0.0.1:4680/api/*`
 - **WebSockets:** `ws://127.0.0.1:4680/ws/events` (telemetry, DVR, agent & MCP gate events) and `/ws/stream`
 
@@ -70,7 +70,7 @@ Follow this loop for fast, reliable, low-token remote desktop operation:
 
 ---
 
-## 3. Complete MCP Tool Reference (22 Tools)
+## 3. Complete MCP Tool Reference (25 Tools)
 
 Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & Resource Subscriptions in `crates/versyxdesk-core/src/mcp/sse.rs`). All coordinates are in **native remote desktop pixels** (`(0, 0)` = top-left).
 
@@ -105,10 +105,13 @@ Defined in `crates/versyxdesk-core/src/mcp/mod.rs` (with Streamable HTTP SSE & R
 | `desktop_press_key` | `key` | `sessionId`, plus cooperative options (`expectedInputEpoch`, `agentLabel`, `workspaceRegion`). Single key name (`Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Win`, `F5`, `Up`, `Down`, `Left`, `Right`, etc.); returns updated `inputEpoch` & `frameSeq`. |
 | `desktop_hotkey` | `keys` (`string[]`) | `sessionId`, plus cooperative options (`expectedInputEpoch`, `agentLabel`, `workspaceRegion`). E.g. `["win", "r"]`, `["ctrl", "c"]`, `["alt", "f4"]`. Enforces host blocked-hotkey guardrails (`win+l` blocked by default); returns updated `inputEpoch` & `frameSeq`. |
 | `desktop_clipboard` | *(none)* | `sessionId`, `text`, plus cooperative options (`expectedInputEpoch`, `agentLabel`, `workspaceRegion`) when setting `text`. Omit `text` to read the synced remote clipboard; pass `text` to write it (returns updated `inputEpoch` & `frameSeq`). |
+| `desktop_list_windows` | *(none)* | **Read-only** (bypasses Co-Pilot approval gates). `sessionId`. Lists visible, uncloaked top-level application windows (`hwnd`, `title`, `processName`, bounding `rect`, `focused`, `minimized`) on Windows Sandbox or Versyx Native `v0.1.24+` hosts (zero `Winlogon` exposure), along with `windowControlSupported`, `inputEpoch`, and `frameSeq`. |
+| `desktop_focus_window` | `hwnd` (positive integer) | **Mutating** (subject to MCP Co-Pilot approval, FIFO `input_lease`, and host/token `allow_input`). `sessionId`, `expectedInputEpoch`, `agentLabel`. Restores and brings the specified top-level window to the foreground, bumps `inputEpoch`, settles visuals, and returns updated `window`, `inputEpoch`, and `frameSeq`. |
+| `desktop_coop_board` | *(none)* | `sessionId`, `action` (`"read"` default \| `"post"` \| `"claim"` \| `"done"`), `agentLabel`, `target` (required for `claim`/`done`, max 80 chars), `text` (required for `post`, max 240 chars), `region` (`{x,y,width,height}`). Reads or updates this session's ephemeral Shared Coordination Board (notes, non-stealable target claims, redacted recent peer actions) without acquiring `input_lease`. |
 
-#### Multi-Agent Screenshot Freshness & Cooperative Options (All 13 Mutating MCP Tools)
+#### Multi-Agent Screenshot Freshness & Cooperative Options (All 14 Mutating MCP Tools)
 
-When multiple external MCP subagents or built-in agents collaborate on the same live desktop, all mutating MCP tools (`desktop_click`, `desktop_double_click`, `desktop_right_click`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_paste`, `desktop_press_key`, `desktop_hotkey`, `desktop_clipboard` set, `desktop_click_element`, `desktop_type_element`, `desktop_action_sequence`) share the session's fair FIFO `input_lease` and accept three optional cooperative fields:
+When multiple external MCP subagents or built-in agents collaborate on the same live desktop, all mutating MCP tools (`desktop_click`, `desktop_double_click`, `desktop_right_click`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_paste`, `desktop_press_key`, `desktop_hotkey`, `desktop_clipboard` set, `desktop_click_element`, `desktop_type_element`, `desktop_action_sequence`, and `desktop_focus_window`) share the session's fair FIFO `input_lease` and accept cooperative freshness/identity fields:
 
 - **`expectedInputEpoch` (non-negative integer):** Optimistic concurrency guard matched against the `inputEpoch` returned by `desktop_screenshot`, `desktop_inspect_ui`, `desktop_wait_for_change`, `desktop_action_sequence`, or the previous mutating tool. Verified atomically inside the session's FIFO `input_lease` (including after Co-Pilot approval waits). If a human click/key or peer agent mutated the desktop since that epoch, the call **fails closed without injecting any input or synthetic key-ups**, records an error in the Live MCP Activity feed, and returns `isError: true` with structured JSON:
   ```json
@@ -125,7 +128,7 @@ When multiple external MCP subagents or built-in agents collaborate on the same 
 - **`workspaceRegion` (`{ x, y, width, height }`):** Optional bounding box in native desktop pixels. Spatial targets (clicks, drags, scrolls, and resolved UIA/OCR elements — re-verified after Co-Pilot approval) outside `workspaceRegion` fail closed with an error before any wire input is sent.
 
 > **Strictly Human-Only Operations (Intentionally Excluded from MCP):**
-> Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot exfiltrate credentials/backups, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
+> Built-in paid agent spawning (`POST /api/agent/run`), Security Vault lock/configuration, `.vxdbackup` encrypted config export/import, SSH jump-host probing (`POST /api/hosts/ssh/probe`) and ad-hoc bastion configuration, Remote Host Self-Updates, Wake-on-LAN, Remote Power Actions (`Lock` / `Sleep` / `Restart`), DVR Replay Export, Dynamic Display Resolution/DPI Resize, Privacy Curtain Mode, Fleet Playbook Dispatch, Visual Region Watchers, and Knock-to-Connect approval are **never exposed as MCP tools** so autonomous AI agents cannot trigger paid model fan-out, exfiltrate credentials/backups, probe networks, resize monitors, blank physical screens, lock/reboot machines, trigger binary upgrades, or bypass attended host approval.
 
 ### MCP Prompts (`prompts/list`, `prompts/get`)
 
@@ -193,8 +196,8 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `POST` | `/api/agent/approve` | Approve or deny a pending Co-Pilot agent step |
 | `GET` | `/api/approvals` | List the unified cross-session pending approvals queue (`agent_step` Co-Pilot + `mcp_call` MCP gate items across all open sessions) |
 | `POST` | `/api/approvals/resolve` | Approve or deny any unified pending approval item (`{ kind: "agent_step" \| "mcp_call", sessionId?, itemId, approved }`, max `4 KiB` body) |
-| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 22 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
-| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, DVR frames, MCP gate requests, agent step updates, `region_watcher_update`, `region_watcher_triggered`) |
+| `GET` / `POST` / `DELETE` | `/mcp` | MCP discovery JSON (`GET`), Streamable HTTP SSE resource notifications (`GET` with `Accept: text/event-stream` + `Mcp-Session-Id`), JSON-RPC 2.0 (`POST` — 25 tools, Prompts & Resources), and SSE session teardown (`DELETE`) |
+| `GET` (WS) | `/ws/events` | Real-time JSON event stream (`session_update`, `telemetry_update`, `host_update_status`, `clipboard_update` / `clipboard_image_update` with `fromRemote`, AI cursor reticle, `agent_lease_update`, `coop_board_update`, DVR frames, MCP gate requests, agent step updates, `region_watcher_update`, `region_watcher_triggered`) |
 | `GET` (WS) | `/ws/stream` | Binary/protocol session stream endpoint |
 
 ### Hosts, Regions & Guardrails
@@ -244,6 +247,9 @@ Every non-human action (`ActionSource::Agent` or `ActionSource::Mcp`) passes thr
 | `GET` | `/api/sessions/{id}/transfers` | List active and recent chunked bidirectional file transfers (`FileTransferProgressInfo[]`; live updates also broadcast over `/ws/events?sessionId={id}` as `file_transfer_progress` events) |
 | `POST` | `/api/sessions/{id}/transfers/{transferId}/cancel` | Cancel an active chunked upload or download and immediately clean up temporary `.vxd-part-*.tmp` files |
 | `GET` | `/api/sessions/{id}/files/{filename}` | Download a locally staged file |
+| `GET` | `/api/sessions/{id}/windows` | List visible top-level remote windows (`hwnd`, `title`, `processName`, `rect`, `focused`, `minimized`) on Sandbox or Versyx Native `v0.1.24+` sessions (human-only, Vault-gated `423 Locked`). |
+| `GET` | `/api/sessions/{id}/coop` | Inspect the session's live cooperative state (`inputEpoch`, `revision`, FIFO `lease` holder/waiters, and ephemeral `board` notes/claims/recent peer actions; Vault-gated `423 Locked`). |
+| `POST` / `DELETE` | `/api/sessions/{id}/coop/notes` | Post a human operator steering note (`{ text, author? }`, max `4 KiB` body) to the Shared Coordination Board, or wipe all ephemeral notes, claims, and peer action logs (`DELETE`; auto-wiped on session disposal and Vault lock). |
 | `GET` | `/api/watchers` | List all active Visual Region Watchers and recent triggered Smart Alerts across open sessions. Strictly **human-only** (intentionally excluded from MCP). |
 | `GET` / `POST` | `/api/sessions/{id}/watchers` | List or create a Visual Region Watcher (`{ name, region? \| regionName?, trigger: visual_settle \| visual_change \| ocr_match, pollIntervalMs?, cooldownMs?, repeating?, notifyToast?, triggerPlaybookId?, playbookParams? }`, max `8 KiB` body, cap `8`/session & `24` total; OCR matching uses linear-time `contains` / `exact` / `wildcard` `*`/`?`/`\|`; rejects Playbooks with `secret: true` params). Strictly **human-only** (excluded from MCP). |
 | `DELETE` | `/api/sessions/{id}/watchers/{watcherId}` | Delete and stop a Region Watcher (strictly human-only). |

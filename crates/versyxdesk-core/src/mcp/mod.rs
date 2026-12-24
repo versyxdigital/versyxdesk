@@ -13,9 +13,10 @@ use crate::desktop::visual_diff::{PartialRegion, normalize_region};
 use crate::mcp::sse::{MCP_SSE_REGISTRY, VersyxResourceUri, parse_versyx_resource_uri};
 use crate::store::config::{CONFIG_STORE, ConfigStore};
 use crate::types::{
-    ActionSequenceStepInput, ActionSource, CapturedScreenshot, DesktopAction, HostProtocol,
-    MouseButton, NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion, ScreenshotScope,
-    TypeMethod, UiInspectOptions, UiInspectScope, VisualWaitMode, VisualWaitOptions,
+    ActionSequenceStepInput, ActionSource, CapturedScreenshot, CoopBoardKind, DesktopAction,
+    HostProtocol, MouseButton, NewlineMode, OcrFallbackMode, SavedRegion, ScreenRegion,
+    ScreenshotScope, TypeMethod, UiInspectOptions, UiInspectScope, VisualWaitMode,
+    VisualWaitOptions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -422,6 +423,58 @@ pub fn mcp_tool_definitions() -> Value {
             }
         }
     ]);
+    if let Some(arr) = tools.as_array_mut() {
+        arr.extend([
+            json!({
+                "name": "desktop_list_windows",
+                "description": "Read-only: list visible top-level application windows (hwnd, title, processName, bounding rect, focused/minimized flags) on Windows Sandbox or Versyx Native v0.1.24+ hosts, along with current inputEpoch and frameSeq.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "desktop_focus_window",
+                "description": "Restore and bring a specific top-level window (by hwnd from desktop_list_windows) to the foreground inside the session's FIFO input lease. Subject to MCP Co-Pilot approval and host allow_input permissions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "hwnd": { "type": "integer", "minimum": 1, "description": "Non-zero top-level window handle returned by desktop_list_windows." },
+                        "expectedInputEpoch": { "type": "integer", "minimum": 0, "description": "Optional inputEpoch freshness guard." },
+                        "agentLabel": { "type": "string", "description": "Optional subagent label for live lease/board attribution." }
+                    },
+                    "required": ["hwnd"]
+                }
+            }),
+            json!({
+                "name": "desktop_coop_board",
+                "description": "Read or update this session's ephemeral Shared Coordination Board (notes, target claims, and redacted recent peer actions) so concurrent subagents avoid duplicate work or collisions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sessionId": { "type": "string" },
+                        "action": { "type": "string", "enum": ["read", "post", "claim", "done"], "description": "Default: \"read\". Use \"post\" with text, \"claim\" with target, or \"done\" with target to release a claim." },
+                        "agentLabel": { "type": "string", "description": "Subagent identity label (used for note attribution and claim ownership)." },
+                        "target": { "type": "string", "description": "Short target key (max 80 chars; required for \"claim\" and \"done\")." },
+                        "text": { "type": "string", "description": "Single-line note text (max 240 chars; required for \"post\", optional for \"claim\"/\"done\")." },
+                        "region": {
+                            "type": "object",
+                            "description": "Optional pixel bounds { x, y, width, height } associated with a claim.",
+                            "properties": {
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "width": { "type": "number" },
+                                "height": { "type": "number" }
+                            }
+                        }
+                    }
+                }
+            }),
+        ]);
+    }
 
     // Attach optional cooperative freshness & subagent identity properties onto all mutating tools.
     const COOP_MUTATING_TOOLS: &[&str] = &[
@@ -721,6 +774,228 @@ pub async fn execute_mcp_tool(
     let summary = args_summary(args);
 
     match name {
+        "desktop_list_windows" => {
+            let res = session
+                .track_mcp_call(name, "List remote windows", &summary, None, false, || async {
+                    session
+                        .coop()
+                        .wait_for_idle_before_observe(
+                            None,
+                            Duration::from_millis(PRE_OBSERVE_LEASE_WAIT_MS),
+                        )
+                        .await;
+                    let input_epoch = session.input_epoch();
+                    let frame_seq = session.latest_frame_seq();
+                    let windows = session.list_remote_windows().await?;
+                    let supported = session.get_info().window_control_supported;
+                    Ok(mcp_ok(vec![mcp_text(json!({
+                        "windows": windows,
+                        "windowControlSupported": supported,
+                        "inputEpoch": input_epoch,
+                        "frameSeq": frame_seq,
+                    }))]))
+                })
+                .await;
+            res.unwrap_or_else(mcp_err)
+        }
+
+        "desktop_focus_window" => {
+            let (dw, dh) = session.dimensions();
+            let hwnd = match args.get("hwnd").and_then(json_strict_u64) {
+                Some(h) if h > 0 => h,
+                _ => {
+                    let msg = "\"hwnd\" must be a positive integer from desktop_list_windows.".to_string();
+                    session.record_mcp_error(name, "Focus window (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let coop_opts = match extract_mcp_coop_opts(args, dw, dh) {
+                Ok(o) => o,
+                Err(e) => {
+                    session.record_mcp_error(name, "Focus window (invalid args)", &summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            if let Some(expected) = coop_opts.expected_input_epoch {
+                let cur = session.input_epoch();
+                if cur != expected {
+                    session.record_mcp_error(
+                        name,
+                        &format!("Focus window #{hwnd} (stale epoch {expected} != {cur})"),
+                        &summary,
+                        "Stale frame: desktop state changed since expectedInputEpoch.",
+                    );
+                    return mcp_stale_err(expected, cur, session.latest_frame_seq());
+                }
+            }
+            let preview_action = DesktopAction::FocusWindow { hwnd, title: None };
+            let label = format_action_label(&preview_action);
+            let session_exec = session.clone();
+            let cursor_tag_ref = coop_opts.cursor_tag.clone();
+            let res = session
+                .track_mcp_call_with_coop(
+                    name,
+                    &label,
+                    &summary,
+                    Some(&preview_action),
+                    true,
+                    cursor_tag_ref.as_ref(),
+                    move |_| async move {
+                        let (win, new_epoch) = session_exec
+                            .focus_remote_window_with_coop(
+                                hwnd,
+                                ActionSource::Mcp,
+                                coop_opts.expected_input_epoch,
+                                coop_opts.cursor_tag,
+                            )
+                            .await?;
+                        Ok(mcp_ok(vec![mcp_text(json!({
+                            "ok": true,
+                            "window": win,
+                            "inputEpoch": new_epoch,
+                            "frameSeq": session_exec.latest_frame_seq(),
+                        }))]))
+                    },
+                )
+                .await;
+            res.unwrap_or_else(mcp_exec_err)
+        }
+
+        "desktop_coop_board" => {
+            let action = match args.get("action") {
+                None | Some(Value::Null) => "read",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    let msg = "\"action\" must be one of \"read\", \"post\", \"claim\", or \"done\".".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            if !matches!(action, "read" | "post" | "claim" | "done") {
+                let msg = format!(
+                    "Unsupported desktop_coop_board action \"{action}\" (expected read, post, claim, or done)."
+                );
+                session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                return mcp_err(msg);
+            }
+            let author_label = match args.get("agentLabel") {
+                None | Some(Value::Null) => "MCP".to_string(),
+                Some(Value::String(s)) => {
+                    let clean = sanitize_agent_label(s);
+                    if clean.is_empty() {
+                        "MCP".to_string()
+                    } else {
+                        clean
+                    }
+                }
+                Some(_) => {
+                    let msg = "\"agentLabel\" must be a string.".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let (dw, dh) = session.dimensions();
+            let claim_region = match parse_region_obj_named(args.get("region"), "region") {
+                Ok(Some(r)) => match normalize_region(
+                    PartialRegion {
+                        x: r.x as f64,
+                        y: r.y as f64,
+                        width: r.width as f64,
+                        height: r.height as f64,
+                    },
+                    dw,
+                    dh,
+                ) {
+                    Ok(norm) => Some(norm),
+                    Err(e) => {
+                        session.record_mcp_error(name, "Coop board (invalid region)", &summary, &e);
+                        return mcp_err(e);
+                    }
+                },
+                Ok(None) => None,
+                Err(e) => {
+                    session.record_mcp_error(name, "Coop board (invalid region)", &summary, &e);
+                    return mcp_err(e);
+                }
+            };
+            let author_color = agent_color_for_label(&author_label).to_string();
+            let owner_id = format!("mcp:{author_label}");
+            let target = match args.get("target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    let msg = "\"target\" must be a string.".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let text = match args.get("text").or_else(|| args.get("message")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    let msg = "\"text\" must be a string.".to_string();
+                    session.record_mcp_error(name, "Coop board (invalid args)", &summary, &msg);
+                    return mcp_err(msg);
+                }
+            };
+            let label = format!("Coop board: {action}");
+            let session_exec = session.clone();
+            let action_owned = action.to_string();
+            let res = session
+                .track_mcp_call(name, &label, &summary, None, false, move || async move {
+                    match action_owned.as_str() {
+                        "read" => {}
+                        "post" => {
+                            let body = text.as_deref().unwrap_or("");
+                            session_exec.coop().post_board_note(
+                                Some(&owner_id),
+                                &author_label,
+                                &author_color,
+                                CoopBoardKind::Note,
+                                target.as_deref(),
+                                body,
+                            )?;
+                            session_exec.broadcast_coop_board_update();
+                        }
+                        "claim" => {
+                            let tgt = target.as_deref().unwrap_or("");
+                            session_exec.coop().claim_board_target(
+                                &owner_id,
+                                &author_label,
+                                &author_color,
+                                tgt,
+                                claim_region,
+                                text.as_deref(),
+                            )?;
+                            session_exec.broadcast_coop_board_update();
+                        }
+                        "done" => {
+                            let tgt = target.as_deref().unwrap_or("");
+                            session_exec.coop().complete_board_claim(
+                                Some(&owner_id),
+                                &author_label,
+                                &author_color,
+                                tgt,
+                                text.as_deref(),
+                            )?;
+                            session_exec.broadcast_coop_board_update();
+                        }
+                        _ => {}
+                    }
+                    let snap = session_exec.coop().full_snapshot();
+                    Ok(mcp_ok(vec![mcp_text(json!({
+                        "ok": true,
+                        "action": action_owned,
+                        "board": snap.board,
+                        "lease": snap.lease,
+                        "inputEpoch": snap.input_epoch,
+                        "frameSeq": session_exec.latest_frame_seq(),
+                    }))]))
+                })
+                .await;
+            res.unwrap_or_else(mcp_err)
+        }
+
         "desktop_info" => {
             let res = session
                 .track_mcp_call(name, "Inspect session info", &summary, None, false, || async {

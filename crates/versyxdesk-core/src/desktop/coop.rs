@@ -15,7 +15,8 @@ use crate::desktop::visual_diff::{
     FrameDiffOptions, FrameSample, compare_frame_samples, extract_region_sample_from_rgba,
 };
 use crate::types::{
-    ActiveInputLease, ControlMode, DesktopAction, LeaseWaiterInfo, RgbaFrame, ScreenRegion,
+    ActiveInputLease, ControlMode, CoopBoardEntry, CoopBoardKind, CoopClaimInfo, DesktopAction,
+    LeaseWaiterInfo, RgbaFrame, ScreenRegion, SessionCoopBoardSnapshot, SessionCoopSnapshot,
     SessionLeaseSnapshot,
 };
 use chrono::Utc;
@@ -43,6 +44,16 @@ pub const MAX_STALE_RETRIES_PER_STEP: u32 = 2;
 pub const MAX_AGENT_LABEL_CHARS: usize = 40;
 /// Maximum UTF-8 characters for a lease action summary.
 const MAX_LEASE_SUMMARY_CHARS: usize = 120;
+/// Maximum retained notes on a session's ephemeral Shared Coordination Board.
+pub const MAX_COOP_NOTES: usize = 24;
+/// Maximum simultaneous active target claims on a session's Shared Coordination Board.
+pub const MAX_COOP_CLAIMS: usize = 16;
+/// Maximum recent peer action summaries retained on the Shared Coordination Board.
+pub const MAX_PEER_ACTIONS: usize = 12;
+/// Maximum UTF-8 characters per coordination board note or peer action summary.
+pub const MAX_COOP_ENTRY_CHARS: usize = 240;
+/// Maximum UTF-8 characters for a coordination board claim target key.
+pub const MAX_COOP_CLAIM_TARGET_CHARS: usize = 80;
 
 /// Curated 8-color high-contrast palette for multi-agent viewport reticles & roster badges.
 pub const AGENT_COLOR_PALETTE: [&str; 8] = [
@@ -219,6 +230,31 @@ impl AutoModeTracker {
     }
 }
 
+/// Escapes XML metacharacters (`&`, `<`, `>`, `"`, `'`) before injecting peer/board text into
+/// delimited prompt sections like `<peer_coordination_board>`.
+pub fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct SessionCoopBoard {
+    notes: Vec<CoopBoardEntry>,
+    claims: Vec<CoopClaimInfo>,
+    recent_peer_actions: Vec<String>,
+    next_note_seq: u64,
+}
+
 /// Callback invoked whenever a lease is acquired or released so the owning `DesktopSession`
 /// can broadcast `SessionStreamEvent::AgentLeaseUpdate` without creating circular imports.
 pub type LeaseBroadcastFn = Arc<dyn Fn(SessionLeaseSnapshot) + Send + Sync>;
@@ -240,6 +276,8 @@ pub struct SessionCoopState {
     human_yield_until_ms: AtomicU64,
     revision: AtomicU64,
     tracker: Mutex<LeaseTrackerState>,
+    /// Separate lock from `tracker` (never nested) holding ephemeral notes, claims, and peer log.
+    board: Mutex<SessionCoopBoard>,
 }
 
 impl Default for SessionCoopState {
@@ -264,6 +302,7 @@ impl SessionCoopState {
                 waiters: Vec::new(),
                 next_ticket: 1,
             }),
+            board: Mutex::new(SessionCoopBoard::default()),
         }
     }
 
@@ -395,6 +434,382 @@ impl SessionCoopState {
             active: tr.active.clone(),
             waiters: tr.waiters.iter().map(|(_, w)| w.clone()).collect(),
         }
+    }
+
+    /// Returns a cloned snapshot of this session's ephemeral Shared Coordination Board.
+    pub fn board_snapshot(&self) -> SessionCoopBoardSnapshot {
+        let board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        SessionCoopBoardSnapshot {
+            notes: board.notes.clone(),
+            claims: board.claims.clone(),
+            recent_peer_actions: board.recent_peer_actions.clone(),
+        }
+    }
+
+    /// Returns the combined lease + board cooperative snapshot for REST, MCP, and GPUI consumers.
+    pub fn full_snapshot(&self) -> SessionCoopSnapshot {
+        SessionCoopSnapshot {
+            input_epoch: self.input_epoch(),
+            revision: self.revision(),
+            lease: self.snapshot(),
+            board: self.board_snapshot(),
+        }
+    }
+
+    /// Posts a bounded sanitized note onto the ephemeral Shared Coordination Board (`MAX_COOP_NOTES = 24`).
+    pub fn post_board_note(
+        &self,
+        run_id: Option<&str>,
+        author_label: &str,
+        author_color: &str,
+        kind: CoopBoardKind,
+        target: Option<&str>,
+        message: &str,
+    ) -> Result<CoopBoardEntry, String> {
+        let clean_msg = sanitize_single_line_text(message, MAX_COOP_ENTRY_CHARS);
+        if clean_msg.is_empty() {
+            return Err("Coordination board note cannot be empty.".into());
+        }
+        let clean_author = {
+            let lbl = sanitize_agent_label(author_label);
+            if lbl.is_empty() {
+                if kind == CoopBoardKind::Operator {
+                    "Operator".to_string()
+                } else {
+                    "Agent".to_string()
+                }
+            } else {
+                lbl
+            }
+        };
+        let clean_color = sanitize_agent_color(author_color)
+            .unwrap_or_else(|| agent_color_for_label(&clean_author).to_string());
+        let clean_target = target
+            .map(|t| sanitize_single_line_text(t, MAX_COOP_CLAIM_TARGET_CHARS))
+            .filter(|t| !t.is_empty());
+
+        let entry = {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            board.next_note_seq = board.next_note_seq.saturating_add(1);
+            let e = CoopBoardEntry {
+                id: format!("note-{}", board.next_note_seq),
+                run_id: run_id.map(str::to_string),
+                author_label: clean_author,
+                author_color: clean_color,
+                kind,
+                target: clean_target,
+                message: clean_msg,
+                timestamp: Utc::now().to_rfc3339(),
+            };
+            board.notes.push(e.clone());
+            if board.notes.len() > MAX_COOP_NOTES {
+                let drop_n = board.notes.len() - MAX_COOP_NOTES;
+                board.notes.drain(..drop_n);
+            }
+            e
+        };
+        self.bump_revision();
+        Ok(entry)
+    }
+
+    /// Claims a named work target (e.g., `"billing-section"`, `"PowerShell"`, `"top-left"`) on
+    /// the session's Shared Coordination Board (`MAX_COOP_CLAIMS = 16`). Fails cleanly if another
+    /// live agent already owns the same target key (case-insensitive).
+    pub fn claim_board_target(
+        &self,
+        run_id: &str,
+        agent_label: &str,
+        agent_color: &str,
+        target_key: &str,
+        region: Option<ScreenRegion>,
+        note: Option<&str>,
+    ) -> Result<CoopClaimInfo, String> {
+        let clean_target = sanitize_single_line_text(target_key, MAX_COOP_CLAIM_TARGET_CHARS);
+        if clean_target.is_empty() {
+            return Err("Claim target cannot be empty.".into());
+        }
+        let clean_run_id = sanitize_single_line_text(run_id, 64);
+        if clean_run_id.is_empty() {
+            return Err("Claim owner id cannot be empty.".into());
+        }
+        let clean_author = {
+            let lbl = sanitize_agent_label(agent_label);
+            if lbl.is_empty() { "Agent".to_string() } else { lbl }
+        };
+        let clean_color = sanitize_agent_color(agent_color)
+            .unwrap_or_else(|| agent_color_for_label(&clean_author).to_string());
+        let clean_note = note
+            .map(|m| sanitize_single_line_text(m, MAX_COOP_ENTRY_CHARS))
+            .filter(|m| !m.is_empty());
+
+        let claim = {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = board
+                .claims
+                .iter_mut()
+                .find(|c| c.target_key.eq_ignore_ascii_case(&clean_target))
+            {
+                if existing.run_id != clean_run_id {
+                    return Err(format!(
+                        "Target \"{}\" is already claimed by {}.",
+                        existing.target_key, existing.agent_label
+                    ));
+                }
+                existing.agent_label = clean_author.clone();
+                existing.agent_color = clean_color.clone();
+                if region.is_some() {
+                    existing.region = region;
+                }
+                existing.claimed_at = Utc::now().to_rfc3339();
+                let updated = existing.clone();
+                if let Some(msg) = clean_note {
+                    board.next_note_seq = board.next_note_seq.saturating_add(1);
+                    let note_id = format!("note-{}", board.next_note_seq);
+                    board.notes.push(CoopBoardEntry {
+                        id: note_id,
+                        run_id: Some(clean_run_id),
+                        author_label: clean_author,
+                        author_color: clean_color,
+                        kind: CoopBoardKind::Claim,
+                        target: Some(clean_target),
+                        message: msg,
+                        timestamp: Utc::now().to_rfc3339(),
+                    });
+                    if board.notes.len() > MAX_COOP_NOTES {
+                        let drop_n = board.notes.len() - MAX_COOP_NOTES;
+                        board.notes.drain(..drop_n);
+                    }
+                }
+                updated
+            } else {
+                if board.claims.len() >= MAX_COOP_CLAIMS {
+                    return Err(format!(
+                        "Coordination board claim limit reached ({MAX_COOP_CLAIMS} active claims)."
+                    ));
+                }
+                let created = CoopClaimInfo {
+                    target_key: clean_target.clone(),
+                    run_id: clean_run_id.clone(),
+                    agent_label: clean_author.clone(),
+                    agent_color: clean_color.clone(),
+                    region,
+                    claimed_at: Utc::now().to_rfc3339(),
+                };
+                board.claims.push(created.clone());
+                board.next_note_seq = board.next_note_seq.saturating_add(1);
+                let note_id = format!("note-{}", board.next_note_seq);
+                let msg = clean_note.unwrap_or_else(|| format!("Claimed \"{clean_target}\""));
+                board.notes.push(CoopBoardEntry {
+                    id: note_id,
+                    run_id: Some(clean_run_id),
+                    author_label: clean_author,
+                    author_color: clean_color,
+                    kind: CoopBoardKind::Claim,
+                    target: Some(clean_target),
+                    message: msg,
+                    timestamp: Utc::now().to_rfc3339(),
+                });
+                if board.notes.len() > MAX_COOP_NOTES {
+                    let drop_n = board.notes.len() - MAX_COOP_NOTES;
+                    board.notes.drain(..drop_n);
+                }
+                created
+            }
+        };
+        self.bump_revision();
+        Ok(claim)
+    }
+
+    /// Marks a claimed target as done and releases it (when `owner_run_id` is `Some(id)`, only
+    /// releases claims owned by that `id` so one peer cannot silently revoke another peer's lock).
+    pub fn complete_board_claim(
+        &self,
+        owner_run_id: Option<&str>,
+        author_label: &str,
+        author_color: &str,
+        target_key: &str,
+        note: Option<&str>,
+    ) -> Result<bool, String> {
+        let clean_target = sanitize_single_line_text(target_key, MAX_COOP_CLAIM_TARGET_CHARS);
+        if clean_target.is_empty() {
+            return Err("Target key cannot be empty for \"done\".".into());
+        }
+        let clean_author = {
+            let lbl = sanitize_agent_label(author_label);
+            if lbl.is_empty() { "Agent".to_string() } else { lbl }
+        };
+        let clean_color = sanitize_agent_color(author_color)
+            .unwrap_or_else(|| agent_color_for_label(&clean_author).to_string());
+        let clean_note = note
+            .map(|m| sanitize_single_line_text(m, MAX_COOP_ENTRY_CHARS))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| format!("Completed \"{clean_target}\""));
+
+        let clean_owner_id = owner_run_id
+            .map(|id| sanitize_single_line_text(id, 64))
+            .filter(|id| !id.is_empty());
+        if owner_run_id.is_some() && clean_owner_id.is_none() {
+            return Err("Claim owner id cannot be empty.".into());
+        }
+        let released = {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let mut did_release = false;
+            if let Some(pos) = board
+                .claims
+                .iter()
+                .position(|c| c.target_key.eq_ignore_ascii_case(&clean_target))
+            {
+                if let Some(ref expected_owner) = clean_owner_id
+                    && board.claims[pos].run_id != *expected_owner
+                {
+                    return Err(format!(
+                        "Target \"{}\" is currently claimed by {}; only its owner can mark it done.",
+                        board.claims[pos].target_key, board.claims[pos].agent_label
+                    ));
+                }
+                board.claims.remove(pos);
+                did_release = true;
+            }
+            board.next_note_seq = board.next_note_seq.saturating_add(1);
+            let note_id = format!("note-{}", board.next_note_seq);
+            board.notes.push(CoopBoardEntry {
+                id: note_id,
+                run_id: clean_owner_id,
+                author_label: clean_author,
+                author_color: clean_color,
+                kind: CoopBoardKind::Done,
+                target: Some(clean_target),
+                message: clean_note,
+                timestamp: Utc::now().to_rfc3339(),
+            });
+            if board.notes.len() > MAX_COOP_NOTES {
+                let drop_n = board.notes.len() - MAX_COOP_NOTES;
+                board.notes.drain(..drop_n);
+            }
+            did_release
+        };
+        self.bump_revision();
+        Ok(released)
+    }
+
+    /// Automatically releases all claims owned by `run_id` when that agent exits or is stopped.
+    pub fn release_claims_for_run(&self, run_id: &str) -> usize {
+        let clean_run_id = sanitize_single_line_text(run_id, 64);
+        if clean_run_id.is_empty() {
+            return 0;
+        }
+        let removed = {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let before = board.claims.len();
+            board.claims.retain(|c| c.run_id != clean_run_id);
+            before.saturating_sub(board.claims.len())
+        };
+        if removed > 0 {
+            self.bump_revision();
+        }
+        removed
+    }
+
+    /// Records a bounded single-line summary of a completed peer action (`MAX_PEER_ACTIONS = 12`).
+    /// When `redact` is `true`, replaces the raw payload with a fixed non-sensitive label.
+    pub fn record_peer_action(&self, agent_label: &str, summary: &str, redact: bool) {
+        let clean_author = {
+            let lbl = sanitize_agent_label(agent_label);
+            if lbl.is_empty() { "Agent".to_string() } else { lbl }
+        };
+        let clean_summary = if redact {
+            "[redacted sensitive input]".to_string()
+        } else {
+            sanitize_single_line_text(summary, MAX_COOP_ENTRY_CHARS)
+        };
+        if clean_summary.is_empty() {
+            return;
+        }
+        let line = sanitize_single_line_text(
+            &format!("{clean_author}: {clean_summary}"),
+            MAX_COOP_ENTRY_CHARS,
+        );
+        {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            board.recent_peer_actions.push(line);
+            if board.recent_peer_actions.len() > MAX_PEER_ACTIONS {
+                let drop_n = board.recent_peer_actions.len() - MAX_PEER_ACTIONS;
+                board.recent_peer_actions.drain(..drop_n);
+            }
+        }
+        self.bump_revision();
+    }
+
+    /// Wipes all ephemeral notes, claims, and peer action logs (called on operator clear,
+    /// session disposal, and Security Vault lock).
+    pub fn clear_board(&self) {
+        let changed = {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let had_data = !board.notes.is_empty()
+                || !board.claims.is_empty()
+                || !board.recent_peer_actions.is_empty();
+            board.notes.clear();
+            board.claims.clear();
+            board.recent_peer_actions.clear();
+            had_data
+        };
+        if changed {
+            self.bump_revision();
+        }
+    }
+
+    /// Formats the Shared Coordination Board as XML-escaped plain text ready to embed inside
+    /// `<peer_coordination_board>...</peer_coordination_board>`. Returns `None` when empty.
+    pub fn format_board_xml(&self) -> Option<String> {
+        let snap = self.board_snapshot();
+        if snap.notes.is_empty() && snap.claims.is_empty() && snap.recent_peer_actions.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        if !snap.claims.is_empty() {
+            lines.push("Active Claims:".to_string());
+            for c in &snap.claims {
+                let region_str = c
+                    .region
+                    .map(|r| format!(" ({}x{} @ {},{})", r.width, r.height, r.x, r.y))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- [{}] {}{}",
+                    xml_escape(&c.agent_label),
+                    xml_escape(&c.target_key),
+                    region_str
+                ));
+            }
+        }
+        if !snap.notes.is_empty() {
+            lines.push("Notes:".to_string());
+            for n in snap.notes.iter().rev().take(12).rev() {
+                let kind_tag = match n.kind {
+                    CoopBoardKind::Operator => "OPERATOR",
+                    CoopBoardKind::Claim => "CLAIM",
+                    CoopBoardKind::Done => "DONE",
+                    CoopBoardKind::Note => "NOTE",
+                };
+                let tgt = n
+                    .target
+                    .as_deref()
+                    .map(|t| format!(" ({})", xml_escape(t)))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- [{kind_tag}] {}{}: {}",
+                    xml_escape(&n.author_label),
+                    tgt,
+                    xml_escape(&n.message)
+                ));
+            }
+        }
+        if !snap.recent_peer_actions.is_empty() {
+            lines.push("Recent Peer Actions:".to_string());
+            for a in snap.recent_peer_actions.iter().rev().take(8).rev() {
+                lines.push(format!("- {}", xml_escape(a)));
+            }
+        }
+        Some(lines.join("\n"))
     }
 
     /// Acquires the session's fair FIFO Cooperative Input Lease (abort-aware) and yields politely
@@ -644,6 +1059,7 @@ pub fn action_targets_inside_region(action: &DesktopAction, region: ScreenRegion
         DesktopAction::Wait { .. }
         | DesktopAction::Screenshot
         | DesktopAction::InspectUi { .. }
+        | DesktopAction::PostNote { .. }
         | DesktopAction::Finish { .. }
         | DesktopAction::SpawnAgents { .. } => true,
         _ => false,
@@ -1276,5 +1692,120 @@ mod tests {
             .await,
             FreshnessVerdict::Stale { .. }
         ));
+    }
+
+    #[test]
+    fn coop_board_bounds_claims_redaction_xml_escape_and_clear() {
+        let coop = SessionCoopState::new();
+
+        // 1. Notes enforce MAX_COOP_NOTES ring, 240-char cap, bidi/control strip, and empty rejection
+        assert!(
+            coop.post_board_note(None, "Agent 1", "#22c55e", CoopBoardKind::Note, None, "   \n ")
+                .is_err()
+        );
+        for i in 0..(MAX_COOP_NOTES + 5) {
+            let note = coop
+                .post_board_note(
+                    Some("run-1"),
+                    "Agent\u{202E}1",
+                    "#22c55e",
+                    CoopBoardKind::Note,
+                    None,
+                    &format!("Note {i} <script>&\"'{}", "x".repeat(300)),
+                )
+                .expect("post note");
+            assert!(note.message.chars().count() <= MAX_COOP_ENTRY_CHARS);
+            assert!(!note.author_label.contains('\u{202E}'));
+        }
+        assert_eq!(coop.board_snapshot().notes.len(), MAX_COOP_NOTES);
+
+        // 2. Claims prevent cross-agent stealing, allow owner re-claim/done, and auto-release on run exit
+        let c1 = coop
+            .claim_board_target(
+                "run-1",
+                "Agent 1",
+                "#22c55e",
+                "Billing Form",
+                Some(ScreenRegion {
+                    x: 10,
+                    y: 20,
+                    width: 300,
+                    height: 200,
+                }),
+                Some("Filling billing"),
+            )
+            .expect("claim 1");
+        assert_eq!(c1.target_key, "Billing Form");
+
+        // Different run cannot steal case-insensitive target or mark it done
+        assert!(
+            coop.claim_board_target("run-2", "Agent 2", "#38bdf8", "billing form", None, None)
+                .is_err()
+        );
+        assert!(
+            coop.complete_board_claim(Some("run-2"), "Agent 2", "#38bdf8", "billing form", None)
+                .is_err()
+        );
+        // Whitespace-only owner id must fail closed instead of bypassing owner check
+        assert!(
+            coop.complete_board_claim(Some("   "), "Agent 2", "#38bdf8", "billing form", None)
+                .is_err()
+        );
+        // Same owner can re-claim and complete
+        assert!(
+            coop.claim_board_target("run-1", "Agent 1", "#22c55e", "Billing Form", None, None)
+                .is_ok()
+        );
+        assert!(
+            coop.complete_board_claim(Some("run-1"), "Agent 1", "#22c55e", "Billing Form", None)
+                .expect("owner done")
+        );
+        assert!(coop.board_snapshot().claims.is_empty());
+
+        // Claim cap enforcement + auto-release on stop
+        for i in 0..MAX_COOP_CLAIMS {
+            coop.claim_board_target(
+                if i < 2 { "run-auto" } else { "run-other" },
+                "Worker",
+                "#38bdf8",
+                &format!("slot-{i}"),
+                None,
+                None,
+            )
+            .expect("claim within cap");
+        }
+        assert!(
+            coop.claim_board_target("run-extra", "Extra", "#f59e0b", "slot-overflow", None, None)
+                .is_err()
+        );
+        assert_eq!(coop.release_claims_for_run("run-auto"), 2);
+        assert_eq!(coop.board_snapshot().claims.len(), MAX_COOP_CLAIMS - 2);
+
+        // 3. Peer action redaction & XML escaping
+        coop.record_peer_action("Agent 1", "Typed SuperSecret123!", true);
+        coop.record_peer_action("Agent 2", "Clicked <Submit> & \"OK\"", false);
+        let snap = coop.board_snapshot();
+        assert!(
+            snap.recent_peer_actions
+                .iter()
+                .all(|l| !l.contains("SuperSecret123!"))
+        );
+        assert!(
+            snap.recent_peer_actions
+                .iter()
+                .any(|l| l.contains("[redacted sensitive input]"))
+        );
+        let xml = coop.format_board_xml().expect("non-empty board xml");
+        assert!(xml.contains("&lt;Submit&gt; &amp; &quot;OK&quot;"));
+        assert!(!xml.contains("<script>"));
+        assert!(!xml.contains("SuperSecret123!"));
+
+        // 4. Clear wipes everything cleanly
+        coop.clear_board();
+        assert!(coop.format_board_xml().is_none());
+        let empty = coop.board_snapshot();
+        assert!(empty.notes.is_empty());
+        assert!(empty.claims.is_empty());
+        assert!(empty.recent_peer_actions.is_empty());
     }
 }

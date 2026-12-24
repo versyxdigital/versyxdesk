@@ -11,7 +11,7 @@ use crate::desktop::native_proto::{
     PowerActionKind, PowerActionRequestPayload, PowerActionResultPayload,
     PrivacyCurtainRequestPayload, PrivacyCurtainStatusPayload, RemoteCursorShape,
     SubscribeMonitorsPayload, TokenRole, VideoCodecConfigPayload, VideoCodecMode,
-    VideoCodecStatusPayload,
+    VideoCodecStatusPayload, WindowControlRequestPayload, WindowControlResponsePayload,
     apply_frame_update_to_rgba_with_scratch, build_client_tls_config, cert_sha256_bytes,
     compute_client_auth_hmac, decode_cursor_shape_update, read_native_message_or_eof_with_size,
     read_native_message_with_limit, verify_server_auth_hmac, write_clipboard_image_set,
@@ -239,6 +239,7 @@ pub enum DirectNativeEvent {
         input_allowed: bool,
         clipboard_allowed: bool,
         files_allowed: bool,
+        window_control_supported: bool,
     },
     Frame(Arc<RgbaFrame>),
     MonitorFrame {
@@ -318,10 +319,12 @@ enum NativeOutbound {
     DisplayModeRequest(DisplayModeRequestPayload),
     PrivacyCurtainRequest(PrivacyCurtainRequestPayload),
     VideoCodecConfig(VideoCodecConfigPayload),
+    WindowControlRequest(WindowControlRequestPayload),
     Close,
 }
 
 const MAX_PENDING_UI_TREE_REQUESTS: usize = 4;
+const MAX_PENDING_WINDOW_CONTROL_REQUESTS: usize = 4;
 const MAX_PENDING_FILE_LIST_REQUESTS: usize = 4;
 const MAX_PENDING_POWER_REQUESTS: usize = 2;
 const MAX_PENDING_DISPLAY_REQUESTS: usize = 4;
@@ -336,6 +339,8 @@ pub enum FileTransferWireMessage {
 }
 
 type PendingUiReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<UiTreeResponsePayload>>>>;
+type PendingWindowControlReqMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<WindowControlResponsePayload>>>>;
 type PendingFileListReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<FileListResponsePayload>>>>;
 type PendingPowerReqMap = Arc<Mutex<HashMap<u64, oneshot::Sender<PowerActionResultPayload>>>>;
 type PendingDisplayReqMap =
@@ -348,6 +353,20 @@ struct PendingUiReqGuard {
 }
 
 impl Drop for PendingUiReqGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
+}
+
+struct PendingWindowControlReqGuard {
+    map: PendingWindowControlReqMap,
+    request_id: u64,
+}
+
+impl Drop for PendingWindowControlReqGuard {
     fn drop(&mut self) {
         self.map
             .lock()
@@ -426,8 +445,11 @@ pub struct DirectNativeHandle {
     display_resize_supported: Arc<AtomicBool>,
     privacy_curtain_supported: Arc<AtomicBool>,
     video_codec_supported: Arc<AtomicBool>,
+    window_control_supported: Arc<AtomicBool>,
     next_ui_req_id: Arc<AtomicU64>,
     pending_ui_reqs: PendingUiReqMap,
+    next_window_control_req_id: Arc<AtomicU64>,
+    pending_window_control_reqs: PendingWindowControlReqMap,
     next_file_list_req_id: Arc<AtomicU64>,
     pending_file_list_reqs: PendingFileListReqMap,
     next_power_req_id: Arc<AtomicU64>,
@@ -815,6 +837,58 @@ impl DirectNativeHandle {
             .map_err(|_| "Versyx Native connection is closed.".to_string())
     }
 
+    /// Queries or focuses top-level windows on a Versyx Native `v0.1.24+` host (`0x35` / `0x46`).
+    /// Never transmits `0x35` to legacy hosts that did not advertise `window_control_supported`.
+    pub async fn request_window_control(
+        &self,
+        mut req: WindowControlRequestPayload,
+        timeout: Duration,
+    ) -> Result<WindowControlResponsePayload, String> {
+        if !self.window_control_supported.load(Ordering::Acquire) {
+            return Err(
+                "Remote host does not support native Window Control (upgrade VersyxDesk-Host to v0.1.24+)."
+                    .into(),
+            );
+        }
+        let req_id = self
+            .next_window_control_req_id
+            .fetch_add(1, Ordering::Relaxed);
+        req.request_id = req_id;
+        let validated = req.validated()?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending_window_control_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_WINDOW_CONTROL_REQUESTS {
+                return Err("Too many concurrent window control requests in flight.".into());
+            }
+            map.insert(req_id, resp_tx);
+        }
+        let _guard = PendingWindowControlReqGuard {
+            map: self.pending_window_control_reqs.clone(),
+            request_id: req_id,
+        };
+        if self
+            .tx
+            .send(NativeOutbound::WindowControlRequest(validated))
+            .is_err()
+        {
+            return Err("Versyx Native connection is closed.".into());
+        }
+        match tokio::time::timeout(timeout, resp_rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => {
+                Err("Versyx Native connection closed before window control response arrived.".into())
+            }
+            Err(_) => Err(format!(
+                "Timed out waiting for host window control response ({} ms).",
+                timeout.as_millis()
+            )),
+        }
+    }
+
     pub fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.send(NativeOutbound::Close);
@@ -854,8 +928,12 @@ pub fn connect_direct_native_with_sinks(
     let display_resize_supported = Arc::new(AtomicBool::new(false));
     let privacy_curtain_supported = Arc::new(AtomicBool::new(false));
     let video_codec_supported = Arc::new(AtomicBool::new(false));
+    let window_control_supported = Arc::new(AtomicBool::new(false));
     let next_ui_req_id = Arc::new(AtomicU64::new(1));
     let pending_ui_reqs: PendingUiReqMap = Arc::new(Mutex::new(HashMap::new()));
+    let next_window_control_req_id = Arc::new(AtomicU64::new(1));
+    let pending_window_control_reqs: PendingWindowControlReqMap =
+        Arc::new(Mutex::new(HashMap::new()));
     let next_file_list_req_id = Arc::new(AtomicU64::new(1));
     let pending_file_list_reqs: PendingFileListReqMap = Arc::new(Mutex::new(HashMap::new()));
     let next_power_req_id = Arc::new(AtomicU64::new(1));
@@ -872,8 +950,10 @@ pub fn connect_direct_native_with_sinks(
     let loop_display_supported = display_resize_supported.clone();
     let loop_curtain_supported = privacy_curtain_supported.clone();
     let loop_video_supported = video_codec_supported.clone();
+    let loop_window_control_supported = window_control_supported.clone();
     let loop_out_tx = out_tx.clone();
     let loop_pending_ui = pending_ui_reqs.clone();
+    let loop_pending_window_control = pending_window_control_reqs.clone();
     let loop_pending_file_list = pending_file_list_reqs.clone();
     let loop_pending_power = pending_power_reqs.clone();
     let loop_pending_display = pending_display_reqs.clone();
@@ -896,8 +976,10 @@ pub fn connect_direct_native_with_sinks(
             loop_display_supported.clone(),
             loop_curtain_supported.clone(),
             loop_video_supported.clone(),
+            loop_window_control_supported.clone(),
             loop_out_tx.clone(),
             loop_pending_ui.clone(),
+            loop_pending_window_control.clone(),
             loop_pending_file_list.clone(),
             loop_pending_power.clone(),
             loop_pending_display.clone(),
@@ -916,7 +998,12 @@ pub fn connect_direct_native_with_sinks(
         loop_display_supported.store(false, Ordering::Release);
         loop_curtain_supported.store(false, Ordering::Release);
         loop_video_supported.store(false, Ordering::Release);
+        loop_window_control_supported.store(false, Ordering::Release);
         loop_pending_ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        loop_pending_window_control
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -952,8 +1039,11 @@ pub fn connect_direct_native_with_sinks(
             display_resize_supported,
             privacy_curtain_supported,
             video_codec_supported,
+            window_control_supported,
             next_ui_req_id,
             pending_ui_reqs,
+            next_window_control_req_id,
+            pending_window_control_reqs,
             next_file_list_req_id,
             pending_file_list_reqs,
             next_power_req_id,
@@ -984,8 +1074,10 @@ async fn run_direct_native_loop(
     display_resize_supported_flag: Arc<AtomicBool>,
     privacy_curtain_supported_flag: Arc<AtomicBool>,
     video_codec_supported_flag: Arc<AtomicBool>,
+    window_control_supported_flag: Arc<AtomicBool>,
     internal_out_tx: mpsc::UnboundedSender<NativeOutbound>,
     pending_ui_reqs: PendingUiReqMap,
+    pending_window_control_reqs: PendingWindowControlReqMap,
     pending_file_list_reqs: PendingFileListReqMap,
     pending_power_reqs: PendingPowerReqMap,
     pending_display_reqs: PendingDisplayReqMap,
@@ -1274,6 +1366,7 @@ async fn run_direct_native_loop(
     let host_input_allowed = auth.input_allowed.unwrap_or(true);
     let host_clipboard_allowed = auth.clipboard_allowed.unwrap_or(true);
     let host_files_allowed = auth.files_allowed.unwrap_or(true);
+    let host_window_control_supported = auth.window_control_supported;
     ui_automation_supported_flag.store(host_ui_automation_supported, Ordering::Release);
     remote_update_supported_flag.store(host_remote_update_supported, Ordering::Release);
     file_transfer_v2_supported_flag.store(host_file_transfer_v2_supported, Ordering::Release);
@@ -1282,6 +1375,7 @@ async fn run_direct_native_loop(
     display_resize_supported_flag.store(host_display_resize_supported, Ordering::Release);
     privacy_curtain_supported_flag.store(host_privacy_curtain_supported, Ordering::Release);
     video_codec_supported_flag.store(host_video_codec_supported, Ordering::Release);
+    window_control_supported_flag.store(host_window_control_supported, Ordering::Release);
 
     // Prefer post-auth metadata from AuthResult (falls back to ServerHello for mock servers).
     let (init_w, init_h, init_name, init_monitors, init_active_mon) =
@@ -1366,6 +1460,7 @@ async fn run_direct_native_loop(
             input_allowed: host_input_allowed,
             clipboard_allowed: host_clipboard_allowed,
             files_allowed: host_files_allowed,
+            window_control_supported: host_window_control_supported,
         })
         .await;
 
@@ -1564,6 +1659,12 @@ async fn run_direct_native_loop(
                                 }
                                 NativeMessage::VideoCodecConfig(cfg)
                             }
+                            NativeOutbound::WindowControlRequest(req) => {
+                                if !host_window_control_supported {
+                                    continue;
+                                }
+                                NativeMessage::WindowControlRequest(req)
+                            }
                             NativeOutbound::Close => {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(250),
@@ -1606,6 +1707,7 @@ async fn run_direct_native_loop(
     let reader_shutdown = shutdown_rx.clone();
     let reader_last_ping_us = last_ping_us.clone();
     let reader_pending_ui_reqs = pending_ui_reqs.clone();
+    let reader_pending_window_control = pending_window_control_reqs.clone();
     let reader_pending_file_list = pending_file_list_reqs.clone();
     let reader_pending_power = pending_power_reqs.clone();
     let reader_pending_display = pending_display_reqs.clone();
@@ -1849,6 +1951,17 @@ async fn run_direct_native_loop(
                 NativeMessage::UiTreeResponse(resp) => {
                     if host_ui_automation_supported {
                         let tx = reader_pending_ui_reqs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&resp.request_id);
+                        if let Some(tx) = tx {
+                            let _ = tx.send(resp.sanitized());
+                        }
+                    }
+                }
+                NativeMessage::WindowControlResponse(resp) => {
+                    if host_window_control_supported {
+                        let tx = reader_pending_window_control
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&resp.request_id);

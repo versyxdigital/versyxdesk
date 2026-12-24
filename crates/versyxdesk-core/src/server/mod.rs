@@ -1022,6 +1022,15 @@ async fn handle_events_ws(
     {
         return;
     }
+    let board_evt = SessionStreamEvent::CoopBoardUpdate {
+        session_id: session.id.clone(),
+        board: session.coop().board_snapshot(),
+    };
+    if let Ok(txt) = serde_json::to_string(&board_evt)
+        && ws_tx.send(Message::Text(txt.into())).await.is_err()
+    {
+        return;
+    }
 
     let send_task = tokio::spawn(async move {
         loop {
@@ -1118,6 +1127,9 @@ mod vault_gate_tests {
             "/api/approvals/resolve",
             "/api/watchers",
             "/api/sessions/sess-1/watchers",
+            "/api/sessions/sess-1/windows",
+            "/api/sessions/sess-1/coop",
+            "/api/sessions/sess-1/coop/notes",
             "/api/agent/run",
             "/api/agent/runs",
             "/api/agent/stop",

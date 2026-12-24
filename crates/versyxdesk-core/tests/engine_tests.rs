@@ -599,7 +599,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .unwrap();
     let sess_id = created["session"]["id"].as_str().unwrap().to_string();
 
-    // 3. MCP discovery + initialize + tools/list verifying all 22 tools
+    // 3. MCP discovery + initialize + tools/list verifying all 25 tools
     let mcp_info: Value = client
         .get(format!("{base}/mcp"))
         .send()
@@ -608,7 +608,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_info["tools"], 22);
+    assert_eq!(mcp_info["tools"], 25);
 
     let init_resp: Value = client
         .post(format!("{base}/mcp?sessionId={sess_id}"))
@@ -631,7 +631,7 @@ async fn live_http_and_mcp_20_tools_end_to_end() {
         .await
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 25);
     for expected in [
         "desktop_list_hosts",
         "desktop_list_sessions",
@@ -4506,6 +4506,7 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         telemetry_supported: true,
         ui_automation_supported: true,
         ui_automation_allowed: true,
+        window_control_supported: false,
         remote_update_supported: false,
         remote_update_allowed: false,
         host_install_mode: None,
@@ -4587,6 +4588,7 @@ fn native_v2_auth_result_host_version_compat_and_preauth_hygiene() {
         telemetry: None,
         ui_automation_supported: false,
         ui_automation_allowed: false,
+        window_control_supported: false,
         remote_update_supported: false,
         remote_update_allowed: false,
         host_install_mode: None,
@@ -6848,6 +6850,7 @@ fn milestone2_json_camel_case_wire_contract() {
         telemetry: Some(tel),
         ui_automation_supported: true,
         ui_automation_allowed: true,
+        window_control_supported: false,
         remote_update_supported: false,
         remote_update_allowed: false,
         host_install_mode: None,
@@ -14711,7 +14714,7 @@ async fn test_m7_p3_mcp_sse_subscriptions_and_lifecycle() {
         .json()
         .await
         .unwrap();
-    assert_eq!(info["tools"], 22);
+    assert_eq!(info["tools"], 25);
     assert_eq!(info["resources"]["subscribe"], true);
 
     // 2. GET /mcp SSE rejects missing Mcp-Session-Id (400), unknown ID (404), and cross-site Origin (403)
@@ -15722,14 +15725,14 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
         .await
         .expect("probe live IPv4 server");
     assert_eq!(probe.version, versyxdesk_core::core_version());
-    assert_eq!(probe.tools, 22);
+    assert_eq!(probe.tools, 25);
     assert!(probe.sse_enabled);
 
     // Wildcard 0.0.0.0 also probes loopback cleanly
     let probe_wild = probe_local_mcp_engine("0.0.0.0", port)
         .await
         .expect("probe wildcard server");
-    assert_eq!(probe_wild.tools, 22);
+    assert_eq!(probe_wild.tools, 25);
     task.abort();
 
     // 2. Live IPv6 loopback [::1] router succeeds (if IPv6 loopback is enabled on host)
@@ -15741,7 +15744,7 @@ async fn test_m8_p3_probe_local_mcp_engine_succeeds_against_live_router() {
         let probe_v6 = probe_local_mcp_engine("::1", v6_port)
             .await
             .expect("probe live IPv6 server");
-        assert_eq!(probe_v6.tools, 22);
+        assert_eq!(probe_v6.tools, 25);
         assert!(probe_v6.sse_enabled);
         v6_task.abort();
     }
@@ -21777,7 +21780,7 @@ async fn milestone11_phase4_concurrent_agents_unified_approvals_and_fleet_dispat
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 22);
+    assert_eq!(tool_names.len(), 25);
     assert!(tool_names.iter().all(|n| !n.contains("fleet")));
 
     // Cleanup ONLY sessions created for our dedicated temporary Sandbox hosts
@@ -22376,7 +22379,7 @@ async fn milestone11_phase5_region_watchers_visual_settle_change_playbook_and_re
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names.len(), 22);
+    assert_eq!(tool_names.len(), 25);
     assert!(tool_names.iter().all(|n| !n.contains("watch")));
 
     // Cleanup
@@ -24872,6 +24875,1309 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         "Overlapping pixel change inside workspace_region must trigger StaleRetried"
     );
     assert_eq!(overlap_calls.load(Ordering::Acquire), 2);
+
+    // Cleanup & restore
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        serde_json::to_value(&prev_cfg.providers.openai_compat).unwrap(),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": prev_cfg.agent.active_provider,
+        "stepDelayMs": prev_cfg.agent.step_delay_ms,
+        "maxAgentsPerSession": prev_cfg.agent.max_agents_per_session,
+    }));
+    api_server.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use versyxdesk_core::agent::providers::harness::build_harness_mcp_prompt;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::desktop::native_proto::{
+        AuthResultPayload, MAX_REMOTE_WINDOWS, MAX_WINDOW_CONTROL_REQUEST_BYTES,
+        MAX_WINDOW_CONTROL_RESPONSE_BYTES, NATIVE_PROTOCOL_VERSION, NativeMessage,
+        ServerHelloPayload, WindowControlAction, WindowControlRequestPayload,
+        WindowControlResponsePayload, build_server_tls_config, cert_sha256_bytes,
+        compute_server_auth_hmac, decode_native_payload, encode_native_payload,
+        load_or_generate_host_cert, read_native_message, read_native_message_or_eof,
+        verify_client_auth_hmac, write_native_message,
+    };
+    use versyxdesk_core::desktop::session_manager::DesktopSession;
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        ActionSource, AgentRunStatus, AgentWindowTarget, AutonomyMode, DesktopAction, HostConfig,
+        HostProtocol, McpActivityStatus, McpApprovalMode, MonitorInfo, ProviderId,
+        RemoteWindowInfo, ScreenRegion,
+    };
+
+    // 1. Native v2 Window Control wire round-trip (0x35/0x46), bounds rejection & legacy compat
+    let req_list = WindowControlRequestPayload {
+        request_id: 7,
+        action: WindowControlAction::List,
+    };
+    let (tag, wire) =
+        encode_native_payload(&NativeMessage::WindowControlRequest(req_list.clone())).unwrap();
+    assert_eq!(tag, 0x35);
+    assert!(matches!(
+        decode_native_payload(tag, &wire).unwrap(),
+        NativeMessage::WindowControlRequest(r) if r == req_list
+    ));
+    assert!(
+        encode_native_payload(&NativeMessage::WindowControlRequest(
+            WindowControlRequestPayload {
+                request_id: 8,
+                action: WindowControlAction::Focus { hwnd: 0 },
+            }
+        ))
+        .is_err(),
+        "Focus hwnd=0 must fail closed on encode"
+    );
+    assert!(
+        decode_native_payload(0x35, &vec![b' '; MAX_WINDOW_CONTROL_REQUEST_BYTES + 1]).is_err()
+    );
+
+    let sample_win = RemoteWindowInfo {
+        hwnd: 0x1002,
+        title: "Chrome\u{202E} — Docs".into(),
+        process_name: Some("chrome.exe".into()),
+        rect: ScreenRegion {
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+        },
+        focused: true,
+        minimized: false,
+    };
+    let resp_ok = WindowControlResponsePayload {
+        request_id: 7,
+        ok: true,
+        windows: vec![sample_win],
+        focused_hwnd: Some(0x1002),
+        error: None,
+    };
+    let (rtag, rwire) =
+        encode_native_payload(&NativeMessage::WindowControlResponse(resp_ok)).unwrap();
+    assert_eq!(rtag, 0x46);
+    match decode_native_payload(rtag, &rwire).unwrap() {
+        NativeMessage::WindowControlResponse(decoded) => {
+            assert_eq!(decoded.windows.len(), 1);
+            assert!(!decoded.windows[0].title.contains('\u{202E}'));
+            assert_eq!(decoded.focused_hwnd, Some(0x1002));
+        }
+        other => panic!("expected WindowControlResponse, got {other:?}"),
+    }
+    assert!(
+        decode_native_payload(0x46, &vec![b' '; MAX_WINDOW_CONTROL_RESPONSE_BYTES + 1]).is_err()
+    );
+    // Reject > MAX_REMOTE_WINDOWS on wire decode
+    let too_many_json = serde_json::to_vec(&json!({
+        "requestId": 9,
+        "ok": true,
+        "windows": (1..=(MAX_REMOTE_WINDOWS + 2)).map(|i| json!({
+            "hwnd": i,
+            "title": format!("W{i}"),
+            "rect": { "x": 0, "y": 0, "width": 100, "height": 100 },
+            "focused": false,
+            "minimized": false
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    assert!(decode_native_payload(0x46, &too_many_json).is_err());
+
+    // Pre-auth ServerHello never leaks windowControlSupported; legacy AuthResult defaults false
+    let hello_json = serde_json::to_value(ServerHelloPayload {
+        version: NATIVE_PROTOCOL_VERSION,
+        host_name: String::new(),
+        nonce: [0x11; 32],
+        monitors: Vec::new(),
+        active_monitor: 0,
+        width: 0,
+        height: 0,
+    })
+    .unwrap();
+    assert!(hello_json.get("windowControlSupported").is_none());
+    let legacy_auth: AuthResultPayload = serde_json::from_value(json!({
+        "ok": true,
+        "message": "OK",
+        "serverHmac": vec![1u8; 32],
+        "hostName": "OldHost",
+        "hostVersion": "0.1.23",
+        "monitors": [],
+        "activeMonitor": 0,
+        "width": 1920,
+        "height": 1080
+    }))
+    .unwrap();
+    assert!(!legacy_auth.window_control_supported);
+
+    // 2. Native v2 loopback TLS test: legacy host (window_control_supported=false) fails gracefully,
+    //    modern host (window_control_supported=true) serves List & Focus!
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "versyxdesk-m12-p3-win-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let (cert_der, key_der, _) = load_or_generate_host_cert(&tmp_dir).unwrap();
+    let cert_sha256 = cert_sha256_bytes(&cert_der);
+    let acceptor = TlsAcceptor::from(build_server_tls_config(cert_der, key_der).unwrap());
+    let native_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let native_port = native_listener.local_addr().unwrap().port();
+    let native_secret = "VXD-M12-P3-WINCTL".to_string();
+    let srv_secret = native_secret.clone();
+
+    let native_server = tokio::spawn(async move {
+        // Conn 0 = legacy host (window_control_supported=false), Conn 1 = modern host (true)
+        for attempt in 0..2usize {
+            let (tcp, _) = native_listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (mut reader, mut writer) = tokio::io::split(tls);
+            let nonce = [0x51u8 + attempt as u8; 32];
+            write_native_message(
+                &mut writer,
+                &NativeMessage::ServerHello(ServerHelloPayload {
+                    version: NATIVE_PROTOCOL_VERSION,
+                    host_name: String::new(),
+                    nonce,
+                    monitors: Vec::new(),
+                    active_monitor: 0,
+                    width: 0,
+                    height: 0,
+                }),
+            )
+            .await
+            .unwrap();
+            let auth = match read_native_message(&mut reader).await.unwrap() {
+                NativeMessage::ClientAuth(c) => c,
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+            assert!(verify_client_auth_hmac(
+                &srv_secret,
+                &cert_sha256,
+                &nonce,
+                &auth.client_nonce,
+                &auth.hmac_sha256
+            ));
+            let server_hmac =
+                compute_server_auth_hmac(&srv_secret, &cert_sha256, &nonce, &auth.client_nonce);
+            write_native_message(
+                &mut writer,
+                &NativeMessage::AuthResult(AuthResultPayload {
+                    ok: true,
+                    message: "OK".into(),
+                    server_hmac,
+                    host_name: "WinHost".into(),
+                    host_version: if attempt == 0 { "0.1.23" } else { "0.1.24" }.into(),
+                    monitors: vec![MonitorInfo {
+                        index: 0,
+                        name: "Display 1".into(),
+                        width: 1280,
+                        height: 720,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }],
+                    active_monitor: 0,
+                    width: 1280,
+                    height: 720,
+                    window_control_supported: attempt == 1,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            loop {
+                match read_native_message_or_eof(&mut reader).await {
+                    Ok(Some(NativeMessage::WindowControlRequest(req))) => {
+                        assert_eq!(attempt, 1, "legacy host must never receive 0x35");
+                        let win = RemoteWindowInfo {
+                            hwnd: 777,
+                            title: "Terminal 1".into(),
+                            process_name: Some("wt.exe".into()),
+                            rect: ScreenRegion {
+                                x: 0,
+                                y: 0,
+                                width: 640,
+                                height: 720,
+                            },
+                            focused: true,
+                            minimized: false,
+                        };
+                        let resp = match req.action {
+                            WindowControlAction::List => WindowControlResponsePayload {
+                                request_id: req.request_id,
+                                ok: true,
+                                windows: vec![win],
+                                focused_hwnd: Some(777),
+                                error: None,
+                            },
+                            WindowControlAction::Focus { hwnd } => WindowControlResponsePayload {
+                                request_id: req.request_id,
+                                ok: hwnd == 777,
+                                windows: if hwnd == 777 { vec![win] } else { vec![] },
+                                focused_hwnd: (hwnd == 777).then_some(777),
+                                error: (hwnd != 777).then(|| "Not found".into()),
+                            },
+                        };
+                        let _ = write_native_message(
+                            &mut writer,
+                            &NativeMessage::WindowControlResponse(resp),
+                        )
+                        .await;
+                    }
+                    Ok(Some(NativeMessage::Ping(s))) => {
+                        let _ = write_native_message(&mut writer, &NativeMessage::Pong(s)).await;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    });
+
+    let make_native_host = |id: &str| HostConfig {
+        id: id.into(),
+        name: "WinHost".into(),
+        description: None,
+        protocol: HostProtocol::Native,
+        hostname: "127.0.0.1".into(),
+        port: native_port,
+        username: None,
+        password: Some(native_secret.clone()),
+        domain: None,
+        security: None,
+        ignore_cert: Some(true),
+        pinned_cert_sha256: None,
+        width: Some(1280),
+        height: Some(720),
+        dpi: Some(96),
+        resize_method: None,
+        monitor_preset: None,
+        enable_wallpaper: None,
+        enable_font_smoothing: None,
+        enable_desktop_composition: None,
+        enable_audio: Some(false),
+        color_depth: None,
+        saved_regions: None,
+        guardrails: None,
+        tags: None,
+        mac_address: None,
+        wol_broadcast: None,
+        ssh_tunnel: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let legacy_sess = DesktopSession::new(make_native_host("native-legacy-p3"), Some(1280), Some(720));
+    for _ in 0..100 {
+        if legacy_sess.get_info().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!legacy_sess.get_info().window_control_supported);
+    assert!(legacy_sess.list_remote_windows().await.is_err());
+    legacy_sess.dispose();
+
+    let modern_sess = DesktopSession::new(make_native_host("native-modern-p3"), Some(1280), Some(720));
+    for _ in 0..100 {
+        if modern_sess.get_info().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(modern_sess.get_info().window_control_supported);
+    let native_wins = modern_sess.list_remote_windows().await.expect("list native wins");
+    assert_eq!(native_wins.len(), 1);
+    assert_eq!(native_wins[0].hwnd, 777);
+    let (focused_win, _) = modern_sess
+        .focus_remote_window_with_coop(777, ActionSource::Mcp, None, None)
+        .await
+        .expect("focus native win");
+    assert_eq!(focused_win.hwnd, 777);
+    modern_sess.dispose();
+    let _ = tokio::time::timeout(Duration::from_secs(2), native_server).await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. Sandbox windows + 25 MCP tools + human-only REST routes + excluded tools verification
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox");
+    let sid = sess.id.clone();
+
+    // Open a second Sandbox window (PowerShell via Start menu click) so we have 2 distinct windows!
+    let _ = sess
+        .execute_action(DesktopAction::PressKey { key: "Win".into() }, ActionSource::Human)
+        .await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::Click {
+                x: 640,
+                y: 420,
+                button: None,
+            },
+            ActionSource::Human,
+        )
+        .await;
+    let sb_wins = sess.list_remote_windows().await.expect("sandbox windows");
+    assert!(
+        sb_wins.len() >= 2,
+        "Expected >=2 open Sandbox windows (Notepad + PowerShell), got: {sb_wins:?}"
+    );
+    let win_notepad = sb_wins
+        .iter()
+        .find(|w| w.title.contains("Notepad"))
+        .expect("Notepad window")
+        .clone();
+    let win_second = sb_wins
+        .iter()
+        .find(|w| w.hwnd != win_notepad.hwnd)
+        .expect("second window")
+        .clone();
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    let call_mcp = |id: u64, tool: &str, arguments: Value| {
+        let c = client.clone();
+        let b = api_base.clone();
+        let s = sid.clone();
+        let t = tool.to_string();
+        async move {
+            c.post(format!("{b}/mcp"))
+                .header("x-versyxdesk-session", &s)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": t, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 3a. Verify exact 25 MCP tools and strict exclusion of built-in agent spawning & human-only ops
+    let tools_resp: Value = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tool_names: Vec<String> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect();
+    assert_eq!(tool_names.len(), 25);
+    assert!(tool_names.contains(&"desktop_list_windows".to_string()));
+    assert!(tool_names.contains(&"desktop_focus_window".to_string()));
+    assert!(tool_names.contains(&"desktop_coop_board".to_string()));
+    for forbidden in [
+        "spawn_agents",
+        "desktop_spawn_agents",
+        "vault_lock",
+        "backup_export",
+        "fleet_run",
+        "region_watcher",
+        "desktop_power",
+    ] {
+        assert!(
+            !tool_names.iter().any(|n| n.contains(forbidden)),
+            "Forbidden human-only tool {forbidden} must never appear on MCP"
+        );
+    }
+
+    // 3b. MCP `desktop_list_windows` & `desktop_focus_window` (including stale epoch + ConfirmAll)
+    let list_mcp = call_mcp(501, "desktop_list_windows", json!({})).await;
+    assert_eq!(list_mcp["result"]["isError"], false);
+    let list_body: Value = serde_json::from_str(
+        list_mcp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_body["windowControlSupported"], true);
+    let epoch_now = list_body["inputEpoch"].as_u64().unwrap();
+    assert!(list_body["windows"].as_array().unwrap().len() >= 2);
+
+    // Focus Notepad with matching epoch
+    let focus_ok = call_mcp(
+        502,
+        "desktop_focus_window",
+        json!({
+            "hwnd": win_notepad.hwnd,
+            "expectedInputEpoch": epoch_now,
+            "agentLabel": "WindowSub"
+        }),
+    )
+    .await;
+    assert_eq!(focus_ok["result"]["isError"], false);
+    let focus_body: Value = serde_json::from_str(
+        focus_ok["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(focus_body["window"]["hwnd"].as_u64(), Some(win_notepad.hwnd));
+    assert_eq!(focus_body["window"]["focused"], true);
+
+    // Reusing stale `epoch_now` fails closed with staleFrame=true
+    let focus_stale = call_mcp(
+        503,
+        "desktop_focus_window",
+        json!({
+            "hwnd": win_second.hwnd,
+            "expectedInputEpoch": epoch_now
+        }),
+    )
+    .await;
+    assert_eq!(focus_stale["result"]["isError"], true);
+    let stale_body: Value = serde_json::from_str(
+        focus_stale["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_body["staleFrame"], true);
+
+    // ConfirmAll approval gating on `desktop_focus_window`
+    sess.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let c_f = client.clone();
+    let b_f = api_base.clone();
+    let s_f = sid.clone();
+    let target_hwnd = win_second.hwnd;
+    let focus_task = tokio::spawn(async move {
+        c_f.post(format!("{b_f}/mcp"))
+            .header("x-versyxdesk-session", &s_f)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 504,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_focus_window",
+                    "arguments": { "hwnd": target_hwnd, "agentLabel": "FocusGate" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut pending_focus_id = None;
+    for _ in 0..80 {
+        if let Some(a) = sess
+            .mcp_activities()
+            .into_iter()
+            .rev()
+            .find(|a| a.tool == "desktop_focus_window" && a.status == McpActivityStatus::AwaitingApproval)
+        {
+            pending_focus_id = Some(a.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(sess.resolve_mcp_approval(&pending_focus_id.expect("focus awaiting approval"), true));
+    let focus_approved = focus_task.await.unwrap();
+    assert_eq!(focus_approved["result"]["isError"], false);
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+
+    // 3c. MCP `desktop_coop_board`: claim, conflict rejection, post, done, read
+    let claim_a = call_mcp(
+        505,
+        "desktop_coop_board",
+        json!({
+            "action": "claim",
+            "agentLabel": "SubA",
+            "target": "left-pane",
+            "text": "Handling Notepad"
+        }),
+    )
+    .await;
+    assert_eq!(claim_a["result"]["isError"], false);
+    let claim_conflict = call_mcp(
+        506,
+        "desktop_coop_board",
+        json!({
+            "action": "claim",
+            "agentLabel": "SubB",
+            "target": "LEFT-PANE"
+        }),
+    )
+    .await;
+    assert_eq!(claim_conflict["result"]["isError"], true);
+    let done_a = call_mcp(
+        507,
+        "desktop_coop_board",
+        json!({
+            "action": "done",
+            "agentLabel": "SubA",
+            "target": "left-pane",
+            "text": "Finished Notepad"
+        }),
+    )
+    .await;
+    assert_eq!(done_a["result"]["isError"], false);
+
+    // 3d. Human-only REST routes: /windows, /coop, POST & DELETE /coop/notes + 413 body limit
+    let rest_wins: Value = client
+        .get(format!("{api_base}/api/sessions/{sid}/windows"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest_wins["ok"], true);
+    assert!(rest_wins["windows"].as_array().unwrap().len() >= 2);
+
+    let post_note_resp: Value = client
+        .post(format!("{api_base}/api/sessions/{sid}/coop/notes"))
+        .json(&json!({ "text": "Operator steer <priority> & focus", "author": "Chris" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_note_resp["ok"], true);
+
+    let oversize_note = client
+        .post(format!("{api_base}/api/sessions/{sid}/coop/notes"))
+        .json(&json!({ "text": "A".repeat(5000) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversize_note.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    let coop_get: Value = client
+        .get(format!("{api_base}/api/sessions/{sid}/coop"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(coop_get["ok"], true);
+    assert!(
+        coop_get["board"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["authorLabel"] == "Chris")
+    );
+
+    // 4. Two concurrent window-scoped AgentRunner agents driving 2 Sandbox windows + post_note +
+    //    <peer_coordination_board> XML escaping + automatic claim release on exit!
+    let saw_board_xml = Arc::new(Mutex::new(false));
+    let saw_board_xml_c = saw_board_xml.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let saw_xml = saw_board_xml_c.clone();
+            async move {
+                let user_text = body["messages"][1]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("");
+                if user_text.contains("<peer_coordination_board>")
+                    && user_text.contains("&lt;priority&gt; &amp; focus")
+                {
+                    *saw_xml.lock().unwrap() = true;
+                }
+                let goal_line = user_text
+                    .lines()
+                    .find(|l| l.starts_with("Goal:"))
+                    .unwrap_or(user_text);
+                let step1 = user_text.contains("Step 1 of");
+                let step2 = user_text.contains("Step 2 of");
+
+                if goal_line.contains("WIN_AGENT_A") {
+                    if step1 {
+                        return Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Claiming Notepad",
+                                    "tool_calls": [{
+                                        "id": "call_claim_a",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "post_note",
+                                            "arguments": "{\"kind\":\"claim\",\"target\":\"notepad-doc\",\"message\":\"Editing welcome.txt\"}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        }));
+                    }
+                    if step2 {
+                        return Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Typing in Notepad",
+                                    "tool_calls": [{
+                                        "id": "call_type_a",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "type_text",
+                                            "arguments": "{\"text\":\"Hello from A\"}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        }));
+                    }
+                }
+                if goal_line.contains("WIN_AGENT_B") && step1 {
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Clicking second window",
+                                "tool_calls": [{
+                                    "id": "call_click_b",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "click",
+                                        "arguments": "{\"x\":320,\"y\":220}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Done",
+                            "tool_calls": [{
+                                "id": "call_done",
+                                "type": "function",
+                                "function": {
+                                    "name": "finish",
+                                    "arguments": "{\"summary\":\"Window agent done\",\"success\":true}"
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": "custom",
+            "authStyle": "none",
+            "apiKey": "",
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-p3-vlm",
+            "supportsTools": true,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 15,
+        "maxAgentsPerSession": 4,
+    }));
+
+    // 4a. Local harness prompt includes cooperative hint when maxAgentsPerSession > 1 and hides when 1
+    let prompt_multi = build_harness_mcp_prompt(
+        &sid,
+        "Sandbox",
+        1280,
+        720,
+        "Organize two windows",
+        "http://127.0.0.1:4680/mcp",
+        false,
+        true,
+    );
+    assert!(prompt_multi.contains("desktop_list_windows"));
+    assert!(prompt_multi.contains("desktop_coop_board"));
+    let prompt_ask = build_harness_mcp_prompt(
+        &sid,
+        "Sandbox",
+        1280,
+        720,
+        "Describe desktop",
+        "http://127.0.0.1:4680/mcp",
+        true,
+        true,
+    );
+    assert!(!prompt_ask.contains("desktop_coop_board"));
+
+    // 4b. Launch 2 window-scoped agents concurrently!
+    let run_a = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "WIN_AGENT_A".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+            agent_label: Some("NotepadBot".into()),
+            target_window: Some(AgentWindowTarget {
+                hwnd: win_notepad.hwnd,
+                title: Some(win_notepad.title.clone()),
+                process_name: win_notepad.process_name.clone(),
+            }),
+            ..Default::default()
+        })
+        .expect("start run_a");
+    let run_b = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "WIN_AGENT_B".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            agent_label: Some("ShellBot".into()),
+            target_window: Some(AgentWindowTarget {
+                hwnd: win_second.hwnd,
+                title: Some(win_second.title.clone()),
+                process_name: win_second.process_name.clone(),
+            }),
+            ..Default::default()
+        })
+        .expect("start run_b");
+
+    for _ in 0..140 {
+        let hist = AGENT_RUNNER.get_run_history();
+        if hist.iter().any(|r| r.run_id == run_a.run_id)
+            && hist.iter().any(|r| r.run_id == run_b.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let hist = AGENT_RUNNER.get_run_history();
+    let ha = hist.iter().find(|r| r.run_id == run_a.run_id).expect("run_a hist");
+    let hb = hist.iter().find(|r| r.run_id == run_b.run_id).expect("run_b hist");
+    assert_eq!(ha.status, AgentRunStatus::Completed);
+    assert_eq!(hb.status, AgentRunStatus::Completed);
+    assert!(
+        *saw_board_xml.lock().unwrap(),
+        "Agents must receive XML-escaped <peer_coordination_board> in StepTurnContext"
+    );
+    assert!(
+        sess.coop().board_snapshot().claims.is_empty(),
+        "run_a's unclaimed 'notepad-doc' must be auto-released when run_a finishes"
+    );
+
+    // 4c. DELETE /api/sessions/{id}/coop/notes clears board cleanly
+    let del_resp: Value = client
+        .delete(format!("{api_base}/api/sessions/{sid}/coop/notes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_resp["ok"], true);
+    assert!(sess.coop().format_board_xml().is_none());
+
+    // Cleanup & restore
+    SESSION_MANAGER.delete_session(&sid);
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        serde_json::to_value(&prev_cfg.providers.openai_compat).unwrap(),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": prev_cfg.agent.active_provider,
+        "stepDelayMs": prev_cfg.agent.step_delay_ms,
+        "maxAgentsPerSession": prev_cfg.agent.max_agents_per_session,
+    }));
+    api_server.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use versyxdesk_core::agent::providers::harness::build_harness_mcp_prompt;
+    use versyxdesk_core::agent::runner::{AGENT_RUNNER, StartAgentRunInput};
+    use versyxdesk_core::server::build_router;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::types::{
+        ActionSource, AgentRunStatus, AgentStepStatus, AgentWindowTarget, AutonomyMode,
+        CoopBoardKind, DesktopAction, McpActivityStatus, McpApprovalMode, ProviderId,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, None, None)
+        .expect("sandbox");
+    let sid = sess.id.clone();
+
+    // Open a second Sandbox window so we can verify focus stability when guardrails block!
+    let _ = sess
+        .execute_action(DesktopAction::PressKey { key: "Win".into() }, ActionSource::Human)
+        .await;
+    let _ = sess
+        .execute_action(
+            DesktopAction::Click {
+                x: 640,
+                y: 420,
+                button: None,
+            },
+            ActionSource::Human,
+        )
+        .await;
+    let wins = sess.list_remote_windows().await.expect("sandbox windows");
+    let win_notepad = wins
+        .iter()
+        .find(|w| w.title.contains("Notepad"))
+        .expect("Notepad window")
+        .clone();
+    let win_other = wins
+        .iter()
+        .find(|w| w.hwnd != win_notepad.hwnd)
+        .expect("second window")
+        .clone();
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_base = format!("http://127.0.0.1:{api_port}");
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(api_listener, build_router(None)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. W7 #1: `SESSION_MANAGER.clear_all_coop_boards()` wipes notes/claims/peer actions across open sessions
+    sess.coop()
+        .post_board_note(None, "Operator", "#38bdf8", CoopBoardKind::Operator, None, "Steer note")
+        .unwrap();
+    sess.coop()
+        .claim_board_target("r-vault", "Bot", "#22c55e", "pane-1", None, None)
+        .unwrap();
+    assert!(sess.coop().format_board_xml().is_some());
+    SESSION_MANAGER.clear_all_coop_boards();
+    assert!(sess.coop().format_board_xml().is_none());
+    assert!(sess.coop().board_snapshot().claims.is_empty());
+
+    // 2. W7 #2: `desktop_focus_window` post-approval (`ConfirmAll`) StaleFrame -> McpActivityStatus::Error
+    sess.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let ep_before = sess.input_epoch();
+    let c_f = client.clone();
+    let b_f = api_base.clone();
+    let s_f = sid.clone();
+    let hwnd_t = win_notepad.hwnd;
+    let stale_focus_task = tokio::spawn(async move {
+        c_f.post(format!("{b_f}/mcp"))
+            .header("x-versyxdesk-session", &s_f)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_focus_window",
+                    "arguments": {
+                        "hwnd": hwnd_t,
+                        "expectedInputEpoch": ep_before,
+                        "agentLabel": "FocusRace"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    let mut pending_id = None;
+    for _ in 0..80 {
+        if let Some(a) = sess
+            .mcp_activities()
+            .into_iter()
+            .rev()
+            .find(|a| a.tool == "desktop_focus_window" && a.status == McpActivityStatus::AwaitingApproval)
+        {
+            pending_id = Some(a.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let pid = pending_id.expect("desktop_focus_window AwaitingApproval");
+    sess.coop().bump_input_epoch();
+    assert!(sess.resolve_mcp_approval(&pid, true));
+    let stale_resp = stale_focus_task.await.unwrap();
+    assert_eq!(stale_resp["result"]["isError"], true);
+    let stale_body: Value = serde_json::from_str(
+        stale_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_body["staleFrame"], true);
+    let act = sess
+        .mcp_activities()
+        .into_iter()
+        .find(|a| a.id == pid)
+        .expect("activity record");
+    assert_eq!(
+        act.status,
+        McpActivityStatus::Error,
+        "Post-approval stale desktop_focus_window must record Error, never Completed or Running"
+    );
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+
+    // 3. Nit 5: `desktop_coop_board` rejects non-string `target` and `text`
+    for (id, bad_args) in [
+        (602u64, json!({ "action": "claim", "target": 123 })),
+        (603u64, json!({ "action": "post", "text": 456 })),
+    ] {
+        let resp: Value = client
+            .post(format!("{api_base}/mcp"))
+            .header("x-versyxdesk-session", &sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "desktop_coop_board", "arguments": bad_args }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+    }
+
+    // 4. W5: `start_run` rejects `targetWindow.hwnd == 0`
+    let bad_hwnd_run = AGENT_RUNNER.start_run(StartAgentRunInput {
+        session_id: sid.clone(),
+        goal: "Invalid hwnd".into(),
+        provider: Some(ProviderId::OpenAICompat),
+        target_window: Some(AgentWindowTarget {
+            hwnd: 0,
+            title: Some("Zero".into()),
+            process_name: None,
+        }),
+        ..Default::default()
+    });
+    assert!(bad_hwnd_run.is_err(), "start_run must reject targetWindow.hwnd == 0");
+
+    // 5. B4 + B5 + W7 #3/#4/#6: mock VLM testing secret-goal PostNote block & TypeText redaction,
+    //    blocked guardrail `win+l` NOT changing focus, closed window clean error, and harness max=1
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let user_text = body["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("");
+            let goal_line = user_text
+                .lines()
+                .find(|l| l.starts_with("Goal:"))
+                .unwrap_or(user_text);
+            let step1 = user_text.contains("Step 1 of");
+            let step2 = user_text.contains("Step 2 of");
+
+            if goal_line.contains("SECRET_EXFIL_TEST") {
+                if step1 {
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Attempt board exfil",
+                                "tool_calls": [{
+                                    "id": "call_secret_note",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "post_note",
+                                        "arguments": "{\"kind\":\"note\",\"message\":\"LEAKED_SECRET_9911\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+                if step2 {
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Type secret",
+                                "tool_calls": [{
+                                    "id": "call_secret_type",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "type_text",
+                                        "arguments": "{\"text\":\"TOP_SECRET_VALUE_8822\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+            }
+
+            if goal_line.contains("GUARDRAIL_NO_FOCUS_TEST") && step1 {
+                return Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Try blocked win+l",
+                            "tool_calls": [{
+                                "id": "call_winl",
+                                "type": "function",
+                                "function": {
+                                    "name": "hotkey",
+                                    "arguments": "{\"keys\":[\"win\",\"l\"]}"
+                                }
+                            }]
+                        }
+                    }]
+                }));
+            }
+
+            if goal_line.contains("CLOSED_WIN_TEST") && step1 {
+                return Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Click closed window",
+                            "tool_calls": [{
+                                "id": "call_closed_click",
+                                "type": "function",
+                                "function": {
+                                    "name": "click",
+                                    "arguments": "{\"x\":200,\"y\":200}"
+                                }
+                            }]
+                        }
+                    }]
+                }));
+            }
+
+            Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Done",
+                        "tool_calls": [{
+                            "id": "call_done",
+                            "type": "function",
+                            "function": {
+                                "name": "finish",
+                                "arguments": "{\"summary\":\"Done\",\"success\":true}"
+                            }
+                        }]
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "preset": "custom",
+            "authStyle": "none",
+            "apiKey": "",
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-p3-sec-vlm",
+            "supportsTools": true,
+        }),
+    );
+
+    // 5a. W7 #6: `build_harness_mcp_prompt` hides cooperative multi-subagent hint when maxAgentsPerSession == 1
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 15,
+        "maxAgentsPerSession": 1,
+    }));
+    let prompt_solo = build_harness_mcp_prompt(
+        &sid,
+        "Sandbox",
+        1280,
+        720,
+        "Do solo work",
+        "http://127.0.0.1:4680/mcp",
+        false,
+        true,
+    );
+    assert!(
+        !prompt_solo.contains("desktop_coop_board"),
+        "maxAgentsPerSession=1 must omit multi-subagent cooperative prompt guidance"
+    );
+
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai-compat",
+        "stepDelayMs": 15,
+        "maxAgentsPerSession": 4,
+    }));
+
+    // 5b. B4: `has_secret_goal` blocks `PostNote` at runtime & redacts `TypeText` in `recent_peer_actions`
+    sess.coop().clear_board();
+    let secret_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "SECRET_EXFIL_TEST with TOP_SECRET_VALUE_8822".into(),
+            display_goal: Some("SECRET_EXFIL_TEST with ••••".into()),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start secret_run");
+    for _ in 0..120 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == secret_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let sec_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == secret_run.run_id)
+        .expect("secret_run history");
+    assert!(
+        sec_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
+            && s.error.as_deref().unwrap_or("").contains("secret parameters")),
+        "PostNote must be blocked at runtime when has_secret_goal=true"
+    );
+    let board_after_secret = sess.coop().board_snapshot();
+    assert!(
+        board_after_secret.notes.is_empty(),
+        "Blocked secret PostNote must add zero notes to board"
+    );
+    assert!(
+        board_after_secret
+            .recent_peer_actions
+            .iter()
+            .all(|l| !l.contains("TOP_SECRET_VALUE_8822") && !l.contains("LEAKED_SECRET_9911")),
+        "Secret run TypeText must NEVER leak plaintext into coop.recent_peer_actions"
+    );
+    assert!(
+        board_after_secret
+            .recent_peer_actions
+            .iter()
+            .any(|l| l.contains("[redacted sensitive input]")),
+        "Secret run TypeText must be recorded as [redacted sensitive input]"
+    );
+
+    // 5c. B5: Blocked guardrail (`win+l`) on window-scoped agent targeting `win_notepad` MUST NOT
+    //     steal focus away from `win_other`!
+    let _ = sess
+        .focus_remote_window_with_coop(win_other.hwnd, ActionSource::Human, None, None)
+        .await
+        .expect("focus win_other");
+    let guard_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "GUARDRAIL_NO_FOCUS_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            target_window: Some(AgentWindowTarget {
+                hwnd: win_notepad.hwnd,
+                title: Some(win_notepad.title.clone()),
+                process_name: win_notepad.process_name.clone(),
+            }),
+            ..Default::default()
+        })
+        .expect("start guard_run");
+    for _ in 0..120 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == guard_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let wins_after_guard = sess.list_remote_windows().await.unwrap();
+    let fg_after_guard = wins_after_guard
+        .iter()
+        .find(|w| w.focused)
+        .expect("focused window");
+    assert_eq!(
+        fg_after_guard.hwnd, win_other.hwnd,
+        "Blocked guardrail action (win+l) must NOT switch foreground focus to target_window"
+    );
+
+    // 5d. W7 #4: Missing / closed target_window fails cleanly without clicking wrong window
+    let closed_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "CLOSED_WIN_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(2),
+            grid_overlay: Some(false),
+            target_window: Some(AgentWindowTarget {
+                hwnd: 999_999,
+                title: Some("Closed App".into()),
+                process_name: None,
+            }),
+            ..Default::default()
+        })
+        .expect("start closed_run");
+    for _ in 0..120 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == closed_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let closed_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == closed_run.run_id)
+        .expect("closed_run history");
+    assert_eq!(closed_hist.status, AgentRunStatus::Completed);
+    assert!(
+        closed_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
+            && s.error.as_deref().unwrap_or("").contains("not found")),
+        "Missing/closed target_window must fail step cleanly without clicking"
+    );
 
     // Cleanup & restore
     SESSION_MANAGER.delete_session(&sid);

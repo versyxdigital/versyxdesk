@@ -1386,6 +1386,15 @@ pub struct SessionCoopBoardSnapshot {
     pub recent_peer_actions: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCoopSnapshot {
+    pub input_epoch: u64,
+    pub revision: u64,
+    pub lease: SessionLeaseSnapshot,
+    pub board: SessionCoopBoardSnapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DesktopAction {
@@ -1487,6 +1496,20 @@ pub enum DesktopAction {
         resolved_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_is_password: Option<bool>,
+    },
+    #[serde(rename = "focus_window", rename_all = "camelCase")]
+    FocusWindow {
+        hwnd: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    #[serde(rename = "post_note", rename_all = "camelCase")]
+    PostNote {
+        kind: CoopBoardKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default)]
+        message: String,
     },
     #[serde(rename = "spawn_agents", rename_all = "camelCase")]
     SpawnAgents {
@@ -1753,6 +1776,32 @@ impl DesktopAction {
                     resolved_is_password: is_pwd.then_some(true).or(*resolved_is_password),
                 }
             }
+            DesktopAction::FocusWindow { hwnd, title } => DesktopAction::FocusWindow {
+                hwnd: *hwnd,
+                title: title
+                    .as_deref()
+                    .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 120))
+                    .filter(|s| !s.is_empty()),
+            },
+            DesktopAction::PostNote {
+                kind,
+                target,
+                message,
+            } => {
+                let (msg_head, omitted) = split_preview_text(message, MAX_ACTION_PREVIEW_TEXT_CHARS);
+                meta.truncated_text_chars = omitted;
+                DesktopAction::PostNote {
+                    kind: *kind,
+                    target: target
+                        .as_deref()
+                        .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 80))
+                        .filter(|s| !s.is_empty()),
+                    message: crate::desktop::coop::sanitize_single_line_text(
+                        &msg_head,
+                        MAX_ACTION_PREVIEW_TEXT_CHARS,
+                    ),
+                }
+            }
             DesktopAction::SpawnAgents { agents } => {
                 let mut total_omitted = 0usize;
                 let bounded: Vec<SpawnCoAgentSpec> = agents
@@ -2011,6 +2060,8 @@ pub struct SessionInfo {
     #[serde(default)]
     pub ui_automation_allowed: bool,
     #[serde(default)]
+    pub window_control_supported: bool,
+    #[serde(default)]
     pub remote_update_supported: bool,
     #[serde(default)]
     pub remote_update_allowed: bool,
@@ -2107,6 +2158,11 @@ pub enum SessionStreamEvent {
     AgentLeaseUpdate {
         session_id: String,
         lease: SessionLeaseSnapshot,
+    },
+    #[serde(rename = "coop_board_update", rename_all = "camelCase")]
+    CoopBoardUpdate {
+        session_id: String,
+        board: SessionCoopBoardSnapshot,
     },
     #[serde(rename = "agent_hud")]
     AgentHud {

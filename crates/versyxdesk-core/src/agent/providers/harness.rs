@@ -3,6 +3,7 @@ use crate::agent::tools::{
     ProviderTurnResult, StepTurnContext, build_desktop_system_prompt_for_ctx,
     build_json_fallback_suffix_for_ctx, build_turn_user_text, parse_json_action_from_text,
 };
+use crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP;
 use crate::desktop::native_proto::validate_dir_chain_no_disallowed_reparse;
 use crate::store::config::{CONFIG_STORE, is_path_symlink_or_reparse, restrict_path_to_owner};
 use crate::types::{HarnessPreset, LocalHarnessProviderConfig};
@@ -884,17 +885,27 @@ pub fn build_harness_mcp_prompt(
         (false, true) => "Prefer desktop_inspect_ui + semantic actions (desktop_click_element / desktop_type_element) to inspect and target controls by nodeId or { role, name } with automatic local OCR fallback, alongside desktop_screenshot, desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
         (false, false) => "UI Tree Off: Use desktop_screenshot (with grid/region if needed; do not call desktop_inspect_ui), desktop_click / desktop_action_sequence / desktop_paste / desktop_wait_for_change / desktop_hotkey to accomplish the goal, then verify on screen.".to_string(),
     };
-    [
+    let max_agents = CONFIG_STORE
+        .get_config()
+        .agent
+        .max_agents_per_session
+        .clamp(1, MAX_AGENTS_PER_SESSION_HARD_CAP);
+    let mut lines = vec![
         format!(
             "You are operating a live remote Windows desktop (\"{host_name}\", {desktop_width}x{desktop_height}) via the VersyxDesk MCP server."
         ),
         format!("Active VersyxDesk sessionId: {session_id}"),
         format!("MCP URL: {mcp_url}"),
         guidance,
-        String::new(),
-        format!("User Goal: {goal}"),
-    ]
-    .join("\n")
+    ];
+    if !ask_only && max_agents > 1 {
+        lines.push(format!(
+            "Cooperative Multi-Agent Support: This VersyxDesk session allows up to {max_agents} concurrent subagents sharing a fair FIFO input lease. If you parallelize subtasks across subagents, use desktop_list_windows / desktop_focus_window to target separate windows, desktop_coop_board (read/post/claim/done) to coordinate without colliding, pass distinct agentLabel (and optional workspaceRegion) values, and pass expectedInputEpoch from desktop_screenshot / desktop_inspect_ui to guard against stale frames."
+        ));
+    }
+    lines.push(String::new());
+    lines.push(format!("User Goal: {goal}"));
+    lines.join("\n")
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -19,7 +19,7 @@ use crate::desktop::visual_diff::{
 use crate::store::config::CONFIG_STORE;
 use crate::types::{
     ActionSource, AgentRunState, AgentRunStatus, AgentStepRecord, AgentStepStatus,
-    AgentWindowTarget, AutonomyMode, DesktopAction, HarnessMode, OcrFallbackMode,
+    AgentWindowTarget, AutonomyMode, CoopBoardKind, DesktopAction, HarnessMode, OcrFallbackMode,
     PendingApprovalItem, PendingApprovalKind, ProviderId, ScreenRegion, SessionStreamEvent,
     SpawnCoAgentSpec, TypeMethod, UiInspectOptions, UiInspectScope,
 };
@@ -472,6 +472,17 @@ impl AgentRunner {
             None => None,
         };
         let target_window = input.target_window.as_ref().map(AgentWindowTarget::sanitized);
+        if let Some(ref tw) = target_window {
+            if tw.hwnd == 0 {
+                return Err("targetWindow.hwnd must be a positive window handle.".into());
+            }
+            if !session.get_info().window_control_supported {
+                return Err(
+                    "Window-scoped agents require Windows Sandbox or a connected Versyx Native v0.1.24+ host."
+                        .into(),
+                );
+            }
+        }
         let has_secret_goal = input.display_goal.is_some() || visible_goal != execution_goal;
 
         let cfg = CONFIG_STORE.get_config();
@@ -1015,8 +1026,34 @@ impl AgentRunner {
             let b64 = STANDARD.encode(&shot.buffer);
             // Store compact 480px JPEG thumbnail (q=65) + extract off-thread workspace_region
             // pixel sample from the EXACT same `obs_frame` used to encode `shot`.
+            // For window-scoped runs without an explicit `workspace_region`, resolve the target
+            // window's current live rect so disjoint window pairs also use fast-path freshness.
             let obs_frame_seq = obs_frame.seq;
-            let obs_region = run.workspace_region;
+            let obs_region = if let Some(reg) = run.workspace_region {
+                Some(reg)
+            } else if let Some(ref tw) = run.target_window {
+                let mut win_abort_rx = abort_rx.clone();
+                let list_opt = tokio::select! {
+                    r = session.list_remote_windows() => Some(r),
+                    _ = async {
+                        loop {
+                            if *win_abort_rx.borrow() { break; }
+                            if win_abort_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                list_opt
+                    .and_then(Result::ok)
+                    .and_then(|wins| {
+                        wins.into_iter()
+                            .find(|w| w.hwnd == tw.hwnd && !w.minimized)
+                    })
+                    .map(|w| w.rect)
+            } else {
+                None
+            };
             let (obs_dw, obs_dh) = session.dimensions();
             let (thumb_url, obs_region_sample) = tokio::task::spawn_blocking(move || {
                 let thumb = encode_rgba_as_jpeg_thumbnail(&obs_frame, 480, 65)
@@ -1092,9 +1129,14 @@ impl AgentRunner {
                 && run.autonomy_mode != AutonomyMode::Ask
                 && run.provider != ProviderId::LocalHarness;
             let peer_roster_summary = self.build_peer_roster_summary(&session.id, &run.run_id);
+            let board_xml_live = session.coop().format_board_xml();
             let show_coop_identity = live_on_session > 1
                 || run.parent_run_id.is_some()
-                || peer_roster_summary.is_some();
+                || peer_roster_summary.is_some()
+                || board_xml_live.is_some();
+            let can_post_note = !has_secret_goal
+                && run.autonomy_mode != AutonomyMode::Ask
+                && (max_per_session > 1 || live_on_session > 1 || board_xml_live.is_some());
 
             let turn_ctx = StepTurnContext {
                 goal: execution_goal.clone(),
@@ -1116,7 +1158,14 @@ impl AgentRunner {
                     None
                 },
                 workspace_region: run.workspace_region,
+                target_window: run.target_window.clone(),
                 peer_roster_summary,
+                coop_board_xml: if live_on_session > 1 || board_xml_live.is_some() {
+                    board_xml_live
+                } else {
+                    None
+                },
+                can_post_note,
             };
 
             let mut step_abort_rx = abort_rx.clone();
@@ -1334,6 +1383,122 @@ impl AgentRunner {
                     .or(turn.thought)
                     .or_else(|| Some(format!("Suggested action: {action_label}")));
                 break;
+            }
+
+            if let DesktopAction::PostNote {
+                kind,
+                target,
+                message,
+            } = action
+            {
+                if has_secret_goal {
+                    let msg = "Posting to the Shared Coordination Board is disabled on runs with secret parameters to prevent secret disclosure.".to_string();
+                    step.status = AgentStepStatus::Error;
+                    step.error = Some(msg.clone());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    history.push(HistoryEntry {
+                        step_number: step_num,
+                        action_summary: action_label,
+                        thought: turn.thought,
+                        result: format!("error: {msg}"),
+                    });
+                    if step_num == max_steps {
+                        run.status = AgentRunStatus::Completed;
+                        run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                        break;
+                    }
+                    continue;
+                }
+                let author_label = run
+                    .agent_label
+                    .as_deref()
+                    .unwrap_or("Agent")
+                    .to_string();
+                let author_color = run
+                    .agent_color
+                    .as_deref()
+                    .unwrap_or("#22c55e")
+                    .to_string();
+                let board_res = match kind {
+                    CoopBoardKind::Claim => {
+                        let tgt = target.as_deref().unwrap_or("");
+                        session
+                            .coop()
+                            .claim_board_target(
+                                &run.run_id,
+                                &author_label,
+                                &author_color,
+                                tgt,
+                                run.workspace_region.or(obs_region),
+                                (!message.is_empty()).then_some(message.as_str()),
+                            )
+                            .map(|c| format!("Claimed \"{}\"", c.target_key))
+                    }
+                    CoopBoardKind::Done => {
+                        let tgt = target.as_deref().unwrap_or("");
+                        session
+                            .coop()
+                            .complete_board_claim(
+                                Some(&run.run_id),
+                                &author_label,
+                                &author_color,
+                                tgt,
+                                (!message.is_empty()).then_some(message.as_str()),
+                            )
+                            .map(|released| {
+                                if released {
+                                    format!("Released claim \"{tgt}\"")
+                                } else {
+                                    format!("Posted completion for \"{tgt}\"")
+                                }
+                            })
+                    }
+                    CoopBoardKind::Note | CoopBoardKind::Operator => session
+                        .coop()
+                        .post_board_note(
+                            Some(&run.run_id),
+                            &author_label,
+                            &author_color,
+                            CoopBoardKind::Note,
+                            target.as_deref(),
+                            &message,
+                        )
+                        .map(|e| format!("Posted board note: {}", e.message)),
+                };
+                match board_res {
+                    Ok(summary_out) => {
+                        session.broadcast_coop_board_update();
+                        step.action_summary = Some(summary_out.clone());
+                        step.status = AgentStepStatus::Completed;
+                        step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                        self.sync_step(&session, &mut run, step);
+                        history.push(HistoryEntry {
+                            step_number: step_num,
+                            action_summary: action_label,
+                            thought: turn.thought,
+                            result: summary_out,
+                        });
+                    }
+                    Err(err) => {
+                        step.status = AgentStepStatus::Error;
+                        step.error = Some(err.clone());
+                        step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                        self.sync_step(&session, &mut run, step);
+                        history.push(HistoryEntry {
+                            step_number: step_num,
+                            action_summary: action_label,
+                            thought: turn.thought,
+                            result: format!("error: {err}"),
+                        });
+                    }
+                }
+                if step_num == max_steps {
+                    run.status = AgentRunStatus::Completed;
+                    run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                    break;
+                }
+                continue;
             }
 
             if let DesktopAction::SpawnAgents { agents } = action {
@@ -1905,7 +2070,7 @@ impl AgentRunner {
             }
 
             let mut settle_rx = session.subscribe_frames();
-            let is_pwd = is_action_password_sensitive(&prepared_to_exec.action);
+            let is_pwd = has_secret_goal || is_action_password_sensitive(&prepared_to_exec.action);
             let exec_res = session
                 .execute_prepared_semantic_action_under_lease(
                     prepared_to_exec,
@@ -1914,6 +2079,7 @@ impl AgentRunner {
                     run.autonomy_mode == AutonomyMode::Confirm,
                     Some(&cursor_tag),
                     run.workspace_region,
+                    run.target_window.as_ref().map(|tw| tw.hwnd),
                     (lease_guard.is_some() && expects_visual).then_some(&mut settle_rx),
                 )
                 .await;
@@ -2012,6 +2178,9 @@ impl AgentRunner {
                 }
             }
         }
+        if session.coop().release_claims_for_run(&run.run_id) > 0 {
+            session.broadcast_coop_board_update();
+        }
         self.bump_revision();
         session.broadcast_event(SessionStreamEvent::AgentRunUpdate { run: run.clone() });
     }
@@ -2036,6 +2205,9 @@ impl RunCleanupGuard {
 impl Drop for RunCleanupGuard {
     fn drop(&mut self) {
         self.release_auto_mode_once();
+        if self.session.coop().release_claims_for_run(&self.run_id) > 0 {
+            self.session.broadcast_coop_board_update();
+        }
         if self.finished {
             return;
         }

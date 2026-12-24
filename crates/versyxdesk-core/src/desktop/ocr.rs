@@ -58,8 +58,6 @@ pub fn run_local_windows_ocr(
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     let crop = resolve_ocr_crop(frame.width, frame.height, region)?;
     let expected_frame_bytes = (frame.width as usize)
@@ -70,21 +68,9 @@ pub fn run_local_windows_ocr(
         return Err("Framebuffer buffer is truncated".into());
     }
 
-    // Initialize COM MTA on this blocking thread and only uninitialize if we owned initialization.
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let need_uninit = com_hr == S_OK || com_hr == S_FALSE;
-    if !need_uninit && com_hr != RPC_E_CHANGED_MODE {
-        return Err(format!("CoInitializeEx failed for Windows OCR: {com_hr:?}"));
-    }
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    let _com_guard = ComGuard(need_uninit);
+    // Pin the process-wide WinRT MTA via `CoIncrementMTAUsage` (never `CoInitializeEx` +
+    // `CoUninitialize`, which can drop the MTA count to 0 and dangle `windows-core` FactoryCache).
+    crate::ensure_winrt_mta()?;
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(10_000).max(1);
 
@@ -324,5 +310,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn repeated_cross_thread_ocr_survives_com_mta_cycling() {
+        use std::sync::Arc;
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows::Win32::System::Com::{
+            COINIT_MULTITHREADED, CoFreeUnusedLibrariesEx, CoInitializeEx, CoUninitialize,
+        };
+
+        let frame = RgbaFrame {
+            width: 160,
+            height: 64,
+            data: Arc::new(vec![255u8; 160 * 64 * 4]),
+            seq: 1,
+        };
+
+        let check_res = |res: Result<LocalOcrOutput, String>| {
+            if let Err(err) = res {
+                assert!(
+                    err.contains("language pack") || err.contains("unavailable"),
+                    "Unexpected Windows OCR error: {err}"
+                );
+            }
+        };
+
+        // Call 1 on a fresh thread primes `windows-core` WinRT `FactoryCache` statics.
+        let f1 = frame.clone();
+        check_res(
+            std::thread::spawn(move || run_local_windows_ocr(&f1, None, false))
+                .join()
+                .expect("OCR thread 1 panicked"),
+        );
+
+        // Simulate unrelated COM MTA callers (e.g. Media Foundation `MfRuntimeGuard`) balancing
+        // `CoInitializeEx`/`CoUninitialize` and sweeping unused COM libraries. Because
+        // `ensure_winrt_mta` pinned the process MTA via `CoIncrementMTAUsage`, the MTA count never
+        // drops to 0 and cached WinRT factories must remain valid.
+        std::thread::spawn(|| {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            unsafe { CoFreeUnusedLibrariesEx(0, None) };
+            if hr == S_OK || hr == S_FALSE {
+                unsafe { CoUninitialize() };
+            }
+        })
+        .join()
+        .expect("COM cycling thread panicked");
+
+        // Call 2 across multiple concurrent fresh threads must never AV (`0xc0000005`).
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let fc = frame.clone();
+                std::thread::spawn(move || run_local_windows_ocr(&fc, None, true))
+            })
+            .collect();
+        for h in handles {
+            check_res(h.join().expect("concurrent OCR thread panicked"));
+        }
     }
 }

@@ -6190,6 +6190,13 @@ mod tests {
             final_summary: None,
             error: None,
             pending_approval_step_id: Some("step-1".into()),
+            parent_run_id: None,
+            agent_label: None,
+            agent_color: None,
+            workspace_region: None,
+            workspace_region_name: None,
+            target_window: None,
+            stale_retries: 0,
             steps: vec![AgentStepRecord {
                 id: "step-1".into(),
                 step_number: 1,

@@ -1,7 +1,7 @@
 use crate::agent::providers::anthropic::DiscoveredModel;
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_turn_user_text,
-    parse_json_action_from_text, to_openai_responses_tools_for, tool_call_to_desktop_action,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt_for_ctx, build_turn_user_text,
+    parse_json_action_from_text, to_openai_responses_tools_for_ctx, tool_call_to_desktop_action,
 };
 use crate::store::config::{
     CONFIG_STORE, detect_codex_cli_auth, extract_openai_account_meta,
@@ -826,14 +826,9 @@ pub async fn fetch_openai_sub_models_for_mode(
 
 pub async fn run_openai_sub_step(ctx: &StepTurnContext) -> Result<ProviderTurnResult, String> {
     let cfg = CONFIG_STORE.get_config().providers.openai_sub;
-    let system_prompt = build_desktop_system_prompt(
-        ctx.desktop_width,
-        ctx.desktop_height,
-        ctx.grid_overlay_enabled,
-        ctx.ask_only,
-    );
+    let system_prompt = build_desktop_system_prompt_for_ctx(ctx);
     let user_text = build_turn_user_text(ctx);
-    let tools = to_openai_responses_tools_for(ctx.ui_automation_enabled);
+    let tools = to_openai_responses_tools_for_ctx(ctx);
     let image_url = format!("data:image/png;base64,{}", ctx.screenshot_base64);
 
     if cfg.mode == OpenAISubMode::ApiKey {

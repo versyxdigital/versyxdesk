@@ -1,5 +1,9 @@
 use crate::desktop::clipboard_image::{sha256_hex, validate_clipboard_png_payload};
 use crate::desktop::audio::SessionAudioPacket;
+use crate::desktop::coop::{
+    AutoModeTracker, InputLeaseGuard, LeaseAcquireRequest, LeaseBroadcastFn, LeaseCursorTag,
+    SessionCoopState,
+};
 use crate::desktop::direct_native::{
     AudioSinkSlot, CursorSinkSlot, DirectNativeEvent, DirectNativeHandle, FileTransferWireMessage,
     connect_direct_native_with_sinks,
@@ -507,7 +511,9 @@ pub struct DesktopSession {
     sandbox: Option<Arc<Mutex<SandboxDesktopSession>>>,
     /// Lock ordering invariant: never acquire `transport_handle` while holding `state`.
     /// Tagged with `conn_id` so stale close/cancel paths can never clobber a newer transport.
-    transport_handle: Mutex<Option<(u64, TransportHandle)>>,
+    transport_handle: Arc<Mutex<Option<(u64, TransportHandle)>>>,
+    /// Cooperative multi-agent input lease, epoch tracking, and human-preemption state.
+    coop: Arc<SessionCoopState>,
 
     pending_screenshots: PendingScreenshotMap,
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -657,6 +663,7 @@ struct SessionMutableState {
     pub last_mouse_y: i32,
     pub last_timeline_capture_at: Option<Instant>,
     pub ui_snapshots: VecDeque<CachedUiSnapshot>,
+    pub auto_mode_tracker: AutoModeTracker,
 }
 
 impl DesktopSession {
@@ -771,9 +778,11 @@ impl DesktopSession {
                 last_mouse_y: 0,
                 last_timeline_capture_at: None,
                 ui_snapshots: VecDeque::new(),
+                auto_mode_tracker: AutoModeTracker::default(),
             }),
             sandbox,
-            transport_handle: Mutex::new(None),
+            transport_handle: Arc::new(Mutex::new(None)),
+            coop: Arc::new(SessionCoopState::new()),
             pending_screenshots: Mutex::new(HashMap::new()),
             pending_mcp_approvals: Mutex::new(HashMap::new()),
             next_transfer_id: AtomicU64::new(1),
@@ -828,6 +837,117 @@ impl DesktopSession {
 
     pub fn is_disposed(&self) -> bool {
         self.disposed.load(Ordering::Acquire)
+    }
+
+    pub fn coop(&self) -> &Arc<SessionCoopState> {
+        &self.coop
+    }
+
+    pub fn input_epoch(&self) -> u64 {
+        self.coop.input_epoch()
+    }
+
+    pub fn lease_broadcast_fn(&self) -> LeaseBroadcastFn {
+        let tx = self.event_tx.clone();
+        let session_id = self.id.clone();
+        Arc::new(move |lease| {
+            let _ = tx.send(SessionStreamEvent::AgentLeaseUpdate {
+                session_id: session_id.clone(),
+                lease,
+            });
+        })
+    }
+
+    /// Atomically enters ref-counted `ControlMode::Autonomous` under `self.state` (zero
+    /// cross-lock TOCTOU between reading `control_mode`, incrementing refcount, and switching).
+    pub fn enter_autonomous_control_mode(&self) {
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            let cur_mode = st.control_mode;
+            if st.auto_mode_tracker.acquire(cur_mode) {
+                st.control_mode = ControlMode::Autonomous;
+                self.control_mode_atomic
+                    .store(control_mode_to_u8(ControlMode::Autonomous), Ordering::Relaxed);
+                Some(self.build_session_info_locked(&st))
+            } else {
+                None
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    /// Atomically leaves ref-counted `ControlMode::Autonomous` under `self.state`, restoring the
+    /// operator's prior mode ONLY when the last autonomous run exits and the session is still in
+    /// `ControlMode::Autonomous`.
+    pub fn leave_autonomous_control_mode(&self) {
+        let info_opt = {
+            let mut st = self.state.lock().unwrap();
+            let cur_mode = st.control_mode;
+            if let Some(prev) = st.auto_mode_tracker.release(cur_mode) {
+                st.control_mode = prev;
+                self.control_mode_atomic
+                    .store(control_mode_to_u8(prev), Ordering::Relaxed);
+                Some(self.build_session_info_locked(&st))
+            } else {
+                None
+            }
+        };
+        if let Some(info) = info_opt {
+            self.broadcast_event(SessionStreamEvent::SessionUpdate {
+                session: Box::new(info),
+            });
+        }
+    }
+
+    const MODIFIER_KEYSYMS: [u32; 9] = [
+        keysym::SHIFT,
+        keysym::SHIFT_RIGHT,
+        keysym::CTRL,
+        keysym::CTRL_RIGHT,
+        keysym::ALT,
+        keysym::ALT_RIGHT,
+        keysym::ALT_GR,
+        keysym::WIN,
+        keysym::SUPER_RIGHT,
+    ];
+
+    /// Sends key-up events for all standard modifier keys (including AltGr) so an interrupted or
+    /// failed keyboard action never leaves modifiers stuck down for peers or the human operator.
+    pub fn release_modifier_keys_to_target(&self) {
+        for ks in Self::MODIFIER_KEYSYMS {
+            self.send_key_to_target(ks, false);
+        }
+    }
+
+    /// Returns a standalone `'static` modifier-release closure safe to install on
+    /// `InputLeaseGuard::set_modifier_cleanup(...)` without capturing `Arc<DesktopSession>`.
+    pub fn modifier_cleanup_fn(&self) -> impl FnOnce() + Send + 'static {
+        let sandbox = self.sandbox.clone();
+        let transport_handle = self.transport_handle.clone();
+        move || {
+            if let Some(ref sb) = sandbox {
+                if let Ok(mut guard) = sb.lock() {
+                    for ks in Self::MODIFIER_KEYSYMS {
+                        guard.receive_from_client(&encode_instruction_owned(
+                            "key",
+                            [ks.to_string(), "0".to_string()],
+                        ));
+                    }
+                }
+            } else if let Some((_, handle)) = transport_handle
+                .lock()
+                .ok()
+                .and_then(|th| th.clone())
+            {
+                for ks in Self::MODIFIER_KEYSYMS {
+                    handle.send_key(ks, false);
+                }
+            }
+        }
     }
 
     /// Returns `(connected, connecting, last_error)` atomically from session state.
@@ -2938,6 +3058,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_input();
         let (w, h) = self.dimensions();
         let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
         let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
@@ -2955,6 +3076,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_input();
         let (w, h) = self.dimensions();
         let max_x = w.clamp(1, i32::MAX as u32) as i32 - 1;
         let max_y = h.clamp(1, i32::MAX as u32) as i32 - 1;
@@ -2986,6 +3108,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_input();
         let (multi_supported, active_idx, mon_dims) = {
             let st = self.state.lock().unwrap();
             let dims = st
@@ -3026,6 +3149,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_input();
         let (multi_supported, active_idx, mon_dims) = {
             let st = self.state.lock().unwrap();
             let dims = st
@@ -3065,6 +3189,7 @@ impl DesktopSession {
         if matches!(mode, ControlMode::Watch | ControlMode::Autonomous) {
             return;
         }
+        self.coop.record_human_input();
         self.send_key_to_target(keysym_val, pressed);
     }
 
@@ -3236,6 +3361,7 @@ impl DesktopSession {
                                 instr.args.get(1).map(|s| s.parse::<i32>()),
                                 instr.args.get(2).map(|s| s.parse::<i32>()),
                             ) {
+                                sess.coop.record_human_input();
                                 sess.send_mouse_to_target(x, y, m);
                             }
                         }
@@ -3244,6 +3370,7 @@ impl DesktopSession {
                                 instr.args.first().map(|s| s.parse::<u32>()),
                                 instr.args.get(1).map(|s| s == "1"),
                             ) {
+                                sess.coop.record_human_input();
                                 sess.send_key_to_target(ks, p);
                             }
                         }
@@ -4452,6 +4579,20 @@ impl DesktopSession {
         let mut paused_before_submit = false;
         let mut failed = false;
 
+        // Lazily acquire ONE continuous atomic Cooperative Input Lease across consecutive
+        // non-approval mutating steps (Playbook / API / MCP Auto / MCP ConfirmSubmit pre-submit),
+        // dropping it before any `request_mcp_human_approval(...)` wait so peers are never blocked
+        // while awaiting human confirmation, and arming modifier cleanup ONLY if a keyboard step
+        // actually runs.
+        let mut seq_lease_guard: Option<InputLeaseGuard> = None;
+        let mut seq_modifier_cleanup_armed = false;
+        let seq_source_label = match source {
+            ActionSource::Mcp => "MCP Sequence",
+            ActionSource::Agent => "Agent Sequence",
+            ActionSource::Api => "Playbook Sequence",
+            ActionSource::Human => "Human",
+        };
+
         let mark_remaining_skipped = |results: &mut Vec<ActionSequenceStepResult>, from_idx: usize, reason: &str, all_steps: &[ActionSequenceStepInput]| {
             for (j, s) in all_steps.iter().enumerate().skip(from_idx) {
                 results.push(ActionSequenceStepResult {
@@ -4624,13 +4765,21 @@ impl DesktopSession {
                 action
             };
 
+            let step_needs_approval =
+                use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true);
+            if step_needs_approval {
+                // Release any active sequence lease BEFORE pre-approval UIA inspection and human
+                // approval wait so concurrent peers never stall on operator confirmation.
+                drop(seq_lease_guard.take());
+                seq_modifier_cleanup_armed = false;
+            }
+
             let mut prepared_semantic: Option<PreparedSemanticAction> = None;
-            let action_to_run = if use_mcp_approver
+            let action_to_run = if step_needs_approval
                 && matches!(
                     action_to_run,
                     DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
                 )
-                && self.needs_mcp_approval(Some(&action_to_run), true)
             {
                 match self
                     .prepare_semantic_action_with_identity(action_to_run.clone())
@@ -4671,7 +4820,7 @@ impl DesktopSession {
                 || self.is_action_password_sensitive_for_session(&action_to_run);
             let mut tracked_mcp_act: Option<(McpActivityRecord, Instant)> = None;
             let mut approved_by_human = false;
-            if use_mcp_approver && self.needs_mcp_approval(Some(&action_to_run), true) {
+            if step_needs_approval {
                 let act_started = Instant::now();
                 let mcp_preview_act = if step_redact {
                     redact_action_text_payload(&action_to_run)
@@ -4726,19 +4875,66 @@ impl DesktopSession {
                 tracked_mcp_act = Some((act, act_started));
             }
 
-            let exec_res = if let Some(prepared) = prepared_semantic.take() {
-                self.execute_prepared_semantic_action(
-                    prepared,
-                    source,
-                    step_redact,
-                    approved_by_human,
-                )
-                .await
-                .map(|(label, _)| label)
-            } else {
-                self.execute_action_with_redaction(action_to_run.clone(), source, step_redact)
+            if source != ActionSource::Human && is_mutating_desktop_action(&action_to_run) {
+                if seq_lease_guard.is_none() {
+                    let g = self
+                        .coop
+                        .acquire_lease(
+                            LeaseAcquireRequest::for_source(
+                                format!("seq-{seq_source_label}"),
+                                seq_source_label,
+                                format!("Action sequence ({} steps)", steps.len()),
+                            ),
+                            None,
+                            Some(self.lease_broadcast_fn()),
+                        )
+                        .await?;
+                    seq_lease_guard = Some(g);
+                    seq_modifier_cleanup_armed = false;
+                }
+                if !seq_modifier_cleanup_armed
+                    && action_uses_keyboard(&action_to_run)
+                    && let Some(ref mut g) = seq_lease_guard
+                {
+                    g.set_modifier_cleanup(self.modifier_cleanup_fn());
+                    seq_modifier_cleanup_armed = true;
+                }
+            }
+
+            let prepared_to_exec = if let Some(prepared) = prepared_semantic.take() {
+                Ok(prepared)
+            } else if matches!(
+                action_to_run,
+                DesktopAction::ClickElement { .. } | DesktopAction::TypeElement { .. }
+            ) {
+                self.prepare_semantic_action_with_identity(action_to_run.clone())
                     .await
+            } else {
+                Ok(PreparedSemanticAction {
+                    action: action_to_run.clone(),
+                    target: None,
+                })
             };
+
+            let exec_res = match prepared_to_exec {
+                Ok(prepared) => self
+                    .execute_prepared_semantic_action_under_lease(
+                        prepared,
+                        source,
+                        step_redact,
+                        approved_by_human,
+                        None,
+                    )
+                    .await
+                    .map(|(label, _)| label),
+                Err(msg) => Err(msg),
+            };
+            if approved_by_human {
+                // Release immediately after an individually approved step so the next step can
+                // cleanly enter approval (or finish) without retaining the lease.
+                drop(seq_lease_guard.take());
+                seq_modifier_cleanup_armed = false;
+            }
 
             match exec_res {
                 Ok(label) => {
@@ -4802,6 +4998,8 @@ impl DesktopSession {
                 }
             }
         }
+
+        drop(seq_lease_guard.take());
 
         if completed_steps > 0
             && settle > 0
@@ -4903,12 +5101,65 @@ impl DesktopSession {
     /// is `false` (`Auto` / `Autonomous` modes), or performs fail-closed live verification against
     /// the exact approved control identity when `reverify_after_approval` is `true` (after human
     /// Co-Pilot / MCP approval) — never polluting `ui_snapshots` and never jumping to another control.
+    ///
+    /// Automatically acquires this session's fair FIFO Cooperative Input Lease for non-human
+    /// mutating actions (and releases stuck modifiers on drop). Callers that ALREADY hold
+    /// `self.coop().acquire_lease(...)` MUST call `execute_prepared_semantic_action_under_lease`.
     pub async fn execute_prepared_semantic_action(
         &self,
         prepared: PreparedSemanticAction,
         source: ActionSource,
         redact_text_telemetry: bool,
         reverify_after_approval: bool,
+    ) -> Result<(String, Option<ResolvedUiTarget>), String> {
+        let _lease_guard = if source != ActionSource::Human
+            && is_mutating_desktop_action(&prepared.action)
+        {
+            let source_label = match source {
+                ActionSource::Mcp => "MCP",
+                ActionSource::Agent => "Agent",
+                ActionSource::Api => "API",
+                ActionSource::Human => "Human",
+            };
+            let summary = format_action_label_redacted(&prepared.action, redact_text_telemetry);
+            let mut guard = self
+                .coop
+                .acquire_lease(
+                    LeaseAcquireRequest::for_source(
+                        format!("src-{source_label}"),
+                        source_label,
+                        summary,
+                    ),
+                    None,
+                    Some(self.lease_broadcast_fn()),
+                )
+                .await?;
+            if action_uses_keyboard(&prepared.action) {
+                guard.set_modifier_cleanup(self.modifier_cleanup_fn());
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        self.execute_prepared_semantic_action_under_lease(
+            prepared,
+            source,
+            redact_text_telemetry,
+            reverify_after_approval,
+            None,
+        )
+        .await
+    }
+
+    /// Inner execution core for callers that already hold the session's Cooperative Input Lease
+    /// (or for strictly human-initiated actions that preempt agent leases).
+    pub async fn execute_prepared_semantic_action_under_lease(
+        &self,
+        prepared: PreparedSemanticAction,
+        source: ActionSource,
+        redact_text_telemetry: bool,
+        reverify_after_approval: bool,
+        cursor_tag: Option<&LeaseCursorTag>,
     ) -> Result<(String, Option<ResolvedUiTarget>), String> {
         let (mut action, mut resolved_target) = match prepared.target {
             Some(identity) => {
@@ -5052,7 +5303,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "move", &label);
+                self.broadcast_cursor_tagged(cx, cy, "move", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
             }
             DesktopAction::Click { x, y, button } => {
@@ -5068,11 +5319,12 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(
+                self.broadcast_cursor_tagged(
                     cx,
                     cy,
                     if mask == 4 { "right_click" } else { "click" },
                     &label,
+                    cursor_tag,
                 );
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -5088,7 +5340,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "double_click", &label);
+                self.broadcast_cursor_tagged(cx, cy, "double_click", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.send_mouse_to_target(cx, cy, 1);
@@ -5107,7 +5359,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "right_click", &label);
+                self.broadcast_cursor_tagged(cx, cy, "right_click", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.send_mouse_to_target(cx, cy, 4);
@@ -5131,6 +5383,9 @@ impl DesktopSession {
                     label: Some(label.clone()),
                     from_x: Some(fx),
                     from_y: Some(fy),
+                    run_id: cursor_tag.map(|t| t.run_id.clone()),
+                    agent_label: cursor_tag.map(|t| t.agent_label.clone()),
+                    agent_color: cursor_tag.map(|t| t.agent_color.clone()),
                     timestamp: Utc::now().timestamp_millis(),
                 });
                 self.send_mouse_to_target(fx, fy, 0);
@@ -5152,7 +5407,7 @@ impl DesktopSession {
                 let cy = clamp_y(*y);
                 let raw_ticks = (delta_y.unsigned_abs() as f64 / 100.0).round() as u32;
                 let ticks = if raw_ticks == 0 { 3 } else { raw_ticks }.clamp(1, 10);
-                self.broadcast_cursor(cx, cy, "scroll", &label);
+                self.broadcast_cursor_tagged(cx, cy, "scroll", &label, cursor_tag);
                 let native_wheel_delta = if *delta_y < 0 {
                     (ticks as i16).saturating_mul(120)
                 } else {
@@ -5316,7 +5571,7 @@ impl DesktopSession {
                     st.last_mouse_y = cy;
                 }
                 if double_click.unwrap_or(false) {
-                    self.broadcast_cursor(cx, cy, "double_click", &label);
+                    self.broadcast_cursor_tagged(cx, cy, "double_click", &label, cursor_tag);
                     self.send_mouse_to_target(cx, cy, 0);
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     self.send_mouse_to_target(cx, cy, 1);
@@ -5332,11 +5587,12 @@ impl DesktopSession {
                         Some(MouseButton::Middle) => 2,
                         _ => 1,
                     };
-                    self.broadcast_cursor(
+                    self.broadcast_cursor_tagged(
                         cx,
                         cy,
                         if mask == 4 { "right_click" } else { "click" },
                         &label,
+                        cursor_tag,
                     );
                     self.send_mouse_to_target(cx, cy, 0);
                     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -5366,7 +5622,7 @@ impl DesktopSession {
                     st.last_mouse_x = cx;
                     st.last_mouse_y = cy;
                 }
-                self.broadcast_cursor(cx, cy, "click", &label);
+                self.broadcast_cursor_tagged(cx, cy, "click", &label, cursor_tag);
                 self.send_mouse_to_target(cx, cy, 0);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 self.send_mouse_to_target(cx, cy, 1);
@@ -5464,13 +5720,23 @@ impl DesktopSession {
             }
             DesktopAction::Screenshot
             | DesktopAction::InspectUi { .. }
+            | DesktopAction::SpawnAgents { .. }
             | DesktopAction::Finish { .. } => {}
+        }
+
+        if is_mutating_desktop_action(&action) {
+            if source == ActionSource::Human {
+                self.coop.record_human_input();
+            } else {
+                self.coop.bump_input_epoch();
+            }
         }
 
         if !matches!(
             action,
             DesktopAction::Screenshot
                 | DesktopAction::InspectUi { .. }
+                | DesktopAction::SpawnAgents { .. }
                 | DesktopAction::Finish { .. }
         ) {
             let record = RecordedAction {
@@ -5567,6 +5833,8 @@ impl DesktopSession {
                 run_id: None,
                 label: format!("MCP · {}", a.tool),
                 action_summary: a.label.clone(),
+                agent_label: None,
+                agent_color: None,
                 timestamp: a.timestamp.clone(),
             })
             .collect()
@@ -5617,6 +5885,9 @@ impl DesktopSession {
                     label: Some(format!("Approve MCP: {}", activity.label)),
                     from_x: Some(*from_x),
                     from_y: Some(*from_y),
+                    run_id: None,
+                    agent_label: None,
+                    agent_color: None,
                     timestamp: Utc::now().timestamp_millis(),
                 });
             }
@@ -7868,6 +8139,17 @@ impl DesktopSession {
     }
 
     fn broadcast_cursor(&self, x: i32, y: i32, action: &str, label: &str) {
+        self.broadcast_cursor_tagged(x, y, action, label, None);
+    }
+
+    fn broadcast_cursor_tagged(
+        &self,
+        x: i32,
+        y: i32,
+        action: &str,
+        label: &str,
+        tag: Option<&LeaseCursorTag>,
+    ) {
         self.broadcast_event(SessionStreamEvent::AgentCursor {
             x,
             y,
@@ -7875,6 +8157,9 @@ impl DesktopSession {
             label: Some(label.to_string()),
             from_x: None,
             from_y: None,
+            run_id: tag.map(|t| t.run_id.clone()),
+            agent_label: tag.map(|t| t.agent_label.clone()),
+            agent_color: tag.map(|t| t.agent_color.clone()),
             timestamp: Utc::now().timestamp_millis(),
         });
     }
@@ -8159,6 +8444,31 @@ impl Drop for TunnelDropGuard {
     }
 }
 
+/// Returns `true` for desktop actions that mutate remote desktop pointer, keyboard, or clipboard
+/// state and therefore must acquire the per-session Cooperative Input Lease.
+pub fn is_mutating_desktop_action(action: &DesktopAction) -> bool {
+    !matches!(
+        action,
+        DesktopAction::Screenshot
+            | DesktopAction::InspectUi { .. }
+            | DesktopAction::Finish { .. }
+            | DesktopAction::Wait { .. }
+            | DesktopAction::SpawnAgents { .. }
+    )
+}
+
+/// Returns `true` for desktop actions that inject keyboard or modifier key events (requiring
+/// automatic modifier release on lease drop).
+pub fn action_uses_keyboard(action: &DesktopAction) -> bool {
+    matches!(
+        action,
+        DesktopAction::TypeText { .. }
+            | DesktopAction::TypeElement { .. }
+            | DesktopAction::PressKey { .. }
+            | DesktopAction::Hotkey { .. }
+    )
+}
+
 /// Returns `true` when `action` targets a password/PIN field (either via live UIA `is_password`
 /// or defense-in-depth selector heuristics) so text payloads stay redacted across all surfaces.
 pub fn is_action_password_sensitive(action: &DesktopAction) -> bool {
@@ -8345,6 +8655,13 @@ pub fn format_action_label(action: &DesktopAction) -> String {
                 let ell = if preview.chars().count() > 28 { "…" } else { "" };
                 format!("{verb} \"{short}{ell}\" into {desc}{ent}")
             }
+        }
+        DesktopAction::SpawnAgents { agents } => {
+            let count = agents.len();
+            format!(
+                "Spawn {count} co-agent{}",
+                if count == 1 { "" } else { "s" }
+            )
         }
         DesktopAction::Finish { summary, .. } => {
             let short: String = summary.chars().take(60).collect();

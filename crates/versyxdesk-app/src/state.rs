@@ -4308,6 +4308,7 @@ impl VersyxDeskWorkbench {
                 SessionStreamEvent::AgentStepUpdate { .. } => {
                     need_run_refresh = true;
                 }
+                SessionStreamEvent::AgentLeaseUpdate { .. } => {}
                 SessionStreamEvent::McpActivity { .. } => {
                     need_mcp_refresh = true;
                 }
@@ -8366,6 +8367,7 @@ impl VersyxDeskWorkbench {
             autonomy_mode: Some(mode),
             max_steps: Some(eff_max_steps),
             grid_overlay: Some(self.agent_grid_overlay),
+            ..Default::default()
         }) {
             Ok(run) => {
                 self.active_run = Some(run);
@@ -8387,7 +8389,7 @@ impl VersyxDeskWorkbench {
         cx: &mut Context<Self>,
     ) {
         let stopped = AGENT_RUNNER.stop_run_for_session(session_id);
-        if stopped.is_some() && show_takeover_toast {
+        if !stopped.is_empty() && show_takeover_toast {
             self.show_toast("Agent stopped — human takeover", "warning", cx);
         }
         self.refresh_all_snapshots(cx);

@@ -439,6 +439,10 @@ pub enum AutonomyMode {
     Ask,
 }
 
+fn default_max_agents_per_session() -> u32 {
+    4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDefaultsConfig {
@@ -450,6 +454,10 @@ pub struct AgentDefaultsConfig {
     pub screenshot_max_width: u32,
     #[serde(default = "default_true")]
     pub ui_automation_for_agent: bool,
+    /// Maximum concurrent collaborative agents permitted on a single remote session (`1..=8`).
+    /// Setting this to `1` enforces solo-only mode and hides lead-agent `spawn_agents`.
+    #[serde(default = "default_max_agents_per_session")]
+    pub max_agents_per_session: u32,
 }
 
 fn default_gemini_base_url() -> String {
@@ -1232,6 +1240,144 @@ pub struct ActionSequenceResult {
     pub checkpoint_error: Option<String>,
 }
 
+/// Target remote window metadata for window-scoped cooperative agents (Milestone 12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentWindowTarget {
+    pub hwnd: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+}
+
+impl AgentWindowTarget {
+    /// Strips control/bidi/tag characters and bounds `title` (120 chars) and `process_name` (64 chars).
+    pub fn sanitized(&self) -> Self {
+        Self {
+            hwnd: self.hwnd,
+            title: self
+                .title
+                .as_deref()
+                .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 120))
+                .filter(|s| !s.is_empty()),
+            process_name: self
+                .process_name
+                .as_deref()
+                .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 64))
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+/// Visible top-level remote window descriptor returned by Sandbox or Native v2 Window Control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWindowInfo {
+    pub hwnd: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    pub rect: ScreenRegion,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub minimized: bool,
+}
+
+/// Specification of a single collaborative worker proposed by a lead agent via `spawn_agents`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnCoAgentSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_region: Option<ScreenRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_region_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window: Option<AgentWindowTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveInputLease {
+    pub holder_id: String,
+    pub agent_label: String,
+    pub agent_color: String,
+    pub action_summary: String,
+    pub acquired_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseWaiterInfo {
+    pub holder_id: String,
+    pub agent_label: String,
+    pub agent_color: String,
+    pub action_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLeaseSnapshot {
+    pub input_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ActiveInputLease>,
+    #[serde(default)]
+    pub waiters: Vec<LeaseWaiterInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoopBoardKind {
+    Note,
+    Claim,
+    Done,
+    Operator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoopBoardEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub author_label: String,
+    pub author_color: String,
+    pub kind: CoopBoardKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub message: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoopClaimInfo {
+    pub target_key: String,
+    pub run_id: String,
+    pub agent_label: String,
+    pub agent_color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<ScreenRegion>,
+    pub claimed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCoopBoardSnapshot {
+    #[serde(default)]
+    pub notes: Vec<CoopBoardEntry>,
+    #[serde(default)]
+    pub claims: Vec<CoopClaimInfo>,
+    #[serde(default)]
+    pub recent_peer_actions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DesktopAction {
@@ -1333,6 +1479,10 @@ pub enum DesktopAction {
         resolved_label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_is_password: Option<bool>,
+    },
+    #[serde(rename = "spawn_agents", rename_all = "camelCase")]
+    SpawnAgents {
+        agents: Vec<SpawnCoAgentSpec>,
     },
     #[serde(rename = "finish", rename_all = "camelCase")]
     Finish {
@@ -1595,6 +1745,44 @@ impl DesktopAction {
                     resolved_is_password: is_pwd.then_some(true).or(*resolved_is_password),
                 }
             }
+            DesktopAction::SpawnAgents { agents } => {
+                let mut total_omitted = 0usize;
+                let bounded: Vec<SpawnCoAgentSpec> = agents
+                    .iter()
+                    .take(crate::desktop::coop::MAX_AGENTS_PER_SESSION_HARD_CAP as usize)
+                    .map(|spec| {
+                        let (goal_head, omitted) =
+                            split_preview_text(&spec.goal, MAX_ACTION_PREVIEW_TEXT_CHARS);
+                        if let Some(n) = omitted {
+                            total_omitted = total_omitted.saturating_add(n);
+                        }
+                        let clean_label = spec
+                            .label
+                            .as_deref()
+                            .map(crate::desktop::coop::sanitize_agent_label)
+                            .filter(|s| !s.is_empty());
+                        SpawnCoAgentSpec {
+                            label: clean_label,
+                            goal: goal_head,
+                            workspace_region: spec.workspace_region,
+                            workspace_region_name: spec
+                                .workspace_region_name
+                                .as_deref()
+                                .map(|s| crate::desktop::coop::sanitize_single_line_text(s, 64))
+                                .filter(|s| !s.is_empty()),
+                            target_window: spec
+                                .target_window
+                                .as_ref()
+                                .map(AgentWindowTarget::sanitized),
+                            max_steps: spec.max_steps.map(|m| m.clamp(1, 50)),
+                        }
+                    })
+                    .collect();
+                if total_omitted > 0 {
+                    meta.truncated_text_chars = Some(total_omitted);
+                }
+                DesktopAction::SpawnAgents { agents: bounded }
+            }
             other => other.clone(),
         };
 
@@ -1627,6 +1815,7 @@ pub enum AgentStepStatus {
     Thinking,
     AwaitingApproval,
     Executing,
+    StaleRetried,
     Completed,
     Denied,
     Error,
@@ -1694,6 +1883,26 @@ pub struct AgentRunState {
     pub steps: Vec<AgentStepRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_approval_step_id: Option<String>,
+    /// Parent lead run ID when spawned via `spawn_agents` (enforces strict depth-1 delegation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Human-readable agent identity badge (e.g. `"Agent 1"`, `"Sky Painter"`, `"Left Chrome"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    /// Distinct `#rrggbb` accent color assigned from the 8-color cooperative palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_color: Option<String>,
+    /// Optional spatial workspace rectangle scoping this agent's observations and diffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_region: Option<ScreenRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_region_name: Option<String>,
+    /// Optional target remote Win32/Sandbox window atomically focused inside each input lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window: Option<AgentWindowTarget>,
+    /// Count of turns cleanly re-grounded due to screenshot freshness detection.
+    #[serde(default)]
+    pub stale_retries: u32,
 }
 
 /// Live per-session network, frame rate, and optional remote host resource telemetry.
@@ -1878,7 +2087,18 @@ pub enum SessionStreamEvent {
         from_x: Option<i32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         from_y: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_color: Option<String>,
         timestamp: i64,
+    },
+    #[serde(rename = "agent_lease_update", rename_all = "camelCase")]
+    AgentLeaseUpdate {
+        session_id: String,
+        lease: SessionLeaseSnapshot,
     },
     #[serde(rename = "agent_hud")]
     AgentHud {
@@ -1973,6 +2193,10 @@ pub struct PendingApprovalItem {
     pub item_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_color: Option<String>,
     pub label: String,
     pub action_summary: String,
     pub timestamp: String,

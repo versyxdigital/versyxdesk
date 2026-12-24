@@ -1,6 +1,6 @@
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt, build_turn_user_text,
-    parse_json_action_from_text, to_anthropic_tools_for, tool_call_to_desktop_action,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt_for_ctx, build_turn_user_text,
+    parse_json_action_from_text, to_anthropic_tools_for_ctx, tool_call_to_desktop_action,
 };
 use crate::store::config::CONFIG_STORE;
 use serde::{Deserialize, Serialize};
@@ -96,12 +96,7 @@ pub async fn run_anthropic_step(ctx: &StepTurnContext) -> Result<ProviderTurnRes
         return Err("Anthropic API key is not configured. Open Providers -> Anthropic API to add your key.".into());
     }
 
-    let system_prompt = build_desktop_system_prompt(
-        ctx.desktop_width,
-        ctx.desktop_height,
-        ctx.grid_overlay_enabled,
-        ctx.ask_only,
-    );
+    let system_prompt = build_desktop_system_prompt_for_ctx(ctx);
     let user_text = build_turn_user_text(ctx);
     let base = cfg.base_url.trim_end_matches('/');
 
@@ -117,7 +112,7 @@ pub async fn run_anthropic_step(ctx: &StepTurnContext) -> Result<ProviderTurnRes
         "model": cfg.model,
         "max_tokens": max_tokens,
         "system": system_prompt,
-        "tools": to_anthropic_tools_for(ctx.ui_automation_enabled),
+        "tools": to_anthropic_tools_for_ctx(ctx),
         "messages": [
             {
                 "role": "user",

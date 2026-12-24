@@ -1,7 +1,7 @@
 use crate::agent::providers::anthropic::DiscoveredModel;
 use crate::agent::tools::{
-    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt,
-    build_json_fallback_suffix_for, build_turn_user_text, parse_json_action_from_text,
+    ProviderTurnResult, StepTurnContext, build_desktop_system_prompt_for_ctx,
+    build_json_fallback_suffix_for_ctx, build_turn_user_text, parse_json_action_from_text,
 };
 use crate::desktop::native_proto::validate_dir_chain_no_disallowed_reparse;
 use crate::store::config::{CONFIG_STORE, is_path_symlink_or_reparse, restrict_path_to_owner};
@@ -762,16 +762,11 @@ pub async fn run_harness_step(
         .map_err(|e| format!("Failed writing temp screenshot: {e}"))?;
     let _guard = TempPathGuard(Some(shot_path.clone()));
 
-    let sys = build_desktop_system_prompt(
-        ctx.desktop_width,
-        ctx.desktop_height,
-        ctx.grid_overlay_enabled,
-        ctx.ask_only,
-    );
+    let sys = build_desktop_system_prompt_for_ctx(ctx);
     let user_txt = build_turn_user_text(ctx);
     let full_prompt = format!(
         "{sys}\n\n{}\n\nScreenshot file path (inspect this image): {}\n\n{user_txt}",
-        build_json_fallback_suffix_for(ctx.ui_automation_enabled),
+        build_json_fallback_suffix_for_ctx(ctx),
         shot_path.display()
     );
 

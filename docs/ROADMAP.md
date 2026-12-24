@@ -161,9 +161,9 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 12. Multi-Agent Cooperative Desktop Collaboration *(Planned)*
+## 12. Multi-Agent Cooperative Desktop Collaboration *(In Progress on `develop`)*
 
-- `[ ]` **Multi-Agent Per-Session Runtime, Configurable Cap (`1..=8`), Lead Delegation & Cooperative Input Lease**
+- `[~]` **Multi-Agent Per-Session Runtime, Configurable Cap (`1..=8`), Lead Delegation & Cooperative Input Lease** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`
   - **Scope:** Upgrade `AgentRunner` from one active run per `session_id` to multiple concurrent collaborative runs on the same `DesktopSession` (keyed by `run_id`, configurable `agent.maxAgentsPerSession` `1..=8`, default `4`, global cap `24`) with a fair FIFO per-session **Cooperative Input Lease** that serializes only brief atomic input/clipboard bursts while all agents run LLM inference in parallel, built-in depth-1 lead-agent `spawn_agents` delegation (Co-Pilot approval gated in `Confirm` mode, inherits autonomy without escalation), automatic modifier hygiene between leases, Unicode typing to avoid clipboard races, and immediate human input / `Esc` preemption.
 - `[ ]` **Fresh-Frame Turn Barrier & Optimistic Frame-Epoch Verification (Screenshot Freshness)**

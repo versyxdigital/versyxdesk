@@ -1659,6 +1659,7 @@ fn render_step_box(
     let (status_icon, status_color) = match step.status {
         AgentStepStatus::Completed => (IconName::CircleCheck, theme::signal_live_text()),
         AgentStepStatus::AwaitingApproval => (IconName::TriangleAlert, theme::amber_300()),
+        AgentStepStatus::StaleRetried => (IconName::RefreshCw, theme::amber_300()),
         AgentStepStatus::Error | AgentStepStatus::Denied => (IconName::CircleX, theme::rose_300()),
         AgentStepStatus::Thinking | AgentStepStatus::Executing => {
             (IconName::LoaderCircle, theme::signal_live())

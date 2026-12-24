@@ -948,6 +948,7 @@ mod tests {
                 grid_overlay_for_vision: true,
                 screenshot_max_width: 1280,
                 ui_automation_for_agent: true,
+                max_agents_per_session: 4,
             },
             providers: SanitizedProvidersConfig {
                 anthropic: SanitizedAnthropicConfig {

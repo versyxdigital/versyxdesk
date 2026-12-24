@@ -1410,14 +1410,14 @@ impl DesktopAction {
                 resolved_label,
             } => {
                 let mut t = target.clone();
-                t.fallback_x = t.fallback_x.map(&clamp_x);
-                t.fallback_y = t.fallback_y.map(&clamp_y);
+                t.fallback_x = t.fallback_x.map(clamp_x);
+                t.fallback_y = t.fallback_y.map(clamp_y);
                 DesktopAction::ClickElement {
                     target: t,
                     button: *button,
                     double_click: *double_click,
-                    resolved_x: resolved_x.map(&clamp_x),
-                    resolved_y: resolved_y.map(&clamp_y),
+                    resolved_x: resolved_x.map(clamp_x),
+                    resolved_y: resolved_y.map(clamp_y),
                     resolved_rect: *resolved_rect,
                     resolved_label: resolved_label.clone(),
                 }
@@ -1437,8 +1437,8 @@ impl DesktopAction {
                 resolved_is_password,
             } => {
                 let mut t = target.clone();
-                t.fallback_x = t.fallback_x.map(&clamp_x);
-                t.fallback_y = t.fallback_y.map(&clamp_y);
+                t.fallback_x = t.fallback_x.map(clamp_x);
+                t.fallback_y = t.fallback_y.map(clamp_y);
                 DesktopAction::TypeElement {
                     target: t,
                     text: text.clone(),
@@ -1447,8 +1447,8 @@ impl DesktopAction {
                     newline_mode: *newline_mode,
                     method: *method,
                     restore_clipboard: *restore_clipboard,
-                    resolved_x: resolved_x.map(&clamp_x),
-                    resolved_y: resolved_y.map(&clamp_y),
+                    resolved_x: resolved_x.map(clamp_x),
+                    resolved_y: resolved_y.map(clamp_y),
                     resolved_rect: *resolved_rect,
                     resolved_label: resolved_label.clone(),
                     resolved_is_password: *resolved_is_password,

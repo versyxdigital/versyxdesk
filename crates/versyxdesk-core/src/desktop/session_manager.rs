@@ -4472,6 +4472,39 @@ impl DesktopSession {
             } else {
                 raw_step.action.clone()
             };
+
+            // Fail closed immediately on session disposal or Security Vault lock between steps
+            // (protects REST/MCP/Fleet/Watcher sequences even when disconnect_sessions_on_lock=false).
+            if self.disposed.load(Ordering::Acquire) {
+                failed = true;
+                let reason = "Session disposed".to_string();
+                results.push(ActionSequenceStepResult {
+                    index: i,
+                    requested_action: requested_action.clone(),
+                    status: SequenceStepStatus::Error,
+                    label: format!("Aborted: {requested_action}"),
+                    duration_ms: 0,
+                    note: None,
+                    error: Some(reason.clone()),
+                });
+                mark_remaining_skipped(&mut results, i + 1, &reason, &steps);
+                break;
+            }
+            if source != ActionSource::Human && CONFIG_STORE.is_vault_locked() {
+                failed = true;
+                let reason = "Security Vault locked".to_string();
+                results.push(ActionSequenceStepResult {
+                    index: i,
+                    requested_action: requested_action.clone(),
+                    status: SequenceStepStatus::Error,
+                    label: format!("Aborted: {requested_action}"),
+                    duration_ms: 0,
+                    note: None,
+                    error: Some(reason.clone()),
+                });
+                mark_remaining_skipped(&mut results, i + 1, &reason, &steps);
+                break;
+            }
             let step_args_val = if let Some(ref map) = raw_step.args {
                 serde_json::to_value(map).unwrap_or(serde_json::Value::Null)
             } else if let Some(ref map) = raw_step.arguments {
@@ -4770,7 +4803,11 @@ impl DesktopSession {
             }
         }
 
-        if completed_steps > 0 && settle > 0 {
+        if completed_steps > 0
+            && settle > 0
+            && !self.disposed.load(Ordering::Acquire)
+            && !(source != ActionSource::Human && CONFIG_STORE.is_vault_locked())
+        {
             tokio::time::sleep(Duration::from_millis(settle)).await;
         }
 
@@ -8382,6 +8419,12 @@ impl SessionManager {
         height: Option<u32>,
         activate: bool,
     ) -> Result<Arc<DesktopSession>, String> {
+        if CONFIG_STORE.is_vault_locked() {
+            return Err(
+                "Security Vault is locked. Unlock the Vault before starting a remote session."
+                    .into(),
+            );
+        }
         {
             let reg = self.registry.read().unwrap();
             if reg.sessions.len() >= MAX_CONCURRENT_SESSIONS {
@@ -8525,7 +8568,12 @@ impl SessionManager {
     }
 
     pub fn delete_session(&self, id: &str) -> bool {
-        crate::agent::runner::AGENT_RUNNER.stop_run_for_session(id);
+        // Strict teardown order (zero cross-singleton lock nesting, zero TOCTOU race with start_run):
+        // 1. Cancel session watchers so none can fire a new run/playbook.
+        // 2. Remove from registry so new lookups fail immediately.
+        // 3. Mark session disposed (Release) BEFORE stopping agent runs, pairing with
+        //    `AgentRunner::start_run` checking `session.is_disposed()` under `active_runs`.
+        crate::desktop::watchers::REGION_WATCHER_MANAGER.remove_session_watchers(id);
         let removed = {
             let mut reg = self.registry.write().unwrap();
             let sess = reg.sessions.remove(id);
@@ -8535,11 +8583,12 @@ impl SessionManager {
             sess
         };
         if let Some(sess) = removed {
-            crate::desktop::watchers::REGION_WATCHER_MANAGER.remove_session_watchers(id);
             sess.dispose();
+            crate::agent::runner::AGENT_RUNNER.stop_run_for_session(id);
             self.bump_sessions_revision();
             true
         } else {
+            crate::agent::runner::AGENT_RUNNER.stop_run_for_session(id);
             false
         }
     }

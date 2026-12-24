@@ -394,6 +394,7 @@ fn main() -> anyhow::Result<()> {
                         let _ = wb_close.update(cx, |this, cx| {
                             this.disable_keyboard_grab(cx);
                             this.close_all_popout_windows(cx);
+                            this.desktop_notifier.shutdown();
                         });
                         true
                     });

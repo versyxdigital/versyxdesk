@@ -14283,6 +14283,11 @@ impl VersyxDeskWorkbench {
                         this.active_runs.clear();
                         this.all_pending_approvals.clear();
                         this.fleet_runs = FLEET_DISPATCHER.list_dispatches();
+                        this.playbook_recording = None;
+                        this.all_watchers.clear();
+                        this.watcher_alerts.clear();
+                        this.seen_toast_alert_ids.clear();
+                        this.last_seen_watchers_rev = REGION_WATCHER_MANAGER.revision();
                         cx.notify();
                     });
                 })

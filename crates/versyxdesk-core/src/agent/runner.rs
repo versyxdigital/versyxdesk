@@ -414,6 +414,9 @@ impl AgentRunner {
         // while allowing independent sessions to run concurrently!
         {
             let mut active = self.active_runs.lock().unwrap();
+            if session.is_disposed() {
+                return Err(format!("Session {} has already been closed.", session.id));
+            }
             if let Some(existing) = active.get(&session.id)
                 && Self::is_live_status(existing.status)
             {

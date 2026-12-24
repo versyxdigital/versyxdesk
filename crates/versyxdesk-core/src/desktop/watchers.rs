@@ -880,6 +880,7 @@ async fn run_region_watcher_task(
                                     fire_watcher_trigger(
                                         &session,
                                         &watcher_id,
+                                        &ctrl_rx,
                                         format!("Visual change detected ({pct_str} changed)"),
                                         None,
                                         Some(ratio),
@@ -971,6 +972,7 @@ async fn run_region_watcher_task(
                         fire_watcher_trigger(
                             &session,
                             &watcher_id,
+                            &ctrl_rx,
                             format!("Region settled cleanly ({secs:.1}s quiet)"),
                             None,
                             Some(0.0),
@@ -1069,6 +1071,7 @@ async fn run_region_watcher_task(
                                     fire_watcher_trigger(
                                         &session,
                                         &watcher_id,
+                                        &ctrl_rx,
                                         format!("{verb}: \"{pattern}\""),
                                         Some(snippet),
                                         None,
@@ -1115,9 +1118,22 @@ fn cooldown_elapsed(last: Option<Instant>, cooldown: Duration, repeating: bool) 
     last.is_none_or(|t| t.elapsed() >= cooldown)
 }
 
+async fn wait_for_watcher_cancelled(rx: &mut watch::Receiver<WatcherControl>) {
+    loop {
+        if matches!(*rx.borrow_and_update(), WatcherControl::Cancelled) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fire_watcher_trigger(
     session: &Arc<DesktopSession>,
     watcher_id: &str,
+    ctrl_rx: &watch::Receiver<WatcherControl>,
     summary: String,
     ocr_snippet: Option<String>,
     diff_ratio: Option<f64>,
@@ -1168,8 +1184,14 @@ fn fire_watcher_trigger(
     if let Some((pb_title, rendered)) = validated_pb {
         let sess_c = session.clone();
         let wid_c = watcher_id.to_string();
+        let mut cancel_rx = ctrl_rx.clone();
         tokio::spawn(async move {
-            if CONFIG_STORE.is_vault_locked() || sess_c.is_disposed() {
+            // Only abort on `Cancelled` (Vault Lock, watcher deletion, session disposal) — NOT `Paused`,
+            // since one-shot watchers transition to `Paused` right before spawning their bound Playbook.
+            if matches!(*cancel_rx.borrow_and_update(), WatcherControl::Cancelled)
+                || CONFIG_STORE.is_vault_locked()
+                || sess_c.is_disposed()
+            {
                 return;
             }
             let run_err: Option<String> = match rendered {
@@ -1197,26 +1219,29 @@ fn fire_watcher_trigger(
                     pause_before_submit,
                     settle_ms,
                     redact_text_telemetry,
-                } => match sess_c
-                    .execute_playbook_action_sequence(
-                        steps,
-                        ActionSource::Api,
-                        pause_before_submit,
-                        settle_ms,
-                        false,
-                        redact_text_telemetry,
-                    )
-                    .await
-                {
-                    Ok(res) if res.ok || res.paused_before_submit => None,
-                    Ok(res) => Some(
-                        res.steps
-                            .iter()
-                            .find_map(|s| s.error.clone())
-                            .unwrap_or_else(|| format!("Sequence ended with {:?}", res.status)),
-                    ),
-                    Err(err) => Some(err),
-                },
+                } => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_watcher_cancelled(&mut cancel_rx) => None,
+                        seq_res = sess_c.execute_playbook_action_sequence(
+                            steps,
+                            ActionSource::Api,
+                            pause_before_submit,
+                            settle_ms,
+                            false,
+                            redact_text_telemetry,
+                        ) => match seq_res {
+                            Ok(res) if res.ok || res.paused_before_submit => None,
+                            Ok(res) => Some(
+                                res.steps
+                                    .iter()
+                                    .find_map(|s| s.error.clone())
+                                    .unwrap_or_else(|| format!("Sequence ended with {:?}", res.status)),
+                            ),
+                            Err(err) => Some(err),
+                        }
+                    }
+                }
             };
             if let Some(err) = run_err {
                 let msg = format!("Auto-triggered playbook \"{pb_title}\" failed: {err}");
@@ -1427,5 +1452,63 @@ mod tests {
             invert: false,
         })
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn watcher_cancel_signal_ignores_paused_and_sequence_fails_closed_on_disposal() {
+        // 1. One-shot watcher pausing does NOT trip wait_for_watcher_cancelled; Cancelled does.
+        let (tx, mut rx) = watch::channel(WatcherControl::Armed { generation: 1 });
+        let _ = tx.send(WatcherControl::Paused);
+        let paused_timed_out = tokio::time::timeout(
+            Duration::from_millis(25),
+            wait_for_watcher_cancelled(&mut rx),
+        )
+        .await;
+        assert!(paused_timed_out.is_err(), "Paused must not cancel bound Playbook");
+
+        let _ = tx.send(WatcherControl::Cancelled);
+        let cancelled_res = tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_watcher_cancelled(&mut rx),
+        )
+        .await;
+        assert!(cancelled_res.is_ok(), "Cancelled must immediately abort bound Playbook");
+
+        // 2. ActionSequence fails closed immediately on a disposed session with remaining steps Skipped.
+        let host = CONFIG_STORE
+            .get_host(crate::store::config::SANDBOX_HOST_ID)
+            .expect("sandbox host config");
+        let sess = DesktopSession::new(host, None, None);
+        sess.dispose();
+        let make_click = |x: i32, y: i32| {
+            let mut m = HashMap::new();
+            m.insert("x".into(), serde_json::json!(x));
+            m.insert("y".into(), serde_json::json!(y));
+            crate::types::ActionSequenceStepInput {
+                action: "click".into(),
+                tool: None,
+                args: Some(m),
+                arguments: None,
+                delay_after_ms: Some(10),
+                extra: Default::default(),
+            }
+        };
+        let steps = vec![make_click(10, 10), make_click(20, 20)];
+        let res = sess
+            .execute_playbook_action_sequence(
+                steps,
+                ActionSource::Api,
+                false,
+                Some(0),
+                false,
+                false,
+            )
+            .await
+            .expect("returns structured error sequence");
+        assert!(!res.ok);
+        assert_eq!(res.steps.len(), 2);
+        assert_eq!(res.steps[0].status, crate::types::SequenceStepStatus::Error);
+        assert_eq!(res.steps[0].error.as_deref(), Some("Session disposed"));
+        assert_eq!(res.steps[1].status, crate::types::SequenceStepStatus::Skipped);
     }
 }

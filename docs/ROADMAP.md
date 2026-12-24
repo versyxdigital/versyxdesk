@@ -141,7 +141,7 @@ This document tracks prioritized features, protocol upgrades, AI/MCP enhancement
 
 ---
 
-## 11. Semantic AI, Record-to-Playbook & Multi-Host Orchestration *(Planned)*
+## 11. Semantic AI, Record-to-Playbook & Multi-Host Orchestration *(In Progress)*
 
 - `[~]` **Record-to-Playbook ("Show, Don't Prompt" Workflow Recorder)** *(on `develop`)*
   - **Target crates:** `versyxdesk-core`, `versyxdesk-app`

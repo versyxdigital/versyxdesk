@@ -159,6 +159,12 @@ impl Drop for PendingHarnessSpawnApprovalGuard {
     }
 }
 
+struct ConstrainedChildScope {
+    workspace_region: Option<ScreenRegion>,
+    workspace_region_name: Option<String>,
+    target_window: Option<AgentWindowTarget>,
+}
+
 struct PendingAgentApproval {
     session_id: String,
     host_id: String,
@@ -389,6 +395,9 @@ impl AgentRunner {
             }
         }
         drop(active);
+        for r in &stopped {
+            crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(&r.run_id);
+        }
         if !stopped.is_empty() {
             self.bump_revision();
         }
@@ -421,6 +430,9 @@ impl AgentRunner {
             }
         }
         drop(active);
+        for r in &stopped {
+            crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(&r.run_id);
+        }
         if !stopped.is_empty() {
             self.bump_revision();
         }
@@ -495,6 +507,7 @@ impl AgentRunner {
             }
         }
         drop(active);
+        crate::mcp::sse::MCP_SSE_REGISTRY.remove_all_agent_sessions();
         if !stopped.is_empty() {
             self.bump_revision();
         }
@@ -997,6 +1010,89 @@ impl AgentRunner {
         if let Ok(mut grants) = self.harness_mcp_grants.lock() {
             grants.remove(run_id);
         }
+        crate::mcp::sse::MCP_SSE_REGISTRY.remove_sessions_for_run(run_id);
+    }
+
+    fn region_contained_in_parent(inner: ScreenRegion, outer: ScreenRegion) -> bool {
+        let inner_r = inner.x.saturating_add(inner.width);
+        let inner_b = inner.y.saturating_add(inner.height);
+        let outer_r = outer.x.saturating_add(outer.width);
+        let outer_b = outer.y.saturating_add(outer.height);
+        inner.x >= outer.x && inner.y >= outer.y && inner_r <= outer_r && inner_b <= outer_b
+    }
+
+    /// Enforces that depth-1 co-agents cannot widen or escape a workspace region or target window
+    /// assigned to their lead parent run. Unspecified child bounds inherit the parent's bounds.
+    fn constrain_child_scope_to_parent(
+        session: &DesktopSession,
+        parent_region: Option<ScreenRegion>,
+        parent_window: Option<&AgentWindowTarget>,
+        spec_region: Option<ScreenRegion>,
+        spec_region_name: Option<String>,
+        spec_window: Option<AgentWindowTarget>,
+    ) -> Result<ConstrainedChildScope, String> {
+        let (dw, dh) = session.dimensions();
+        let (workspace_region, workspace_region_name) = match parent_region {
+            Some(pr) => {
+                let explicit_or_named = if spec_region.is_some() || spec_region_name.is_some() {
+                    session.resolve_region(spec_region, spec_region_name.as_deref())?
+                } else {
+                    None
+                };
+                match explicit_or_named {
+                    Some(r) => {
+                        let norm = normalize_region(
+                            PartialRegion {
+                                x: r.x as f64,
+                                y: r.y as f64,
+                                width: r.width as f64,
+                                height: r.height as f64,
+                            },
+                            dw,
+                            dh,
+                        )?;
+                        if !Self::region_contained_in_parent(norm, pr) {
+                            return Err(format!(
+                                "Child workspaceRegion ({}x{} at {},{}) exceeds lead agent's assigned workspace ({}x{} at {},{}).",
+                                norm.width,
+                                norm.height,
+                                norm.x,
+                                norm.y,
+                                pr.width,
+                                pr.height,
+                                pr.x,
+                                pr.y
+                            ));
+                        }
+                        (Some(norm), None)
+                    }
+                    None => (Some(pr), None),
+                }
+            }
+            None => (spec_region, spec_region_name),
+        };
+
+        let target_window = match parent_window {
+            Some(pw) => match spec_window {
+                Some(sw) => {
+                    if sw.hwnd != pw.hwnd {
+                        return Err(format!(
+                            "Child targetWindow hwnd {} differs from lead agent's pinned target window hwnd {}.",
+                            sw.hwnd, pw.hwnd
+                        ));
+                    }
+                    Some(sw)
+                }
+                None => Some(pw.clone()),
+            },
+            None => spec_window,
+        };
+
+        Ok(ConstrainedChildScope {
+            workspace_region,
+            workspace_region_name,
+            target_window,
+        })
     }
 
     /// Constant-time verification of a per-run `/mcp/agent` grant token.
@@ -1320,6 +1416,20 @@ impl AgentRunner {
             if *abort_rx.borrow() || CONFIG_STORE.is_vault_locked() {
                 break;
             }
+            let child_scope = match Self::constrain_child_scope_to_parent(
+                &session,
+                grant.workspace_region,
+                grant.target_window.as_ref(),
+                spec.workspace_region,
+                spec.workspace_region_name,
+                spec.target_window,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    skipped.push(e);
+                    continue;
+                }
+            };
             let child_steps = spec
                 .max_steps
                 .unwrap_or(grant.max_steps)
@@ -1336,9 +1446,9 @@ impl AgentRunner {
                 parent_run_id: Some(grant.run_id.clone()),
                 agent_label: spec.label,
                 agent_color: None,
-                workspace_region: spec.workspace_region,
-                workspace_region_name: spec.workspace_region_name,
-                target_window: spec.target_window,
+                workspace_region: child_scope.workspace_region,
+                workspace_region_name: child_scope.workspace_region_name,
+                target_window: child_scope.target_window,
             }) {
                 Ok(child) => spawned.push(child),
                 Err(e) => skipped.push(e),
@@ -2343,6 +2453,20 @@ impl AgentRunner {
                     if *abort_rx.borrow() {
                         break;
                     }
+                    let child_scope = match Self::constrain_child_scope_to_parent(
+                        &session,
+                        run.workspace_region,
+                        run.target_window.as_ref(),
+                        spec.workspace_region,
+                        spec.workspace_region_name,
+                        spec.target_window,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            spawn_errors.push(e);
+                            continue;
+                        }
+                    };
                     let child_steps = spec
                         .max_steps
                         .unwrap_or(run.max_steps)
@@ -2359,9 +2483,9 @@ impl AgentRunner {
                         parent_run_id: Some(run.run_id.clone()),
                         agent_label: spec.label,
                         agent_color: None,
-                        workspace_region: spec.workspace_region,
-                        workspace_region_name: spec.workspace_region_name,
-                        target_window: spec.target_window,
+                        workspace_region: child_scope.workspace_region,
+                        workspace_region_name: child_scope.workspace_region_name,
+                        target_window: child_scope.target_window,
                     }) {
                         Ok(child) => {
                             let lbl = child

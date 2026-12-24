@@ -2809,7 +2809,7 @@ pub async fn handle_mcp_json_rpc_with_harness_grant(
             })
         }
         "prompts/list" => {
-            let prompts = build_mcp_prompts_list();
+            let prompts = build_mcp_prompts_list_for_grant(harness_grant);
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2818,7 +2818,7 @@ pub async fn handle_mcp_json_rpc_with_harness_grant(
                 }
             })
         }
-        "prompts/get" => handle_mcp_prompts_get(&req_id, &params),
+        "prompts/get" => handle_mcp_prompts_get(&req_id, &params, harness_grant),
         "resources/list" => {
             json!({
                 "jsonrpc": "2.0",
@@ -2842,7 +2842,7 @@ pub async fn handle_mcp_json_rpc_with_harness_grant(
             handle_mcp_resources_subscribe(&req_id, &params, mcp_session_id, harness_grant)
         }
         "resources/unsubscribe" => {
-            handle_mcp_resources_unsubscribe(&req_id, &params, mcp_session_id)
+            handle_mcp_resources_unsubscribe(&req_id, &params, mcp_session_id, harness_grant)
         }
         other => {
             json!({
@@ -2878,16 +2878,34 @@ fn format_mcp_playbook_description(
     }
 }
 
-fn build_mcp_prompts_list() -> Vec<Value> {
-    let hosts_by_id: std::collections::HashMap<String, String> = crate::store::config::CONFIG_STORE
-        .list_public_hosts()
-        .into_iter()
-        .map(|h| (h.id, h.name))
-        .collect();
+pub fn build_mcp_prompts_list_for_grant(grant: Option<&HarnessMcpGrantInfo>) -> Vec<Value> {
+    let pinned_host_id: Option<Option<String>> = grant.map(|g| {
+        SESSION_MANAGER
+            .get_session(&g.session_id)
+            .map(|s| s.host.id.clone())
+    });
+
+    let hosts_by_id: std::collections::HashMap<String, String> =
+        crate::store::config::CONFIG_STORE
+            .list_public_hosts()
+            .into_iter()
+            .filter(|h| match &pinned_host_id {
+                None => true,
+                Some(Some(hid)) => h.id == *hid,
+                Some(None) => false,
+            })
+            .map(|h| (h.id, h.name))
+            .collect();
 
     crate::store::config::CONFIG_STORE
         .list_playbooks(None)
         .into_iter()
+        .filter(|pb| match (&pinned_host_id, pb.host_id.as_deref()) {
+            (None, _) => true,
+            (Some(_), None) => true,
+            (Some(Some(hid)), Some(pb_hid)) => pb_hid == hid.as_str(),
+            (Some(None), Some(_)) => false,
+        })
         .map(|pb| {
             let desc = format_mcp_playbook_description(&pb, &hosts_by_id);
             let arguments: Vec<Value> = pb
@@ -2917,7 +2935,11 @@ fn build_mcp_prompts_list() -> Vec<Value> {
         .collect()
 }
 
-fn handle_mcp_prompts_get(req_id: &Value, params: &Value) -> Value {
+fn handle_mcp_prompts_get(
+    req_id: &Value,
+    params: &Value,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
+) -> Value {
     let Some(name) = params
         .get("name")
         .and_then(|v| v.as_str())
@@ -2944,6 +2966,23 @@ fn handle_mcp_prompts_get(req_id: &Value, params: &Value) -> Value {
             }
         });
     };
+    if let Some(grant) = harness_grant
+        && let Some(ref pb_hid) = playbook.host_id
+    {
+        let allowed = SESSION_MANAGER
+            .get_session(&grant.session_id)
+            .is_some_and(|s| s.host.id == *pb_hid);
+        if !allowed {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": format!("Unknown prompt/playbook: {name}"),
+                }
+            });
+        }
+    }
 
     let mut supplied = std::collections::HashMap::new();
     if let Some(args_val) = params.get("arguments")
@@ -3669,7 +3708,11 @@ fn handle_mcp_resources_subscribe(
             "Agent MCP grant is bound to its owning session and cannot access external resources.",
         );
     }
-    match MCP_SSE_REGISTRY.subscribe(mcp_sid, parsed) {
+    match MCP_SSE_REGISTRY.subscribe_for_owner(
+        mcp_sid,
+        parsed,
+        harness_grant.map(|g| g.run_id.as_str()),
+    ) {
         Ok(()) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -3691,6 +3734,7 @@ fn handle_mcp_resources_unsubscribe(
     req_id: &Value,
     params: &Value,
     mcp_session_id: Option<&str>,
+    harness_grant: Option<&HarnessMcpGrantInfo>,
 ) -> Value {
     let Some(mcp_sid) = mcp_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return json!({
@@ -3722,7 +3766,11 @@ fn handle_mcp_resources_unsubscribe(
         Err(err) => return mcp_resource_not_found(req_id, uri_raw, err),
     };
     let canonical = parsed.canonical_uri();
-    match MCP_SSE_REGISTRY.unsubscribe(mcp_sid, &canonical) {
+    match MCP_SSE_REGISTRY.unsubscribe_for_owner(
+        mcp_sid,
+        &canonical,
+        harness_grant.map(|g| g.run_id.as_str()),
+    ) {
         Ok(()) => json!({
             "jsonrpc": "2.0",
             "id": req_id,

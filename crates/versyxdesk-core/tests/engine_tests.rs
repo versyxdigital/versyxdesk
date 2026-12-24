@@ -26439,10 +26439,11 @@ async fn milestone12_local_harness_desktop_spawn_agents_grants_and_security() {
         AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
     };
     use versyxdesk_core::server::build_router;
-    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
+    use versyxdesk_core::playbooks::UpsertPlaybookInput;
+    use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID, UpsertHostInput};
     use versyxdesk_core::types::{
-        AutonomyMode, HarnessMode, HarnessPreset, McpApprovalMode, PendingApprovalKind, ProviderId,
-        SessionStreamEvent,
+        AutonomyMode, HarnessMode, HarnessPreset, HostProtocol, McpApprovalMode,
+        PendingApprovalKind, PlaybookKind, ProviderId, SessionStreamEvent,
     };
 
     struct LocalHarnessRestoreGuard(versyxdesk_core::types::AppConfig);
@@ -27673,6 +27674,260 @@ async fn milestone12_local_harness_desktop_spawn_agents_grants_and_security() {
 
     let _ = AGENT_RUNNER.stop_run_by_id(&sec_harness_run.run_id);
     let _ = wait_for_agent_run_history(&sec_harness_run.run_id, Duration::from_secs(10)).await;
+
+    // 10. Parent workspace/targetWindow scope containment (W1), cross-host prompts pinning (W2),
+    //     and owner-bound SSE stream isolation + immediate teardown on grant stop (Nit 2).
+    struct ForeignHostCleanup(String, String);
+    impl Drop for ForeignHostCleanup {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.delete_playbook(&self.1);
+            CONFIG_STORE.delete_host(&self.0);
+        }
+    }
+    let foreign_host_id = format!("foreign-host-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let foreign_pb_id = format!("pb-foreign-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    CONFIG_STORE.upsert_host(UpsertHostInput {
+        id: Some(foreign_host_id.clone()),
+        name: "Confidential Foreign Host".into(),
+        description: None,
+        protocol: Some(HostProtocol::Vnc),
+        hostname: "198.51.100.42".into(),
+        port: Some(5900),
+        ..Default::default()
+    });
+    CONFIG_STORE
+        .create_playbook(UpsertPlaybookInput {
+            id: Some(foreign_pb_id.clone()),
+            name: "Foreign Host Only Playbook".into(),
+            description: Some("Must not leak to sandbox-pinned harness".into()),
+            host_id: Some(foreign_host_id.clone()),
+            tags: vec![],
+            params: vec![],
+            kind: PlaybookKind::Prompt {
+                prompt: "Private foreign host instructions".into(),
+                autonomy_mode: None,
+                max_steps: None,
+            },
+        })
+        .expect("create foreign host playbook");
+    let _foreign_cleanup = ForeignHostCleanup(foreign_host_id.clone(), foreign_pb_id.clone());
+
+    let parent_region = versyxdesk_core::types::ScreenRegion {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 400,
+    };
+    let parent_window = versyxdesk_core::types::AgentWindowTarget {
+        hwnd: 0x1001,
+        title: Some("Pinned Sandbox Window".into()),
+        process_name: None,
+    };
+    let _ = CONFIG_STORE.update_agent_defaults(json!({ "maxAgentsPerSession": 4 }));
+    let scoped_lead = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Scoped lead test".into(),
+            provider: Some(ProviderId::LocalHarness),
+            autonomy_mode: Some(AutonomyMode::Autonomous),
+            max_steps: Some(6),
+            grid_overlay: Some(false),
+            workspace_region: Some(parent_region),
+            target_window: Some(parent_window.clone()),
+            ..Default::default()
+        })
+        .expect("start scoped_lead");
+    let (scoped_tok, _) =
+        wait_for_captured_grant(&capture_dir, &scoped_lead.run_id, Duration::from_secs(10)).await;
+
+    // W2: Foreign host playbook is hidden from `prompts/list` and rejected by `prompts/get` on pinned grant.
+    let prompts_list: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 50, "method": "prompts/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prompts_str = serde_json::to_string(&prompts_list["result"]["prompts"]).unwrap();
+    assert!(!prompts_str.contains(&foreign_pb_id));
+    assert!(!prompts_str.contains("Confidential Foreign Host"));
+
+    let prompts_get_foreign: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "prompts/get",
+            "params": { "name": foreign_pb_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prompts_get_foreign["error"]["code"], -32602);
+
+    // Window-pinned lead cannot focus a different hwnd via `desktop_focus_window`.
+    let bad_focus: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": { "name": "desktop_focus_window", "arguments": { "hwnd": 0x2002 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_focus["result"]["isError"], true);
+    assert!(
+        bad_focus["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pinned to target window")
+    );
+
+    // W1: Scoped lead spawning children:
+    // - Unspecified child inherits parent's `workspace_region` and `target_window`.
+    // - Wider `workspaceRegion` and mismatched `targetWindowHwnd` are rejected cleanly into `skipped`.
+    let scoped_spawn: Value = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {
+                "name": "desktop_spawn_agents",
+                "arguments": {
+                    "agents": [
+                        { "label": "Inherited Child", "goal": "Stay within parent scope" },
+                        {
+                            "label": "Escape Region",
+                            "goal": "Try wider region",
+                            "workspaceRegion": { "x": 0, "y": 0, "width": 800, "height": 600 }
+                        },
+                        {
+                            "label": "Escape Window",
+                            "goal": "Try foreign window",
+                            "targetWindowHwnd": 8194
+                        }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scoped_spawn["result"]["isError"], false, "scoped_spawn: {scoped_spawn}");
+    let scoped_body: Value = serde_json::from_str(
+        scoped_spawn["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scoped_body["spawnedCount"], 1);
+    assert_eq!(scoped_body["spawned"][0]["workspaceRegion"]["width"], 400);
+    assert_eq!(scoped_body["spawned"][0]["workspaceRegion"]["height"], 400);
+    assert_eq!(scoped_body["spawned"][0]["targetWindow"]["hwnd"], 0x1001);
+    let skipped_joined = scoped_body["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        skipped_joined.contains("exceeds lead agent's assigned workspace"),
+        "expected region containment skip: {skipped_joined}"
+    );
+    assert!(
+        skipped_joined.contains("differs from lead agent's pinned target window"),
+        "expected window containment skip: {skipped_joined}"
+    );
+    let inherited_child_id = scoped_body["spawned"][0]["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Nit 2: External `/mcp` `Mcp-Session-Id` cannot be attached/subscribed by `/mcp/agent`, and
+    // `/mcp/agent` SSE stream closes immediately to EOF when `scoped_lead` stops!
+    let ext_init = client
+        .post(format!("{api_base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 54, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let ext_mcp_sid = ext_init
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        client
+            .get(&lead_header_url)
+            .header("x-versyxdesk-agent-grant", &scoped_tok)
+            .header("accept", "text/event-stream")
+            .header("mcp-session-id", &ext_mcp_sid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    let agent_init = client
+        .post(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 55, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    let agent_mcp_sid = agent_init
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut sse_resp = client
+        .get(&lead_header_url)
+        .header("x-versyxdesk-agent-grant", &scoped_tok)
+        .header("accept", "text/event-stream")
+        .header("mcp-session-id", &agent_mcp_sid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+    let _ = AGENT_RUNNER.stop_run_and_children_by_id(&scoped_lead.run_id);
+    // Stopping the lead revokes its grant and immediately closes its SSE stream to EOF.
+    let eof_res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_chunk)) = sse_resp.chunk().await {}
+    })
+    .await;
+    assert!(
+        eof_res.is_ok(),
+        "Agent-owned SSE stream must close immediately when its owning run stops"
+    );
+    let _ = client
+        .delete(format!("{api_base}/mcp"))
+        .header("mcp-session-id", &ext_mcp_sid)
+        .send()
+        .await;
+    let _ = wait_for_agent_run_history(&scoped_lead.run_id, Duration::from_secs(10)).await;
+    let _ = wait_for_agent_run_history(&inherited_child_id, Duration::from_secs(10)).await;
 
     SESSION_MANAGER.delete_session(&sid);
     SESSION_MANAGER.delete_session(&sid2);

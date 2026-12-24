@@ -789,7 +789,8 @@ async fn mcp_agent_get_handler(
     headers: HeaderMap,
     Query(q): Query<McpQuery>,
 ) -> Response {
-    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(&grant_token) else {
+    let grant_token = zeroize::Zeroizing::new(grant_token);
+    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(grant_token.as_str()) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid or expired VersyxDesk agent MCP grant." })),
@@ -804,6 +805,7 @@ async fn mcp_get_handler_inner(
     q: McpQuery,
     harness_grant: Option<&HarnessMcpGrantInfo>,
 ) -> Response {
+    let owner_run_id = harness_grant.map(|g| g.run_id.as_str());
     if accepts_sse(&headers) {
         let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) else {
             return (
@@ -815,7 +817,7 @@ async fn mcp_get_handler_inner(
                 .into_response();
         };
 
-        let (rx, guard) = match MCP_SSE_REGISTRY.attach_sse(mcp_sid) {
+        let (rx, guard) = match MCP_SSE_REGISTRY.attach_sse_for_owner(mcp_sid, owner_run_id) {
             Ok(pair) => pair,
             Err(SseAttachError::NotFound) => {
                 return (
@@ -862,9 +864,7 @@ async fn mcp_get_handler_inner(
     let tool_count = crate::mcp::mcp_tool_definitions_for_grant(harness_grant)
         .as_array()
         .map_or(0, Vec::len);
-    let prompt_count = crate::store::config::CONFIG_STORE
-        .list_playbooks(None)
-        .len();
+    let prompt_count = crate::mcp::build_mcp_prompts_list_for_grant(harness_grant).len();
     Json(json!({
         "name": "versyxdesk",
         "version": crate::core_version(),
@@ -884,7 +884,7 @@ async fn mcp_get_handler_inner(
 
 async fn mcp_delete_handler(headers: HeaderMap, Query(q): Query<McpQuery>) -> StatusCode {
     if let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) {
-        let _ = MCP_SSE_REGISTRY.remove_session(mcp_sid);
+        let _ = MCP_SSE_REGISTRY.remove_session_for_owner(mcp_sid, None);
     }
     StatusCode::NO_CONTENT
 }
@@ -893,14 +893,13 @@ async fn mcp_agent_header_delete_handler(
     headers: HeaderMap,
     Query(q): Query<McpQuery>,
 ) -> StatusCode {
-    if extract_agent_grant_header(&headers)
+    let Some(grant) = extract_agent_grant_header(&headers)
         .and_then(|tok| AGENT_RUNNER.verify_harness_mcp_token(tok))
-        .is_none()
-    {
+    else {
         return StatusCode::UNAUTHORIZED;
-    }
+    };
     if let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) {
-        let _ = MCP_SSE_REGISTRY.remove_session(mcp_sid);
+        let _ = MCP_SSE_REGISTRY.remove_session_for_owner(mcp_sid, Some(grant.run_id.as_str()));
     }
     StatusCode::NO_CONTENT
 }
@@ -910,11 +909,12 @@ async fn mcp_agent_delete_handler(
     headers: HeaderMap,
     Query(q): Query<McpQuery>,
 ) -> StatusCode {
-    if AGENT_RUNNER.verify_harness_mcp_token(&grant_token).is_none() {
+    let grant_token = zeroize::Zeroizing::new(grant_token);
+    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(grant_token.as_str()) else {
         return StatusCode::UNAUTHORIZED;
-    }
+    };
     if let Some(mcp_sid) = extract_mcp_session_id(&headers, &q) {
-        let _ = MCP_SSE_REGISTRY.remove_session(mcp_sid);
+        let _ = MCP_SSE_REGISTRY.remove_session_for_owner(mcp_sid, Some(grant.run_id.as_str()));
     }
     StatusCode::NO_CONTENT
 }
@@ -967,7 +967,8 @@ async fn mcp_agent_post_handler(
     Query(q): Query<McpQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(&grant_token) else {
+    let grant_token = zeroize::Zeroizing::new(grant_token);
+    let Some(grant) = AGENT_RUNNER.verify_harness_mcp_token(grant_token.as_str()) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -1025,11 +1026,12 @@ async fn mcp_post_handler_inner(
         is_init_req(&body)
     };
 
+    let owner_run_id = harness_grant.map(|g| g.run_id.as_str());
     let allocated_mcp_sid = if has_initialize {
-        MCP_SSE_REGISTRY.ensure_or_create_session(incoming_mcp_sid)
+        MCP_SSE_REGISTRY.ensure_or_create_session_for_owner(incoming_mcp_sid, owner_run_id)
     } else {
         if let Some(sid) = incoming_mcp_sid {
-            let _ = MCP_SSE_REGISTRY.touch_session(sid);
+            let _ = MCP_SSE_REGISTRY.touch_session_for_owner(sid, owner_run_id);
         }
         None
     };

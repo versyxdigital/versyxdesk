@@ -114,6 +114,7 @@ pub enum SseAttachError {
 
 struct McpSessionEntry {
     last_activity: Instant,
+    owner_run_id: Option<String>,
     sse_tx: Option<mpsc::Sender<String>>,
     sse_conn_gen: u64,
     next_sub_gen: u64,
@@ -121,9 +122,10 @@ struct McpSessionEntry {
 }
 
 impl McpSessionEntry {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, owner_run_id: Option<String>) -> Self {
         Self {
             last_activity: now,
+            owner_run_id,
             sse_tx: None,
             sse_conn_gen: 0,
             next_sub_gen: 0,
@@ -209,12 +211,24 @@ impl McpSseRegistry {
     /// entropy session ID. Evicts the oldest idle unattached zero-subscription record when at
     /// `MAX_TRACKED_MCP_SESSIONS` so stateless `initialize` callers never starve the registry.
     pub fn ensure_or_create_session(&self, existing_id: Option<&str>) -> Option<String> {
+        self.ensure_or_create_session_for_owner(existing_id, None)
+    }
+
+    /// Owner-scoped variant of `ensure_or_create_session` binding `/mcp/agent` SSE sessions to
+    /// their owning Local Harness `run_id` so cross-owner reuse is prevented and grant revocation
+    /// tears down live streams immediately.
+    pub fn ensure_or_create_session_for_owner(
+        &self,
+        existing_id: Option<&str>,
+        owner_run_id: Option<&str>,
+    ) -> Option<String> {
         let now = Instant::now();
         let mut map = lock_map(&self.sessions);
         Self::prune_expired_locked(&mut map, now);
 
         if let Some(id) = existing_id
             && let Some(entry) = map.get_mut(id)
+            && entry.owner_run_id.as_deref() == owner_run_id
         {
             entry.last_activity = now;
             return Some(id.to_string());
@@ -230,15 +244,24 @@ impl McpSseRegistry {
         }
 
         let new_id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
-        map.insert(new_id.clone(), McpSessionEntry::new(now));
+        map.insert(
+            new_id.clone(),
+            McpSessionEntry::new(now, owner_run_id.map(str::to_string)),
+        );
         Some(new_id)
     }
 
     pub fn touch_session(&self, id: &str) -> bool {
+        self.touch_session_for_owner(id, None)
+    }
+
+    pub fn touch_session_for_owner(&self, id: &str, owner_run_id: Option<&str>) -> bool {
         let now = Instant::now();
         let mut map = lock_map(&self.sessions);
         Self::prune_expired_locked(&mut map, now);
-        if let Some(entry) = map.get_mut(id) {
+        if let Some(entry) = map.get_mut(id)
+            && entry.owner_run_id.as_deref() == owner_run_id
+        {
             entry.last_activity = now;
             true
         } else {
@@ -252,15 +275,23 @@ impl McpSseRegistry {
         &self,
         id: &str,
     ) -> Result<(mpsc::Receiver<String>, SseConnectionGuard), SseAttachError> {
+        self.attach_sse_for_owner(id, None)
+    }
+
+    pub fn attach_sse_for_owner(
+        &self,
+        id: &str,
+        owner_run_id: Option<&str>,
+    ) -> Result<(mpsc::Receiver<String>, SseConnectionGuard), SseAttachError> {
         let now = Instant::now();
         let mut map = lock_map(&self.sessions);
         Self::prune_expired_locked(&mut map, now);
 
-        let already_attached = map
-            .get(id)
-            .ok_or(SseAttachError::NotFound)?
-            .sse_tx
-            .is_some();
+        let entry_ref = map.get(id).ok_or(SseAttachError::NotFound)?;
+        if entry_ref.owner_run_id.as_deref() != owner_run_id {
+            return Err(SseAttachError::NotFound);
+        }
+        let already_attached = entry_ref.sse_tx.is_some();
         if !already_attached {
             let active_streams = map.values().filter(|e| e.sse_tx.is_some()).count();
             if active_streams >= MAX_MCP_SSE_SESSIONS {
@@ -292,6 +323,15 @@ impl McpSseRegistry {
         mcp_session_id: &str,
         parsed: VersyxResourceUri,
     ) -> Result<(), (i64, String)> {
+        self.subscribe_for_owner(mcp_session_id, parsed, None)
+    }
+
+    pub fn subscribe_for_owner(
+        &self,
+        mcp_session_id: &str,
+        parsed: VersyxResourceUri,
+        owner_run_id: Option<&str>,
+    ) -> Result<(), (i64, String)> {
         let rt_handle = tokio::runtime::Handle::try_current().map_err(|_| {
             (
                 -32603,
@@ -300,17 +340,20 @@ impl McpSseRegistry {
         })?;
         let canonical = parsed.canonical_uri();
 
-        // 1. Validate MCP session ID & check idempotency / cap BEFORE touching SESSION_MANAGER
+        // 1. Validate MCP session ID, owner binding, & check idempotency / cap BEFORE touching SESSION_MANAGER
         {
             let now = Instant::now();
             let mut map = lock_map(&self.sessions);
             Self::prune_expired_locked(&mut map, now);
-            let entry = map.get_mut(mcp_session_id).ok_or_else(|| {
-                (
-                    -32602,
-                    "Unknown or expired Mcp-Session-Id. Call initialize first.".to_string(),
-                )
-            })?;
+            let entry = map
+                .get_mut(mcp_session_id)
+                .filter(|e| e.owner_run_id.as_deref() == owner_run_id)
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "Unknown or expired Mcp-Session-Id. Call initialize first.".to_string(),
+                    )
+                })?;
             entry.last_activity = now;
             if entry.subscriptions.contains_key(&canonical) {
                 return Ok(());
@@ -394,12 +437,15 @@ impl McpSseRegistry {
         let mut map = lock_map(&self.sessions);
         Self::prune_expired_locked(&mut map, now);
 
-        let entry = map.get_mut(mcp_session_id).ok_or_else(|| {
-            (
-                -32602,
-                "Unknown or expired Mcp-Session-Id. Call initialize first.".to_string(),
-            )
-        })?;
+        let entry = map
+            .get_mut(mcp_session_id)
+            .filter(|e| e.owner_run_id.as_deref() == owner_run_id)
+            .ok_or_else(|| {
+                (
+                    -32602,
+                    "Unknown or expired Mcp-Session-Id. Call initialize first.".to_string(),
+                )
+            })?;
         entry.last_activity = now;
 
         if entry.subscriptions.contains_key(&canonical) {
@@ -433,16 +479,28 @@ impl McpSseRegistry {
         mcp_session_id: &str,
         canonical_uri: &str,
     ) -> Result<(), (i64, String)> {
+        self.unsubscribe_for_owner(mcp_session_id, canonical_uri, None)
+    }
+
+    pub fn unsubscribe_for_owner(
+        &self,
+        mcp_session_id: &str,
+        canonical_uri: &str,
+        owner_run_id: Option<&str>,
+    ) -> Result<(), (i64, String)> {
         let now = Instant::now();
         let mut map = lock_map(&self.sessions);
         Self::prune_expired_locked(&mut map, now);
 
-        let entry = map.get_mut(mcp_session_id).ok_or_else(|| {
-            (
-                -32602,
-                "Unknown or expired Mcp-Session-Id. Call initialize first.".to_string(),
-            )
-        })?;
+        let entry = map
+            .get_mut(mcp_session_id)
+            .filter(|e| e.owner_run_id.as_deref() == owner_run_id)
+            .ok_or_else(|| {
+                (
+                    -32602,
+                    "Unknown or expired Mcp-Session-Id. Call initialize first.".to_string(),
+                )
+            })?;
         entry.last_activity = now;
 
         if let Some((_, handle)) = entry.subscriptions.remove(canonical_uri) {
@@ -453,7 +511,21 @@ impl McpSseRegistry {
 
     /// Removes an MCP session, aborts every subscription watcher, and closes its SSE stream.
     pub fn remove_session(&self, mcp_session_id: &str) -> bool {
+        self.remove_session_for_owner(mcp_session_id, None)
+    }
+
+    pub fn remove_session_for_owner(
+        &self,
+        mcp_session_id: &str,
+        owner_run_id: Option<&str>,
+    ) -> bool {
         let mut map = lock_map(&self.sessions);
+        if map
+            .get(mcp_session_id)
+            .is_some_and(|e| e.owner_run_id.as_deref() != owner_run_id)
+        {
+            return false;
+        }
         if let Some(mut entry) = map.remove(mcp_session_id) {
             entry.abort_all_subscriptions();
             entry.sse_tx = None;
@@ -461,6 +533,44 @@ impl McpSseRegistry {
         } else {
             false
         }
+    }
+
+    /// Immediately tears down all MCP SSE sessions & resource watchers owned by a Local Harness
+    /// agent run (invoked when the run stops, finishes, unwinds, or has its grant revoked).
+    pub fn remove_sessions_for_run(&self, run_id: &str) -> usize {
+        let mut map = lock_map(&self.sessions);
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, e)| e.owner_run_id.as_deref() == Some(run_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            if let Some(mut entry) = map.remove(&key) {
+                entry.abort_all_subscriptions();
+                entry.sse_tx = None;
+            }
+        }
+        count
+    }
+
+    /// Immediately tears down all Local Harness agent-owned MCP SSE sessions (e.g. on Vault Lock
+    /// or `stop_all_runs`).
+    pub fn remove_all_agent_sessions(&self) -> usize {
+        let mut map = lock_map(&self.sessions);
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, e)| e.owner_run_id.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            if let Some(mut entry) = map.remove(&key) {
+                entry.abort_all_subscriptions();
+                entry.sse_tx = None;
+            }
+        }
+        count
     }
 
     pub fn active_sse_count(&self) -> usize {

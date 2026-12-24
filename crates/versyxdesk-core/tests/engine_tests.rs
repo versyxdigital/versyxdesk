@@ -43,6 +43,36 @@ impl Drop for M12ConfigRestoreGuard {
     }
 }
 
+/// Polls `AGENT_RUNNER.get_run_history()` until `run_id` finishes or `timeout` elapses,
+/// adding zero wall-clock overhead on fast hosts while avoiding false timeouts under
+/// debug-mode JPEG encoding + Windows 15.625 ms timer ticks on loaded 4-vCPU CI runners.
+async fn wait_for_agent_run_history(
+    run_id: &str,
+    timeout: Duration,
+) -> versyxdesk_core::types::AgentRunState {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(found) = versyxdesk_core::agent::runner::AGENT_RUNNER
+            .get_run_history()
+            .into_iter()
+            .find(|r| r.run_id == run_id)
+        {
+            return found;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let active = versyxdesk_core::agent::runner::AGENT_RUNNER.list_active_runs();
+            panic!(
+                "Timed out waiting {timeout:?} for agent run {run_id} to reach history (still active: {:?})",
+                active
+                    .iter()
+                    .map(|r| (&r.run_id, &r.status, r.steps.len()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[test]
 fn protocol_unicode_and_multichunk() {
     assert_eq!(code_point_length("Hi 🚀"), 4);
@@ -22802,7 +22832,8 @@ async fn milestone12_phase1_multi_agent_coop_lease_and_delegation() {
         })
         .expect("start lead run");
 
-    for _ in 0..160 {
+    let team_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < team_deadline {
         let hist = AGENT_RUNNER.get_run_history();
         let lead_done = hist.iter().any(|r| r.run_id == lead_run.run_id);
         let children_done = hist
@@ -22890,7 +22921,8 @@ async fn milestone12_phase1_multi_agent_coop_lease_and_delegation() {
         .expect("start confirm lead");
 
     let mut spawn_step_id = None;
-    for _ in 0..100 {
+    let spawn_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < spawn_deadline {
         if let Some(cur) = AGENT_RUNNER.get_run_by_id(&confirm_lead.run_id)
             && cur.status == AgentRunStatus::AwaitingApproval
             && let Some(sid_step) = cur.pending_approval_step_id
@@ -22921,7 +22953,8 @@ async fn milestone12_phase1_multi_agent_coop_lease_and_delegation() {
     assert!(AGENT_RUNNER.resolve_approval(&spawn_step_id, true));
 
     let mut confirm_child_id = None;
-    for _ in 0..100 {
+    let child_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < child_deadline {
         let active_s = AGENT_RUNNER.list_active_runs_for_session(&sid);
         if let Some(ch) = active_s
             .iter()
@@ -22953,7 +22986,8 @@ async fn milestone12_phase1_multi_agent_coop_lease_and_delegation() {
         .await
         .unwrap();
     assert_eq!(stop_resp["ok"], true);
-    for _ in 0..80 {
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < stop_deadline {
         if AGENT_RUNNER.list_active_runs_for_session(&sid).is_empty() {
             break;
         }
@@ -22988,16 +23022,7 @@ async fn milestone12_phase1_multi_agent_coop_lease_and_delegation() {
     assert_eq!(post_run_resp["run"]["agentColor"], "#38bdf8");
     assert_eq!(post_run_resp["run"]["workspaceRegion"]["width"], 300);
     let post_run_id = post_run_resp["run"]["runId"].as_str().unwrap().to_string();
-    for _ in 0..80 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == post_run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let _ = wait_for_agent_run_history(&post_run_id, Duration::from_secs(15)).await;
 
     let mcp_tools: Value = client
         .post(format!("{api_base}/mcp"))
@@ -23284,21 +23309,11 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
             ..Default::default()
         })
         .expect("start secret run");
-    for _ in 0..80 {
-        if AGENT_RUNNER.get_run_history().iter().any(|r| r.run_id == sec_run.run_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let sec_hist = wait_for_agent_run_history(&sec_run.run_id, Duration::from_secs(15)).await;
     assert!(
         !secret_run_saw_spawn_tool.load(Ordering::Acquire),
         "secret-parameter run must NEVER be offered spawn_agents tool"
     );
-    let sec_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == sec_run.run_id)
-        .expect("sec_run history");
     assert!(
         sec_hist.steps.iter().any(|s| {
             s.status == AgentStepStatus::Error
@@ -23328,12 +23343,7 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
             ..Default::default()
         })
         .expect("start ask run");
-    for _ in 0..80 {
-        if AGENT_RUNNER.get_run_history().iter().any(|r| r.run_id == ask_run.run_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let _ = wait_for_agent_run_history(&ask_run.run_id, Duration::from_secs(15)).await;
     assert!(
         !AGENT_RUNNER
             .get_run_history()
@@ -23355,17 +23365,7 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
             ..Default::default()
         })
         .expect("start solo run");
-    for _ in 0..80 {
-        if AGENT_RUNNER.get_run_history().iter().any(|r| r.run_id == solo_run.run_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let solo_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == solo_run.run_id)
-        .expect("solo_run history");
+    let solo_hist = wait_for_agent_run_history(&solo_run.run_id, Duration::from_secs(15)).await;
     assert!(solo_hist.steps.iter().any(|s| {
         s.status == AgentStepStatus::Error
             && s.error
@@ -23387,7 +23387,8 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
         })
         .expect("start deny run");
     let mut deny_step_id = None;
-    for _ in 0..80 {
+    let deny_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deny_deadline {
         if let Some(cur) = AGENT_RUNNER.get_run_by_id(&deny_run.run_id)
             && cur.status == AgentRunStatus::AwaitingApproval
             && let Some(st_id) = cur.pending_approval_step_id
@@ -23399,17 +23400,7 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
     }
     let deny_step_id = deny_step_id.expect("Confirm deny run must await approval");
     assert!(AGENT_RUNNER.resolve_approval(&deny_step_id, false));
-    for _ in 0..80 {
-        if AGENT_RUNNER.get_run_history().iter().any(|r| r.run_id == deny_run.run_id) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let deny_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == deny_run.run_id)
-        .expect("deny_run history");
+    let deny_hist = wait_for_agent_run_history(&deny_run.run_id, Duration::from_secs(15)).await;
     assert!(deny_hist.steps.iter().any(|s| s.status == AgentStepStatus::Denied));
     assert!(
         !AGENT_RUNNER
@@ -23742,21 +23733,7 @@ async fn milestone12_phase2_screenshot_freshness_and_mcp_epochs() {
             ..Default::default()
         })
         .expect("start shared_run");
-    for _ in 0..100 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == shared_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let shared_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == shared_run.run_id)
-        .expect("shared_run history");
+    let shared_hist = wait_for_agent_run_history(&shared_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(shared_hist.status, AgentRunStatus::Completed);
     assert_eq!(shared_hist.stale_retries, 1);
     assert!(
@@ -23790,21 +23767,8 @@ async fn milestone12_phase2_screenshot_freshness_and_mcp_epochs() {
             ..Default::default()
         })
         .expect("start disjoint_run");
-    for _ in 0..100 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == disjoint_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let disjoint_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == disjoint_run.run_id)
-        .expect("disjoint_run history");
+    let disjoint_hist =
+        wait_for_agent_run_history(&disjoint_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(disjoint_hist.status, AgentRunStatus::Completed);
     assert_eq!(
         disjoint_hist.stale_retries, 0,
@@ -23824,21 +23788,7 @@ async fn milestone12_phase2_screenshot_freshness_and_mcp_epochs() {
             ..Default::default()
         })
         .expect("start churn_run");
-    for _ in 0..120 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == churn_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let churn_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == churn_run.run_id)
-        .expect("churn_run history");
+    let churn_hist = wait_for_agent_run_history(&churn_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(churn_hist.status, AgentRunStatus::Completed);
     assert_eq!(
         churn_hist.stale_retries, MAX_STALE_RETRIES_PER_STEP,
@@ -24743,7 +24693,8 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         .expect("start hover_run");
     let step_id_hover = {
         let mut sid_step = None;
-        for _ in 0..100 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
             if let Some(r) = AGENT_RUNNER.get_run_by_id(&hover_run.run_id)
                 && let Some(st) = r
                     .steps
@@ -24767,21 +24718,7 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         "Passive human mouse hover (mask == 0) must NOT bump input_epoch"
     );
     assert!(AGENT_RUNNER.resolve_approval(&step_id_hover, true));
-    for _ in 0..100 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == hover_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let hover_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == hover_run.run_id)
-        .expect("hover_run history");
+    let hover_hist = wait_for_agent_run_history(&hover_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(hover_hist.status, AgentRunStatus::Completed);
     assert_eq!(
         hover_hist.stale_retries, 0,
@@ -24802,7 +24739,8 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         .expect("start active_run");
     let first_step_id = {
         let mut found = None;
-        for _ in 0..100 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
             if let Some(r) = AGENT_RUNNER.get_run_by_id(&active_run.run_id)
                 && let Some(st) = r
                     .steps
@@ -24834,7 +24772,8 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
     // Wait for re-grounded second AwaitingApproval step after StaleRetried, then approve it
     let second_step_id = {
         let mut found = None;
-        for _ in 0..100 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
             if let Some(r) = AGENT_RUNNER.get_run_by_id(&active_run.run_id)
                 && let Some(st) = r
                     .steps
@@ -24849,21 +24788,7 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
         found.expect("re-grounded second AwaitingApproval")
     };
     assert!(AGENT_RUNNER.resolve_approval(&second_step_id, true));
-    for _ in 0..100 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == active_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let active_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == active_run.run_id)
-        .expect("active_run history");
+    let active_hist = wait_for_agent_run_history(&active_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(active_hist.status, AgentRunStatus::Completed);
     assert_eq!(active_hist.stale_retries, 1);
     assert!(
@@ -24891,21 +24816,8 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
             ..Default::default()
         })
         .expect("start overlap_run");
-    for _ in 0..120 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == overlap_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let overlap_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == overlap_run.run_id)
-        .expect("overlap_run history");
+    let overlap_hist =
+        wait_for_agent_run_history(&overlap_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(overlap_hist.status, AgentRunStatus::Completed);
     assert_eq!(
         overlap_hist.stale_retries, 1,
@@ -25707,18 +25619,8 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
         })
         .expect("start run_b");
 
-    for _ in 0..140 {
-        let hist = AGENT_RUNNER.get_run_history();
-        if hist.iter().any(|r| r.run_id == run_a.run_id)
-            && hist.iter().any(|r| r.run_id == run_b.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let hist = AGENT_RUNNER.get_run_history();
-    let ha = hist.iter().find(|r| r.run_id == run_a.run_id).expect("run_a hist");
-    let hb = hist.iter().find(|r| r.run_id == run_b.run_id).expect("run_b hist");
+    let ha = wait_for_agent_run_history(&run_a.run_id, Duration::from_secs(15)).await;
+    let hb = wait_for_agent_run_history(&run_b.run_id, Duration::from_secs(15)).await;
     assert_eq!(ha.status, AgentRunStatus::Completed);
     assert_eq!(hb.status, AgentRunStatus::Completed);
     assert!(
@@ -25855,7 +25757,8 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
             .unwrap()
     });
     let mut pending_id = None;
-    for _ in 0..80 {
+    let focus_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < focus_deadline {
         if let Some(a) = sess
             .mcp_activities()
             .into_iter()
@@ -26097,21 +26000,7 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
             ..Default::default()
         })
         .expect("start secret_run");
-    for _ in 0..120 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == secret_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let sec_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == secret_run.run_id)
-        .expect("secret_run history");
+    let sec_hist = wait_for_agent_run_history(&secret_run.run_id, Duration::from_secs(15)).await;
     assert!(
         sec_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
             && s.error.as_deref().unwrap_or("").contains("secret parameters")),
@@ -26165,16 +26054,7 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
             ..Default::default()
         })
         .expect("start guard_run");
-    for _ in 0..120 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == guard_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let _ = wait_for_agent_run_history(&guard_run.run_id, Duration::from_secs(15)).await;
     let wins_after_guard = sess.list_remote_windows().await.unwrap();
     let fg_after_guard = wins_after_guard
         .iter()
@@ -26202,21 +26082,7 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
             ..Default::default()
         })
         .expect("start closed_run");
-    for _ in 0..120 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == closed_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let closed_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == closed_run.run_id)
-        .expect("closed_run history");
+    let closed_hist = wait_for_agent_run_history(&closed_run.run_id, Duration::from_secs(15)).await;
     assert_eq!(closed_hist.status, AgentRunStatus::Completed);
     assert!(
         closed_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
@@ -26318,7 +26184,8 @@ async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_wor
     });
 
     let mut pending_mcp = Vec::new();
-    for _ in 0..80 {
+    let mcp_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < mcp_deadline {
         pending_mcp = list_all_pending_approvals()
             .into_iter()
             .filter(|a| a.session_id == sid && a.kind == PendingApprovalKind::McpCall)
@@ -26478,7 +26345,8 @@ async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_wor
             ..Default::default()
         })
         .expect("start oob_run");
-    for _ in 0..120 {
+    let oob_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < oob_deadline {
         assert!(
             !AGENT_RUNNER.list_active_runs().iter().any(|r| {
                 r.run_id == oob_run.run_id && r.status == AgentRunStatus::AwaitingApproval
@@ -26494,11 +26362,7 @@ async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_wor
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let oob_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == oob_run.run_id)
-        .expect("oob_run history");
+    let oob_hist = wait_for_agent_run_history(&oob_run.run_id, Duration::from_secs(1)).await;
     assert_eq!(oob_hist.status, AgentRunStatus::Completed);
     assert!(
         oob_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
@@ -26524,7 +26388,8 @@ async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_wor
         })
         .expect("start sec_run");
     let mut approval_item = None;
-    for _ in 0..120 {
+    let sec_appr_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < sec_appr_deadline {
         if let Some(item) = list_all_pending_approvals().into_iter().find(|a| {
             a.kind == PendingApprovalKind::AgentStep
                 && a.run_id.as_deref() == Some(sec_run.run_id.as_str())
@@ -26551,21 +26416,8 @@ async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_wor
         "Secret leaked in live AgentRunState during Confirm approval: {live_json}"
     );
     assert!(AGENT_RUNNER.resolve_approval(&item.item_id, false));
-    for _ in 0..120 {
-        if AGENT_RUNNER
-            .get_run_history()
-            .iter()
-            .any(|r| r.run_id == sec_run.run_id)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let sec_confirm_hist = AGENT_RUNNER
-        .get_run_history()
-        .into_iter()
-        .find(|r| r.run_id == sec_run.run_id)
-        .expect("sec_run history");
+    let sec_confirm_hist =
+        wait_for_agent_run_history(&sec_run.run_id, Duration::from_secs(15)).await;
     assert!(
         !serde_json::to_string(&sec_confirm_hist)
             .unwrap()

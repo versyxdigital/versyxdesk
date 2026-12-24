@@ -520,9 +520,6 @@ pub struct DesktopSession {
     pending_mcp_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     next_transfer_id: AtomicU64,
     transfer_cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
-    /// Serializes multi-step action sequences on this session so concurrent REST/UI triggers never
-    /// interleave clicks or keystrokes.
-    action_sequence_lock: tokio::sync::Mutex<()>,
 
     browser_stream_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     next_tunnel_id: AtomicU64,
@@ -818,7 +815,6 @@ impl DesktopSession {
             pending_mcp_approvals: Mutex::new(HashMap::new()),
             next_transfer_id: AtomicU64::new(1),
             transfer_cancels: Mutex::new(HashMap::new()),
-            action_sequence_lock: tokio::sync::Mutex::new(()),
             browser_stream_tx: Mutex::new(None),
             next_tunnel_id: AtomicU64::new(0),
             browser_attached_count: AtomicUsize::new(0),
@@ -4937,7 +4933,6 @@ impl DesktopSession {
         cursor_tag: Option<LeaseCursorTag>,
         workspace_region: Option<ScreenRegion>,
     ) -> Result<ActionSequenceResult, ActionExecError> {
-        let _seq_guard = self.action_sequence_lock.lock().await;
         let max_steps = max_steps.clamp(1, crate::playbooks::MAX_PLAYBOOK_STEPS);
         if steps.is_empty() {
             return Err(ActionExecError::Other(
@@ -9221,6 +9216,21 @@ pub fn redact_action_text_payload(action: &DesktopAction) -> DesktopAction {
         },
         DesktopAction::ClipboardSet { .. } => DesktopAction::ClipboardSet {
             text: "••••".to_string(),
+        },
+        DesktopAction::PostNote { kind, target, .. } => DesktopAction::PostNote {
+            kind: *kind,
+            target: target.as_ref().map(|_| "••••".to_string()),
+            message: "••••".to_string(),
+        },
+        DesktopAction::SpawnAgents { agents } => DesktopAction::SpawnAgents {
+            agents: agents
+                .iter()
+                .map(|spec| {
+                    let mut redacted = spec.clone();
+                    redacted.goal = "••••".to_string();
+                    redacted
+                })
+                .collect(),
         },
         other => other.clone(),
     }

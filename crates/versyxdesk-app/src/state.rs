@@ -1486,6 +1486,7 @@ pub struct VersyxDeskWorkbench {
     pub co_agent_composer_open: bool,
     pub co_agent_scope: CoAgentScopeDraft,
     pub coop_board_expanded: Option<bool>,
+    pending_clear_coop_inputs: bool,
     pub agent_coop_inputs: AgentCoopInputs,
 
     // Agent tab state
@@ -2255,6 +2256,7 @@ impl VersyxDeskWorkbench {
             co_agent_composer_open: false,
             co_agent_scope: CoAgentScopeDraft::FullDesktop,
             coop_board_expanded: None,
+            pending_clear_coop_inputs: false,
             agent_coop_inputs,
             agent_goal_input,
             agent_autonomy_mode: cfg.agent.autonomy_mode,
@@ -8664,6 +8666,7 @@ impl VersyxDeskWorkbench {
     }
 
     fn clear_session_coop_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_clear_coop_inputs = false;
         self.agent_coop_inputs
             .co_agent_label
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -8864,16 +8867,10 @@ impl VersyxDeskWorkbench {
                     .iter()
                     .find(|r| r.name.eq_ignore_ascii_case(name))
                 {
-                    (
-                        Some(ScreenRegion {
-                            x: reg.x,
-                            y: reg.y,
-                            width: reg.width,
-                            height: reg.height,
-                        }),
-                        Some(reg.name.clone()),
-                        None,
-                    )
+                    // Pass `workspace_region: None` + `workspace_region_name: Some(name)` so
+                    // `AgentRunner::start_run` resolves live host coordinates AND preserves the
+                    // region name for Run Card badges & Viewport workspace labels.
+                    (None, Some(reg.name.clone()), None)
                 } else {
                     self.co_agent_scope = CoAgentScopeDraft::FullDesktop;
                     self.show_toast(
@@ -14211,6 +14208,7 @@ impl VersyxDeskWorkbench {
                 self.active_run = None;
                 self.active_runs.clear();
                 self.clear_session_coop_ui_state();
+                self.pending_clear_coop_inputs = true;
                 self.all_pending_approvals.clear();
                 self.fleet_runs = FLEET_DISPATCHER.list_dispatches();
                 self.all_watchers.clear();
@@ -14238,6 +14236,9 @@ impl VersyxDeskWorkbench {
         self.vault_unlock_busy = false;
         self.vault_unlock_error = None;
         self.last_user_activity = Instant::now();
+        if self.pending_clear_coop_inputs {
+            self.clear_session_coop_inputs(window, cx);
+        }
         self.hosts = CONFIG_STORE.list_public_hosts();
         self.sync_provider_inputs_from_config(window, cx);
         self.playbooks = CONFIG_STORE.list_playbooks(None);

@@ -9,8 +9,8 @@ use crate::desktop::coop::{
 use crate::desktop::framebuffer::encode_rgba_as_jpeg_thumbnail;
 use crate::desktop::session_manager::{
     DesktopSession, PreparedSemanticAction, SESSION_MANAGER, action_expects_visual_frame,
-    action_uses_keyboard, format_action_label, is_action_password_sensitive,
-    is_mutating_desktop_action, redact_action_text_payload,
+    action_uses_keyboard, format_action_label, is_mutating_desktop_action,
+    redact_action_text_payload,
 };
 use crate::desktop::ui_tree::format_ui_tree_for_agent;
 use crate::desktop::visual_diff::{
@@ -1233,7 +1233,9 @@ impl AgentRunner {
                 break;
             };
 
-            let safe_initial_action = if session.is_action_password_sensitive_for_session(&action) {
+            let safe_initial_action = if has_secret_goal
+                || session.is_action_password_sensitive_for_session(&action)
+            {
                 redact_action_text_payload(&action)
             } else {
                 action.clone()
@@ -1784,7 +1786,9 @@ impl AgentRunner {
                 {
                     Ok(prepared) => {
                         action = prepared.action.clone();
-                        let safe_step_action = if is_action_password_sensitive(&action) {
+                        let safe_step_action = if has_secret_goal
+                            || session.is_action_password_sensitive_for_session(&action)
+                        {
                             redact_action_text_payload(&action)
                         } else {
                             action.clone()
@@ -1817,6 +1821,33 @@ impl AgentRunner {
                 .action_summary
                 .clone()
                 .unwrap_or_else(|| format_action_label(&action));
+
+            // Fail-fast on workspace_region bounds BEFORE prompting a human operator in Confirm mode
+            // (matches MCP & session_manager pre-approval checks so operators never approve doomed clicks).
+            if let Some(ws_region) = run.workspace_region {
+                let (dw, dh) = session.dimensions();
+                if let Some(err) = crate::desktop::coop::check_action_workspace_bounds(
+                    &action.clamp_to_desktop(dw, dh),
+                    ws_region,
+                ) {
+                    step.status = AgentStepStatus::Error;
+                    step.error = Some(err.clone());
+                    step.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                    self.sync_step(&session, &mut run, step);
+                    history.push(HistoryEntry {
+                        step_number: step_num,
+                        action_summary: action_label,
+                        thought: turn.thought,
+                        result: format!("error: {err}"),
+                    });
+                    if step_num == max_steps {
+                        run.status = AgentRunStatus::Completed;
+                        run.final_summary = Some(format!("Reached max steps ({max_steps})."));
+                        break;
+                    }
+                    continue;
+                }
+            }
 
             if run.autonomy_mode == AutonomyMode::Confirm {
                 step.status = AgentStepStatus::AwaitingApproval;
@@ -2070,7 +2101,8 @@ impl AgentRunner {
             }
 
             let mut settle_rx = session.subscribe_frames();
-            let is_pwd = has_secret_goal || is_action_password_sensitive(&prepared_to_exec.action);
+            let is_pwd = has_secret_goal
+                || session.is_action_password_sensitive_for_session(&prepared_to_exec.action);
             let exec_res = session
                 .execute_prepared_semantic_action_under_lease(
                     prepared_to_exec,

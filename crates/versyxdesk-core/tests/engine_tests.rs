@@ -27,6 +27,22 @@ use std::time::Duration;
 static GLOBAL_AGENT_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Panic-safe RAII guard restoring `OpenAICompat` and agent defaults after integration tests.
+struct M12ConfigRestoreGuard(versyxdesk_core::types::AppConfig);
+impl Drop for M12ConfigRestoreGuard {
+    fn drop(&mut self) {
+        let _ = CONFIG_STORE.update_provider_config(
+            versyxdesk_core::types::ProviderId::OpenAICompat,
+            serde_json::to_value(&self.0.providers.openai_compat).unwrap(),
+        );
+        let _ = CONFIG_STORE.update_agent_defaults(json!({
+            "activeProvider": self.0.agent.active_provider,
+            "stepDelayMs": self.0.agent.step_delay_ms,
+            "maxAgentsPerSession": self.0.agent.max_agents_per_session,
+        }));
+    }
+}
+
 #[test]
 fn protocol_unicode_and_multichunk() {
     assert_eq!(code_point_length("Hi 🚀"), 4);
@@ -12542,73 +12558,78 @@ async fn test_mcp_prompts_list_get_and_rest_playbooks_crud_and_run() {
         "expected redacted secret clipboard/paste AgentHud event"
     );
 
-    // 5b3. Guardrail-blocked secret TypeText step redacts step label (no plaintext leak on error)
-    struct SandboxGuardrailsRestore(Vec<String>);
-    impl Drop for SandboxGuardrailsRestore {
-        fn drop(&mut self) {
-            let _ = CONFIG_STORE.update_host_guardrails(
-                "sandbox-win11",
-                Some(self.0.clone()),
-                None,
-            );
-        }
-    }
-    let orig_hotkeys = CONFIG_STORE
-        .get_host("sandbox-win11")
-        .and_then(|h| h.guardrails)
-        .map(|g| g.blocked_hotkeys)
-        .unwrap_or_default();
-    let _guardrails_restore = SandboxGuardrailsRestore(orig_hotkeys.clone());
-    let mut test_hotkeys = orig_hotkeys;
-    test_hotkeys.push("enter".to_string());
-    CONFIG_STORE
-        .update_host_guardrails("sandbox-win11", Some(test_hotkeys), None)
-        .expect("update sandbox guardrails");
-
-    let create_bsec = client
-        .post(format!("{base}/api/playbooks"))
-        .json(&json!({
-            "id": blocked_pb_id,
-            "name": "Blocked Secret Type",
-            "params": [{ "name": "pw", "required": true, "secret": true }],
-            "kind": {
-                "type": "action_sequence",
-                "pauseBeforeSubmit": false,
-                "steps": [
-                    { "action": "type_text", "args": { "text": "{{pw}}", "submit": true } }
-                ]
+    // 5b3. Guardrail-blocked secret TypeText step redacts step label (no plaintext leak on error).
+    // Serialize `"sandbox-win11"` guardrail mutation under `GLOBAL_AGENT_TEST_LOCK` so parallel
+    // Sandbox tests never observe transient `"enter"` blocking.
+    {
+        let _guardrail_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+        struct SandboxGuardrailsRestore(Vec<String>);
+        impl Drop for SandboxGuardrailsRestore {
+            fn drop(&mut self) {
+                let _ = CONFIG_STORE.update_host_guardrails(
+                    "sandbox-win11",
+                    Some(self.0.clone()),
+                    None,
+                );
             }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_bsec.status(), reqwest::StatusCode::CREATED);
+        }
+        let orig_hotkeys = CONFIG_STORE
+            .get_host("sandbox-win11")
+            .and_then(|h| h.guardrails)
+            .map(|g| g.blocked_hotkeys)
+            .unwrap_or_default();
+        let _guardrails_restore = SandboxGuardrailsRestore(orig_hotkeys.clone());
+        let mut test_hotkeys = orig_hotkeys;
+        test_hotkeys.push("enter".to_string());
+        CONFIG_STORE
+            .update_host_guardrails("sandbox-win11", Some(test_hotkeys), None)
+            .expect("update sandbox guardrails");
 
-    let run_bsec_resp = client
-        .post(format!("{base}/api/playbooks/{blocked_pb_id}/run"))
-        .json(&json!({
-            "sessionId": sid,
-            "params": { "pw": "GUARDRAIL-BLOCKED-SECRET-555" }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(run_bsec_resp.status(), reqwest::StatusCode::OK);
-    let run_bsec_text = run_bsec_resp.text().await.unwrap();
-    assert!(
-        !run_bsec_text.contains("GUARDRAIL-BLOCKED-SECRET-555"),
-        "secret leaked in guardrail-blocked error step label: {run_bsec_text}"
-    );
-    let run_bsec_json: Value = serde_json::from_str(&run_bsec_text).unwrap();
-    assert_eq!(run_bsec_json["ok"], false);
-    assert_eq!(run_bsec_json["steps"][0]["status"], "error");
-    assert!(
-        run_bsec_json["steps"][0]["label"]
-            .as_str()
-            .unwrap_or("")
-            .contains("••••")
-    );
-    drop(_guardrails_restore);
+        let create_bsec = client
+            .post(format!("{base}/api/playbooks"))
+            .json(&json!({
+                "id": blocked_pb_id,
+                "name": "Blocked Secret Type",
+                "params": [{ "name": "pw", "required": true, "secret": true }],
+                "kind": {
+                    "type": "action_sequence",
+                    "pauseBeforeSubmit": false,
+                    "steps": [
+                        { "action": "type_text", "args": { "text": "{{pw}}", "submit": true } }
+                    ]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_bsec.status(), reqwest::StatusCode::CREATED);
+
+        let run_bsec_resp = client
+            .post(format!("{base}/api/playbooks/{blocked_pb_id}/run"))
+            .json(&json!({
+                "sessionId": sid,
+                "params": { "pw": "GUARDRAIL-BLOCKED-SECRET-555" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run_bsec_resp.status(), reqwest::StatusCode::OK);
+        let run_bsec_text = run_bsec_resp.text().await.unwrap();
+        assert!(
+            !run_bsec_text.contains("GUARDRAIL-BLOCKED-SECRET-555"),
+            "secret leaked in guardrail-blocked error step label: {run_bsec_text}"
+        );
+        let run_bsec_json: Value = serde_json::from_str(&run_bsec_text).unwrap();
+        assert_eq!(run_bsec_json["ok"], false);
+        assert_eq!(run_bsec_json["steps"][0]["status"], "error");
+        assert!(
+            run_bsec_json["steps"][0]["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("••••")
+        );
+        drop(_guardrails_restore);
+    }
 
     // 5b4. Cross-host ActionSequence returns 409 Conflict unless allowCrossHost=true
     struct TempHostCleanupGuard(String);
@@ -19287,6 +19308,7 @@ async fn m10_p4_ssh_bastion_end_to_end_native_tls_pin_and_secret_sealing() {
 
 #[tokio::test]
 async fn m11_p1_semantic_click_and_type_element_sandbox_mcp_guardrails_and_ghost_preview() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
     use versyxdesk_core::desktop::session_manager::SESSION_MANAGER;
     use versyxdesk_core::mcp::handle_mcp_json_rpc;
     use versyxdesk_core::store::config::{CONFIG_STORE, SANDBOX_HOST_ID};
@@ -19300,11 +19322,23 @@ async fn m11_p1_semantic_click_and_type_element_sandbox_mcp_guardrails_and_ghost
         .expect("create sandbox session");
     let sid = sess.id.clone();
 
-    // Ensure clean guardrails for the test
+    // Ensure clean guardrails for the test with panic-safe RAII restore
+    struct M11SandboxGuardrailsRestore(HostGuardrails, String);
+    impl Drop for M11SandboxGuardrailsRestore {
+        fn drop(&mut self) {
+            let _ = CONFIG_STORE.update_host_guardrails(
+                SANDBOX_HOST_ID,
+                Some(self.0.blocked_hotkeys.clone()),
+                Some(self.0.protected_zones.clone()),
+            );
+            SESSION_MANAGER.delete_session(&self.1);
+        }
+    }
     let prev_guardrails = CONFIG_STORE
         .get_host(SANDBOX_HOST_ID)
         .and_then(|h| h.guardrails)
         .unwrap_or_default();
+    let _sandbox_guard = M11SandboxGuardrailsRestore(prev_guardrails.clone(), sid.clone());
     CONFIG_STORE
         .update_host_guardrails(
             SANDBOX_HOST_ID,
@@ -19905,7 +19939,6 @@ async fn m11_p1_semantic_click_and_type_element_sandbox_mcp_guardrails_and_ghost
 
     // 12. AgentRunner Confirm password redaction (B2) & UI-Off enforcement (W4) via local mock Ollama server
     {
-        let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
         use axum::{Router, routing::post};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22646,6 +22679,7 @@ async fn milestone12_phase1_multi_agent_coop_lease_and_delegation() {
     });
 
     let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
     let _ = CONFIG_STORE.update_provider_config(
         ProviderId::OpenAICompat,
         json!({
@@ -23206,6 +23240,7 @@ async fn milestone12_phase1_review_hardening_and_edge_cases() {
     });
 
     let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
     let _ = CONFIG_STORE.update_provider_config(
         ProviderId::OpenAICompat,
         json!({
@@ -23669,6 +23704,7 @@ async fn milestone12_phase2_screenshot_freshness_and_mcp_epochs() {
     });
 
     let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
     let _ = CONFIG_STORE.update_provider_config(
         ProviderId::OpenAICompat,
         json!({
@@ -24675,6 +24711,7 @@ async fn milestone12_phase2_review_hardening_and_stale_races() {
     });
 
     let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
     let _ = CONFIG_STORE.update_provider_config(
         ProviderId::OpenAICompat,
         json!({
@@ -25591,6 +25628,7 @@ async fn milestone12_phase3_windows_coop_board_and_25_mcp_tools() {
     });
 
     let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
     let _ = CONFIG_STORE.update_provider_config(
         ProviderId::OpenAICompat,
         json!({
@@ -26005,6 +26043,7 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
     });
 
     let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
     let _ = CONFIG_STORE.update_provider_config(
         ProviderId::OpenAICompat,
         json!({
@@ -26077,6 +26116,12 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
         sec_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
             && s.error.as_deref().unwrap_or("").contains("secret parameters")),
         "PostNote must be blocked at runtime when has_secret_goal=true"
+    );
+    let sec_hist_json = serde_json::to_string(&sec_hist).unwrap();
+    assert!(
+        !sec_hist_json.contains("TOP_SECRET_VALUE_8822")
+            && !sec_hist_json.contains("LEAKED_SECRET_9911"),
+        "Secret run step.action / step.action_summary / history must NEVER retain plaintext secret: {sec_hist_json}"
     );
     let board_after_secret = sess.coop().board_snapshot();
     assert!(
@@ -26191,6 +26236,344 @@ async fn milestone12_phase3_review_hardening_security_and_vault_gate() {
         "maxAgentsPerSession": prev_cfg.agent.max_agents_per_session,
     }));
     api_server.abort();
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn milestone12_final_review_hardening_concurrent_sequences_and_confirm_workspace_bounds() {
+    let _agent_lock = GLOBAL_AGENT_TEST_LOCK.lock().await;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use versyxdesk_core::agent::runner::{
+        AGENT_RUNNER, StartAgentRunInput, list_all_pending_approvals,
+    };
+    use versyxdesk_core::mcp::handle_mcp_json_rpc;
+    use versyxdesk_core::store::config::SANDBOX_HOST_ID;
+    use versyxdesk_core::types::{
+        AgentRunStatus, AgentStepStatus, AutonomyMode, PendingApprovalKind, ProviderId,
+    };
+
+    let sess = SESSION_MANAGER
+        .create_session(SANDBOX_HOST_ID, Some(1280), Some(720))
+        .expect("sandbox");
+    let sid = sess.id.clone();
+
+    // 1. W2: Two concurrent `desktop_action_sequence` calls under `McpApprovalMode::ConfirmAll`
+    //    must BOTH surface pending approvals simultaneously without blocking on an outer lock.
+    sess.set_mcp_approval_mode(McpApprovalMode::ConfirmAll);
+    let sid_a = sid.clone();
+    let seq_a = tokio::spawn(async move {
+        handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_action_sequence",
+                    "arguments": {
+                        "sessionId": sid_a,
+                        "agentLabel": "Seq Agent A",
+                        "pauseBeforeSubmit": false,
+                        "settleMs": 0,
+                        "steps": [
+                            { "action": "click", "args": { "x": 100, "y": 100 } }
+                        ]
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("seq_a mcp response")
+    });
+    let sid_b = sid.clone();
+    let seq_b = tokio::spawn(async move {
+        handle_mcp_json_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_action_sequence",
+                    "arguments": {
+                        "sessionId": sid_b,
+                        "agentLabel": "Seq Agent B",
+                        "pauseBeforeSubmit": false,
+                        "settleMs": 0,
+                        "steps": [
+                            { "action": "click", "args": { "x": 200, "y": 100 } }
+                        ]
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("seq_b mcp response")
+    });
+
+    let mut pending_mcp = Vec::new();
+    for _ in 0..80 {
+        pending_mcp = list_all_pending_approvals()
+            .into_iter()
+            .filter(|a| a.session_id == sid && a.kind == PendingApprovalKind::McpCall)
+            .collect();
+        if pending_mcp.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        pending_mcp.len(),
+        2,
+        "Both concurrent desktop_action_sequence calls must surface pending approvals concurrently"
+    );
+    for item in pending_mcp {
+        assert!(sess.resolve_mcp_approval(&item.item_id, true));
+    }
+    let res_a = seq_a.await.unwrap();
+    let res_b = seq_b.await.unwrap();
+    assert_ne!(res_a["result"]["isError"], json!(true), "seq_a failed: {res_a}");
+    assert_ne!(res_b["result"]["isError"], json!(true), "seq_b failed: {res_b}");
+    sess.set_mcp_approval_mode(McpApprovalMode::Auto);
+
+    // 2. W4 + B1 (Confirm mode):
+    //    (a) Out-of-bounds workspace_region click in Confirm mode fails fast BEFORE AwaitingApproval.
+    //    (b) Secret playbook (display_goal != goal) in Confirm mode redacts TypeText inside
+    //        PendingApprovalItem.action_summary and step.action before human approval.
+    let oob_turn = Arc::new(AtomicUsize::new(0));
+    let sec_turn = Arc::new(AtomicUsize::new(0));
+    let oob_c = oob_turn.clone();
+    let sec_c = sec_turn.clone();
+
+    let mock_router = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let oob_c = oob_c.clone();
+            let sec_c = sec_c.clone();
+            async move {
+                let text_blob = body.to_string();
+                let resp = if text_blob.contains("OOB_CONFIRM_TEST") {
+                    let n = oob_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Trying out-of-bounds click",
+                                    "tool_calls": [{
+                                        "id": "call-oob",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "click",
+                                            "arguments": "{\"x\": 900, \"y\": 500}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Done after OOB error",
+                                    "tool_calls": [{
+                                        "id": "call-oob-fin",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "finish",
+                                            "arguments": "{\"summary\": \"OOB rejected cleanly\", \"success\": true}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                    }
+                } else {
+                    let n = sec_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Typing secret in confirm mode",
+                                    "tool_calls": [{
+                                        "id": "call-sec-confirm",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "type_text",
+                                            "arguments": "{\"text\": \"CONFIRM_SECRET_7744\"}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Finished",
+                                    "tool_calls": [{
+                                        "id": "call-sec-fin",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "finish",
+                                            "arguments": "{\"summary\": \"Done\", \"success\": true}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                    }
+                };
+                Json(resp)
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let prev_cfg = CONFIG_STORE.get_config();
+    let _cfg_restore = M12ConfigRestoreGuard(prev_cfg.clone());
+    let _ = CONFIG_STORE.update_provider_config(
+        ProviderId::OpenAICompat,
+        json!({
+            "baseUrl": format!("http://{mock_addr}"),
+            "apiKey": "test-key",
+            "model": "mock-model",
+            "supportsTools": true,
+        }),
+    );
+    let _ = CONFIG_STORE.update_agent_defaults(json!({
+        "activeProvider": "openai_compat",
+        "stepDelayMs": 0,
+        "maxAgentsPerSession": 4,
+    }));
+
+    // 2a. W4: OOB click in Confirm mode completes without ever pausing for human approval
+    let oob_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "OOB_CONFIRM_TEST".into(),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+            workspace_region: Some(ScreenRegion {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 200,
+            }),
+            ..Default::default()
+        })
+        .expect("start oob_run");
+    for _ in 0..120 {
+        assert!(
+            !AGENT_RUNNER.list_active_runs().iter().any(|r| {
+                r.run_id == oob_run.run_id && r.status == AgentRunStatus::AwaitingApproval
+            }),
+            "OOB workspace_region action must fail-fast BEFORE prompting Confirm approval"
+        );
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == oob_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let oob_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == oob_run.run_id)
+        .expect("oob_run history");
+    assert_eq!(oob_hist.status, AgentRunStatus::Completed);
+    assert!(
+        oob_hist.steps.iter().any(|s| s.status == AgentStepStatus::Error
+            && s.error
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("workspace")),
+        "OOB step must record workspace bounds error"
+    );
+
+    // 2b. B1: Secret playbook in Confirm mode redacts plaintext in PendingApprovalItem & step.action
+    let sec_run = AGENT_RUNNER
+        .start_run(StartAgentRunInput {
+            session_id: sid.clone(),
+            goal: "Type CONFIRM_SECRET_7744 into terminal".into(),
+            display_goal: Some("Type •••• into terminal".into()),
+            provider: Some(ProviderId::OpenAICompat),
+            autonomy_mode: Some(AutonomyMode::Confirm),
+            max_steps: Some(3),
+            grid_overlay: Some(false),
+            ..Default::default()
+        })
+        .expect("start sec_run");
+    let mut approval_item = None;
+    for _ in 0..120 {
+        if let Some(item) = list_all_pending_approvals().into_iter().find(|a| {
+            a.kind == PendingApprovalKind::AgentStep
+                && a.run_id.as_deref() == Some(sec_run.run_id.as_str())
+        }) {
+            approval_item = Some(item);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let item = approval_item.expect("secret confirm run awaiting approval");
+    assert!(
+        !item.action_summary.contains("CONFIRM_SECRET_7744"),
+        "Secret leaked in PendingApprovalItem.action_summary: {}",
+        item.action_summary
+    );
+    let live_run = AGENT_RUNNER
+        .list_active_runs()
+        .into_iter()
+        .find(|r| r.run_id == sec_run.run_id)
+        .expect("live sec_run");
+    let live_json = serde_json::to_string(&live_run).unwrap();
+    assert!(
+        !live_json.contains("CONFIRM_SECRET_7744"),
+        "Secret leaked in live AgentRunState during Confirm approval: {live_json}"
+    );
+    assert!(AGENT_RUNNER.resolve_approval(&item.item_id, false));
+    for _ in 0..120 {
+        if AGENT_RUNNER
+            .get_run_history()
+            .iter()
+            .any(|r| r.run_id == sec_run.run_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sec_confirm_hist = AGENT_RUNNER
+        .get_run_history()
+        .into_iter()
+        .find(|r| r.run_id == sec_run.run_id)
+        .expect("sec_run history");
+    assert!(
+        !serde_json::to_string(&sec_confirm_hist)
+            .unwrap()
+            .contains("CONFIRM_SECRET_7744"),
+        "Secret leaked in denied Confirm history"
+    );
+
+    SESSION_MANAGER.delete_session(&sid);
     mock_server.abort();
 }
 
